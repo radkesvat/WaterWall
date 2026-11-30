@@ -302,6 +302,43 @@ static void retransmitAndFailure(void)
     stop(&f);
 }
 
+static void timeoutAfterFailedRetransmit(void)
+{
+    fixture_t f;
+    start(&f);
+    flow_t         *flow = &f.flow[0];
+    struct tcp_pcb *pcb  = flow->pcb;
+    pcb->snd_nxt = pcb->snd_lbb = pcb->lastack = UINT32_MAX - TCP_MSS / 2U;
+    pcb->snd_wl2                               = pcb->lastack;
+    const uint32_t first                       = writeSegments(flow, 4);
+    CHECK(tcp_output(pcb) == ERR_OK && requireTail(flow) == 4);
+    const uint32_t  rto_end  = writeSegments(flow, 1);
+    struct tcp_seg *new_data = pcb->unsent;
+    struct tcp_seg *oldest   = pcb->unacked;
+    CHECK(tcp_rexmit(pcb) == ERR_OK && requireTail(flow) == 3);
+    flow->fail_output = true;
+    CHECK(tcp_output(pcb) == ERR_IF && requireTail(flow) == 3);
+    CHECK(pcb->unsent == oldest && oldest->next == new_data && new_data != NULL);
+    expectOutput(flow, 4, first, TCP_MSS);
+
+    CHECK(tcp_rexmit_rto_prepare(pcb) == ERR_OK && requireTail(flow) == 0);
+    CHECK(pcb->rto_end == rto_end);
+    struct tcp_seg *seg = pcb->unsent;
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        CHECK(seg != NULL && lwip_ntohl(seg->tcphdr->seqno) == first + i * TCP_MSS);
+        seg = seg->next;
+    }
+    CHECK(seg == NULL);
+
+    flow->fail_output = false;
+    pcb->cwnd         = TCP_MSS;
+    tcp_rexmit_rto_commit(pcb);
+    CHECK(flow->outputs == 6 && requireTail(flow) == 1 && pcb->unacked == oldest);
+    expectOutput(flow, 5, first, TCP_MSS);
+    stop(&f);
+}
+
 int main(void)
 {
     wwLwipEngineSharedInit();
@@ -311,6 +348,8 @@ int main(void)
     appendAndAcknowledge(true);
     testCaseSet("TCP cached tail survives failed output, fast/RTO retransmit and purge");
     retransmitAndFailure();
+    testCaseSet("TCP timeout sends the oldest segment after failed fast retransmit across sequence wrap");
+    timeoutAfterFailedRetransmit();
     wwLwipEngineSharedCleanup();
     puts("TCP unacknowledged tail preserves sequence order, retransmission and ownership");
     return 0;
