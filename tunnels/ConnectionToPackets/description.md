@@ -227,7 +227,7 @@ under `misc` in `core.json`, not in the node's `settings`:
 | Core setting | Standard default | Resource |
 | --- | ---: | --- |
 | `lwip-memory-budget` | `536870912` (512 MiB) | Pool storage and charged retained packet storage |
-| `lwip-max-tcp-flows` | `65536` | TCP connection-state objects, including handshake and closing states |
+| `lwip-max-tcp-flows` | `655360` | TCP connection-state objects, including handshake and closing states |
 | `lwip-max-udp-flows` | `65536` | UDP connection-state objects |
 | `lwip-max-tcp-listeners` | `1024` | TCP listener objects |
 | `lwip-max-tcp-segments` | `1048576` | TCP send, retransmit and receive segment objects |

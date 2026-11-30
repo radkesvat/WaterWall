@@ -214,7 +214,7 @@ under `misc` in `core.json`, not in the node's `settings`:
 | Core setting | Standard default | Resource |
 | --- | ---: | --- |
 | `lwip-memory-budget` | `536870912` (512 MiB) | Pool storage and charged retained packet storage |
-| `lwip-max-tcp-flows` | `65536` | TCP connection-state objects, including handshake and closing states |
+| `lwip-max-tcp-flows` | `655360` | TCP connection-state objects, including handshake and closing states |
 | `lwip-max-udp-flows` | `65536` | UDP connection-state objects |
 | `lwip-max-tcp-listeners` | `1024` | TCP listener objects |
 | `lwip-max-tcp-segments` | `1048576` | TCP send, retransmit and receive segment objects |
@@ -328,9 +328,9 @@ refusals to identify which resource needs attention before changing a limit.
 - the zero-copy receive path wraps each incoming packet in a pooled descriptor. TCP may
   retain it for out-of-order delivery. Wrapper growth obeys `lwip-max-rx-wrappers`
   and the shared byte budget; retained sbuf storage is charged separately until
-  pbuf release or transfer to application receive staging. Per-PCB
-  per-connection out-of-order limits (`misc.lwip-max-ooseq-pbufs`, default 32, and
-  `TCP_OOSEQ_MAX_BYTES`) still apply. Capacity
+  pbuf release or transfer to application receive staging. The per-connection
+  out-of-order buffer limit comes from `misc.lwip-max-ooseq-pbufs` or the RAM
+  profile default. `TCP_OOSEQ_MAX_BYTES` also bounds the queue. Capacity
   refusal drops the packet with a rate-limited warning. Stopping one node does
   not reset process-wide pool accounting
 - packet transforms may leave the buffer cursor at any byte alignment, and lwIP reads typed IP/TCP headers

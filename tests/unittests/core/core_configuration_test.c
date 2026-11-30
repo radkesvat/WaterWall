@@ -189,21 +189,59 @@ static int testVerboseLogging(void)
     return 0;
 }
 
+static int testLwipProfileDefaults(void)
+{
+    const struct
+    {
+        const char *profile;
+        uint32_t    budget_mib;
+        uint32_t    ooseq_pbufs;
+    } profiles[] = {
+        {"0", 2, 32},
+        {"1", 2, 32},
+        {"2", 8, 32},
+        {"3", 16, 32},
+        {"4", 64, 64},
+        {"5", 256, 64},
+        {"6", 512, 64},
+        {"\"minimal\"", 2, 32},
+        {"\"ultralow\"", 2, 32},
+        {"\"client\"", 16, 32},
+        {"\"client-larger\"", 64, 64},
+        {"\"server\"", 512, 64},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(profiles); ++i)
+    {
+        char      json[128];
+        const int length = snprintf(
+            json, sizeof(json), "{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":%s}}", profiles[i].profile);
+        CHECK(length > 0 && (size_t) length < sizeof(json));
+        CHECK(testParse(json));
+        const struct core_settings_s *settings = getCoreSettings();
+        CHECK(settings->tcp_stack_receive_budget == profiles[i].budget_mib * 1024U * 1024U);
+        CHECK(settings->lwip_ooseq_pbufs == profiles[i].ooseq_pbufs);
+        destroyCoreSettings();
+    }
+    return 0;
+}
+
 static int testTcpStackReceiveBudget(void)
 {
+    const uint32_t server_budget = 512U * 1024U * 1024U;
     const struct
     {
         const char *json;
         uint32_t    budget;
     } valid[] = {
-        {"{\"configs\":[\"nodes.json\"]}", WW_LWIP_DEFAULT_RECEIVE_BUDGET},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", WW_LWIP_DEFAULT_RECEIVE_BUDGET},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"workers\":1}}", WW_LWIP_DEFAULT_RECEIVE_BUDGET},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":0}}", 0},
+        {"{\"configs\":[\"nodes.json\"]}", server_budget},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", server_budget},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"workers\":1}}", server_budget},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":0,\"ram-profile\":\"minimal\"}}", 0},
         {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":65536}}", 65536},
         {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":524288}}", 524288},
         {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":16777216}}", 16777216},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"tcp-stack-receive-budget\":1073741824}}", 1073741824},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":\"client\",\"tcp-stack-receive-budget\":1073741824}}",
+         1073741824},
     };
     for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
     {
@@ -252,10 +290,11 @@ static int testLwipOoseqPbufs(void)
         const char *json;
         uint32_t    limit;
     } valid[] = {
-        {"{\"configs\":[\"nodes.json\"]}", WW_LWIP_DEFAULT_OOSEQ_PBUFS},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", WW_LWIP_DEFAULT_OOSEQ_PBUFS},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-max-ooseq-pbufs\":1}}", 1},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-max-ooseq-pbufs\":256}}", 256},
+        {"{\"configs\":[\"nodes.json\"]}", 64},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", 64},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"workers\":1}}", 64},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":\"client-larger\",\"lwip-max-ooseq-pbufs\":1}}", 1},
+        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"ram-profile\":\"minimal\",\"lwip-max-ooseq-pbufs\":256}}", 256},
     };
     for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
     {
@@ -445,6 +484,7 @@ int main(void)
     CHECK(testStartupOptions() == 0);
     CHECK(testKillSwitchSetting() == 0);
     CHECK(testVerboseLogging() == 0);
+    CHECK(testLwipProfileDefaults() == 0);
     CHECK(testTcpStackReceiveBudget() == 0);
     CHECK(testLwipCapacity() == 0);
     CHECK(testLwipOoseqPbufs() == 0);

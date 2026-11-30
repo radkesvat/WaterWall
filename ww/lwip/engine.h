@@ -11,7 +11,7 @@ struct tcp_pcb;
 typedef struct ww_lwip_engine_s ww_lwip_engine_t;
 typedef void (*ww_lwip_wake_fn)(ww_lwip_engine_t *engine, void *argument);
 
-#define WW_LWIP_DEFAULT_RECEIVE_BUDGET (32U * 1024U * 1024U)
+#define WW_LWIP_DEFAULT_RECEIVE_BUDGET (512U * 1024U * 1024U)
 #define WW_LWIP_MIN_RECEIVE_WINDOW     (64U * 1024U)
 
 /* Exclusive startup, before shared initialization. Zero disables the adaptive
