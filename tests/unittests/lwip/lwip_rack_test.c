@@ -210,10 +210,10 @@ static void injectFull(fixture_t *f, uint8_t flags, uint32_t ack, uint32_t tsecr
 
 static void ack(fixture_t *f, uint32_t ackno, uint32_t tsecr, const uint32_t *sack, unsigned count)
 {
-    injectFull(f, TCP_ACK, ackno, tsecr, sack, count, false, true, 0);
+    injectFull(f, TCP_ACK, ackno, tsecr, sack, count, false, (f->pcb->flags & TF_TIMESTAMP) != 0, 0);
 }
 
-static fixture_t *start(bool sack)
+static fixture_t *startWithOptions(bool sack, bool timestamps, uint32_t path_rtt)
 {
     fixture_t *f = &fixture;
     memset(f, 0, sizeof(*f));
@@ -221,7 +221,7 @@ static fixture_t *start(bool sack)
     owner          = 0;
     owner_loop     = (struct wloop_s *) &f->netif;
     /* The handshake takes one path RTT and ends at 1000, where data starts. */
-    setClock(1000 - rtt_ms);
+    setClock(1000 - path_rtt);
     f->engine = wwLwipEngineCreate((uint8_t) owner, (struct wloop_s *) owner_loop);
     CHECK(f->engine != NULL && wwLwipEngineEnter(f->engine, &f->previous));
     ip4_addr_t address, mask, gateway;
@@ -239,19 +239,25 @@ static fixture_t *start(bool sack)
     tcp_accept(listener, accepted);
     f->pcb       = listener;
     f->peer_next = 5000;
-    injectFull(f, TCP_SYN, 0, 0, NULL, 0, sack, true, 0);
+    injectFull(f, TCP_SYN, 0, 0, NULL, 0, sack, timestamps, 0);
     f->pcb = tcp_active_pcbs;
     CHECK(f->pcb != NULL && f->pcb->state == SYN_RCVD);
     f->peer_next += 1;
     setClock(1000);
-    injectFull(f, TCP_ACK, f->pcb->snd_nxt, f->sent[f->outputs - 1].tsval, NULL, 0, false, true, 0);
+    ack(f, f->pcb->snd_nxt, f->sent[f->outputs - 1].tsval, NULL, 0);
     CHECK(f->pcb->state == ESTABLISHED);
     CHECK(((f->pcb->flags & TF_SACK) != 0) == sack && wwTcpRackActive(f->pcb) == (int) sack);
+    CHECK(((f->pcb->flags & TF_TIMESTAMP) != 0) == timestamps);
     CHECK(tcp_close(listener) == ERR_OK);
     /* Segments are mss minus the timestamp option; Nagle would hold the last one. */
     tcp_nagle_disable(f->pcb);
     f->outputs = 0;
     return f;
+}
+
+static fixture_t *start(bool sack)
+{
+    return startWithOptions(sack, true, rtt_ms);
 }
 
 static void stop(fixture_t *f)
@@ -651,6 +657,33 @@ static void spuriousRecoveryIsUndone(void)
     stop(f);
 }
 
+static void timestampUndoWidensShortReorderingWindow(void)
+{
+    fixture_t     *f    = startWithOptions(true, true, 2);
+    const uint32_t base = sendBurst(f);
+    setClock(1002);
+    ack(f, segStart(f, base, 1), 1000, NULL, 0);
+    CHECK(f->pcb->ww_rack_min_rtt_ms == 2);
+
+    sackRange(f, base, 1, 2, 3, 0);
+    CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0);
+    setClock(1003);
+    ack(f, segStart(f, base, 3), 1000, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_REORDERED);
+    CHECK(f->pcb->ww_rack_min_rtt_ms == 2 && f->pcb->ww_rack_reo_steps == 2);
+
+    /* A 4 ms delivery sample plus (2 ms * 2) / 4 gives a 5 ms loss deadline. */
+    setClock(1004);
+    f->outputs = 0;
+    sackRange(f, base, 3, 4, 5, 0);
+    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 0);
+    setClock(1005);
+    tcp_fasttmr();
+    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 1);
+    stop(f);
+}
+
 /* A SACK for the segment at snd_una without a cumulative ACK means the receiver dropped data it
    reported: resend the head instead of waiting for the retransmission timeout. */
 static void renegingResendsTheHead(void)
@@ -698,18 +731,21 @@ static void tailLossProbe(void)
 static uint32_t probeSingleTail(fixture_t *f, uint32_t base)
 {
     firstSample(f, base, 1000);
-    f->outputs = 0;
-    setClock(1000 + 3 * rtt_ms);
+    f->outputs                = 0;
+    const uint32_t probe_time = 1000 + 3 * rtt_ms;
+    setClock(probe_time);
     tcp_fasttmr();
     CHECK(f->outputs == 1 && f->sent[0].seq == segStart(f, base, 1));
     CHECK(f->pcb->ww_rack_probe_bytes == f->seglen);
-    return f->sent[0].tsval;
+    return probe_time;
 }
 
 enum probe_feedback
 {
     PROBE_NO_DUPLICATE,
     PROBE_ACK_PAST_END,
+    PROBE_WINDOW_CHANGED,
+    PROBE_DUPLICATE_ACK_AFTER_WINDOW_CHANGED,
     PROBE_DUPLICATE_ACK,
     PROBE_DUPLICATE_SACK
 };
@@ -730,18 +766,28 @@ static void tailProbeCongestionResponse(enum probe_feedback feedback)
         CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) != 0 && f->pcb->ssthresh == threshold);
     }
 
-    const bool duplicate_reported = feedback == PROBE_DUPLICATE_ACK || feedback == PROBE_DUPLICATE_SACK;
+    if (feedback == PROBE_WINDOW_CHANGED || feedback == PROBE_DUPLICATE_ACK_AFTER_WINDOW_CHANGED)
+    {
+        setClock(probe_ts + rtt_ms + 1);
+        f->peer_window = 32000;
+        ack(f, probe_end, 1000, NULL, 0);
+        CHECK(f->pcb->snd_wnd == UINT16_MAX);
+        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) != 0);
+    }
+
+    const bool duplicate_reported = feedback == PROBE_DUPLICATE_ACK || feedback == PROBE_DUPLICATE_SACK ||
+                                    feedback == PROBE_DUPLICATE_ACK_AFTER_WINDOW_CHANGED;
     if (duplicate_reported)
     {
         const uint32_t duplicate[] = {segStart(f, base, 1), probe_end};
         const unsigned blocks      = feedback == PROBE_DUPLICATE_SACK ? 1U : 0U;
-        setClock(probe_ts + rtt_ms + 1);
+        setClock(probe_ts + rtt_ms + 2);
         ack(f, probe_end, 1000, blocks != 0 ? duplicate : NULL, blocks);
         CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
     }
 
     const tcpwnd_size_t previous_cwnd = f->pcb->cwnd;
-    const uint32_t      later_send    = probe_ts + rtt_ms + 2;
+    const uint32_t      later_send    = probe_ts + rtt_ms + 3;
     setClock(later_send);
     CHECK(sendSegments(f, 1) == probe_end);
     setClock(later_send + rtt_ms);
@@ -788,34 +834,41 @@ static void newDataRestartsProbeDeadline(void)
     stop(f);
 }
 
-static void probeNeedsFreshRttSample(void)
+static void probeNeedsFreshRttSample(bool timestamps)
 {
-    fixture_t     *f         = start(true);
+    fixture_t     *f         = startWithOptions(true, timestamps, rtt_ms);
     const uint32_t base      = sendSegments(f, 2);
     const uint32_t probe_ts  = probeSingleTail(f, base);
     const uint32_t probe_end = segStart(f, base, 2);
-    /* The original's timestamp is echoed, so delivery gives no new RTT sample. */
-    setClock(probe_ts + 1);
+    /* An old echo rejects the sample. Without timestamps, elapsed time can
+       provide RACK timing evidence while leaving the delivered copy unknown. */
+    const uint32_t delay = timestamps ? 1 : rtt_ms + 20;
+    setClock(probe_ts + delay);
     ack(f, probe_end, 1000, NULL, 0);
-    CHECK(f->pcb->ww_rack_srtt_ms == rtt_ms);
+    if (! timestamps)
+    {
+        CHECK(f->pcb->ww_rack_rtt_ms == delay);
+    }
+    CHECK(f->pcb->ww_rack_min_rtt_ms == rtt_ms && f->pcb->ww_rack_srtt_ms == rtt_ms);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_FRESH_RTT) == 0);
     /* Confirm both copies arrived so an unresolved probe cannot block the next test. */
     const uint32_t duplicate[] = {segStart(f, base, 1), probe_end};
-    setClock(probe_ts + 2);
+    setClock(probe_ts + delay + 1);
     ack(f, probe_end, 1000, duplicate, 1);
     CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
 
-    const uint32_t send_time = probe_ts + 3;
+    const uint32_t send_time = probe_ts + delay + 2;
     setClock(send_time);
     CHECK(sendSegments(f, 1) == probe_end);
     f->outputs = 0;
-    setClock(send_time + 2 * rtt_ms);
+    setClock(send_time + 3 * rtt_ms);
     tcp_fasttmr();
     CHECK(f->outputs == 0);
     ack(f, segStart(f, base, 3), send_time, NULL, 0);
     CHECK(f->pcb->ww_rack_srtt_ms > rtt_ms);
 
     /* A new sample makes a subsequent probe eligible. */
-    const uint32_t new_send_time = send_time + 2 * rtt_ms + 1;
+    const uint32_t new_send_time = send_time + 3 * rtt_ms + 1;
     setClock(new_send_time);
     const uint32_t tail = sendSegments(f, 1);
     f->outputs          = 0;
@@ -1013,6 +1066,8 @@ int main(void)
     ackOfRetryConsumesUndoDecision();
     testCaseSet("timestamp undo restores the congestion window and widens the reordering deadline");
     spuriousRecoveryIsUndone();
+    testCaseSet("timestamp undo widens the loss deadline on a 2 ms path");
+    timestampUndoWidensShortReorderingWindow();
     testCaseSet("reneging resends the head");
     renegingResendsTheHead();
     testCaseSet("a tail loss probe after two smoothed RTTs, once");
@@ -1021,6 +1076,10 @@ int main(void)
     tailProbeCongestionResponse(PROBE_NO_DUPLICATE);
     testCaseSet("the first ACK covering a probe can advance all the way past its endpoint");
     tailProbeCongestionResponse(PROBE_ACK_PAST_END);
+    testCaseSet("a changed window keeps the tail probe congestion decision pending");
+    tailProbeCongestionResponse(PROBE_WINDOW_CHANGED);
+    testCaseSet("a duplicate ACK is identified by the preceding wire window");
+    tailProbeCongestionResponse(PROBE_DUPLICATE_ACK_AFTER_WINDOW_CHANGED);
     testCaseSet("a pure duplicate ACK confirms both copies of a tail probe arrived");
     tailProbeCongestionResponse(PROBE_DUPLICATE_ACK);
     testCaseSet("a matching DSACK confirms both copies of a tail probe arrived");
@@ -1028,7 +1087,9 @@ int main(void)
     testCaseSet("successful new data output restarts the probe deadline");
     newDataRestartsProbeDeadline();
     testCaseSet("another tail probe requires a fresh RTT sample after the prior probe");
-    probeNeedsFreshRttSample();
+    probeNeedsFreshRttSample(true);
+    testCaseSet("a timestamp-less retransmission gives RACK timing without authorizing a new probe");
+    probeNeedsFreshRttSample(false);
     testCaseSet("a silent single-segment tail gets one probe before RTO");
     singleSegmentProbeFallsBackToRto();
     testCaseSet("TCP RTT measurements preserve zero and work across clock wrap");

@@ -13,6 +13,7 @@
 #include "lwip/netif.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/stats.h"
+#include "tcp_rack.h"
 
 typedef struct output_s
 {
@@ -339,6 +340,47 @@ static void timeoutAfterFailedRetransmit(void)
     stop(&f);
 }
 
+static void splitPreservesSendHistory(void)
+{
+    fixture_t f;
+    start(&f);
+    flow_t         *flow = &f.flow[0];
+    struct tcp_pcb *pcb  = flow->pcb;
+    writeSegments(flow, 1);
+    CHECK(tcp_output(pcb) == ERR_OK && requireTail(flow) == 1);
+    CHECK(tcp_rexmit(pcb) == ERR_OK && requireTail(flow) == 0);
+    atomic_store(&clock_ms, 0);
+    CHECK(tcp_output(pcb) == ERR_OK && requireTail(flow) == 1);
+    const uint8_t history = WW_TCP_SEG_SENT | WW_TCP_SEG_RETRANS;
+    CHECK(pcb->unacked->ww_rack_flags == history && pcb->unacked->ww_rack_xmit_ms == 0);
+
+    CHECK(tcp_rexmit_rto_prepare(pcb) == ERR_OK && requireTail(flow) == 0);
+    CHECK(tcp_split_unsent_seg(pcb, 200) == ERR_OK);
+    struct tcp_seg *head = pcb->unsent;
+    struct tcp_seg *rest = head->next;
+    CHECK(head->len == 200 && head->ww_rack_flags == history);
+    CHECK(rest != NULL && rest->len == TCP_MSS - 200 && rest->next == NULL);
+    CHECK(rest->ww_rack_flags == history && rest->ww_rack_xmit_ms == 0);
+
+    /* Appending fresh bytes to a requeued segment can leave a wholly new suffix. */
+    pcb = f.flow[1].pcb;
+    uint8_t payload[400];
+    for (unsigned i = 0; i < sizeof(payload); ++i)
+        payload[i] = valueAt(pcb->snd_lbb + i);
+    CHECK(tcp_write(pcb, payload, 200, TCP_WRITE_FLAG_COPY) == ERR_OK);
+    atomic_store(&clock_ms, 100);
+    CHECK(tcp_output(pcb) == ERR_OK && requireTail(&f.flow[1]) == 1);
+    CHECK(tcp_rexmit_rto_prepare(pcb) == ERR_OK && requireTail(&f.flow[1]) == 0);
+    CHECK(tcp_write(pcb, payload + 200, 200, TCP_WRITE_FLAG_COPY) == ERR_OK);
+    CHECK(pcb->unsent->next == NULL && pcb->unsent->len == sizeof(payload));
+    CHECK(tcp_split_unsent_seg(pcb, 200) == ERR_OK);
+    head = pcb->unsent;
+    rest = head->next;
+    CHECK(head->ww_rack_flags == WW_TCP_SEG_SENT && head->ww_rack_xmit_ms == 100);
+    CHECK(rest != NULL && rest->len == 200 && rest->ww_rack_flags == 0 && rest->ww_rack_xmit_ms == 0);
+    stop(&f);
+}
+
 int main(void)
 {
     wwLwipEngineSharedInit();
@@ -350,6 +392,8 @@ int main(void)
     retransmitAndFailure();
     testCaseSet("TCP timeout sends the oldest segment after failed fast retransmit across sequence wrap");
     timeoutAfterFailedRetransmit();
+    testCaseSet("TCP split preserves prior send history only for previously sent bytes");
+    splitPreservesSendHistory();
     wwLwipEngineSharedCleanup();
     puts("TCP unacknowledged tail preserves sequence order, retransmission and ownership");
     return 0;
