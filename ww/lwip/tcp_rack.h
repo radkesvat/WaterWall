@@ -50,21 +50,23 @@ int wwTcpRackActive(const struct tcp_pcb *pcb);
 /* Before lwIP consumes an ACK: SACK scoreboard, RACK delivery state, spurious-recovery undo. */
 void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno);
 
-/* After lwIP consumed an ACK: recovery exit, loss marking and queueing of lost segments. */
+/* After lwIP consumes an ACK: update recovery state, mark losses, and grant send credit. */
 void wwTcpRackAfterAck(struct tcp_pcb *pcb);
 
-/* tcp_output_segment(): stamp transmit time and retransmission state. */
-void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg);
+/* Successful TCP output: publish the send timestamp and charge recovery credit. */
+void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t now);
 
 /* Retransmission timeout: every outstanding segment is requeued, the scoreboard restarts. */
 void wwTcpRackOnRto(struct tcp_pcb *pcb);
 
-/* tcp_fasttmr(): loss detection when no ACK arrives. Returns non-zero when segments were
-   queued for retransmission and tcp_output() should run. */
+/* tcp_fasttmr(): loss detection when no ACK arrives. Returns non-zero for pending retries. */
 int wwTcpRackOnTimer(struct tcp_pcb *pcb);
 
-/* tcp_output() window test: lost segments always, otherwise SACK-aware pipe against cwnd
-   and the sequence span against the peer window. Equals lwIP's test without SACK state. */
+/* Pending recovery output and its candidates on the unacked queue. */
+int wwTcpRackOutputPending(const struct tcp_pcb *pcb);
+int wwTcpRackRetryPending(const struct tcp_pcb *pcb, const struct tcp_seg *seg);
+
+/* Enforces the peer window and recovery credit. Only one tail probe may overcommit cwnd. */
 int wwTcpRackSendable(const struct tcp_pcb *pcb, const struct tcp_seg *seg, u32_t wnd);
 
 #define WW_TCP_RACK_SENDABLE(pcb, seg, wnd) wwTcpRackSendable((pcb), (seg), (wnd))

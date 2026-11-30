@@ -26,9 +26,11 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   u32_t ww_rack_delivered;     /* RFC 6937 DeliveredData of the ACK being processed */
   u32_t ww_rack_prr_delivered; /* bytes delivered since recovery started */
   u32_t ww_rack_prr_out;       /* bytes sent since recovery started */
+  u32_t ww_rack_prr_credit;    /* remaining recovery send allowance */
   u32_t ww_rack_recover_fs;    /* flight size when recovery started */
   u32_t ww_rack_progress_ms;   /* last delivery progress, probe timeout base */
   u32_t ww_rack_probe_end_seq; /* end sequence of the pending tail loss probe */
+  u32_t ww_rack_probe_bytes;   /* extra probe bytes in flight after successful output */
   u16_t ww_rack_sacked_out;
   u8_t ww_rack_sack_count;
   u8_t ww_rack_state;
@@ -188,13 +190,99 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
     return ERR_OK;
   }
 #if WW_LWIP_TCP_RACK
-  wwTcpRackOnTransmit(pcb, seg);
+  const u32_t ww_rack_send_time = sys_now();
 #endif
 ]=])
 
-    # Segments RACK marked lost are retransmitted even beyond the cwnd edge measured from
-    # snd_una, and with SACK state cwnd limits the pipe (RFC 6675) rather than snd_nxt - snd_una,
-    # so SACKed data keeps the ACK clock running through recovery.
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  NETIF_RESET_HINTS(netif);
+#if WW_LWIP_WORKER_ENGINES
+  ww_tcp_commit_advertisement(pcb, ww_advertised, err);
+#endif]=]
+[=[  NETIF_RESET_HINTS(netif);
+#if WW_LWIP_WORKER_ENGINES
+  ww_tcp_commit_advertisement(pcb, ww_advertised, err);
+#endif
+#if WW_LWIP_TCP_RACK
+  if (err == ERR_OK) {
+    wwTcpRackOnTransmit(pcb, seg, ww_rack_send_time);
+  }
+#endif]=])
+
+    # Resolve the route before recovery output, including when unsent is empty.
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  netif = tcp_route(pcb, &pcb->local_ip, &pcb->remote_ip);
+  if (netif == NULL) {
+    return ERR_RTE;
+  }
+
+  /* If we don't have a local IP address, we get one from netif */
+  if (ip_addr_isany(&pcb->local_ip)) {
+    const ip_addr_t *local_ip = ip_netif_get_local_ip(netif, &pcb->remote_ip);
+    if (local_ip == NULL) {
+      return ERR_RTE;
+    }
+    ip_addr_copy(pcb->local_ip, *local_ip);
+  }
+
+  /* Handle the current segment not fitting within the window */]=]
+[=[  /* Handle the current segment not fitting within the window */]=])
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  seg = pcb->unsent;
+
+  if (seg == NULL) {
+    LWIP_DEBUGF(TCP_OUTPUT_DEBUG, ("tcp_output: nothing to send (%p)\n",]=]
+[=[  seg = pcb->unsent;
+#if WW_LWIP_TCP_RACK
+  const int ww_rack_pending = wwTcpRackOutputPending(pcb);
+#else
+  const int ww_rack_pending = 0;
+#endif
+  if (seg != NULL || ww_rack_pending) {
+    netif = tcp_route(pcb, &pcb->local_ip, &pcb->remote_ip);
+    if (netif == NULL) {
+      return ERR_RTE;
+    }
+
+    /* If we don't have a local IP address, we get one from netif */
+    if (ip_addr_isany(&pcb->local_ip)) {
+      const ip_addr_t *local_ip = ip_netif_get_local_ip(netif, &pcb->remote_ip);
+      if (local_ip == NULL) {
+        return ERR_RTE;
+      }
+      ip_addr_copy(pcb->local_ip, *local_ip);
+    }
+  }
+
+#if WW_LWIP_TCP_RACK
+  if (ww_rack_pending) {
+    /* Keep withheld and failed retries visible to SACK and to the ordered RTO queue. */
+    struct tcp_seg *retry;
+    for (retry = pcb->unacked; retry != NULL && wwTcpRackOutputPending(pcb); retry = retry->next) {
+      if (!wwTcpRackRetryPending(pcb, retry)) {
+        continue;
+      }
+      if (retry->p->ref != 1 || !wwTcpRackSendable(pcb, retry, wnd)) {
+        seg = NULL; /* Give the earliest pending retry priority over new data. */
+        break;
+      }
+      err = tcp_output_segment(retry, pcb, netif);
+      if (err != ERR_OK) {
+        tcp_set_flags(pcb, TF_NAGLEMEMERR);
+        return err;
+      }
+      MIB2_STATS_INC(mib2.tcpretranssegs);
+      pcb->rttest = 0; /* Karn: no RTT sample across a retransmission. */
+      pcb->rtime = 0;
+      tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
+    }
+  }
+#endif
+
+  if (seg == NULL) {
+    LWIP_DEBUGF(TCP_OUTPUT_DEBUG, ("tcp_output: nothing to send (%p)\n",]=])
+
+    # Ordinary output shares the RACK budget with retries.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[  if (lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len > wnd) {]=]
 [=[  if (!WW_TCP_RACK_SENDABLE(pcb, seg, wnd)) {]=])
@@ -204,13 +292,11 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[  while (seg != NULL && WW_TCP_RACK_SENDABLE(pcb, seg, wnd)) {]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
-[=[  LWIP_ASSERT("tcp_rexmit_rto_prepare: invalid pcb", pcb != NULL);
-]=]
-[=[  LWIP_ASSERT("tcp_rexmit_rto_prepare: invalid pcb", pcb != NULL);
-#if WW_LWIP_TCP_RACK
+[=[  /* concatenate unsent queue after unacked queue */]=]
+[=[#if WW_LWIP_TCP_RACK
   wwTcpRackOnRto(pcb);
 #endif
-]=])
+  /* concatenate unsent queue after unacked queue */]=])
 
     # Preparation can fail on a busy buffer. Retire the probe only when RTO takes over.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
@@ -219,6 +305,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[  LWIP_ASSERT("tcp_rexmit_rto_commit: invalid pcb", pcb != NULL);
 #if WW_LWIP_TCP_RACK
   pcb->ww_rack_state &= (u8_t)~WW_TCP_RACK_PROBED;
+  pcb->ww_rack_probe_bytes = 0;
 #endif
 ]=])
     # Reordering-timer fallback when ACKs stop (tcp_fasttmr granularity).

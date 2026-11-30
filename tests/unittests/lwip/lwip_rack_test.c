@@ -5,6 +5,8 @@
  * Checks: reordering inside the reordering window is not retransmitted even after three SACKed
  *         segments; two holes get one cwnd reduction; the timer retransmits a hole once its window
  *         expired; a spurious recovery is undone by the timestamp echo; reneging resends the head;
+ *         recovery retransmits within the sending allowance and the peer's advertised window,
+ *         preserving credit on output refusal;
  *         a tail loss probe follows two smoothed RTTs of silence and stays pending through partial
  *         ACKs; a silent single-segment tail falls back to RTO; malformed and out-of-range SACK
  *         blocks are ignored; peers without SACK keep three-duplicate-ACK fast retransmit.
@@ -37,6 +39,9 @@ typedef struct
     struct netif      netif;
     struct tcp_pcb   *pcb;
     uint32_t          peer_next, peer_ts, seglen;
+    uint32_t          refused_seq;
+    uint16_t          peer_window;
+    bool              refuse_next_output;
     record_t          sent[record_limit];
     unsigned          outputs;
 } fixture_t;
@@ -78,6 +83,12 @@ static err_t output(struct netif *netif, struct pbuf *packet, const ip4_addr_t *
     CHECK(f == &fixture && packet->tot_len >= 40 && packet->tot_len <= sizeof(bytes));
     CHECK(pbuf_copy_partial(packet, bytes, packet->tot_len, 0) == packet->tot_len);
     CHECK(bytes[0] == 0x45 && bytes[9] == 6);
+    if (f->refuse_next_output)
+    {
+        f->refuse_next_output = false;
+        f->refused_seq        = get32(bytes + 24);
+        return ERR_MEM;
+    }
     const unsigned header = 20U + (bytes[32] >> 4) * 4U;
     CHECK(f->outputs < record_limit);
     record_t *r = &f->sent[f->outputs++];
@@ -182,7 +193,7 @@ static void injectFull(fixture_t *f, uint8_t flags, uint32_t ack, uint32_t tsecr
     put32(bytes + 28, ack);
     bytes[32] = (uint8_t) ((5 + o / 4) << 4);
     bytes[33] = flags;
-    put16(bytes + 34, UINT16_MAX);
+    put16(bytes + 34, f->peer_window);
     memcpy(bytes + 40, options, o);
     memcpy(pseudo, bytes + 12, 8);
     pseudo[9] = 6;
@@ -206,8 +217,9 @@ static fixture_t *start(bool sack)
 {
     fixture_t *f = &fixture;
     memset(f, 0, sizeof(*f));
-    owner      = 0;
-    owner_loop = (struct wloop_s *) &f->netif;
+    f->peer_window = UINT16_MAX;
+    owner          = 0;
+    owner_loop     = (struct wloop_s *) &f->netif;
     /* The handshake takes one path RTT and ends at 1000, where data starts. */
     setClock(1000 - rtt_ms);
     f->engine = wwLwipEngineCreate((uint8_t) owner, (struct wloop_s *) owner_loop);
@@ -360,6 +372,71 @@ static void twoHolesOneReduction(void)
     stop(f);
 }
 
+static void recoverySpendsAllowanceOnRetransmissions(void)
+{
+    fixture_t     *f    = start(true);
+    const uint32_t base = sendBurst(f);
+    firstSample(f, base, 0);
+    f->pcb->cwnd = (tcpwnd_size_t) (segments * f->seglen);
+
+    /* Three losses and three SACKed segments leave five in flight. Recovery halves the
+       window to six segments, so only the earliest retry can go out on this ACK. */
+    const uint32_t first_retry_seq = segStart(f, base, 1);
+    f->refuse_next_output          = true;
+    setClock(1000 + rtt_ms + 1);
+    sackRange(f, base, 1, 4, 7, 0);
+    CHECK(! f->refuse_next_output && f->refused_seq == first_retry_seq && f->outputs == 0);
+    CHECK(tcp_output(f->pcb) == ERR_OK);
+    CHECK(f->outputs == 1 && dataRetransmissions(f, first_retry_seq) == 1);
+    CHECK(tcp_output(f->pcb) == ERR_OK && f->outputs == 1);
+
+    /* Repeating the SACK and running a fast tick cannot replenish the spent credit. */
+    const uint32_t retransmitted_ts = f->sent[0].tsval;
+    sackRange(f, base, 1, 4, 7, retransmitted_ts);
+    CHECK(f->outputs == 1);
+    setClock(retransmitted_ts + TCP_TMR_INTERVAL);
+    tcp_fasttmr();
+    CHECK(f->outputs == 1);
+
+    /* The first retry's ACK makes room for the next one. */
+    f->outputs = 0;
+    setClock(retransmitted_ts + TCP_TMR_INTERVAL + rtt_ms);
+    ack(f, segStart(f, base, 2), retransmitted_ts, NULL, 0);
+    CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 2)) == 1);
+
+    /* If ACKs stop, RTO requeues the first outstanding sequence ahead of later data. */
+    f->outputs  = 0;
+    f->pcb->rto = 1;
+    tcp_slowtmr();
+    CHECK(f->pcb->nrtx == 1 && f->outputs == 1);
+    CHECK(dataRetransmissions(f, segStart(f, base, 2)) == 1);
+    stop(f);
+}
+
+static void recoveryWaitsForPeerWindow(void)
+{
+    fixture_t     *f    = start(true);
+    const uint32_t base = sendBurst(f);
+    firstSample(f, base, 0);
+
+    /* Advance the cumulative ACK so lwIP accepts the window shrink. Six losses and
+       three SACKed segments leave one segment in flight, with send credit available. */
+    f->peer_window = 0;
+    setClock(1000 + rtt_ms + 1);
+    sackRange(f, base, 2, 8, 11, 0);
+    CHECK(f->pcb->snd_wnd == 0 && f->outputs == 0);
+
+    /* A fast tick after the tail probe deadline still cannot send ordinary data. */
+    setClock(1000 + 3 * rtt_ms + 2);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+
+    f->peer_window = UINT16_MAX;
+    sackRange(f, base, 2, 8, 11, 0);
+    CHECK(f->pcb->snd_wnd != 0 && dataRetransmissions(f, segStart(f, base, 2)) == 1);
+    stop(f);
+}
+
 /* One SACKed segment keeps a reordering window of min_rtt / 4: the ACK path waits and the
    timer marks the hole once that window has expired. */
 static void timerMarksExpiredHole(void)
@@ -367,6 +444,8 @@ static void timerMarksExpiredHole(void)
     fixture_t     *f    = start(true);
     const uint32_t base = sendBurst(f);
     firstSample(f, base, 0);
+    /* The timer must allow the first retry even with pipe above the recovery threshold. */
+    f->pcb->cwnd = (tcpwnd_size_t) ((segments - 1) * f->seglen);
     setClock(1000 + rtt_ms + 1);
     f->outputs = 0;
     sackRange(f, base, 1, 2, 3, 0);
@@ -425,6 +504,8 @@ static void tailLossProbe(void)
     fixture_t     *f    = start(true);
     const uint32_t base = sendBurst(f);
     firstSample(f, base, 0);
+    /* The remaining flight uses the whole congestion window. */
+    f->pcb->cwnd = (tcpwnd_size_t) ((segments - 1) * f->seglen);
     setClock(1000 + rtt_ms + 2 * rtt_ms - 10);
     f->outputs = 0;
     tcp_fasttmr();
@@ -432,6 +513,7 @@ static void tailLossProbe(void)
     setClock(1000 + rtt_ms + 2 * rtt_ms + 1);
     tcp_fasttmr();
     CHECK(dataRetransmissions(f, segStart(f, base, segments - 1)) == 1 && f->outputs == 1);
+    CHECK(f->pcb->ww_rack_probe_bytes == f->seglen);
     const uint32_t probe_ts = f->sent[0].tsval;
     setClock(probe_ts + rtt_ms);
     ack(f, segStart(f, base, 2), 1000, NULL, 0);
@@ -441,6 +523,7 @@ static void tailLossProbe(void)
     CHECK(f->outputs == 1);
     ack(f, segStart(f, base, segments), probe_ts, NULL, 0);
     CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) == 0);
+    CHECK(f->pcb->ww_rack_probe_bytes == 0);
     stop(f);
 }
 
@@ -521,6 +604,10 @@ int main(void)
     reorderingIsNotLoss();
     testCaseSet("two holes, one window reduction per recovery episode");
     twoHolesOneReduction();
+    testCaseSet("ordinary recovery retries spend the available send credit");
+    recoverySpendsAllowanceOnRetransmissions();
+    testCaseSet("ordinary recovery retries wait for the peer window to reopen");
+    recoveryWaitsForPeerWindow();
     testCaseSet("the timer marks a hole once the reordering window expired");
     timerMarksExpiredHole();
     testCaseSet("a spurious recovery is undone by the timestamp echo");

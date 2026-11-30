@@ -4,7 +4,6 @@
 
 #include "lwip/def.h"
 #include "lwip/priv/tcp_priv.h"
-#include "lwip/stats.h"
 #include "lwip/sys.h"
 
 #include <stdint.h>
@@ -26,6 +25,16 @@ static inline u32_t rackSegEnd(const struct tcp_seg *seg)
 static inline int rackHas(const struct tcp_pcb *pcb, u8_t bit)
 {
     return (pcb->ww_rack_state & bit) != 0;
+}
+
+static int rackProbePending(const struct tcp_pcb *pcb)
+{
+    return rackHas(pcb, WW_TCP_RACK_PROBED) && pcb->ww_rack_probe_bytes == 0;
+}
+
+static int rackIsPendingProbe(const struct tcp_pcb *pcb, const struct tcp_seg *seg)
+{
+    return rackProbePending(pcb) && rackSegEnd(seg) == pcb->ww_rack_probe_end_seq;
 }
 
 int wwTcpRackActive(const struct tcp_pcb *pcb)
@@ -99,7 +108,7 @@ static u32_t rackPipe(const struct tcp_pcb *pcb)
 {
     const u32_t flight = pcb->snd_nxt - pcb->lastack;
     const u32_t gone   = pcb->ww_rack_sacked_bytes + pcb->ww_rack_lost_bytes;
-    return flight - LWIP_MIN(flight, gone);
+    return flight - LWIP_MIN(flight, gone) + pcb->ww_rack_probe_bytes;
 }
 
 /* RFC 3522 / RFC 8985 9.3: the recovery was spurious, restore the pre-recovery window and
@@ -116,6 +125,7 @@ static void rackUndo(struct tcp_pcb *pcb)
     }
     pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
     pcb->ww_rack_state |= WW_TCP_RACK_REORDERED;
+    pcb->ww_rack_prr_credit = 0;
     if (pcb->ww_rack_reo_steps < WW_TCP_RACK_REO_STEPS_MAX)
     {
         ++pcb->ww_rack_reo_steps;
@@ -124,15 +134,7 @@ static void rackUndo(struct tcp_pcb *pcb)
     {
         seg->ww_rack_flags &= (u8_t) ~WW_TCP_SEG_LOST;
     }
-    /* Segments already queued for retransmission still go out; only they remain counted. */
     pcb->ww_rack_lost_bytes = 0;
-    for (struct tcp_seg *seg = pcb->unsent; seg != NULL; seg = seg->next)
-    {
-        if (seg->ww_rack_flags & WW_TCP_SEG_LOST)
-        {
-            pcb->ww_rack_lost_bytes += TCP_TCPLEN(seg);
-        }
-    }
 }
 
 void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
@@ -177,15 +179,6 @@ void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
         if (seg->ww_rack_xmit_ms != 0)
         {
             rackOnDelivered(pcb, seg, now, fack_before, 1);
-        }
-    }
-
-    /* Lost segments waiting in unsent can be covered by this ACK (the original was late). */
-    for (struct tcp_seg *u = pcb->unsent; u != NULL && TCP_SEQ_LEQ(rackSegEnd(u), ackno); u = u->next)
-    {
-        if (u->ww_rack_flags & WW_TCP_SEG_LOST)
-        {
-            pcb->ww_rack_lost_bytes -= LWIP_MIN(pcb->ww_rack_lost_bytes, (u32_t) TCP_TCPLEN(u));
         }
     }
 
@@ -247,65 +240,14 @@ static u32_t rackReorderWindow(const struct tcp_pcb *pcb)
     return LWIP_MIN(window, pcb->ww_rack_srtt_ms);
 }
 
-/* Moves lost segments from unacked to the sorted unsent queue. tcp_output() sends them
-   ahead of the window check (WW_TCP_RACK_SEG_FORCED) and onTransmit() clears the mark. */
-static int rackQueueLost(struct tcp_pcb *pcb)
-{
-    int              moved = 0;
-    struct tcp_seg **link  = &pcb->unacked;
-    while (*link != NULL)
-    {
-        struct tcp_seg *seg = *link;
-        if (! (seg->ww_rack_flags & WW_TCP_SEG_LOST) || seg->p->ref != 1)
-        {
-            link = &seg->next;
-            continue;
-        }
-        *link = seg->next;
-
-        struct tcp_seg **at = &pcb->unsent;
-        while (*at != NULL && TCP_SEQ_LT(lwip_ntohl((*at)->tcphdr->seqno), lwip_ntohl(seg->tcphdr->seqno)))
-        {
-            at = &(*at)->next;
-        }
-        seg->next = *at;
-        *at       = seg;
-#if TCP_OVERSIZE
-        if (seg->next == NULL)
-        {
-            pcb->unsent_oversize = 0;
-        }
-#endif
-        /* pcb->nrtx is left alone: it counts retransmission timeouts and lwIP aborts the
-           connection at TCP_MAXRTX, which one deep hole would otherwise reach. */
-        MIB2_STATS_INC(mib2.tcpretranssegs);
-        moved = 1;
-    }
-    if (moved)
-    {
-#if WW_LWIP_WORKER_ENGINES
-        struct tcp_seg *tail = pcb->unacked;
-        while (tail != NULL && tail->next != NULL)
-        {
-            tail = tail->next;
-        }
-        pcb->ww_unacked_tail = tail;
-#endif
-        pcb->rttest = 0; /* Karn: no RTT sample across a retransmission */
-        pcb->rtime  = 0;
-    }
-    return moved;
-}
-
+/* Keep detected losses on unacked until delivery or the ordinary RTO requeue. */
 static int rackDetectLoss(struct tcp_pcb *pcb)
 {
-
     /* RFC 8985 6.2 step 5: a segment sent before the most recently delivered one is lost
        once its RTT plus the reordering window has elapsed. Segments at or beyond the RACK
        end sequence were first sent later and cannot qualify. */
     const u32_t now     = sys_now();
     const u32_t reo_wnd = rackReorderWindow(pcb);
-    int         lost    = 0;
     for (struct tcp_seg *seg = pcb->unacked; seg != NULL; seg = seg->next)
     {
         const u32_t start = lwip_ntohl(seg->tcphdr->seqno);
@@ -315,7 +257,6 @@ static int rackDetectLoss(struct tcp_pcb *pcb)
         }
         if (seg->ww_rack_flags & (WW_TCP_SEG_SACKED | WW_TCP_SEG_LOST))
         {
-            lost |= (seg->ww_rack_flags & WW_TCP_SEG_LOST) != 0;
             continue;
         }
         const s32_t sent_before = rackTimeDiff(pcb->ww_rack_xmit_ms, seg->ww_rack_xmit_ms);
@@ -327,33 +268,29 @@ static int rackDetectLoss(struct tcp_pcb *pcb)
         {
             seg->ww_rack_flags |= WW_TCP_SEG_LOST;
             pcb->ww_rack_lost_bytes += TCP_TCPLEN(seg);
-            lost = 1;
         }
     }
-    if (! lost)
+    if (pcb->ww_rack_lost_bytes == 0 || rackHas(pcb, WW_TCP_RACK_RECOVERY))
     {
         return 0;
     }
 
-    if (! rackHas(pcb, WW_TCP_RACK_RECOVERY))
+    /* One congestion response per episode, ending when everything outstanding at its
+       start is acknowledged (RFC 6675 RecoveryPoint). */
+    pcb->ww_rack_undo_cwnd     = pcb->cwnd;
+    pcb->ww_rack_undo_ssthresh = pcb->ssthresh;
+    pcb->ww_rack_recover       = pcb->snd_nxt;
+    pcb->ssthresh              = LWIP_MIN(pcb->cwnd, pcb->snd_wnd) / 2;
+    if (pcb->ssthresh < 2U * pcb->mss)
     {
-        /* One congestion response per episode, ending when everything outstanding at its
-           start is acknowledged (RFC 6675 RecoveryPoint). */
-        pcb->ww_rack_undo_cwnd     = pcb->cwnd;
-        pcb->ww_rack_undo_ssthresh = pcb->ssthresh;
-        pcb->ww_rack_recover       = pcb->snd_nxt;
-        pcb->ssthresh              = LWIP_MIN(pcb->cwnd, pcb->snd_wnd) / 2;
-        if (pcb->ssthresh < 2U * pcb->mss)
-        {
-            pcb->ssthresh = 2U * pcb->mss;
-        }
-        pcb->ww_rack_recover_fs    = LWIP_MAX(pcb->snd_nxt - pcb->lastack, 1U);
-        pcb->ww_rack_prr_delivered = 0;
-        pcb->ww_rack_prr_out       = 0;
-        pcb->ww_rack_state |= WW_TCP_RACK_RECOVERY;
-        pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_STAMPED;
+        pcb->ssthresh = 2U * pcb->mss;
     }
-    return rackQueueLost(pcb);
+    pcb->ww_rack_recover_fs    = LWIP_MAX(pcb->snd_nxt - pcb->lastack, 1U);
+    pcb->ww_rack_prr_delivered = 0;
+    pcb->ww_rack_prr_out       = 0;
+    pcb->ww_rack_state |= WW_TCP_RACK_RECOVERY;
+    pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_STAMPED;
+    return 1;
 }
 
 /* RFC 2018 8 / RFC 6675 5.1: a receiver may discard data it already SACKed (lwIP's own
@@ -380,6 +317,33 @@ static void rackCheckReneging(struct tcp_pcb *pcb)
     }
 }
 
+static void rackUpdateRecoveryWindow(struct tcp_pcb *pcb, int entered)
+{
+    const u32_t pipe = rackPipe(pcb);
+    /* PRR grants credit on delivery. A recovery entry gets enough for the first retry,
+       including when the reordering timer fires without a new ACK. */
+    if (entered || pcb->ww_rack_delivered != 0)
+    {
+        pcb->ww_rack_prr_delivered += pcb->ww_rack_delivered;
+        int64_t sndcnt;
+        if (pipe > pcb->ssthresh)
+        {
+            const uint64_t target =
+                ((uint64_t) pcb->ww_rack_prr_delivered * pcb->ssthresh + pcb->ww_rack_recover_fs - 1U) /
+                pcb->ww_rack_recover_fs;
+            sndcnt = (int64_t) target - pcb->ww_rack_prr_out;
+        }
+        else
+        {
+            const int64_t owed  = (int64_t) pcb->ww_rack_prr_delivered - (int64_t) pcb->ww_rack_prr_out;
+            const int64_t limit = LWIP_MAX(owed, (int64_t) pcb->ww_rack_delivered) + pcb->mss;
+            sndcnt              = LWIP_MIN((int64_t) (pcb->ssthresh - pipe), limit);
+        }
+        pcb->ww_rack_prr_credit = (u32_t) LWIP_MAX(sndcnt, pcb->ww_rack_prr_out == 0 ? pcb->mss : 0);
+    }
+    pcb->cwnd = (tcpwnd_size_t) (pipe + pcb->ww_rack_prr_credit);
+}
+
 void wwTcpRackAfterAck(struct tcp_pcb *pcb)
 {
     if (! wwTcpRackActive(pcb))
@@ -389,38 +353,19 @@ void wwTcpRackAfterAck(struct tcp_pcb *pcb)
     if (rackHas(pcb, WW_TCP_RACK_PROBED) && TCP_SEQ_GEQ(pcb->lastack, pcb->ww_rack_probe_end_seq))
     {
         pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_PROBED;
+        pcb->ww_rack_probe_bytes = 0;
     }
     if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && TCP_SEQ_GEQ(pcb->lastack, pcb->ww_rack_recover))
     {
         pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
-        pcb->cwnd = pcb->ssthresh;
+        pcb->ww_rack_prr_credit = 0;
+        pcb->cwnd               = pcb->ssthresh;
     }
     rackCheckReneging(pcb);
-    if (rackHas(pcb, WW_TCP_RACK_SAMPLED))
-    {
-        (void) rackDetectLoss(pcb);
-    }
+    const int entered = rackHas(pcb, WW_TCP_RACK_SAMPLED) && rackDetectLoss(pcb);
     if (rackHas(pcb, WW_TCP_RACK_RECOVERY))
     {
-        /* RFC 6937 Proportional Rate Reduction: keep sending in proportion to delivery so the
-           ACK clock survives recovery and RACK can still detect a lost retransmission. */
-        pcb->ww_rack_prr_delivered += pcb->ww_rack_delivered;
-        const u32_t pipe = rackPipe(pcb);
-        s32_t       sndcnt;
-        if (pipe > pcb->ssthresh)
-        {
-            const uint64_t target =
-                ((uint64_t) pcb->ww_rack_prr_delivered * pcb->ssthresh + pcb->ww_rack_recover_fs - 1U) /
-                pcb->ww_rack_recover_fs;
-            sndcnt = (s32_t) ((int64_t) target - (int64_t) pcb->ww_rack_prr_out);
-        }
-        else
-        {
-            const int64_t owed  = (int64_t) pcb->ww_rack_prr_delivered - (int64_t) pcb->ww_rack_prr_out;
-            const int64_t limit = LWIP_MAX(owed, (int64_t) pcb->ww_rack_delivered) + pcb->mss;
-            sndcnt              = (s32_t) LWIP_MIN((int64_t) (pcb->ssthresh - pipe), limit);
-        }
-        pcb->cwnd = (tcpwnd_size_t) (pipe + (u32_t) LWIP_MAX(sndcnt, 0));
+        rackUpdateRecoveryWindow(pcb, entered);
     }
     pcb->ww_rack_delivered = 0;
 }
@@ -431,7 +376,8 @@ void wwTcpRackAfterAck(struct tcp_pcb *pcb)
    the tail instead of waiting for the retransmission timeout. */
 static int rackTailLossProbe(struct tcp_pcb *pcb)
 {
-    if (rackHas(pcb, WW_TCP_RACK_PROBED) || pcb->ww_rack_srtt_ms == 0 || pcb->nrtx != 0)
+    if ((pcb->ww_rack_state & (WW_TCP_RACK_PROBED | WW_TCP_RACK_RECOVERY)) || pcb->ww_rack_sacked_out != 0 ||
+        pcb->ww_rack_srtt_ms == 0 || (pcb->flags & TF_RTO) || pcb->nrtx != 0 || pcb->snd_wnd == 0)
     {
         return 0;
     }
@@ -445,15 +391,15 @@ static int rackTailLossProbe(struct tcp_pcb *pcb)
     {
         last = last->next;
     }
-    if ((last->ww_rack_flags & (WW_TCP_SEG_SACKED | WW_TCP_SEG_LOST)) || last->p->ref != 1)
+    const u32_t end = rackSegEnd(last);
+    if (last->p->ref != 1 || end - pcb->lastack > pcb->snd_wnd)
     {
         return 0;
     }
-    pcb->ww_rack_probe_end_seq = rackSegEnd(last);
+    pcb->ww_rack_probe_end_seq = end;
     pcb->ww_rack_state |= WW_TCP_RACK_PROBED;
-    last->ww_rack_flags |= WW_TCP_SEG_LOST;
-    pcb->ww_rack_lost_bytes += TCP_TCPLEN(last);
-    return rackQueueLost(pcb);
+    pcb->rtime = 0;
+    return 1;
 }
 
 int wwTcpRackOnTimer(struct tcp_pcb *pcb)
@@ -461,9 +407,6 @@ int wwTcpRackOnTimer(struct tcp_pcb *pcb)
     /* RFC 8985 6.3 reordering timer, at tcp_fasttmr granularity: when ACKs stop, a hole whose
        reordering window expired after the last ACK is still detected without waiting for the
        retransmission timeout. */
-    if (pcb->unacked != NULL || pcb->unsent != NULL)
-    {
-    }
     if (! wwTcpRackActive(pcb) || ! rackHas(pcb, WW_TCP_RACK_SAMPLED) || pcb->unacked == NULL)
     {
         return 0;
@@ -472,41 +415,54 @@ int wwTcpRackOnTimer(struct tcp_pcb *pcb)
     if ((pcb->ww_rack_sacked_out != 0 || pcb->ww_rack_lost_bytes != 0 || rackHas(pcb, WW_TCP_RACK_RECOVERY)) &&
         rackDetectLoss(pcb))
     {
-        return 1;
+        rackUpdateRecoveryWindow(pcb, 1);
     }
-    return rackTailLossProbe(pcb);
+    return wwTcpRackOutputPending(pcb) || rackTailLossProbe(pcb);
+}
+
+int wwTcpRackOutputPending(const struct tcp_pcb *pcb)
+{
+    return pcb->ww_rack_lost_bytes != 0 || rackProbePending(pcb);
+}
+
+int wwTcpRackRetryPending(const struct tcp_pcb *pcb, const struct tcp_seg *seg)
+{
+    return ! (seg->ww_rack_flags & WW_TCP_SEG_SACKED) &&
+           ((seg->ww_rack_flags & WW_TCP_SEG_LOST) || rackIsPendingProbe(pcb, seg));
 }
 
 int wwTcpRackSendable(const struct tcp_pcb *pcb, const struct tcp_seg *seg, u32_t wnd)
 {
-    const u32_t span = lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len;
-    if (seg->ww_rack_flags & WW_TCP_SEG_LOST)
+    if (! wwTcpRackActive(pcb) || (pcb->ww_rack_sacked_bytes == 0 && pcb->ww_rack_lost_bytes == 0 &&
+                                   ! (pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_PROBED))))
     {
-        return 1; /* retransmission of a segment RACK declared lost */
+        return lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len <= wnd;
     }
-    if (! wwTcpRackActive(pcb) ||
-        (pcb->ww_rack_sacked_bytes == 0 && pcb->ww_rack_lost_bytes == 0 && ! rackHas(pcb, WW_TCP_RACK_RECOVERY)))
-    {
-        return span <= wnd;
-    }
-    /* RFC 6675 pipe against cwnd; the peer's window stays sequence-based. */
-    if (span > pcb->snd_wnd)
+    if (rackSegEnd(seg) - pcb->lastack > pcb->snd_wnd)
     {
         return 0;
     }
-    return rackPipe(pcb) + seg->len <= pcb->cwnd;
+    if (rackIsPendingProbe(pcb, seg))
+    {
+        return 1;
+    }
+    if (rackHas(pcb, WW_TCP_RACK_RECOVERY))
+    {
+        return TCP_TCPLEN(seg) <= pcb->ww_rack_prr_credit;
+    }
+    return rackPipe(pcb) + TCP_TCPLEN(seg) <= pcb->cwnd;
 }
 
-void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg)
+void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t now)
 {
-    const u32_t now = sys_now();
-    if (pcb->lastack == pcb->snd_nxt && TCP_TCPLEN(seg) != 0)
+    const u32_t length = TCP_TCPLEN(seg);
+    if (pcb->lastack == pcb->snd_nxt && length != 0)
     {
         pcb->ww_rack_progress_ms = now; /* the probe timeout counts from the first byte in flight */
     }
     /* A stamped segment was sent before. Sequence position is not a substitute: an RTO
        rewinds snd_nxt below segments that are then resent. */
-    if (TCP_TCPLEN(seg) != 0 && seg->ww_rack_xmit_ms != 0)
+    if (length != 0 && seg->ww_rack_xmit_ms != 0)
     {
         seg->ww_rack_flags |= WW_TCP_SEG_RETRANS;
         if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && ! rackHas(pcb, WW_TCP_RACK_STAMPED))
@@ -517,11 +473,17 @@ void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg)
     }
     if (seg->ww_rack_flags & WW_TCP_SEG_LOST)
     {
-        pcb->ww_rack_lost_bytes -= LWIP_MIN(pcb->ww_rack_lost_bytes, (u32_t) TCP_TCPLEN(seg));
+        pcb->ww_rack_lost_bytes -= LWIP_MIN(pcb->ww_rack_lost_bytes, length);
+    }
+    if (rackIsPendingProbe(pcb, seg))
+    {
+        /* The original is already represented in pipe. Account for the probe copy. */
+        pcb->ww_rack_probe_bytes = length;
     }
     if (rackHas(pcb, WW_TCP_RACK_RECOVERY))
     {
-        pcb->ww_rack_prr_out += TCP_TCPLEN(seg);
+        pcb->ww_rack_prr_out += length;
+        pcb->ww_rack_prr_credit -= LWIP_MIN(pcb->ww_rack_prr_credit, length);
     }
     seg->ww_rack_flags &= (u8_t) ~WW_TCP_SEG_LOST;
     /* 0 means "never sent"; a wrapped clock value of 0 is nudged by one millisecond. */
@@ -537,6 +499,7 @@ void wwTcpRackOnRto(struct tcp_pcb *pcb)
     pcb->ww_rack_sacked_out   = 0;
     pcb->ww_rack_sacked_bytes = 0;
     pcb->ww_rack_lost_bytes   = 0;
+    pcb->ww_rack_prr_credit   = 0;
     pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
 }
 
