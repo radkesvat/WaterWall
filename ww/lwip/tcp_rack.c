@@ -96,13 +96,18 @@ static void rackOnDelivered(struct tcp_pcb *pcb, const struct tcp_seg *seg, stru
             return;
         }
     }
-
-    const u32_t sample = rtt != 0 ? rtt : 1;
-    if (pcb->ww_rack_min_rtt_ms == 0 || sample < pcb->ww_rack_min_rtt_ms)
+    else
     {
-        pcb->ww_rack_min_rtt_ms = sample;
+        /* A retransmission can inform RACK's loss timing without identifying
+           which copy arrived. Only first transmissions supply probe RTT samples. */
+        const u32_t sample = LWIP_MAX(rtt, 1U);
+        if (pcb->ww_rack_min_rtt_ms == 0 || sample < pcb->ww_rack_min_rtt_ms)
+        {
+            pcb->ww_rack_min_rtt_ms = sample;
+        }
+        pcb->ww_rack_srtt_ms = pcb->ww_rack_srtt_ms == 0 ? sample : (7U * pcb->ww_rack_srtt_ms + sample) / 8U;
+        pcb->ww_rack_state |= WW_TCP_RACK_PROBE_FRESH_RTT;
     }
-    pcb->ww_rack_srtt_ms = pcb->ww_rack_srtt_ms == 0 ? sample : (7U * pcb->ww_rack_srtt_ms + sample) / 8U;
 
     if (ack->newest == NULL ||
         rackSentAfter(seg->ww_rack_xmit_ms, end, ack->newest->ww_rack_xmit_ms, rackSegEnd(ack->newest)))
@@ -216,7 +221,6 @@ void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
         const u32_t xmit_ms = ack.newest->ww_rack_xmit_ms;
         const u32_t end     = rackSegEnd(ack.newest);
         pcb->ww_rack_rtt_ms = LWIP_MAX(ack.now - xmit_ms, 1U);
-        pcb->ww_rack_state |= WW_TCP_RACK_PROBE_FRESH_RTT;
         /* A late delivery refreshes RTT without moving the transmission-order marker back. */
         if (! rackHas(pcb, WW_TCP_RACK_SAMPLED) ||
             rackSentAfter(xmit_ms, end, pcb->ww_rack_xmit_ms, pcb->ww_rack_end_seq))
@@ -257,9 +261,9 @@ static u32_t rackReorderWindow(const struct tcp_pcb *pcb)
     {
         return 0;
     }
-    const u32_t steps  = pcb->ww_rack_reo_steps != 0 ? pcb->ww_rack_reo_steps : 1U;
-    const u32_t window = (pcb->ww_rack_min_rtt_ms / 4U) * steps;
-    return LWIP_MIN(window, pcb->ww_rack_srtt_ms);
+    const u32_t    steps  = pcb->ww_rack_reo_steps != 0 ? pcb->ww_rack_reo_steps : 1U;
+    const uint64_t window = (uint64_t) pcb->ww_rack_min_rtt_ms * steps / 4U;
+    return (u32_t) LWIP_MIN(window, pcb->ww_rack_srtt_ms);
 }
 
 static tcpwnd_size_t rackReducedThreshold(const struct tcp_pcb *pcb)

@@ -45,6 +45,7 @@ struct tcp_seg;
 #define WW_TCP_RACK_PROBE_UNRESOLVED    0x100U /* a sent probe may have repaired a tail loss */
 #define WW_TCP_RACK_PROBE_FRESH_RTT     0x200U /* an RTT sample was accepted since the last probe */
 #define WW_TCP_RACK_RETRANS_BOUND_VALID 0x400U /* ww_rack_retransmit_high_seq is valid */
+#define WW_TCP_RACK_ACK_WND_VALID       0x800U /* ww_rack_ack_wnd is valid */
 
 /* Upper bound of the reordering-window multiplier after repeated spurious recoveries. */
 #define WW_TCP_RACK_REO_STEPS_MAX 16U

@@ -36,6 +36,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   u32_t ww_rack_probe_bytes;   /* extra probe bytes in flight after successful output */
   u16_t ww_rack_sacked_out;
   u16_t ww_rack_state;
+  u16_t ww_rack_ack_wnd;       /* header window from the last admitted ACK */
   u8_t ww_rack_sack_count;
   u8_t ww_rack_reo_steps;
 #endif]=])
@@ -136,10 +137,14 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[#if WW_LWIP_TCP_RACK
     const int ww_rack = wwTcpRackActive(pcb);
     const int ww_rack_ack = ww_rack && TCP_SEQ_BETWEEN(ww_ctx_ackno, pcb->lastack, pcb->snd_nxt);
-    /* A duplicate of a covering probe ACK can arrive after the RTO timer stopped. */
-    const int ww_rack_dup_ack = ww_ctx_ackno == pcb->lastack && ww_ctx_tcplen == 0 &&
-        pcb->snd_wl2 + pcb->snd_wnd == right_wnd_edge;
+    int ww_rack_dup_ack = 0;
     if (ww_rack_ack) {
+      /* The wire advertisement can change even when lwIP keeps its send window. */
+      ww_rack_dup_ack = (pcb->ww_rack_state & WW_TCP_RACK_ACK_WND_VALID) &&
+          ww_ctx_ackno == pcb->lastack && ww_ctx_tcplen == 0 &&
+          ww_ctx_tcphdr->wnd == pcb->ww_rack_ack_wnd;
+      pcb->ww_rack_ack_wnd = ww_ctx_tcphdr->wnd;
+      pcb->ww_rack_state |= WW_TCP_RACK_ACK_WND_VALID;
       wwTcpRackOnAck(pcb, ww_ctx_ackno);
     }
 #endif
@@ -188,6 +193,19 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   seg->ww_rack_xmit_ms = 0;
   seg->ww_rack_flags = 0;
 #endif]=])
+
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  /* Remove this segment from the queue since trimming it may free pbufs */]=]
+[=[#if WW_LWIP_TCP_RACK
+  /* A split of requeued bytes needs the original transmission history. */
+  if ((useg->ww_rack_flags & WW_TCP_SEG_SENT) &&
+      TCP_SEQ_LT(lwip_ntohl(seg->tcphdr->seqno), pcb->snd_nxt)) {
+    seg->ww_rack_xmit_ms = useg->ww_rack_xmit_ms;
+    seg->ww_rack_flags = useg->ww_rack_flags & (WW_TCP_SEG_SENT | WW_TCP_SEG_RETRANS);
+  }
+#endif
+
+  /* Remove this segment from the queue since trimming it may free pbufs */]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[    LWIP_DEBUGF(TCP_RTO_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("tcp_output_segment: segment busy\n"));
