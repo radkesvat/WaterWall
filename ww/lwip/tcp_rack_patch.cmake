@@ -28,6 +28,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   u32_t ww_rack_prr_out;       /* bytes sent since recovery started */
   u32_t ww_rack_recover_fs;    /* flight size when recovery started */
   u32_t ww_rack_progress_ms;   /* last delivery progress, probe timeout base */
+  u32_t ww_rack_probe_end_seq; /* end sequence of the pending tail loss probe */
   u16_t ww_rack_sacked_out;
   u8_t ww_rack_sack_count;
   u8_t ww_rack_state;
@@ -208,6 +209,16 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[  LWIP_ASSERT("tcp_rexmit_rto_prepare: invalid pcb", pcb != NULL);
 #if WW_LWIP_TCP_RACK
   wwTcpRackOnRto(pcb);
+#endif
+]=])
+
+    # Preparation can fail on a busy buffer. Retire the probe only when RTO takes over.
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  LWIP_ASSERT("tcp_rexmit_rto_commit: invalid pcb", pcb != NULL);
+]=]
+[=[  LWIP_ASSERT("tcp_rexmit_rto_commit: invalid pcb", pcb != NULL);
+#if WW_LWIP_TCP_RACK
+  pcb->ww_rack_state &= (u8_t)~WW_TCP_RACK_PROBED;
 #endif
 ]=])
     # Reordering-timer fallback when ACKs stop (tcp_fasttmr granularity).

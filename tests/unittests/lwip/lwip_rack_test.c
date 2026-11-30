@@ -5,7 +5,8 @@
  * Checks: reordering inside the reordering window is not retransmitted even after three SACKed
  *         segments; two holes get one cwnd reduction; the timer retransmits a hole once its window
  *         expired; a spurious recovery is undone by the timestamp echo; reneging resends the head;
- *         a tail loss probe follows two smoothed RTTs of silence; malformed and out-of-range SACK
+ *         a tail loss probe follows two smoothed RTTs of silence and stays pending through partial
+ *         ACKs; a silent single-segment tail falls back to RTO; malformed and out-of-range SACK
  *         blocks are ignored; peers without SACK keep three-duplicate-ACK fast retransmit.
  * Limits: single connection, no throughput or pacing claims.
  * CTest: waterwall.lwip_rack_unit (Debug and Release).
@@ -431,9 +432,48 @@ static void tailLossProbe(void)
     setClock(1000 + rtt_ms + 2 * rtt_ms + 1);
     tcp_fasttmr();
     CHECK(dataRetransmissions(f, segStart(f, base, segments - 1)) == 1 && f->outputs == 1);
-    setClock(1000 + rtt_ms + 4 * rtt_ms + 2);
+    const uint32_t probe_ts = f->sent[0].tsval;
+    setClock(probe_ts + rtt_ms);
+    ack(f, segStart(f, base, 2), 1000, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) != 0);
+    setClock(probe_ts + rtt_ms + 2 * f->pcb->ww_rack_srtt_ms + 1);
     tcp_fasttmr();
     CHECK(f->outputs == 1);
+    ack(f, segStart(f, base, segments), probe_ts, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) == 0);
+    stop(f);
+}
+
+static void singleSegmentProbeFallsBackToRto(void)
+{
+    fixture_t     *f        = start(true);
+    const uint32_t base     = sendBurst(f);
+    const uint32_t tail_seq = segStart(f, base, segments - 1);
+    const uint32_t ack_time = 1000 + rtt_ms;
+    setClock(ack_time);
+    ack(f, tail_seq, 1000, NULL, 0);
+    CHECK(f->pcb->ww_rack_srtt_ms == rtt_ms);
+    CHECK(f->pcb->unacked != NULL && f->pcb->unacked->next == NULL);
+    CHECK(f->pcb->unsent == NULL);
+
+    /* Allow multiple fast ticks before the ordinary RTO expires. */
+    const unsigned rto_ticks = 3;
+    f->pcb->rto              = (s16_t) rto_ticks;
+    setClock(ack_time + TCP_TMR_INTERVAL);
+    tcp_tmr();
+    CHECK(dataRetransmissions(f, tail_seq) == 1 && f->pcb->nrtx == 0);
+
+    setClock(ack_time + 2 * TCP_TMR_INTERVAL);
+    tcp_tmr();
+    CHECK(dataRetransmissions(f, tail_seq) == 1 && f->pcb->nrtx == 0);
+
+    for (unsigned tick = 3; tick <= 2 * rto_ticks + 1 && f->pcb->nrtx == 0; ++tick)
+    {
+        setClock(ack_time + tick * TCP_TMR_INTERVAL);
+        tcp_tmr();
+    }
+    CHECK(f->pcb->nrtx == 1 && dataRetransmissions(f, tail_seq) == 2);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) == 0);
     stop(f);
 }
 
@@ -489,6 +529,8 @@ int main(void)
     renegingResendsTheHead();
     testCaseSet("a tail loss probe after two smoothed RTTs, once");
     tailLossProbe();
+    testCaseSet("a silent single-segment tail gets one probe before RTO");
+    singleSegmentProbeFallsBackToRto();
     testCaseSet("malformed and out-of-range SACK blocks are ignored");
     invalidSackIsIgnored();
     testCaseSet("peers without SACK keep three-duplicate-ACK fast retransmit");
