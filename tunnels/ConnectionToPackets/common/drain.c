@@ -675,7 +675,7 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
         return kCtpTcpDrainNotNeeded;
     }
 
-    // Pending admission bounds the queue to 64 MiB plus 1 MiB of delivery headroom.
+    // The pending queue's admission limit fits in uint32_t.
     assert(queued <= UINT32_MAX);
 
     const uint32_t total = (uint32_t) queued;

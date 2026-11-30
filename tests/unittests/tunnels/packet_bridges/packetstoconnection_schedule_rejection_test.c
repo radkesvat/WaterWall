@@ -21,6 +21,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 
+#include "lwip/bridge_limits.h"
 #include "lwip/stats.h"
 #include "lwip/tcpip.h"
 
@@ -176,12 +177,13 @@ static void ptcFixtureSetup(ptc_fixture_t *fixture)
     twfRequire(fixture->packet_line != NULL && lineIsAlive(fixture->packet_line),
                "PacketsToConnection fixture has no live packet line");
 
-    ptc_tstate_t *state        = tunnelGetState(fixture->ptc);
-    state->mtu                 = 1500;
-    state->owned_worker_count  = 1;
-    state->owned_lines         = memoryAllocateZero(sizeof(*state->owned_lines));
-    state->max_pending_bytes   = kPtcDefaultMaxPendingBytes;
-    state->max_pending_entries = kPtcMaxPendingEntries;
+    ptc_tstate_t *state              = tunnelGetState(fixture->ptc);
+    state->mtu                       = 1500;
+    state->owned_worker_count        = 1;
+    state->owned_lines               = memoryAllocateZero(sizeof(*state->owned_lines));
+    state->max_pending_bytes         = kPtcDefaultMaxPendingBytes;
+    state->max_pending_entries       = kPtcMaxPendingEntries;
+    state->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(kRamProfileS1Memory);
     twfRequire(state->owned_lines != NULL, "failed to allocate the PTC owner registry");
     atomic_init(&state->stopping, false);
     quiescenceGateInit(&state->output_gate);
@@ -442,20 +444,20 @@ static void caseCreditedDeliveryRefusalRollsBackCreditAndRetainsPbuf(void)
     ptcFixtureTeardown(&fixture);
 }
 
-static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size)
+static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ram_profiles_e profile, uint32_t headroom)
 {
-    twfSetCase("PTC admits a 1 MiB delivery with pool-independent headroom and rejects bytes beyond bounded headroom");
-    g_pool_size             = pool_size;
-    const uint32_t headroom = 1024U * 1024U;
-    ptc_fixture_t  fixture;
+    twfSetCase("PTC admits the RAM profile's delivery headroom across pool sizes and rejects excess bytes");
+    g_pool_size = pool_size;
+    ptc_fixture_t fixture;
     ptcFixtureSetup(&fixture);
     const uint32_t pcb_baseline = ptcTcpPcbUsed();
     discard        ptcAttachTestPcb(&fixture, pcb_baseline);
-    ptc_tstate_t  *ts     = tunnelGetState(fixture.ptc);
-    ptc_lstate_t  *ls     = lineGetState(fixture.line, fixture.ptc);
-    ts->max_pending_bytes = 256 * 1024;
-    ls->next_init_sent    = true;
-    ls->write_paused      = true;
+    ptc_tstate_t  *ts             = tunnelGetState(fixture.ptc);
+    ptc_lstate_t  *ls             = lineGetState(fixture.line, fixture.ptc);
+    ts->max_pending_bytes         = 256 * 1024;
+    ts->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(profile);
+    ls->next_init_sent            = true;
+    ls->write_paused              = true;
     sbuf_t *buf           = bufferpoolGetBestFit(fixture.env.pool, headroom, 0);
     sbufSetLength(buf, headroom);
     lineRef(fixture.line);
@@ -782,9 +784,10 @@ int main(void)
             casePacketOutput(false, settlement, chained);
     }
 
-    const uint32_t headroom_pool_sizes[] = {4096, 65536, 131072, 4U * 1024U * 1024U};
+    const uint32_t headroom_pool_sizes[] = {4096, 65536, 131072};
     for (size_t i = 0; i < ARRAY_SIZE(headroom_pool_sizes); ++i)
-        casePendingBudgetAllowsOneReadOfHeadroom(headroom_pool_sizes[i]);
+        casePendingBudgetAllowsOneReadOfHeadroom(headroom_pool_sizes[i], kRamProfileS1Memory, 2U * 1024U * 1024U);
+    casePendingBudgetAllowsOneReadOfHeadroom(4U * 1024U * 1024U, kRamProfileL2Memory, 16U * 1024U * 1024U);
     caseResumeWaitsForDeliveryHeadroom();
     for (unsigned mode = 0; mode < 4; ++mode)
         caseScaledSendCapacity(mode);
