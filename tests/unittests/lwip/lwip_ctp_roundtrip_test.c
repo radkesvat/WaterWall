@@ -378,7 +378,7 @@ int main(void)
     static char            off[]        = "OFF";
     ww_construction_data_t data         = {0};
     data.workers_count                  = 2;
-    data.ram_profile                    = 4;
+    data.ram_profile                    = kRamProfileM1Memory;
     data.mtu_size                       = 1500;
     data.internal_logger_data.log_level = off;
     data.core_logger_data.log_level     = off;
@@ -401,6 +401,7 @@ int main(void)
         .name = ctp_name, .type = ctp_type, .node_settings_json = cJSON_Parse("{\"source-ipv4\":\"10.90.0.1\"}")};
     ctp = ctpTunnelCreate(&ctp_node);
     CHECK(ctp);
+    CHECK(((ctp_tstate_t *) tunnelGetState(ctp))->pending_delivery_headroom == 4U * 1024U * 1024U);
     cJSON_Delete(ctp_node.node_settings_json);
     ctp_node.node_settings_json = NULL;
     ptc_node                    = nodePacketsToConnectionGet();

@@ -106,7 +106,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   Controls how long an idle UDP flow line is kept alive before the tunnel closes it.
 - `max-pending-bytes` `(int, default: 2097152)`
   Budget for TCP payload retained while lwIP has not yet taken or fully acknowledged it. Valid range
-  `1024` .. `67108864`. Admission includes a fixed 1 MiB of delivery headroom; exceeding the combined bound sheds that flow.
+  `1024` .. `67108864`. Admission adds 2–16 MiB of delivery headroom based on the RAM profile. Exceeding the combined bound closes that flow.
 - `fake-dns` `(bool or object, default: false)`
   Enables an in-tunnel fake DNS responder for IPv4 A queries. Mapped fake-IP destinations are converted back into domain destinations on generated TCP/UDP Waterwall lines.
 
@@ -118,8 +118,10 @@ before an individual flow reaches that limit.
 
 `Pause` is advisory between tunnels, so it cannot be the only bound on retained memory: the next tunnel may already
 have a payload callback queued, may race the pause, or may simply ignore it. The admission bound is therefore
-`P + L`, where `P = max-pending-bytes` and `L` is a fixed 1 MiB of delivery
-headroom, independent of pool sizes, RAM profile and splice settings. The extra `L` covers already-delivered input before Pause takes effect.
+`P + L`, where `P = max-pending-bytes` and `L` is delivery headroom selected by
+the [RAM profile](../../core/readme.md#ram-profile). It covers input already
+delivered before Pause takes effect. With the default 2 MiB budget, the combined
+limit is 4 MiB in S1 and 18 MiB in L2.
 Each acknowledgement record charges its original payload length until fully
 acknowledged, covering queued and outstanding writes. Production stays paused
 while this charge exceeds `P`, even after the write queue becomes empty; Resume

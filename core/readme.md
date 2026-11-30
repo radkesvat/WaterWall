@@ -548,14 +548,14 @@ String values:
 
 Integer values are also accepted:
 
-| Value | Profile |
-| --- | --- |
-| `0` or `1` | S1 memory profile |
-| `2` | S2 memory profile |
-| `3` | M1 memory profile |
-| `4` | M2 memory profile |
-| `5` | L1 memory profile |
-| `6` | L2 memory profile |
+| Value | Profile | TCP delivery headroom per bridge connection |
+| --- | --- | ---: |
+| `0` or `1` | S1 memory profile | 2 MiB |
+| `2` | S2 memory profile | 2 MiB |
+| `3` | M1 memory profile | 4 MiB |
+| `4` | M2 memory profile | 8 MiB |
+| `5` | L1 memory profile | 12 MiB |
+| `6` | L2 memory profile | 16 MiB |
 
 The profile also selects defaults for memory-sensitive node settings. In particular, omitted MuxClient and MuxServer
 `detached-buffer-limit` and `detached-child-limit` values scale from the S1 minimum to the L2 maximum; explicit node

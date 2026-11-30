@@ -10,7 +10,7 @@ static atomic_log_rate_limiter_t ctp_admission_log;
  * path that follows would hand them to the graceful closer. Refusing first keeps
  * the limit an admission decision rather than a delivery decision.
  *
- * Fixed delivery headroom covers input already delivered before Pause can take
+ * Delivery headroom covers input already delivered before Pause can take
  * effect. The configured budget and entry limit remain bounded admission rules.
  *
  * Returns the name of the limit that refused the payload, or NULL to admit it.
@@ -19,7 +19,7 @@ static const char *ctpRefusePendingPayload(const ctp_tstate_t *ts, ctp_lstate_t 
 {
     const size_t   queued  = bufferqueueGetLength(&ls->pending_queue);
     const size_t   entries = bufferqueueGetEntryCount(&ls->pending_queue);
-    const uint64_t maximum = (uint64_t) ts->max_pending_bytes + kCtpPendingDeliveryHeadroom;
+    const uint64_t maximum = (uint64_t) ts->max_pending_bytes + ts->pending_delivery_headroom;
 
     if (UNLIKELY(queued > maximum || (size_t) len > maximum - queued))
     {
@@ -82,7 +82,7 @@ void ctpTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  bufferqueueGetLength(&ls->pending_queue),
                  incoming_bytes,
                  (unsigned) ts->max_pending_bytes,
-                 (unsigned) kCtpPendingDeliveryHeadroom,
+                 (unsigned) ts->pending_delivery_headroom,
                  bufferqueueGetEntryCount(&ls->pending_queue),
                  (unsigned) kCtpMaxPendingEntries);
         }

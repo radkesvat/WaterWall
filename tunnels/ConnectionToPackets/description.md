@@ -137,7 +137,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 | `mtu` | no | core `misc.mtu` | Raw IP MTU of the virtual netifs. Valid range `576` .. `9000`. TCP derives its send MSS from it; UDP fragments above it. An inherited core value outside the range is a configuration error, not something to round into range. Core `misc.mtu` is itself validated as a whole number in `68` .. `65535` before it is stored, so it can no longer wrap into a different MTU or into zero. |
 | `dns-behaviour` | no | Native lookup with `only-ipv4` | Controls local lookup and DNS transport. Enabled resolution requires `only-ipv4`, or `core-settings` when core also selects it. |
 | `tcp-connect-timeout-ms` | no | `30000` | Deadline for the active TCP open. On expiry the line is closed toward the previous node. |
-| `max-pending-bytes` | no | `262144` | Pending-data budget before connection establishment or while lwIP's send window is full. Valid range `1024` .. `67108864`. Admission also allows a fixed 1 MiB of delivery headroom; passing the combined bound sheds that flow. |
+| `max-pending-bytes` | no | `262144` | Pending-data budget before connection establishment or while lwIP's send window is full. Valid range `1024` .. `67108864`. Admission adds 2–16 MiB of delivery headroom based on the RAM profile. Passing the combined bound closes that flow. |
 
 Every optional number is validated rather than defaulted on error. A wrong type, a fractional value, and an
 out-of-range value all fail configuration with the field named; only an *absent* field takes the default.
@@ -453,11 +453,11 @@ TCP applies real backpressure in both directions:
   instead of being returned to lwIP, which closes the TCP window until it resumes
 
 The total pending-byte bound is `P + L`, where `P = max-pending-bytes` and `L`
-is a fixed 1 MiB of delivery headroom, independent of pool sizes, RAM profile and splice settings. This finite allowance covers input
-already delivered before Pause can take effect, including a 1 MiB delivery
-with the default 256 KiB budget. It does not raise the entry limit or change
-when Pause/Resume is sent. Admission is checked before queue insertion; excess
-input closes only that flow and is not passed into graceful drain.
+is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
+It covers input already delivered before Pause can take effect. With the default
+256 KiB budget, the combined limit is 2.25 MiB in S1 and 16.25 MiB in L2.
+Admission checks this bound before queue insertion. Excess input closes only
+that flow without a graceful drain.
 
 In addition to the byte limit, one TCP flow may retain at most 1,024 queued payload entries. This internal
 allocation-safety limit is not JSON-configurable: it bounds per-buffer/deque overhead even when callbacks contain only

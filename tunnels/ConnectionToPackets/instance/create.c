@@ -3,6 +3,7 @@
 #include "DomainResolver/interface.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_limits.h"
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
@@ -255,11 +256,12 @@ tunnel_t *ctpTunnelCreate(node_t *node)
     initializeTunnelCallbacks(t);
 
     *ts = (ctp_tstate_t) {
-        .mtu                = CORE_DEFAULT_MTU,
-        .connect_timeout_ms = kCtpDefaultConnectTimeoutMs,
-        .max_pending_bytes  = kCtpDefaultMaxPendingBytes,
-        .domain_strategy    = (int) kDsOnlyIpV4,
-        .next_generation    = 0,
+        .mtu                       = CORE_DEFAULT_MTU,
+        .connect_timeout_ms        = kCtpDefaultConnectTimeoutMs,
+        .max_pending_bytes         = kCtpDefaultMaxPendingBytes,
+        .pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(RAM_PROFILE),
+        .domain_strategy           = (int) kDsOnlyIpV4,
+        .next_generation           = 0,
     };
     atomic_init(&ts->stopping, false);
     atomic_init(&ts->fragment_drops, 0);

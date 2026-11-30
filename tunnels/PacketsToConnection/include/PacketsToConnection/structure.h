@@ -115,8 +115,6 @@ enum
     kPtcDefaultMaxPendingBytes = TCP_SND_BUF,
     kPtcMinMaxPendingBytes     = 1024U,
     kPtcMaxMaxPendingBytes     = 67108864U,
-    /* Fixed headroom for already-delivered input; not a pool allocation size. */
-    kPtcPendingDeliveryHeadroom = 1024U * 1024U,
 
     /*
      * The byte limit alone does not bound memory. Every retained payload owns a
@@ -200,6 +198,7 @@ typedef struct ptc_tstate_s
     interface_route_context_t **routes_v4;
     uint32_t                    route_worker_count;
     uint32_t                    max_pending_bytes;
+    uint32_t                    pending_delivery_headroom;
     uint32_t                    max_pending_entries;
     uint32_t                    udp_idle_timeout_ms;
     ptc_fake_dns_t              fake_dns;

@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "lwip/bridge_limits.h"
 
 static bool ptcLoadSettings(ptc_tstate_t *ts, const cJSON *settings)
 {
@@ -82,9 +83,10 @@ tunnel_t *ptcTunnelCreate(node_t *node)
     t->onDestroy        = &ptcTunnelDestroy;
 
     *ts = (ptc_tstate_t) {
-        .max_pending_bytes   = kPtcDefaultMaxPendingBytes,
-        .max_pending_entries = kPtcMaxPendingEntries,
-        .udp_idle_timeout_ms = kPtcDefaultUdpIdleTimeoutMs,
+        .max_pending_bytes         = kPtcDefaultMaxPendingBytes,
+        .pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(RAM_PROFILE),
+        .max_pending_entries       = kPtcMaxPendingEntries,
+        .udp_idle_timeout_ms       = kPtcDefaultUdpIdleTimeoutMs,
     };
     if (settings != NULL && ! cJSON_IsObject(settings))
     {

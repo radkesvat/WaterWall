@@ -192,8 +192,6 @@ enum
     kCtpDefaultMaxPendingBytes  = 256U * 1024U,
     kCtpMinMaxPendingBytes      = 1024U,
     kCtpMaxMaxPendingBytes      = 64U * 1024U * 1024U,
-    /* Fixed headroom for already-delivered input; not a pool allocation size. */
-    kCtpPendingDeliveryHeadroom = 1024U * 1024U,
     kCtpPendingQueueCapacity    = 8,
 
     /*
@@ -374,6 +372,7 @@ typedef struct ctp_tstate_s
     uint32_t          mtu;
     uint32_t          connect_timeout_ms;
     uint32_t          max_pending_bytes;
+    uint32_t          pending_delivery_headroom;
     int               domain_strategy;
 
     quiescence_gate_t prev_gate;

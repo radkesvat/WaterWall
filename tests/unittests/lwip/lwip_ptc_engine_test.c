@@ -721,7 +721,7 @@ int main(void)
     static char            off[]        = "OFF";
     ww_construction_data_t data         = {0};
     data.workers_count                  = 2;
-    data.ram_profile                    = 4;
+    data.ram_profile                    = kRamProfileM1Memory;
     data.mtu_size                       = 1500;
     data.internal_logger_data.log_level = off;
     data.core_logger_data.log_level     = off;
@@ -738,6 +738,7 @@ int main(void)
         nodes[i].node_settings_json = cJSON_Parse("{\"fake-dns\":{\"cache-size\":2,\"ttl\":0}}");
         f->ptc                      = ptcTunnelCreate(&nodes[i]);
         CHECK(f->ptc);
+        CHECK(((ptc_tstate_t *) tunnelGetState(f->ptc))->pending_delivery_headroom == 4U * 1024U * 1024U);
 #ifdef PTC_SOURCE_SCOPE_FIXTURE
         if (i == 0)
             ptcSetSourceEpochProvider(f->ptc, NULL, sourceEpoch);

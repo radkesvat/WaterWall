@@ -240,7 +240,7 @@ void ptcTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  (unsigned) ls->pending_bytes,
                  buf_len,
                  (unsigned) ts->max_pending_bytes,
-                 (unsigned) kPtcPendingDeliveryHeadroom,
+                 (unsigned) ts->pending_delivery_headroom,
                  sbuf_ack_queue_t_size(&ls->ack_queue),
                  (unsigned) ts->max_pending_entries);
         }

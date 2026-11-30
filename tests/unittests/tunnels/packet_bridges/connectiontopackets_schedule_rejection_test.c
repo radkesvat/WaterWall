@@ -21,6 +21,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 
+#include "lwip/bridge_limits.h"
 #include "lwip/stats.h"
 #include "lwip/tcpip.h"
 
@@ -188,10 +189,12 @@ static void ctpFixtureSetup(ctp_fixture_t *fixture)
     twfRequire(fixture->packet_line != NULL && lineIsAlive(fixture->packet_line),
                "ConnectionToPackets fixture has no live packet line");
 
-    ctp_tstate_t *state   = tunnelGetState(fixture->ctp);
-    state->netifs_count   = 1;
-    state->terminal_lines = memoryAllocateZero(sizeof(*state->terminal_lines));
-    state->active_lines   = memoryAllocateZero(sizeof(*state->active_lines));
+    ctp_tstate_t *state              = tunnelGetState(fixture->ctp);
+    state->netifs_count              = 1;
+    state->terminal_lines            = memoryAllocateZero(sizeof(*state->terminal_lines));
+    state->active_lines              = memoryAllocateZero(sizeof(*state->active_lines));
+    state->max_pending_bytes         = kCtpDefaultMaxPendingBytes;
+    state->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(kRamProfileS1Memory);
     twfRequire(state->active_lines != NULL, "failed to allocate active inventory");
     twfRequire(state->terminal_lines != NULL, "failed to allocate the CTP terminal registry");
     twfRequire(rwlockTryInit(&state->flows_lock), "failed to initialize the CTP flow lock");
@@ -390,17 +393,16 @@ static void caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf(void)
     ctpFixtureTeardown(&fixture);
 }
 
-static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size)
+static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ram_profiles_e profile, uint32_t headroom)
 {
-    twfSetCase("CTP admits a 1 MiB delivery with pool-independent headroom and rejects bytes beyond bounded headroom");
-    g_pool_size             = pool_size;
-    const uint32_t headroom = 1024U * 1024U;
-    ctp_fixture_t  fixture;
+    twfSetCase("CTP admits the RAM profile's delivery headroom across pool sizes and rejects excess bytes");
+    g_pool_size = pool_size;
+    ctp_fixture_t fixture;
     ctpFixtureSetup(&fixture);
-    ctp_tstate_t *ts      = tunnelGetState(fixture.ctp);
-    ctp_lstate_t *ls      = lineGetState(fixture.line, fixture.ctp);
-    ts->max_pending_bytes = 256 * 1024;
-    sbuf_t *buf           = bufferpoolGetBestFit(fixture.env.pool, headroom, 0);
+    ctp_tstate_t *ts              = tunnelGetState(fixture.ctp);
+    ctp_lstate_t *ls              = lineGetState(fixture.line, fixture.ctp);
+    ts->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(profile);
+    sbuf_t *buf                   = bufferpoolGetBestFit(fixture.env.pool, headroom, 0);
     sbufSetLength(buf, headroom);
     lineRef(fixture.line);
     ctpTunnelUpStreamPayload(fixture.ctp, fixture.line, buf);
@@ -699,9 +701,10 @@ int main(void)
     twfRequire(lwipTestRuntimeInitialize(), "failed to initialize the lwIP random runtime");
     wwLwipEngineSharedInit();
 
-    const uint32_t headroom_pool_sizes[] = {4096, 65536, 131072, 4U * 1024U * 1024U};
+    const uint32_t headroom_pool_sizes[] = {4096, 65536, 131072};
     for (size_t i = 0; i < ARRAY_SIZE(headroom_pool_sizes); ++i)
-        casePendingBudgetAllowsOneReadOfHeadroom(headroom_pool_sizes[i]);
+        casePendingBudgetAllowsOneReadOfHeadroom(headroom_pool_sizes[i], kRamProfileS1Memory, 2U * 1024U * 1024U);
+    casePendingBudgetAllowsOneReadOfHeadroom(4U * 1024U * 1024U, kRamProfileL2Memory, 16U * 1024U * 1024U);
     for (unsigned mode = 0; mode < 3; ++mode)
         caseScaledSendCapacity(mode);
     const struct
