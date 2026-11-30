@@ -24,7 +24,7 @@
 #define WW_LWIP_DEFAULT_TCP_SEGMENTS 1048576U
 #define WW_LWIP_DEFAULT_RX_WRAPPERS  262144U
 #define WW_LWIP_DEFAULT_OOSEQ_PBUFS  32U
-#define WW_LWIP_MAX_OOSEQ_PBUFS      65535U
+#define WW_LWIP_MAX_OOSEQ_PBUFS      256U
 
 typedef struct ww_lwip_capacity_config_s
 {
