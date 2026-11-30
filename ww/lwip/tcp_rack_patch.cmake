@@ -128,12 +128,16 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
         default:
           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: other\n"));]=])
 
-    # Scoreboard and RACK delivery state are updated before lwIP frees acknowledged segments.
+    # Admit repeated and advancing ACKs before lwIP changes lastack or frees segments.
+    # Save the verdict for both RACK hooks, independently of SACK negotiation.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[    /* (From Stevens TCP/IP Illustrated Vol II, p970.) Its only a]=]
 [=[#if WW_LWIP_TCP_RACK
     const int ww_rack = wwTcpRackActive(pcb);
-    wwTcpRackOnAck(pcb, ww_ctx_ackno);
+    const int ww_rack_ack = ww_rack && TCP_SEQ_BETWEEN(ww_ctx_ackno, pcb->lastack, pcb->snd_nxt);
+    if (ww_rack_ack) {
+      wwTcpRackOnAck(pcb, ww_ctx_ackno);
+    }
 #endif
     /* (From Stevens TCP/IP Illustrated Vol II, p970.) Its only a]=])
 
@@ -160,7 +164,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ww_ctx_ackno %"U32_F"\n",]=]
 [=[#if WW_LWIP_TCP_RACK
-    if (ww_rack) {
+    if (ww_rack_ack) {
       wwTcpRackAfterAck(pcb);
     }
 #endif
