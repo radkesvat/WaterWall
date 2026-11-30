@@ -230,7 +230,6 @@ void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
     if (pcb->ww_rack_delivered != 0)
     {
         pcb->ww_rack_progress_ms = now;
-        pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_PROBED;
     }
 }
 
@@ -387,6 +386,10 @@ void wwTcpRackAfterAck(struct tcp_pcb *pcb)
     {
         return;
     }
+    if (rackHas(pcb, WW_TCP_RACK_PROBED) && TCP_SEQ_GEQ(pcb->lastack, pcb->ww_rack_probe_end_seq))
+    {
+        pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_PROBED;
+    }
     if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && TCP_SEQ_GEQ(pcb->lastack, pcb->ww_rack_recover))
     {
         pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
@@ -442,10 +445,11 @@ static int rackTailLossProbe(struct tcp_pcb *pcb)
     {
         last = last->next;
     }
-    if (last->ww_rack_flags & (WW_TCP_SEG_SACKED | WW_TCP_SEG_LOST))
+    if ((last->ww_rack_flags & (WW_TCP_SEG_SACKED | WW_TCP_SEG_LOST)) || last->p->ref != 1)
     {
         return 0;
     }
+    pcb->ww_rack_probe_end_seq = rackSegEnd(last);
     pcb->ww_rack_state |= WW_TCP_RACK_PROBED;
     last->ww_rack_flags |= WW_TCP_SEG_LOST;
     pcb->ww_rack_lost_bytes += TCP_TCPLEN(last);
@@ -496,10 +500,9 @@ int wwTcpRackSendable(const struct tcp_pcb *pcb, const struct tcp_seg *seg, u32_
 void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg)
 {
     const u32_t now = sys_now();
-    if (pcb->unacked == NULL && TCP_TCPLEN(seg) != 0)
+    if (pcb->lastack == pcb->snd_nxt && TCP_TCPLEN(seg) != 0)
     {
         pcb->ww_rack_progress_ms = now; /* the probe timeout counts from the first byte in flight */
-        pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_PROBED;
     }
     /* A stamped segment was sent before. Sequence position is not a substitute: an RTO
        rewinds snd_nxt below segments that are then resent. */
@@ -534,7 +537,7 @@ void wwTcpRackOnRto(struct tcp_pcb *pcb)
     pcb->ww_rack_sacked_out   = 0;
     pcb->ww_rack_sacked_bytes = 0;
     pcb->ww_rack_lost_bytes   = 0;
-    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED | WW_TCP_RACK_PROBED);
+    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
 }
 
 #endif /* LWIP_TCP && WW_LWIP_TCP_RACK */
