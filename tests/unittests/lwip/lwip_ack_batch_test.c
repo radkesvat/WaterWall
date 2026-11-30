@@ -12,6 +12,7 @@
 #include "lwip/ip.h"
 #include "lwip/netif.h"
 #include "lwip/priv/tcp_priv.h"
+#include "tcp_rack.h"
 
 enum
 {
@@ -27,7 +28,8 @@ typedef struct
     uint16_t          last_window, last_payload;
     uint8_t           last_flags, offered_scale;
     unsigned          outputs, received, fins, recursive_refusals, allocation_refusals;
-    bool return_credit, fail_output, try_recursive_input, scaled_handshake, fail_allocation, clobber_output;
+    bool return_credit, fail_output, try_recursive_input, scaled_handshake, sack_handshake, fail_allocation,
+        clobber_output;
 } fixture_t;
 
 static fixture_t         fixtures[2];
@@ -151,13 +153,30 @@ static err_t receive(void *argument, struct tcp_pcb *pcb, struct pbuf *packet, e
     return ERR_OK;
 }
 
-static void inject(fixture_t *f, uint32_t sequence, uint8_t flags, uint16_t payload)
+static void injectWithAck(fixture_t *f, uint32_t sequence, uint8_t flags, uint16_t payload, uint32_t ack,
+                          const uint32_t sack[2])
 {
     CHECK(payload <= payload_limit && f->pcb != NULL);
-    const uint16_t options                    = f->scaled_handshake && (flags & TCP_SYN) != 0 ? 8 : 0;
+    uint8_t  options_bytes[12] = {0};
+    uint16_t options           = 0;
+    if ((flags & TCP_SYN) != 0 && f->scaled_handshake)
+    {
+        const uint8_t syn_options[] = {
+            2, 4, TCP_MSS >> 8, TCP_MSS & 255, 3, 3, 7, f->sack_handshake ? 1 : 0, 4, 2, 0, 0};
+        options = f->sack_handshake ? sizeof(syn_options) : 8;
+        memcpy(options_bytes, syn_options, options);
+    }
+    if (sack != NULL)
+    {
+        options          = sizeof(options_bytes);
+        options_bytes[0] = 5;
+        options_bytes[1] = 10;
+        put32(options_bytes + 2, sack[0]);
+        put32(options_bytes + 6, sack[1]);
+    }
     const uint16_t length                     = (uint16_t) (40 + options + payload);
-    uint8_t        bytes[48 + payload_limit]  = {0x45};
-    uint8_t        pseudo[40 + payload_limit] = {0};
+    uint8_t        bytes[52 + payload_limit]  = {0x45};
+    uint8_t        pseudo[44 + payload_limit] = {0};
     put16(bytes + 2, length);
     bytes[8]  = 64;
     bytes[9]  = 6;
@@ -168,15 +187,11 @@ static void inject(fixture_t *f, uint32_t sequence, uint8_t flags, uint16_t payl
     put16(bytes + 20, 80);
     put16(bytes + 22, f->pcb->local_port);
     put32(bytes + 24, sequence);
-    put32(bytes + 28, (flags & TCP_ACK) != 0 ? f->pcb->snd_nxt : 0);
+    put32(bytes + 28, ack);
     bytes[32] = (uint8_t) ((5 + options / 4) << 4);
     bytes[33] = flags;
     put16(bytes + 34, 65535);
-    if (options != 0)
-    {
-        const uint8_t opts[] = {2, 4, TCP_MSS >> 8, TCP_MSS & 255, 3, 3, 7, 0};
-        memcpy(bytes + 40, opts, sizeof(opts));
-    }
+    memcpy(bytes + 40, options_bytes, options);
     memset(bytes + 40 + options, 0x5a, payload);
     memcpy(pseudo, bytes + 12, 8);
     pseudo[9] = 6;
@@ -189,6 +204,11 @@ static void inject(fixture_t *f, uint32_t sequence, uint8_t flags, uint16_t payl
     struct pbuf *packet = pbuf_alloc(PBUF_RAW, length, PBUF_RAM);
     CHECK(packet != NULL && pbuf_take(packet, bytes, length) == ERR_OK);
     CHECK(wwLwipEngineInput(f->engine, packet, &f->netif) == ERR_OK);
+}
+
+static void inject(fixture_t *f, uint32_t sequence, uint8_t flags, uint16_t payload)
+{
+    injectWithAck(f, sequence, flags, payload, (flags & TCP_ACK) != 0 ? f->pcb->snd_nxt : 0, NULL);
 }
 
 static void data(fixture_t *f, uint16_t length)
@@ -257,13 +277,14 @@ static void connectPeer(fixture_t *f, uint16_t port)
     f->outputs = 0;
 }
 
-static fixture_t *startAt(bool return_credit, bool scale, uint32_t initial_peer_sequence)
+static fixture_t *startAt(bool return_credit, bool scale, bool sack, uint32_t initial_peer_sequence)
 {
     fixture_t *f = &fixtures[owner];
     memset(f, 0, sizeof(*f));
     owner_loop               = (struct wloop_s *) &f->netif;
     f->return_credit         = return_credit;
     f->scaled_handshake      = scale;
+    f->sack_handshake        = sack;
     f->offered_scale         = UINT8_MAX;
     f->initial_peer_sequence = initial_peer_sequence;
     f->engine                = wwLwipEngineCreate((uint8_t) owner, (struct wloop_s *) owner_loop);
@@ -281,7 +302,7 @@ static fixture_t *startAt(bool return_credit, bool scale, uint32_t initial_peer_
 
 static fixture_t *startWithScale(bool return_credit, bool scale)
 {
-    return startAt(return_credit, scale, 100);
+    return startAt(return_credit, scale, false, 100);
 }
 
 static fixture_t *start(bool return_credit)
@@ -444,7 +465,7 @@ static void standaloneWindowUpdates(void)
         const uint32_t capacity  = scaled ? TCP_WND : UINT16_MAX;
         for (unsigned failed = 0; failed != 2; ++failed)
         {
-            fixture_t *f = startAt(false, scaled != 0, failed ? UINT32_MAX - 32768U : 100U);
+            fixture_t *f = startAt(false, scaled != 0, false, failed ? UINT32_MAX - 32768U : 100U);
             receiveBytes(f, threshold);
             const unsigned before = f->outputs;
             const uint32_t edge   = f->pcb->ww_rcv_advertised_edge;
@@ -486,7 +507,7 @@ static void guardedWindowUpdates(void)
     {
         const uint32_t remaining = scaled ? 65536U : 16383U;
         const uint32_t capacity  = scaled ? TCP_WND : UINT16_MAX;
-        fixture_t     *f         = startAt(false, scaled != 0, UINT32_MAX - 32768U);
+        fixture_t     *f         = startAt(false, scaled != 0, false, UINT32_MAX - 32768U);
         receiveBytes(f, capacity - remaining);
         const unsigned before = f->outputs;
         CHECK(f->pcb->ww_rcv_advertised_edge - f->peer_next == remaining);
@@ -527,6 +548,65 @@ static void guardedWindowUpdates(void)
     tcp_recved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
     expectAck(f, before + 1, f->peer_next, TCP_WND >> 7);
     expectAdvertisement(f);
+    stop(f);
+}
+
+static fixture_t *startRackRecovery(void)
+{
+    static const uint8_t payload[256];
+    atomic_store(&clock_ms, 1000);
+    fixture_t *f = startAt(false, true, true, 100);
+    CHECK((f->pcb->flags & TF_SACK) != 0);
+    receiveBytes(f, TCP_WND_UPDATE_THRESHOLD);
+
+    /* Leave the first write unacknowledged and report the next three as delivered. */
+    tcp_nagle_disable(f->pcb);
+    const unsigned before = f->outputs;
+    const uint32_t first  = f->pcb->snd_nxt;
+    CHECK(tcp_write(f->pcb, payload, sizeof(payload), TCP_WRITE_FLAG_COPY) == ERR_OK);
+    CHECK(tcp_output(f->pcb) == ERR_OK && f->outputs == before + 1);
+    atomic_store(&clock_ms, 1040);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        CHECK(tcp_write(f->pcb, payload, sizeof(payload), TCP_WRITE_FLAG_COPY) == ERR_OK);
+        CHECK(tcp_output(f->pcb) == ERR_OK);
+    }
+    CHECK(f->outputs == before + 4 && f->pcb->snd_nxt == first + 4 * sizeof(payload));
+    const uint32_t sack[] = {first + sizeof(payload), f->pcb->snd_nxt};
+    atomic_store(&clock_ms, 1140);
+    injectWithAck(f, f->peer_next, TCP_ACK, 0, first, sack);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) != 0 && (f->pcb->flags & (TF_INFR | TF_RTO)) == 0);
+    CHECK(f->outputs == before + 5 && f->last_payload == sizeof(payload));
+    return f;
+}
+
+static void rackWindowUpdate(void)
+{
+    fixture_t     *f      = startRackRecovery();
+    const unsigned before = f->outputs;
+    CHECK(f->pcb->ww_rcv_advertised_edge - f->peer_next > 65536U);
+    wwLwipTcpRecved(f->pcb, TCP_WND_UPDATE_THRESHOLD);
+    expectAck(f, before + 1, f->peer_next, TCP_WND >> 7);
+    expectAdvertisement(f);
+    stop(f);
+}
+
+static void rackRecoveryAcks(void)
+{
+    fixture_t     *f        = startRackRecovery();
+    const unsigned before   = f->outputs;
+    const uint32_t ack      = f->pcb->lastack;
+    const uint16_t received = 256;
+    begin(f);
+    injectWithAck(f, f->peer_next, TCP_ACK, received, ack, NULL);
+    f->peer_next += received;
+    CHECK(f->outputs == before && (f->pcb->flags & TF_ACK_DELAY) != 0);
+    injectWithAck(f, f->peer_next, TCP_ACK, received, ack, NULL);
+    f->peer_next += received;
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+    expectAck(f, before + 1, f->peer_next, (TCP_WND - f->received) >> 7);
+    end(f);
+    CHECK(f->outputs == before + 1);
     stop(f);
 }
 
@@ -586,7 +666,7 @@ static void quantizedZeroAndWrap(void)
     const uint16_t small_credit[] = {1, 64, 127};
     for (unsigned i = 0; i < sizeof(small_credit) / sizeof(small_credit[0]); ++i)
     {
-        fixture_t *f = startAt(false, true, i == 2 ? UINT32_MAX - 31U : 100U);
+        fixture_t *f = startAt(false, true, false, i == 2 ? UINT32_MAX - 31U : 100U);
         if (i == 2)
             CHECK(f->pcb->ww_rcv_advertised_edge < f->peer_next &&
                   TCP_SEQ_GT(f->pcb->ww_rcv_advertised_edge, f->peer_next));
@@ -956,6 +1036,10 @@ int main(void)
     standaloneWindowUpdates();
     testCaseSet("near-closed, unknown, pending ACK and recovery window updates");
     guardedWindowUpdates();
+    testCaseSet("RACK recovery sends a window update at the recovery threshold");
+    rackWindowUpdate();
+    testCaseSet("RACK recovery sends the second in-order data ACK before batch flush");
+    rackRecoveryAcks();
     testCaseSet("wide receive credit preserves batching, zero-window reopening and output retry");
     wideReceiveCredit();
     testCaseSet("scaled quantized-zero windows and sequence wrap");

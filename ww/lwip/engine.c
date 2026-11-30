@@ -7,6 +7,7 @@
 #include "pool_cache_internal.h"
 #include "port_registry.h"
 #include "shared_pools.h"
+#include "tcp_rack.h"
 #include "wmem.h"
 
 #include "lwip/init.h"
@@ -422,7 +423,7 @@ static void engineFlushAcks(ww_lwip_engine_t *engine)
 int wwLwipEngineDeferAck(struct tcp_pcb *pcb)
 {
     assert(current_engine != NULL && pcb->ww_engine == current_engine);
-    if (! current_engine->ack_batch || pcb->state != ESTABLISHED ||
+    if (! current_engine->ack_batch || pcb->state != ESTABLISHED || wwTcpRackInRecovery(pcb) ||
         (pcb->flags & (TF_ACK_NOW | TF_INFR | TF_RTO | TF_RXCLOSED | TF_FIN)) != 0 ||
         RCV_WND_SCALE(pcb, pcb->rcv_ann_wnd) == 0)
         return 0;

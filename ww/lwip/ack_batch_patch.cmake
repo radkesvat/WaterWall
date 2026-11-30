@@ -133,7 +133,8 @@ wwLwipTcpRecved(struct tcp_pcb *pcb, uint32_t len)
      The negotiated capacity also bounds this for peers without scaling. */
   ww_window_update_threshold = LWIP_MIN(65536U, TCP_WND_MAX(pcb) / 4U);
   if (ww_window_remaining <= ww_window_update_threshold || pcb->state != ESTABLISHED ||
-      (pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW | TF_INFR | TF_RTO | TF_RXCLOSED | TF_FIN)) != 0
+      (pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW | TF_INFR | TF_RTO | TF_RXCLOSED | TF_FIN)) != 0 ||
+      wwTcpRackInRecovery(pcb)
 #if TCP_QUEUE_OOSEQ
       || pcb->ooseq != NULL
 #endif
