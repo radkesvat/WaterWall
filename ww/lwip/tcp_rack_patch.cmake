@@ -295,12 +295,19 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
          lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len <= wnd) {]=]
 [=[  while (seg != NULL && WW_TCP_RACK_SENDABLE(pcb, seg, wnd)) {]=])
 
+    # Reset RACK after the final busy-pbuf check and before reordering queues.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
-[=[  /* concatenate unsent queue after unacked queue */]=]
-[=[#if WW_LWIP_TCP_RACK
+[=[  if (tcp_output_segment_busy(seg)) {
+    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_rexmit_rto: segment busy\n"));
+    return ERR_VAL;
+  }]=]
+[=[  if (tcp_output_segment_busy(seg)) {
+    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_rexmit_rto: segment busy\n"));
+    return ERR_VAL;
+  }
+#if WW_LWIP_TCP_RACK
   wwTcpRackOnRto(pcb);
-#endif
-  /* concatenate unsent queue after unacked queue */]=])
+#endif]=])
 
     # Preparation can fail on a busy buffer. Retire the probe only when RTO takes over.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
