@@ -11,7 +11,8 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   /* ww/lwip/tcp_rack.c */
   u32_t ww_rack_xmit_ms;       /* transmit time of the latest-sent delivered segment */
   u32_t ww_rack_end_seq;       /* its end sequence */
-  u32_t ww_rack_rtt_ms;        /* its RTT sample */
+  u32_t ww_rack_retransmit_high_seq; /* snd_nxt at the last send below the send edge */
+  u32_t ww_rack_rtt_ms;        /* newest eligible RTT sample from the latest sampling ACK */
   u32_t ww_rack_fack;          /* highest delivered end sequence */
   u32_t ww_rack_min_rtt_ms;
   u32_t ww_rack_srtt_ms;
@@ -29,12 +30,13 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   u32_t ww_rack_prr_out;       /* bytes sent since recovery started */
   u32_t ww_rack_prr_credit;    /* remaining recovery send allowance */
   u32_t ww_rack_recover_fs;    /* flight size when recovery started */
-  u32_t ww_rack_progress_ms;   /* last delivery progress, probe timeout base */
-  u32_t ww_rack_probe_end_seq; /* end sequence of the pending tail loss probe */
+  u32_t ww_rack_progress_ms;   /* last new send or cumulative ACK, probe timeout base */
+  u32_t ww_rack_probe_start_seq; /* start sequence of the tail loss probe */
+  u32_t ww_rack_probe_end_seq; /* end sequence of the tail loss probe */
   u32_t ww_rack_probe_bytes;   /* extra probe bytes in flight after successful output */
   u16_t ww_rack_sacked_out;
+  u16_t ww_rack_state;
   u8_t ww_rack_sack_count;
-  u8_t ww_rack_state;
   u8_t ww_rack_reo_steps;
 #endif]=])
 
@@ -44,7 +46,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 };]=]
 [=[  struct tcp_hdr *tcphdr;  /* the TCP header */
 #if WW_LWIP_TCP_RACK
-  u32_t ww_rack_xmit_ms;   /* last transmit time (sys_now), 0 = never sent */
+  u32_t ww_rack_xmit_ms;   /* last transmit time (sys_now), valid with WW_TCP_SEG_SENT */
   u8_t  ww_rack_flags;     /* WW_TCP_SEG_* */
 #endif
 };]=])
@@ -55,10 +57,8 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 #include "tcp_rack.h"
 #if WW_LWIP_TCP_RACK
 #define WW_TCP_RACK_CLASSIC_DUPACKS (!ww_rack)
-#define WW_TCP_RACK_GROWS_CWND(pcb) (((pcb)->ww_rack_state & WW_TCP_RACK_RECOVERY) == 0)
 #else
 #define WW_TCP_RACK_CLASSIC_DUPACKS 1
-#define WW_TCP_RACK_GROWS_CWND(pcb) 1
 #endif]=])
 
     # Option state belongs to one segment; clear it before parsing.
@@ -68,7 +68,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[  LWIP_ASSERT("tcp_parseopt: invalid pcb", pcb != NULL);
 #if WW_LWIP_TCP_RACK
   pcb->ww_rack_sack_count = 0;
-  pcb->ww_rack_state &= (u8_t)~WW_TCP_RACK_ECR_VALID;
+  pcb->ww_rack_state &= (u16_t)~WW_TCP_RACK_ECR_VALID;
 #endif
 ]=])
 
@@ -136,6 +136,9 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 [=[#if WW_LWIP_TCP_RACK
     const int ww_rack = wwTcpRackActive(pcb);
     const int ww_rack_ack = ww_rack && TCP_SEQ_BETWEEN(ww_ctx_ackno, pcb->lastack, pcb->snd_nxt);
+    /* A duplicate of a covering probe ACK can arrive after the RTO timer stopped. */
+    const int ww_rack_dup_ack = ww_ctx_ackno == pcb->lastack && ww_ctx_tcplen == 0 &&
+        pcb->snd_wl2 + pcb->snd_wnd == right_wnd_edge;
     if (ww_rack_ack) {
       wwTcpRackOnAck(pcb, ww_ctx_ackno);
     }
@@ -159,14 +162,14 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[      if (pcb->state >= ESTABLISHED) {
         if (pcb->cwnd < pcb->ssthresh) {]=]
-[=[      if (pcb->state >= ESTABLISHED && WW_TCP_RACK_GROWS_CWND(pcb)) {
+[=[      if (pcb->state >= ESTABLISHED && !wwTcpRackInRecovery(pcb)) {
         if (pcb->cwnd < pcb->ssthresh) {]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[    LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ww_ctx_ackno %"U32_F"\n",]=]
 [=[#if WW_LWIP_TCP_RACK
     if (ww_rack_ack) {
-      wwTcpRackAfterAck(pcb);
+      wwTcpRackAfterAck(pcb, ww_rack_dup_ack);
     }
 #endif
     LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_receive: pcb->rttest %"U32_F" rtseq %"U32_F" ww_ctx_ackno %"U32_F"\n",]=])
@@ -330,8 +333,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 ]=]
 [=[  LWIP_ASSERT("tcp_rexmit_rto_commit: invalid pcb", pcb != NULL);
 #if WW_LWIP_TCP_RACK
-  pcb->ww_rack_state &= (u8_t)~WW_TCP_RACK_PROBED;
-  pcb->ww_rack_probe_bytes = 0;
+  wwTcpRackOnRtoCommit(pcb);
 #endif
 ]=])
     # Reordering-timer fallback when ACKs stop (tcp_fasttmr granularity).

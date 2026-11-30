@@ -31,34 +31,40 @@ struct tcp_seg;
 #define WW_TCP_SEG_SACKED  0x01U /* fully covered by a received SACK block */
 #define WW_TCP_SEG_LOST    0x02U /* marked lost, waiting for retransmission */
 #define WW_TCP_SEG_RETRANS 0x04U /* transmitted more than once */
+#define WW_TCP_SEG_SENT    0x08U /* carries a valid transmit timestamp, including zero */
 
 /* tcp_pcb.ww_rack_state */
-#define WW_TCP_RACK_SAMPLED    0x01U /* ww_rack_xmit_ms/end_seq/rtt_ms hold a delivery sample */
-#define WW_TCP_RACK_REORDERED  0x02U /* reordering observed on this connection */
-#define WW_TCP_RACK_RECOVERY   0x04U /* inside a loss-recovery episode */
-#define WW_TCP_RACK_STAMPED      0x08U /* first successful retransmission seen this recovery */
-#define WW_TCP_RACK_ECR_VALID  0x10U /* the ACK being processed carried a timestamp echo */
-#define WW_TCP_RACK_FACK_VALID 0x20U /* ww_rack_fack is valid */
-#define WW_TCP_RACK_PROBED     0x40U /* a tail loss probe is outstanding */
-#define WW_TCP_RACK_UNDO_PENDING 0x80U /* waiting for the ACK of the first recovery retry */
+#define WW_TCP_RACK_SAMPLED             0x01U  /* current flight has a valid delivery-order marker */
+#define WW_TCP_RACK_REORDERED           0x02U  /* reordering observed on this connection */
+#define WW_TCP_RACK_RECOVERY            0x04U  /* inside a loss-recovery episode */
+#define WW_TCP_RACK_STAMPED             0x08U  /* first successful retransmission seen this recovery */
+#define WW_TCP_RACK_ECR_VALID           0x10U  /* the ACK being processed carried a timestamp echo */
+#define WW_TCP_RACK_FACK_VALID          0x20U  /* ww_rack_fack is valid */
+#define WW_TCP_RACK_PROBED              0x40U  /* tail probe queued for output or in flight */
+#define WW_TCP_RACK_UNDO_PENDING        0x80U  /* waiting for the ACK of the first recovery retry */
+#define WW_TCP_RACK_PROBE_UNRESOLVED    0x100U /* a sent probe may have repaired a tail loss */
+#define WW_TCP_RACK_PROBE_FRESH_RTT     0x200U /* an RTT sample was accepted since the last probe */
+#define WW_TCP_RACK_RETRANS_BOUND_VALID 0x400U /* ww_rack_retransmit_high_seq is valid */
 
 /* Upper bound of the reordering-window multiplier after repeated spurious recoveries. */
 #define WW_TCP_RACK_REO_STEPS_MAX 16U
 
 /* Returns non-zero when RACK replaces duplicate-ACK loss detection for this pcb. */
 int wwTcpRackActive(const struct tcp_pcb *pcb);
+int wwTcpRackInRecovery(const struct tcp_pcb *pcb);
 
 /* Before lwIP consumes an ACK: SACK scoreboard, RACK delivery state, spurious-recovery undo. */
 void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno);
 
 /* After lwIP consumes an ACK: update recovery state, mark losses, and grant send credit. */
-void wwTcpRackAfterAck(struct tcp_pcb *pcb);
+void wwTcpRackAfterAck(struct tcp_pcb *pcb, int duplicate_ack);
 
 /* Successful TCP output: publish the send timestamp and charge recovery credit. */
 void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t now);
 
 /* Retransmission timeout: every outstanding segment is requeued, the scoreboard restarts. */
 void wwTcpRackOnRto(struct tcp_pcb *pcb);
+void wwTcpRackOnRtoCommit(struct tcp_pcb *pcb);
 
 /* tcp_fasttmr(): loss detection when no ACK arrives. Returns non-zero for pending retries. */
 int wwTcpRackOnTimer(struct tcp_pcb *pcb);
@@ -74,6 +80,7 @@ int wwTcpRackSendable(const struct tcp_pcb *pcb, const struct tcp_seg *seg, u32_
 
 #else
 
+#define wwTcpRackInRecovery(pcb)            0
 #define WW_TCP_RACK_SENDABLE(pcb, seg, wnd) (lwip_ntohl((seg)->tcphdr->seqno) - (pcb)->lastack + (seg)->len <= (wnd))
 
 #endif

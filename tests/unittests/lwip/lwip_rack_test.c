@@ -7,10 +7,9 @@
  *         expired; a spurious recovery is undone by the timestamp echo; reneging resends the head;
  *         recovery retransmits within the sending allowance and the peer's advertised window,
  *         preserving credit on output refusal;
- *         a tail loss probe follows two smoothed RTTs of silence and stays pending through partial
- *         ACKs; a silent single-segment tail falls back to RTO; rejected ACKs leave recovery
- *         intact; malformed and out-of-range SACK blocks are ignored; peers without SACK keep
- *         three-duplicate-ACK fast retransmit.
+ *         probe timing, fresh RTT gating, and congestion response to a probe that repairs a loss;
+ *         delayed first ACKs, RTT updates during reordering, and clock wrap and idle boundaries;
+ *         RTO fallback, rejected ACKs, invalid SACK, and the classic non-SACK fast retransmit path.
  * Limits: single connection, no throughput or pacing claims.
  * CTest: waterwall.lwip_rack_unit (Debug and Release).
  */
@@ -264,22 +263,31 @@ static void stop(fixture_t *f)
     CHECK(wwLwipEngineCurrent() == NULL);
 }
 
-/* Sends `segments` full segments at the current clock; returns the first sequence. */
-static uint32_t sendBurst(fixture_t *f)
+/* Sends full segments at the current clock and verifies the newly recorded output. */
+static uint32_t sendSegments(fixture_t *f, unsigned count)
 {
     static uint8_t data[segments * TCP_MSS];
     /* Timestamps occupy option space in every data segment. */
     f->seglen          = f->pcb->mss - ((f->pcb->flags & TF_TIMESTAMP) ? 12U : 0U);
-    f->pcb->cwnd       = (tcpwnd_size_t) (64U * f->pcb->mss);
     const uint32_t seq = f->pcb->snd_nxt;
-    CHECK(tcp_write(f->pcb, data, (u16_t) (segments * f->seglen), TCP_WRITE_FLAG_COPY) == ERR_OK);
-    f->outputs = 0;
+    const unsigned first_output = f->outputs;
+    CHECK(count <= segments);
+    CHECK(tcp_write(f->pcb, data, (u16_t) (count * f->seglen), TCP_WRITE_FLAG_COPY) == ERR_OK);
     CHECK(tcp_output(f->pcb) == ERR_OK);
-    CHECK(f->outputs == segments);
-    for (unsigned i = 0; i < segments; ++i)
+    CHECK(f->outputs == first_output + count);
+    for (unsigned i = 0; i < count; ++i)
     {
-        CHECK(f->sent[i].len == f->seglen && f->sent[i].seq == seq + i * f->seglen);
+        const record_t *sent = &f->sent[first_output + i];
+        CHECK(sent->len == f->seglen && sent->seq == seq + i * f->seglen);
     }
+    return seq;
+}
+
+static uint32_t sendBurst(fixture_t *f)
+{
+    f->pcb->cwnd       = (tcpwnd_size_t) (64U * f->pcb->mss);
+    f->outputs         = 0;
+    const uint32_t seq = sendSegments(f, segments);
     f->outputs = 0;
     return seq;
 }
@@ -311,6 +319,51 @@ static void sackRange(fixture_t *f, uint32_t base, unsigned hole, unsigned from,
 {
     const uint32_t block[2] = {segStart(f, base, from), segStart(f, base, to)};
     ack(f, segStart(f, base, hole), tsval, block, 1);
+}
+
+static void firstDelayedAckDoesNotLearnReordering(void)
+{
+    fixture_t *f = start(true);
+    /* Model a data flight without a forward ACK marker, as after an active open. */
+    f->pcb->ww_rack_state &= (u16_t) ~WW_TCP_RACK_FACK_VALID;
+    f->pcb->ww_rack_fack = 0;
+    f->pcb->lastack = f->pcb->snd_nxt = f->pcb->snd_lbb = f->pcb->snd_wl2 = 0x90000000U;
+    const uint32_t base                                                   = sendSegments(f, 3);
+    setClock(1000 + rtt_ms);
+    ack(f, segStart(f, base, 2), 1000, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_FACK_VALID | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_FACK_VALID);
+    CHECK(f->pcb->ww_rack_fack == segStart(f, base, 2));
+    stop(f);
+}
+
+static void olderSendCanUpdateDeliveryRtt(void)
+{
+    fixture_t     *f    = start(true);
+    const uint32_t base = sendSegments(f, 3);
+    setClock(1010);
+    CHECK(sendSegments(f, 1) == segStart(f, base, 3));
+    f->outputs = 0;
+
+    /* Of these two SACK blocks, the first has the newer transmission. */
+    const uint32_t blocks[] = {segStart(f, base, 3), segStart(f, base, 4), segStart(f, base, 1), segStart(f, base, 2)};
+    setClock(1110);
+    ack(f, base, 0, blocks, 2);
+    CHECK(f->pcb->ww_rack_rtt_ms == 100 && f->pcb->ww_rack_xmit_ms == 1010);
+    CHECK(f->outputs == 0);
+
+    /* The older delivery raises RTT to 125 ms without changing the send-order marker.
+       The first packet therefore gets until 1000 + 125 + 25 ms to arrive. */
+    setClock(1125);
+    sackRange(f, base, 0, 1, 4, 0);
+    CHECK(f->pcb->ww_rack_rtt_ms == 125 && f->pcb->ww_rack_xmit_ms == 1010);
+    CHECK(f->pcb->ww_rack_end_seq == segStart(f, base, 4) && f->outputs == 0);
+    setClock(1149);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+    setClock(1150);
+    tcp_fasttmr();
+    CHECK(dataRetransmissions(f, base) == 1);
+    stop(f);
 }
 
 /* Reordering is learned, after which a later hole with three SACKed segments above it waits for
@@ -472,34 +525,67 @@ static void timerMarksExpiredHole(void)
 
 static void lossScanUsesLatestSendTime(void)
 {
-    struct tcp_hdr header  = {.seqno = lwip_htonl(200)};
-    struct tcp_seg pending = {.tcphdr = &header, .len = 100, .ww_rack_xmit_ms = 190};
-    struct tcp_pcb pcb     = {.flags              = TF_SACK,
-                              .lastack            = 200,
-                              .snd_nxt            = 300,
-                              .cwnd               = 400,
-                              .mss                = 100,
-                              .snd_wnd            = 400,
-                              .unacked            = &pending,
-                              .ww_rack_state      = WW_TCP_RACK_SAMPLED,
-                              .ww_rack_end_seq    = 200,
-                              .ww_rack_xmit_ms    = 200,
-                              .ww_rack_min_rtt_ms = 20,
-                              .ww_rack_srtt_ms    = 25,
-                              .ww_rack_rtt_ms     = 25};
+    /* A retry ends at sequence zero. Its following segments are still outstanding. */
+    const uint32_t retry_start  = UINT32_MAX - 99U;
+    struct tcp_hdr retry_header = {.seqno = lwip_htonl(retry_start)};
+    struct tcp_hdr next_header  = {.seqno = lwip_htonl(0)};
+    struct tcp_hdr older_header = {.seqno = lwip_htonl(100)};
+    struct tcp_hdr fresh_header = {.seqno = lwip_htonl(200)};
 
-    /* The latest delivery sample is for a retry of earlier bytes. */
+    struct tcp_seg fresh = {.tcphdr = &fresh_header, .len = 100};
+    struct tcp_seg older = {
+        .tcphdr = &older_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
+    struct tcp_seg next = {
+        .next = &older, .tcphdr = &next_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
+    struct tcp_seg retry = {
+        .next = &next, .tcphdr = &retry_header, .len = 100, .ww_rack_xmit_ms = 190, .ww_rack_flags = WW_TCP_SEG_SENT};
+    struct tcp_pcb pcb = {.flags              = TF_SACK,
+                          .lastack            = retry_start,
+                          .snd_nxt            = 200,
+                          .cwnd               = 400,
+                          .mss                = 100,
+                          .snd_wnd            = 400,
+                          .unacked            = &retry,
+                          .ww_rack_min_rtt_ms = 20,
+                          .ww_rack_srtt_ms    = 25};
+
+    wwTcpRackOnTransmit(&pcb, &retry, 200);
+    wwTcpRackOnTransmit(&pcb, &next, 210);
+    wwTcpRackOnTransmit(&pcb, &fresh, 211);
+    older.next  = &fresh;
+    pcb.snd_nxt = 300;
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RETRANS_BOUND_VALID) != 0);
+    CHECK(pcb.ww_rack_retransmit_high_seq == 200);
+
+    /* Removing the delivered retry must leave the scan able to reach the older
+       transmission, even though the next queue entry was retransmitted later. */
     setClock(225);
-    wwTcpRackAfterAck(&pcb);
-    CHECK((pending.ww_rack_flags & WW_TCP_SEG_LOST) != 0 && pcb.ww_rack_lost_bytes == pending.len);
+    wwTcpRackOnAck(&pcb, 0);
+    pcb.lastack = 0;
+    pcb.unacked = &next;
+    wwTcpRackAfterAck(&pcb, 0);
+    CHECK((older.ww_rack_flags & WW_TCP_SEG_LOST) != 0 && pcb.ww_rack_lost_bytes == older.len);
+    CHECK(((next.ww_rack_flags | fresh.ww_rack_flags) & WW_TCP_SEG_LOST) == 0);
     CHECK((pcb.ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+
+    setClock(250);
+    wwTcpRackOnAck(&pcb, 200);
+    pcb.lastack = 200;
+    pcb.unacked = &fresh;
+    wwTcpRackAfterAck(&pcb, 0);
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RETRANS_BOUND_VALID) == 0);
+    CHECK(pcb.ww_rack_lost_bytes == 0 && (fresh.ww_rack_flags & WW_TCP_SEG_LOST) == 0);
 }
 
 static void ackOfRetryConsumesUndoDecision(void)
 {
     const uint32_t first  = UINT32_MAX - 49U;
     struct tcp_hdr header = {.seqno = lwip_htonl(first)};
-    struct tcp_seg retry  = {.tcphdr = &header, .len = 100, .flags = TF_SEG_OPTS_TS, .ww_rack_xmit_ms = 100};
+    struct tcp_seg retry  = {.tcphdr          = &header,
+                             .len             = 100,
+                             .flags           = TF_SEG_OPTS_TS,
+                             .ww_rack_xmit_ms = 100,
+                             .ww_rack_flags   = WW_TCP_SEG_SENT};
     struct tcp_pcb pcb    = {.flags         = TF_SACK | TF_TIMESTAMP,
                              .lastack       = first,
                              .snd_nxt       = first + retry.len,
@@ -526,20 +612,42 @@ static void spuriousRecoveryIsUndone(void)
     fixture_t     *f    = start(true);
     const uint32_t base = sendBurst(f);
     firstSample(f, base, 0);
+    setClock(1000 + rtt_ms + 1);
+    sackRange(f, base, 1, 2, 3, 0);
+    setClock(1000 + rtt_ms + 2);
+    ack(f, segStart(f, base, 3), 1000, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_REORDERED) != 0);
+
     const tcpwnd_size_t cwnd     = f->pcb->cwnd;
     const tcpwnd_size_t ssthresh = f->pcb->ssthresh;
-    setClock(1000 + rtt_ms + 1);
+    const uint32_t      sack_time = 1000 + rtt_ms + 3;
+    setClock(sack_time);
     f->outputs = 0;
-    sackRange(f, base, 1, 2, 5, 0);
-    CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
+    sackRange(f, base, 3, 4, 7, 0);
+    CHECK(f->outputs == 0);
+    setClock(sack_time + rtt_ms / 4);
+    tcp_fasttmr();
+    CHECK(dataRetransmissions(f, segStart(f, base, 3)) == 1 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
     const uint32_t retransmitted_ts = f->sent[0].tsval;
-    CHECK(retransmitted_ts == 1000 + rtt_ms + 1);
+    CHECK(retransmitted_ts == sack_time + rtt_ms / 4);
     CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0 && f->pcb->ww_rack_retrans_stamp == retransmitted_ts);
     /* The late original fills the hole; the receiver echoes the original's older value. */
-    setClock(1000 + rtt_ms + 2);
-    ack(f, segStart(f, base, 5), retransmitted_ts - 1, NULL, 0);
+    setClock(retransmitted_ts + 1);
+    ack(f, segStart(f, base, 7), 1000, NULL, 0);
     CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_REORDERED)) == WW_TCP_RACK_REORDERED);
-    CHECK(f->pcb->cwnd >= cwnd && f->pcb->ssthresh == ssthresh && f->pcb->ww_rack_reo_steps == 1);
+    CHECK(f->pcb->cwnd >= cwnd && f->pcb->ssthresh == ssthresh);
+
+    /* The first undo widens the original 25 ms window to 50 ms. */
+    const uint32_t later_sack = retransmitted_ts + 2;
+    setClock(later_sack);
+    f->outputs = 0;
+    sackRange(f, base, 7, 8, 11, 0);
+    setClock(later_sack + rtt_ms / 4);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+    setClock(later_sack + rtt_ms / 2);
+    tcp_fasttmr();
+    CHECK(dataRetransmissions(f, segStart(f, base, 7)) == 1);
     stop(f);
 }
 
@@ -587,6 +695,136 @@ static void tailLossProbe(void)
     stop(f);
 }
 
+static uint32_t probeSingleTail(fixture_t *f, uint32_t base)
+{
+    firstSample(f, base, 1000);
+    f->outputs = 0;
+    setClock(1000 + 3 * rtt_ms);
+    tcp_fasttmr();
+    CHECK(f->outputs == 1 && f->sent[0].seq == segStart(f, base, 1));
+    CHECK(f->pcb->ww_rack_probe_bytes == f->seglen);
+    return f->sent[0].tsval;
+}
+
+enum probe_feedback
+{
+    PROBE_NO_DUPLICATE,
+    PROBE_ACK_PAST_END,
+    PROBE_DUPLICATE_ACK,
+    PROBE_DUPLICATE_SACK
+};
+
+static void tailProbeCongestionResponse(enum probe_feedback feedback)
+{
+    fixture_t     *f         = start(true);
+    const uint32_t base      = sendSegments(f, 2);
+    const uint32_t probe_end = segStart(f, base, 2);
+    const uint32_t probe_ts  = probeSingleTail(f, base);
+
+    const tcpwnd_size_t threshold = f->pcb->ssthresh;
+    if (feedback != PROBE_ACK_PAST_END)
+    {
+        setClock(probe_ts + rtt_ms);
+        ack(f, probe_end, probe_ts, NULL, 0);
+        CHECK(f->pcb->lastack == probe_end && f->pcb->ww_rack_probe_bytes == 0);
+        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) != 0 && f->pcb->ssthresh == threshold);
+    }
+
+    const bool duplicate_reported = feedback == PROBE_DUPLICATE_ACK || feedback == PROBE_DUPLICATE_SACK;
+    if (duplicate_reported)
+    {
+        const uint32_t duplicate[] = {segStart(f, base, 1), probe_end};
+        const unsigned blocks      = feedback == PROBE_DUPLICATE_SACK ? 1U : 0U;
+        setClock(probe_ts + rtt_ms + 1);
+        ack(f, probe_end, 1000, blocks != 0 ? duplicate : NULL, blocks);
+        CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
+    }
+
+    const tcpwnd_size_t previous_cwnd = f->pcb->cwnd;
+    const uint32_t      later_send    = probe_ts + rtt_ms + 2;
+    setClock(later_send);
+    CHECK(sendSegments(f, 1) == probe_end);
+    setClock(later_send + rtt_ms);
+    ack(f, segStart(f, base, 3), later_send, NULL, 0);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
+    CHECK(f->pcb->ww_rack_probe_bytes == 0);
+    if (! duplicate_reported)
+    {
+        CHECK(f->pcb->ssthresh < threshold && f->pcb->cwnd < previous_cwnd);
+    }
+    else
+    {
+        CHECK(f->pcb->ssthresh == threshold && f->pcb->cwnd >= previous_cwnd);
+    }
+    const tcpwnd_size_t settled_threshold = f->pcb->ssthresh;
+    setClock(later_send + rtt_ms + 1);
+    CHECK(sendSegments(f, 1) == segStart(f, base, 3));
+    setClock(later_send + 2 * rtt_ms + 1);
+    ack(f, segStart(f, base, 4), later_send + rtt_ms + 1, NULL, 0);
+    CHECK(f->pcb->ssthresh == settled_threshold);
+    stop(f);
+}
+
+static void newDataRestartsProbeDeadline(void)
+{
+    fixture_t     *f    = start(true);
+    const uint32_t base = sendSegments(f, 2);
+    firstSample(f, base, 1000);
+    const uint32_t new_send_time = 1000 + 3 * rtt_ms - 1;
+    setClock(new_send_time);
+    const uint32_t tail = sendSegments(f, 1);
+    f->outputs          = 0;
+
+    /* The previous ACK's deadline just passed, but the tail was sent 2 ms ago. */
+    setClock(new_send_time + 2);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+    setClock(new_send_time + 2 * rtt_ms - 1);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+    setClock(new_send_time + 2 * rtt_ms);
+    tcp_fasttmr();
+    CHECK(f->outputs == 1 && dataRetransmissions(f, tail) == 1);
+    stop(f);
+}
+
+static void probeNeedsFreshRttSample(void)
+{
+    fixture_t     *f         = start(true);
+    const uint32_t base      = sendSegments(f, 2);
+    const uint32_t probe_ts  = probeSingleTail(f, base);
+    const uint32_t probe_end = segStart(f, base, 2);
+    /* The original's timestamp is echoed, so delivery gives no new RTT sample. */
+    setClock(probe_ts + 1);
+    ack(f, probe_end, 1000, NULL, 0);
+    CHECK(f->pcb->ww_rack_srtt_ms == rtt_ms);
+    /* Confirm both copies arrived so an unresolved probe cannot block the next test. */
+    const uint32_t duplicate[] = {segStart(f, base, 1), probe_end};
+    setClock(probe_ts + 2);
+    ack(f, probe_end, 1000, duplicate, 1);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBE_UNRESOLVED) == 0);
+
+    const uint32_t send_time = probe_ts + 3;
+    setClock(send_time);
+    CHECK(sendSegments(f, 1) == probe_end);
+    f->outputs = 0;
+    setClock(send_time + 2 * rtt_ms);
+    tcp_fasttmr();
+    CHECK(f->outputs == 0);
+    ack(f, segStart(f, base, 3), send_time, NULL, 0);
+    CHECK(f->pcb->ww_rack_srtt_ms > rtt_ms);
+
+    /* A new sample makes a subsequent probe eligible. */
+    const uint32_t new_send_time = send_time + 2 * rtt_ms + 1;
+    setClock(new_send_time);
+    const uint32_t tail = sendSegments(f, 1);
+    f->outputs          = 0;
+    setClock(new_send_time + 2 * f->pcb->ww_rack_srtt_ms);
+    tcp_fasttmr();
+    CHECK(f->outputs == 1 && dataRetransmissions(f, tail) == 1);
+    stop(f);
+}
+
 static void singleSegmentProbeFallsBackToRto(void)
 {
     fixture_t     *f        = start(true);
@@ -616,7 +854,46 @@ static void singleSegmentProbeFallsBackToRto(void)
         tcp_tmr();
     }
     CHECK(f->pcb->nrtx == 1 && dataRetransmissions(f, tail_seq) == 2);
-    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_PROBED) == 0);
+    CHECK((f->pcb->ww_rack_state & (WW_TCP_RACK_PROBED | WW_TCP_RACK_PROBE_UNRESOLVED)) == 0);
+    stop(f);
+}
+
+static void deliveryAtClockBoundary(void)
+{
+    const struct
+    {
+        uint32_t sent_at, acked_at, expected_rtt;
+    } timings[] = {{0, 0, 1}, {UINT32_MAX - 9U, 0, 10}};
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(timings); ++i)
+    {
+        fixture_t *f = start(true);
+        setClock(timings[i].sent_at);
+        const uint32_t base = sendSegments(f, 1);
+        CHECK(f->sent[0].tsval == timings[i].sent_at);
+        setClock(timings[i].acked_at);
+        ack(f, segStart(f, base, 1), timings[i].sent_at, NULL, 0);
+        CHECK(f->pcb->unacked == NULL && f->pcb->ww_rack_min_rtt_ms == timings[i].expected_rtt);
+        CHECK(f->pcb->ww_rack_rtt_ms == timings[i].expected_rtt);
+        stop(f);
+    }
+}
+
+static void staleDeliveryMarkerDoesNotSurviveLongIdle(void)
+{
+    fixture_t     *f         = start(true);
+    const uint32_t first     = sendSegments(f, 1);
+    const uint32_t first_ack = 1000 + rtt_ms;
+    firstSample(f, first, 1000);
+    CHECK(f->pcb->unacked == NULL);
+
+    const uint32_t later_send = first_ack + (UINT32_MAX / 2U + 1U);
+    setClock(later_send);
+    const uint32_t later = sendSegments(f, 4);
+    f->outputs           = 0;
+    setClock(later_send + 150);
+    ack(f, segStart(f, later, 1), later_send, NULL, 0);
+    CHECK(f->outputs == 0 && f->pcb->ww_rack_lost_bytes == 0);
+    CHECK(f->pcb->ww_rack_xmit_ms == later_send && f->pcb->ww_rack_end_seq == segStart(f, later, 1));
     stop(f);
 }
 
@@ -670,8 +947,7 @@ static void rejectedAckLeavesRecoveryIntact(void)
     CHECK(pcb->ww_rack_delivered == before.ww_rack_delivered &&
           pcb->ww_rack_prr_delivered == before.ww_rack_prr_delivered);
     CHECK(pcb->ww_rack_prr_credit == before.ww_rack_prr_credit && pcb->ww_rack_prr_out == before.ww_rack_prr_out);
-    CHECK((pcb->ww_rack_state & (u8_t) ~WW_TCP_RACK_ECR_VALID) ==
-          (before.ww_rack_state & (u8_t) ~WW_TCP_RACK_ECR_VALID));
+    CHECK((pcb->ww_rack_state & ~WW_TCP_RACK_ECR_VALID) == (before.ww_rack_state & ~WW_TCP_RACK_ECR_VALID));
     CHECK(pcb->ww_rack_reo_steps == before.ww_rack_reo_steps);
     CHECK(pcb->cwnd == before.cwnd && pcb->ssthresh == before.ssthresh);
     CHECK(pcb->rtime == before.rtime && pcb->rto == before.rto && pcb->nrtx == before.nrtx);
@@ -717,6 +993,10 @@ int main(void)
 {
     CHECK(WW_LWIP_TCP_RACK == 1);
     wwLwipEngineSharedInit();
+    testCaseSet("the first in-order delayed ACK establishes the forward ACK marker");
+    firstDelayedAckDoesNotLearnReordering();
+    testCaseSet("an older send updates the loss deadline when newly delivered");
+    olderSendCanUpdateDeliveryRtt();
     testCaseSet("learned reordering is not loss after three SACKed segments");
     reorderingIsNotLoss();
     testCaseSet("two holes, one window reduction per recovery episode");
@@ -731,14 +1011,30 @@ int main(void)
     lossScanUsesLatestSendTime();
     testCaseSet("a cumulative ACK of the whole retry consumes the undo decision once");
     ackOfRetryConsumesUndoDecision();
-    testCaseSet("a spurious recovery is undone by the timestamp echo");
+    testCaseSet("timestamp undo restores the congestion window and widens the reordering deadline");
     spuriousRecoveryIsUndone();
     testCaseSet("reneging resends the head");
     renegingResendsTheHead();
     testCaseSet("a tail loss probe after two smoothed RTTs, once");
     tailLossProbe();
+    testCaseSet("an ACK past a repaired tail triggers one congestion response");
+    tailProbeCongestionResponse(PROBE_NO_DUPLICATE);
+    testCaseSet("the first ACK covering a probe can advance all the way past its endpoint");
+    tailProbeCongestionResponse(PROBE_ACK_PAST_END);
+    testCaseSet("a pure duplicate ACK confirms both copies of a tail probe arrived");
+    tailProbeCongestionResponse(PROBE_DUPLICATE_ACK);
+    testCaseSet("a matching DSACK confirms both copies of a tail probe arrived");
+    tailProbeCongestionResponse(PROBE_DUPLICATE_SACK);
+    testCaseSet("successful new data output restarts the probe deadline");
+    newDataRestartsProbeDeadline();
+    testCaseSet("another tail probe requires a fresh RTT sample after the prior probe");
+    probeNeedsFreshRttSample();
     testCaseSet("a silent single-segment tail gets one probe before RTO");
     singleSegmentProbeFallsBackToRto();
+    testCaseSet("TCP RTT measurements preserve zero and work across clock wrap");
+    deliveryAtClockBoundary();
+    testCaseSet("a flight after a long idle uses fresh send-order evidence");
+    staleDeliveryMarkerDoesNotSurviveLongIdle();
     testCaseSet("malformed and out-of-range SACK blocks are ignored");
     invalidSackIsIgnored();
     testCaseSet("future and stale cumulative ACKs leave RACK recovery intact");
