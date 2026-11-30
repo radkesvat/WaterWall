@@ -16,7 +16,8 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
   u32_t ww_rack_min_rtt_ms;
   u32_t ww_rack_srtt_ms;
   u32_t ww_rack_recover;       /* snd_nxt when the recovery episode started */
-  u32_t ww_rack_retrans_stamp; /* first retransmission time of the episode */
+  u32_t ww_rack_retrans_stamp; /* wire timestamp of the RACK undo candidate */
+  u32_t ww_rack_undo_end_seq;  /* end sequence of that retransmission */
   u32_t ww_rack_ts_ecr;        /* timestamp echo of the ACK being processed */
   u32_t ww_rack_sack[8];       /* SACK blocks of the ACK being processed (left, right) */
   tcpwnd_size_t ww_rack_undo_cwnd;
@@ -71,7 +72,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
 #endif
 ]=])
 
-    # Keep the timestamp echo instead of skipping it.
+    # Use timestamp echoes only on connections that negotiated timestamps.
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_in.c"
 [=[          /* Advance to next option (6 bytes already read) */
           ww_ctx_tcp_optidx += LWIP_TCP_OPT_LEN_TS - 6;]=]
@@ -81,7 +82,7 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
             tsecr |= (u32_t)tcp_get_next_optbyte() << 16;
             tsecr |= (u32_t)tcp_get_next_optbyte() << 8;
             tsecr |= (u32_t)tcp_get_next_optbyte();
-            if (ww_ctx_flags & TCP_ACK) {
+            if ((ww_ctx_flags & TCP_ACK) && (pcb->flags & TF_TIMESTAMP)) {
               pcb->ww_rack_ts_ecr = tsecr;
               pcb->ww_rack_state |= WW_TCP_RACK_ECR_VALID;
             }
@@ -194,9 +195,23 @@ function(ww_apply_lwip_tcp_rack_patch lwip_dir)
     return ERR_OK;
   }
 #if WW_LWIP_TCP_RACK
-  const u32_t ww_rack_send_time = sys_now();
+  u32_t ww_rack_send_time = sys_now();
 #endif
 ]=])
+
+    # Use the timestamp actually carried by a queued segment for echo comparisons.
+    ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
+[=[  if (seg->flags & TF_SEG_OPTS_TS) {
+    tcp_build_timestamp_option(pcb, opts);
+    opts += 3;
+  }]=]
+[=[  if (seg->flags & TF_SEG_OPTS_TS) {
+    tcp_build_timestamp_option(pcb, opts);
+#if WW_LWIP_TCP_RACK
+    ww_rack_send_time = lwip_ntohl(opts[1]);
+#endif
+    opts += 3;
+  }]=])
 
     ww_lwip_replace_once("${lwip_dir}/src/core/tcp_out.c"
 [=[  NETIF_RESET_HINTS(netif);

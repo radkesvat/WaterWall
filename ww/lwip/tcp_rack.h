@@ -36,10 +36,11 @@ struct tcp_seg;
 #define WW_TCP_RACK_SAMPLED    0x01U /* ww_rack_xmit_ms/end_seq/rtt_ms hold a delivery sample */
 #define WW_TCP_RACK_REORDERED  0x02U /* reordering observed on this connection */
 #define WW_TCP_RACK_RECOVERY   0x04U /* inside a loss-recovery episode */
-#define WW_TCP_RACK_STAMPED    0x08U /* ww_rack_retrans_stamp is valid for this episode */
+#define WW_TCP_RACK_STAMPED      0x08U /* first successful retransmission seen this recovery */
 #define WW_TCP_RACK_ECR_VALID  0x10U /* the ACK being processed carried a timestamp echo */
 #define WW_TCP_RACK_FACK_VALID 0x20U /* ww_rack_fack is valid */
 #define WW_TCP_RACK_PROBED     0x40U /* a tail loss probe is outstanding */
+#define WW_TCP_RACK_UNDO_PENDING 0x80U /* waiting for the ACK of the first recovery retry */
 
 /* Upper bound of the reordering-window multiplier after repeated spurious recoveries. */
 #define WW_TCP_RACK_REO_STEPS_MAX 16U

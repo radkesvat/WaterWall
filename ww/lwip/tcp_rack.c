@@ -123,18 +123,13 @@ static void rackUndo(struct tcp_pcb *pcb)
     {
         pcb->ssthresh = pcb->ww_rack_undo_ssthresh;
     }
-    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
+    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED | WW_TCP_RACK_UNDO_PENDING);
     pcb->ww_rack_state |= WW_TCP_RACK_REORDERED;
     pcb->ww_rack_prr_credit = 0;
     if (pcb->ww_rack_reo_steps < WW_TCP_RACK_REO_STEPS_MAX)
     {
         ++pcb->ww_rack_reo_steps;
     }
-    for (struct tcp_seg *seg = pcb->unacked; seg != NULL; seg = seg->next)
-    {
-        seg->ww_rack_flags &= (u8_t) ~WW_TCP_SEG_LOST;
-    }
-    pcb->ww_rack_lost_bytes = 0;
 }
 
 void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
@@ -149,15 +144,6 @@ void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
        counting twice what was already SACKed. */
     u32_t delivered = TCP_SEQ_GT(ackno, pcb->lastack) ? ackno - pcb->lastack : 0;
     u32_t resacked  = 0;
-
-    if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && rackHas(pcb, WW_TCP_RACK_STAMPED) &&
-        rackHas(pcb, WW_TCP_RACK_ECR_VALID) && TCP_SEQ_GT(ackno, pcb->lastack) &&
-        rackTimeDiff(pcb->ww_rack_ts_ecr, pcb->ww_rack_retrans_stamp) < 0)
-    {
-        /* Newly acknowledged data was sent before the first retransmission of this episode
-           and still arrived: the original was late, not lost. */
-        rackUndo(pcb);
-    }
 
     struct tcp_seg *seg = pcb->unacked;
     for (; seg != NULL && TCP_SEQ_LEQ(rackSegEnd(seg), ackno); seg = seg->next)
@@ -224,10 +210,22 @@ void wwTcpRackOnAck(struct tcp_pcb *pcb, u32_t ackno)
     {
         pcb->ww_rack_progress_ms = now;
     }
+
+    if (rackHas(pcb, WW_TCP_RACK_UNDO_PENDING) && TCP_SEQ_GT(ackno, pcb->lastack) &&
+        TCP_SEQ_GEQ(ackno, pcb->ww_rack_undo_end_seq))
+    {
+        /* The first ACK covering the retry settles the decision, even without an echo.
+           Delivery accounting above leaves any other pending losses in place. */
+        pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_UNDO_PENDING;
+        if (pcb->ww_rack_lost_bytes == 0 && rackHas(pcb, WW_TCP_RACK_ECR_VALID) &&
+            rackTimeDiff(pcb->ww_rack_ts_ecr, pcb->ww_rack_retrans_stamp) < 0)
+        {
+            rackUndo(pcb);
+        }
+    }
 }
 
 /* RFC 8985 6.2 step 4. */
-static u32_t rackReorderWindow(const struct tcp_pcb *pcb);
 static u32_t rackReorderWindow(const struct tcp_pcb *pcb)
 {
     if (! rackHas(pcb, WW_TCP_RACK_REORDERED) &&
@@ -243,18 +241,12 @@ static u32_t rackReorderWindow(const struct tcp_pcb *pcb)
 /* Keep detected losses on unacked until delivery or the ordinary RTO requeue. */
 static int rackDetectLoss(struct tcp_pcb *pcb)
 {
-    /* RFC 8985 6.2 step 5: a segment sent before the most recently delivered one is lost
-       once its RTT plus the reordering window has elapsed. Segments at or beyond the RACK
-       end sequence were first sent later and cannot qualify. */
+    /* RFC 8985 6.2 step 5: check every outstanding segment by its latest send time.
+       A delivered retry may have been sent after higher-sequence data. */
     const u32_t now     = sys_now();
     const u32_t reo_wnd = rackReorderWindow(pcb);
     for (struct tcp_seg *seg = pcb->unacked; seg != NULL; seg = seg->next)
     {
-        const u32_t start = lwip_ntohl(seg->tcphdr->seqno);
-        if (TCP_SEQ_GEQ(start, pcb->ww_rack_end_seq) && ! (seg->ww_rack_flags & WW_TCP_SEG_RETRANS))
-        {
-            break;
-        }
         if (seg->ww_rack_flags & (WW_TCP_SEG_SACKED | WW_TCP_SEG_LOST))
         {
             continue;
@@ -289,7 +281,7 @@ static int rackDetectLoss(struct tcp_pcb *pcb)
     pcb->ww_rack_prr_delivered = 0;
     pcb->ww_rack_prr_out       = 0;
     pcb->ww_rack_state |= WW_TCP_RACK_RECOVERY;
-    pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_STAMPED;
+    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_STAMPED | WW_TCP_RACK_UNDO_PENDING);
     return 1;
 }
 
@@ -357,7 +349,7 @@ void wwTcpRackAfterAck(struct tcp_pcb *pcb)
     }
     if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && TCP_SEQ_GEQ(pcb->lastack, pcb->ww_rack_recover))
     {
-        pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
+        pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED | WW_TCP_RACK_UNDO_PENDING);
         pcb->ww_rack_prr_credit = 0;
         pcb->cwnd               = pcb->ssthresh;
     }
@@ -464,12 +456,25 @@ void wwTcpRackOnTransmit(struct tcp_pcb *pcb, struct tcp_seg *seg, u32_t now)
        rewinds snd_nxt below segments that are then resent. */
     if (length != 0 && seg->ww_rack_xmit_ms != 0)
     {
-        seg->ww_rack_flags |= WW_TCP_SEG_RETRANS;
-        if (rackHas(pcb, WW_TCP_RACK_RECOVERY) && ! rackHas(pcb, WW_TCP_RACK_STAMPED))
+        if (rackHas(pcb, WW_TCP_RACK_RECOVERY))
         {
-            pcb->ww_rack_retrans_stamp = now;
+            const u32_t end = rackSegEnd(seg);
+            if (! rackHas(pcb, WW_TCP_RACK_STAMPED) && (pcb->flags & TF_TIMESTAMP) && (seg->flags & TF_SEG_OPTS_TS) &&
+                ! (seg->ww_rack_flags & WW_TCP_SEG_RETRANS) && seg == pcb->unacked &&
+                TCP_SEQ_BETWEEN(pcb->lastack, lwip_ntohl(seg->tcphdr->seqno), end - 1U))
+            {
+                /* RFC 3522: only the first retry of the oldest outstanding data can support undo. */
+                pcb->ww_rack_retrans_stamp = now;
+                pcb->ww_rack_undo_end_seq  = end;
+                pcb->ww_rack_state |= WW_TCP_RACK_UNDO_PENDING;
+            }
+            else
+            {
+                pcb->ww_rack_state &= (u8_t) ~WW_TCP_RACK_UNDO_PENDING;
+            }
             pcb->ww_rack_state |= WW_TCP_RACK_STAMPED;
         }
+        seg->ww_rack_flags |= WW_TCP_SEG_RETRANS;
     }
     if (seg->ww_rack_flags & WW_TCP_SEG_LOST)
     {
@@ -500,7 +505,7 @@ void wwTcpRackOnRto(struct tcp_pcb *pcb)
     pcb->ww_rack_sacked_bytes = 0;
     pcb->ww_rack_lost_bytes   = 0;
     pcb->ww_rack_prr_credit   = 0;
-    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED);
+    pcb->ww_rack_state &= (u8_t) ~(WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED | WW_TCP_RACK_UNDO_PENDING);
 }
 
 #endif /* LWIP_TCP && WW_LWIP_TCP_RACK */

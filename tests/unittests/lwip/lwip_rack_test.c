@@ -361,6 +361,7 @@ static void twoHolesOneReduction(void)
     CHECK(f->pcb->ww_rack_sacked_out == 6);
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && dataRetransmissions(f, segStart(f, base, 5)) == 1);
     CHECK(dataRetransmissions(f, segStart(f, base, 9)) == 0 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) == 0);
     const tcpwnd_size_t ssthresh = f->pcb->ssthresh;
     CHECK(ssthresh == LWIP_MAX(LWIP_MIN(before, f->pcb->snd_wnd) / 2, 2U * f->pcb->mss));
     const uint32_t retransmitted_ts = f->sent[0].tsval;
@@ -399,11 +400,18 @@ static void recoverySpendsAllowanceOnRetransmissions(void)
     tcp_fasttmr();
     CHECK(f->outputs == 1);
 
-    /* The first retry's ACK makes room for the next one. */
+    /* The first retry's ACK also reveals older sends above its sequence, freeing
+       flight space for four retries within the accumulated delivery credit. */
     f->outputs = 0;
     setClock(retransmitted_ts + TCP_TMR_INTERVAL + rtt_ms);
     ack(f, segStart(f, base, 2), retransmitted_ts, NULL, 0);
-    CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 2)) == 1);
+    const unsigned expected[] = {2, 3, 7, 8};
+    CHECK(f->outputs == LWIP_ARRAYSIZE(expected));
+    for (unsigned i = 0; i < LWIP_ARRAYSIZE(expected); ++i)
+    {
+        CHECK(f->sent[i].seq == segStart(f, base, expected[i]) && f->sent[i].len == f->seglen);
+    }
+    CHECK(f->pcb->ww_rack_prr_credit == f->pcb->mss - f->seglen);
 
     /* If ACKs stop, RTO requeues the first outstanding sequence ahead of later data. */
     f->outputs  = 0;
@@ -462,6 +470,56 @@ static void timerMarksExpiredHole(void)
     stop(f);
 }
 
+static void lossScanUsesLatestSendTime(void)
+{
+    struct tcp_hdr header  = {.seqno = lwip_htonl(200)};
+    struct tcp_seg pending = {.tcphdr = &header, .len = 100, .ww_rack_xmit_ms = 190};
+    struct tcp_pcb pcb     = {.flags              = TF_SACK,
+                              .lastack            = 200,
+                              .snd_nxt            = 300,
+                              .cwnd               = 400,
+                              .mss                = 100,
+                              .snd_wnd            = 400,
+                              .unacked            = &pending,
+                              .ww_rack_state      = WW_TCP_RACK_SAMPLED,
+                              .ww_rack_end_seq    = 200,
+                              .ww_rack_xmit_ms    = 200,
+                              .ww_rack_min_rtt_ms = 20,
+                              .ww_rack_srtt_ms    = 25,
+                              .ww_rack_rtt_ms     = 25};
+
+    /* The latest delivery sample is for a retry of earlier bytes. */
+    setClock(225);
+    wwTcpRackAfterAck(&pcb);
+    CHECK((pending.ww_rack_flags & WW_TCP_SEG_LOST) != 0 && pcb.ww_rack_lost_bytes == pending.len);
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_RECOVERY) != 0);
+}
+
+static void ackOfRetryConsumesUndoDecision(void)
+{
+    const uint32_t first  = UINT32_MAX - 49U;
+    struct tcp_hdr header = {.seqno = lwip_htonl(first)};
+    struct tcp_seg retry  = {.tcphdr = &header, .len = 100, .flags = TF_SEG_OPTS_TS, .ww_rack_xmit_ms = 100};
+    struct tcp_pcb pcb    = {.flags         = TF_SACK | TF_TIMESTAMP,
+                             .lastack       = first,
+                             .snd_nxt       = first + retry.len,
+                             .unacked       = &retry,
+                             .ww_rack_state = WW_TCP_RACK_RECOVERY};
+
+    wwTcpRackOnTransmit(&pcb, &retry, 200);
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0 && pcb.ww_rack_undo_end_seq == pcb.snd_nxt);
+    pcb.ww_rack_ts_ecr = 200;
+    pcb.ww_rack_state |= WW_TCP_RACK_ECR_VALID;
+    setClock(300);
+    wwTcpRackOnAck(&pcb, first + retry.len / 2U);
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0);
+    pcb.lastack = first + retry.len / 2U;
+    wwTcpRackOnAck(&pcb, pcb.snd_nxt);
+    CHECK((pcb.ww_rack_state & WW_TCP_RACK_UNDO_PENDING) == 0);
+    CHECK((pcb.ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED)) ==
+          (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED));
+}
+
 /* The original of a retransmitted segment arrives: the echo predates the retransmission. */
 static void spuriousRecoveryIsUndone(void)
 {
@@ -476,6 +534,7 @@ static void spuriousRecoveryIsUndone(void)
     CHECK(dataRetransmissions(f, segStart(f, base, 1)) == 1 && (f->pcb->ww_rack_state & WW_TCP_RACK_RECOVERY));
     const uint32_t retransmitted_ts = f->sent[0].tsval;
     CHECK(retransmitted_ts == 1000 + rtt_ms + 1);
+    CHECK((f->pcb->ww_rack_state & WW_TCP_RACK_UNDO_PENDING) != 0 && f->pcb->ww_rack_retrans_stamp == retransmitted_ts);
     /* The late original fills the hole; the receiver echoes the original's older value. */
     setClock(1000 + rtt_ms + 2);
     ack(f, segStart(f, base, 5), retransmitted_ts - 1, NULL, 0);
@@ -668,6 +727,10 @@ int main(void)
     recoveryWaitsForPeerWindow();
     testCaseSet("the timer marks a hole once the reordering window expired");
     timerMarksExpiredHole();
+    testCaseSet("a delivered retry provides loss evidence for higher sequence data");
+    lossScanUsesLatestSendTime();
+    testCaseSet("a cumulative ACK of the whole retry consumes the undo decision once");
+    ackOfRetryConsumesUndoDecision();
     testCaseSet("a spurious recovery is undone by the timestamp echo");
     spuriousRecoveryIsUndone();
     testCaseSet("reneging resends the head");
