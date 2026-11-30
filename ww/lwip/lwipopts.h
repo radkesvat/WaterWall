@@ -168,7 +168,7 @@ extern "C"
      * The private static test build retains these counts as fixed pool inventories.
      */
 #ifndef WW_LWIP_MAX_TCP_FLOWS
-#define WW_LWIP_MAX_TCP_FLOWS 65536U
+#define WW_LWIP_MAX_TCP_FLOWS WW_LWIP_DEFAULT_TCP_FLOWS
 #endif
 #ifndef WW_LWIP_MAX_UDP_FLOWS
 #define WW_LWIP_MAX_UDP_FLOWS 65536U
@@ -326,17 +326,12 @@ extern "C"
        it does not trigger lwIP's OOSEQ reclamation, and the drops that follow can
        include the very in-order retransmission that would have freed the queue.
 
-       A per-pcb ceiling is what keeps one reordering peer from spending the shared
-       reserve. The 32-pbuf limit stays independent of the scaled receive window
-       and small relative to the shared pool.
-
-       The pbuf limit is the effective production bound. It defaults to 32 and is
-       set at startup from misc.lwip-max-ooseq-pbufs: on paths that reorder, the
-       hole behind one late packet is about lateness x rate / MSS segments, and
-       data beyond the limit is discarded although it was already SACKed. The byte
-       limit is a future-defense guard: at four receive windows it is intentionally
-       unreachable with today's advertised TCP_WND, but remains explicit to keep
-       OOSEQ byte retention bounded if the pbuf limit changes. */
+       The per-pcb pbuf limit stays independent of the scaled receive window.
+       The core selects 32 or 64 pbufs by RAM profile unless an explicit
+       misc.lwip-max-ooseq-pbufs value is configured at startup. The fallback
+       before core configuration is 32. Data beyond the limit is discarded,
+       and SACK reports the retained ranges. The byte limit is a separate
+       guard at four receive windows, beyond the current advertised TCP_WND. */
 #define TCP_OOSEQ_MAX_PBUFS  32
 #define TCP_OOSEQ_MAX_BYTES  (4 * TCP_WND)
 #define TCP_OOSEQ_PBUFS_LIMIT(pcb) wwLwipCapacityOoseqPbufLimit()

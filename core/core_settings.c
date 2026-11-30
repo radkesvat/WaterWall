@@ -147,16 +147,13 @@ static void initCoreSettings(void)
     settings->mtu_size    = DEFAULT_MTU_PROFILE;
     settings->ram_profile = DEFAULT_RAM_PROFILE;
 
-    /* Per-owner target, not a memory reservation; zero disables adaptation. */
-    settings->tcp_stack_receive_budget = WW_LWIP_DEFAULT_RECEIVE_BUDGET;
-    settings->lwip_ooseq_pbufs         = WW_LWIP_DEFAULT_OOSEQ_PBUFS;
-    settings->lwip_capacity            = (ww_lwip_capacity_config_t) {
-                   .memory_budget = WW_LWIP_DEFAULT_MEMORY_BUDGET,
-                   .tcp_flows     = WW_LWIP_DEFAULT_TCP_FLOWS,
-                   .udp_flows     = WW_LWIP_DEFAULT_UDP_FLOWS,
-                   .tcp_listeners = WW_LWIP_DEFAULT_TCP_LISTENERS,
-                   .tcp_segments  = WW_LWIP_DEFAULT_TCP_SEGMENTS,
-                   .rx_wrappers   = WW_LWIP_DEFAULT_RX_WRAPPERS,
+    settings->lwip_capacity = (ww_lwip_capacity_config_t) {
+        .memory_budget = WW_LWIP_DEFAULT_MEMORY_BUDGET,
+        .tcp_flows     = WW_LWIP_DEFAULT_TCP_FLOWS,
+        .udp_flows     = WW_LWIP_DEFAULT_UDP_FLOWS,
+        .tcp_listeners = WW_LWIP_DEFAULT_TCP_LISTENERS,
+        .tcp_segments  = WW_LWIP_DEFAULT_TCP_SEGMENTS,
+        .rx_wrappers   = WW_LWIP_DEFAULT_RX_WRAPPERS,
     };
 
 #ifndef WATERWALL_CORE_SETTINGS_PREFLIGHT
@@ -1080,21 +1077,29 @@ static bool parseLwipCapacityOfMiscJson(const cJSON *misc_obj)
         }
     }
 
-    int64_t                   ooseq_pbufs = 0;
-    const json_value_status_t ooseq_status =
-        jsonGetObjectIntegerInRange(misc_obj, "lwip-max-ooseq-pbufs", 1, WW_LWIP_MAX_OOSEQ_PBUFS, &ooseq_pbufs);
-    if (ooseq_status == kJsonValueInvalid)
-    {
-        printError("CoreSettings: \"misc.lwip-max-ooseq-pbufs\" must be a whole number in range [1, %u]\n",
-                   WW_LWIP_MAX_OOSEQ_PBUFS);
-        startupFailureRecord(1);
-        return false;
-    }
-    if (ooseq_status == kJsonValuePresent)
-    {
-        settings->lwip_ooseq_pbufs = (uint32_t) ooseq_pbufs;
-    }
     return true;
+}
+
+static uint32_t defaultTcpStackReceiveBudget(unsigned int ram_profile)
+{
+    const uint32_t mib = 1024U * 1024U;
+    /* The launcher preflight build uses different enum values for the same profiles. */
+    switch (ram_profile)
+    {
+    case kRamProfileS1Memory:
+        return 2U * mib;
+    case kRamProfileS2Memory:
+        return 8U * mib;
+    case kRamProfileM1Memory:
+        return 16U * mib;
+    case kRamProfileM2Memory:
+        return 64U * mib;
+    case kRamProfileL1Memory:
+        return 256U * mib;
+    default:
+        assert(ram_profile == kRamProfileL2Memory);
+        return WW_LWIP_DEFAULT_RECEIVE_BUDGET;
+    }
 }
 
 static void parseMiscPartOfJson(cJSON *misc_obj)
@@ -1142,13 +1147,19 @@ static void parseMiscPartOfJson(cJSON *misc_obj)
         startupFailureRecord(1);
         return;
     }
-    if (receive_budget_status == kJsonValuePresent)
-    {
-        settings->tcp_stack_receive_budget = (uint32_t) receive_budget;
-    }
-
     if (! parseLwipCapacityOfMiscJson(misc_obj))
     {
+        return;
+    }
+
+    int64_t                   ooseq_pbufs = 0;
+    const json_value_status_t ooseq_status =
+        jsonGetObjectIntegerInRange(misc_obj, "lwip-max-ooseq-pbufs", 1, WW_LWIP_MAX_OOSEQ_PBUFS, &ooseq_pbufs);
+    if (ooseq_status == kJsonValueInvalid)
+    {
+        printError("CoreSettings: \"misc.lwip-max-ooseq-pbufs\" must be a whole number in range [1, %u]\n",
+                   WW_LWIP_MAX_OOSEQ_PBUFS);
+        startupFailureRecord(1);
         return;
     }
 
@@ -1194,6 +1205,13 @@ static void parseMiscPartOfJson(cJSON *misc_obj)
         printf("misc block unspecified in json, using defaults. cpu cores: %d\n", settings->workers_count);
 #endif
     }
+    settings->tcp_stack_receive_budget = receive_budget_status == kJsonValuePresent
+                                             ? (uint32_t) receive_budget
+                                             : defaultTcpStackReceiveBudget(settings->ram_profile);
+
+    const uint32_t default_ooseq_pbufs =
+        settings->ram_profile >= kRamProfileClientLarger ? 64U : WW_LWIP_DEFAULT_OOSEQ_PBUFS;
+    settings->lwip_ooseq_pbufs = ooseq_status == kJsonValuePresent ? (uint32_t) ooseq_pbufs : default_ooseq_pbufs;
 }
 
 static bool parseCoreObject(const cJSON *json)
