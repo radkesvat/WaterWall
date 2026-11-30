@@ -256,7 +256,6 @@ static int testLwipOoseqPbufs(void)
         {"{\"configs\":[\"nodes.json\"],\"misc\":{}}", WW_LWIP_DEFAULT_OOSEQ_PBUFS},
         {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-max-ooseq-pbufs\":1}}", 1},
         {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-max-ooseq-pbufs\":256}}", 256},
-        {"{\"configs\":[\"nodes.json\"],\"misc\":{\"lwip-max-ooseq-pbufs\":65535}}", 65535},
     };
     for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
     {
@@ -265,7 +264,8 @@ static int testLwipOoseqPbufs(void)
         destroyCoreSettings();
     }
 
-    const char *invalid[] = {"null", "true", "\"32\"", "[]", "{}", "0", "-1", "32.5", "65536", "4294967296", "1e999"};
+    const char *invalid[] = {
+        "null", "true", "\"32\"", "[]", "{}", "0", "-1", "32.5", "257", "65535", "65536", "4294967296", "1e999"};
     for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
     {
         char      json[160];

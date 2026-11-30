@@ -335,7 +335,7 @@ setting nobody chose. This applies to every field in the table, not only to
 | `lwip-max-tcp-listeners` | integer | `1024` | Process-wide maximum userspace TCP listener objects. |
 | `lwip-max-tcp-segments` | integer | `1048576` | Process-wide maximum TCP segment objects used by send, retransmit and receive queues. |
 | `lwip-max-rx-wrappers` | integer | `262144` | Process-wide maximum wrappers retaining input packet storage. |
-| `lwip-max-ooseq-pbufs` | integer | `32` | Per-connection maximum out-of-order packet buffers a userspace TCP receiver keeps while waiting for a gap to fill. Accepts `1` to `65535`. See below. |
+| `lwip-max-ooseq-pbufs` | integer | `32` | Per-connection maximum out-of-order packet buffers a userspace TCP receiver keeps while waiting for a gap to fill. Accepts `1` to `256`. See below. |
 | `try-enabling-bbr` | boolean | `true` on Linux; `false` otherwise | Linux-only best-effort startup attempt to enable TCP BBR. |
 | `libs-path` | string | `"libs/"` | Directory used when loading external tunnel libraries. |
 
