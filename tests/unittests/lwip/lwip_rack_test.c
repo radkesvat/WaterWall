@@ -8,8 +8,9 @@
  *         recovery retransmits within the sending allowance and the peer's advertised window,
  *         preserving credit on output refusal;
  *         a tail loss probe follows two smoothed RTTs of silence and stays pending through partial
- *         ACKs; a silent single-segment tail falls back to RTO; malformed and out-of-range SACK
- *         blocks are ignored; peers without SACK keep three-duplicate-ACK fast retransmit.
+ *         ACKs; a silent single-segment tail falls back to RTO; rejected ACKs leave recovery
+ *         intact; malformed and out-of-range SACK blocks are ignored; peers without SACK keep
+ *         three-duplicate-ACK fast retransmit.
  * Limits: single connection, no throughput or pacing claims.
  * CTest: waterwall.lwip_rack_unit (Debug and Release).
  */
@@ -578,6 +579,63 @@ static void invalidSackIsIgnored(void)
     stop(f);
 }
 
+static void rejectedAckLeavesRecoveryIntact(void)
+{
+    fixture_t      *f    = start(true);
+    struct tcp_pcb *pcb  = f->pcb;
+    const uint32_t  base = sendBurst(f);
+    firstSample(f, base, 0);
+    pcb->cwnd = (tcpwnd_size_t) (segments * f->seglen);
+
+    setClock(1000 + rtt_ms + 1);
+    sackRange(f, base, 1, 4, 7, 0);
+    CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 1)) == 1);
+    CHECK((pcb->ww_rack_state & (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED)) ==
+          (WW_TCP_RACK_RECOVERY | WW_TCP_RACK_STAMPED));
+    CHECK(pcb->ww_rack_sacked_out == 3 && pcb->ww_rack_lost_bytes == 2 * f->seglen);
+
+    const uint32_t       retry_ts = f->sent[0].tsval;
+    const struct tcp_pcb before   = *pcb;
+    f->outputs                    = 0;
+    setClock(retry_ts + 1);
+    /* A future cumulative ACK must not supply delivery or trigger timestamp undo. */
+    ack(f, before.snd_nxt + 1U, retry_ts - 1U, NULL, 0);
+    CHECK(f->outputs == 1 && f->sent[0].len == 0 && (f->sent[0].flags & TCP_ACK));
+    CHECK(pcb->lastack == before.lastack && pcb->unacked == before.unacked);
+    CHECK(pcb->ww_rack_sacked_out == before.ww_rack_sacked_out);
+    CHECK(pcb->ww_rack_sacked_bytes == before.ww_rack_sacked_bytes);
+    CHECK(pcb->ww_rack_lost_bytes == before.ww_rack_lost_bytes);
+    CHECK(pcb->ww_rack_progress_ms == before.ww_rack_progress_ms && pcb->ww_rack_fack == before.ww_rack_fack);
+    CHECK(pcb->ww_rack_xmit_ms == before.ww_rack_xmit_ms && pcb->ww_rack_end_seq == before.ww_rack_end_seq);
+    CHECK(pcb->ww_rack_rtt_ms == before.ww_rack_rtt_ms && pcb->ww_rack_srtt_ms == before.ww_rack_srtt_ms);
+    CHECK(pcb->ww_rack_delivered == before.ww_rack_delivered &&
+          pcb->ww_rack_prr_delivered == before.ww_rack_prr_delivered);
+    CHECK(pcb->ww_rack_prr_credit == before.ww_rack_prr_credit && pcb->ww_rack_prr_out == before.ww_rack_prr_out);
+    CHECK((pcb->ww_rack_state & (u8_t) ~WW_TCP_RACK_ECR_VALID) ==
+          (before.ww_rack_state & (u8_t) ~WW_TCP_RACK_ECR_VALID));
+    CHECK(pcb->ww_rack_reo_steps == before.ww_rack_reo_steps);
+    CHECK(pcb->cwnd == before.cwnd && pcb->ssthresh == before.ssthresh);
+    CHECK(pcb->rtime == before.rtime && pcb->rto == before.rto && pcb->nrtx == before.nrtx);
+
+    /* New SACK information with a stale cumulative ACK cannot change recovery. */
+    const uint32_t fresh_sack[2] = {segStart(f, base, 7), segStart(f, base, 8)};
+    f->outputs                   = 0;
+    setClock(retry_ts + 2);
+    ack(f, base, retry_ts, fresh_sack, 1);
+    CHECK(f->outputs == 0 && pcb->lastack == before.lastack);
+    CHECK(pcb->ww_rack_sacked_out == before.ww_rack_sacked_out);
+    CHECK(pcb->ww_rack_progress_ms == before.ww_rack_progress_ms);
+    CHECK(pcb->ww_rack_prr_credit == before.ww_rack_prr_credit);
+
+    /* A repeated, in-range cumulative ACK with that same SACK still grants credit. */
+    setClock(retry_ts + 3);
+    ack(f, before.lastack, retry_ts, fresh_sack, 1);
+    CHECK(pcb->lastack == before.lastack && pcb->ww_rack_sacked_out == before.ww_rack_sacked_out + 1);
+    CHECK(pcb->ww_rack_prr_delivered == before.ww_rack_prr_delivered + f->seglen);
+    CHECK(f->outputs == 1 && dataRetransmissions(f, segStart(f, base, 2)) == 1);
+    stop(f);
+}
+
 /* Without SACK the classic third duplicate ACK still retransmits the head. */
 static void withoutSackKeepsFastRetransmit(void)
 {
@@ -620,6 +678,8 @@ int main(void)
     singleSegmentProbeFallsBackToRto();
     testCaseSet("malformed and out-of-range SACK blocks are ignored");
     invalidSackIsIgnored();
+    testCaseSet("future and stale cumulative ACKs leave RACK recovery intact");
+    rejectedAckLeavesRecoveryIntact();
     testCaseSet("peers without SACK keep three-duplicate-ACK fast retransmit");
     withoutSackKeepsFastRetransmit();
     wwLwipEngineSharedCleanup();
