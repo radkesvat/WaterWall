@@ -16,6 +16,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--launcher', required=True)
 parser.add_argument('--application', required=True)
 parser.add_argument('--wine')
+console_close = parser.add_mutually_exclusive_group()
+console_close.add_argument('--console-close-driver')
+console_close.add_argument('--interactive-console-close', action='store_true')
 args = parser.parse_args()
 env = os.environ.copy()
 env['WINEDEBUG'] = '-all'
@@ -505,19 +508,41 @@ with tempfile.TemporaryDirectory(prefix='Waterwall fixture spaces ') as temporar
     expected = run(application, ['-c:' + windows_path(config)])
     captured = run(launcher, ['-c:' + windows_path(config)], extra={'WW_FIXTURE_REMOVE_SOURCE': '1'})
     assert captured == expected and not config.exists(), (captured, expected)
-    if not args.wine:
-        # Send WM_CLOSE to the private console and finish shutdown after the
-        # old four-second handler limit, within the Windows default of five seconds.
+    if args.console_close_driver or args.interactive_console_close:
         trace.unlink(missing_ok=True)
         console_journal = root / 'console-close-session'
-        close_options = ['-c:stdin', '--console:visible', '--session-file:' + windows_path(console_journal)]
-        result = run(launcher, close_options, protected, switch_env | {
-            'WW_FIXTURE_CLOSE_CONSOLE': '1',
-            'WW_FIXTURE_KILL_SWITCH_HOLD': windows_path(root / 'console-close-ready'),
+        console_ready = root / 'console-close-ready'
+        console_output = root / 'console-close-output'
+        close_env = switch_env | {
+            'WW_FIXTURE_CLOSE_CONSOLE': 'window' if args.interactive_console_close else 'pseudoconsole',
+            'WW_FIXTURE_KILL_SWITCH_HOLD': windows_path(console_ready),
+            # Keep the handler active beyond four seconds during graceful shutdown.
             'WW_FIXTURE_KILL_SWITCH_STOP_DELAY_MS': '4200',
-        })
-        assert result[0] == 0 and trace.read_text().splitlines() == complete_switch, result
-        assert recovery_receipt(console_journal)['termination'] == 'orderly'
+        }
+        try:
+            if args.interactive_console_close:
+                close_options = ['-c:stdin', '--console:visible', '--session-file:' + windows_path(console_journal)]
+                code, out, err = run(launcher, close_options, protected, close_env)
+            else:
+                close_config = unrelated / 'console-close.json'
+                close_config.write_bytes(protected)
+                close_paths = (launcher, close_config, console_journal, console_ready, console_output)
+                close_command = [args.console_close_driver, *map(windows_path, close_paths)]
+                close_env = env | close_env
+                close_env.pop('WW_CORE_JSON_INPUT', None)
+                result = subprocess.run(close_command, capture_output=True, cwd=unrelated, env=close_env, timeout=50)
+                code, out, err = result.returncode, result.stdout, result.stderr
+        except subprocess.TimeoutExpired as failure:
+            recorded = trace.read_text().splitlines() if trace.exists() else []
+            terminal = console_output.read_bytes()[-8192:] if console_output.exists() else b''
+            raise AssertionError(('console close timed out', console_ready.exists(), recorded, terminal,
+                                  failure.stdout, failure.stderr)) from failure
+        recorded = trace.read_text().splitlines() if trace.exists() else []
+        if code != 0 or recorded != complete_switch:
+            terminal = console_output.read_bytes()[-8192:] if console_output.exists() else b''
+            raise AssertionError((code, out, err, console_ready.exists(), recorded, terminal))
+        receipt = recovery_receipt(console_journal)
+        assert receipt['termination'] == 'orderly' and receipt['cleanup'] == 'settled', receipt
         check_switch_status(b'unlocked')
     # The executable directory precedes CWD, but CWD remains a fallback when
     # there is no adjacent companion. Exercise the native implicit-import path.

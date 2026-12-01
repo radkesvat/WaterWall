@@ -139,21 +139,25 @@ static bool exerciseKillSwitch(HANDLE pipe, const waterwall_startup_options_t *o
     const char *hold = getenv("WW_FIXTURE_KILL_SWITCH_HOLD");
     if (hold != NULL)
     {
-        if (! publishFixtureReady(hold))
-            return false;
-        if (getenv("WW_FIXTURE_CLOSE_CONSOLE") != NULL)
+        const char *console_close = getenv("WW_FIXTURE_CLOSE_CONSOLE");
+        HWND        window        = NULL;
+        if (console_close != NULL)
         {
-            /* Close only the private fixture window. The detached child continues
-             * its delayed teardown after the public launcher's handler requests stop. */
-            HWND  window = GetConsoleWindow();
+            /* Leave only the public launcher attached before the test closes its console. */
+            if (strcmp(console_close, "window") == 0)
+            {
+                window = GetConsoleWindow();
+                if (window == NULL || ! IsWindowVisible(window))
+                    return false;
+            }
             DWORD clients[2];
             ULONG launcher_pid;
-            if (window == NULL || GetConsoleProcessList(clients, 2) != 2 ||
-                ! GetNamedPipeServerProcessId(pipe, &launcher_pid) ||
-                (clients[0] != launcher_pid && clients[1] != launcher_pid) || ! FreeConsole() ||
-                ! PostMessageW(window, WM_CLOSE, 0, 0))
+            if (GetConsoleProcessList(clients, 2) != 2 || ! GetNamedPipeServerProcessId(pipe, &launcher_pid) ||
+                (clients[0] != launcher_pid && clients[1] != launcher_pid) || ! FreeConsole())
                 return false;
         }
+        if (! publishFixtureReady(hold) || (window != NULL && ! PostMessageW(window, WM_CLOSE, 0, 0)))
+            return false;
         if (WaitForSingleObject((HANDLE) options->stop_event, 60000) != WAIT_OBJECT_0)
             return false;
         if (getenv("WW_FIXTURE_KILL_SWITCH_HANG_AT_STOP") != NULL)
