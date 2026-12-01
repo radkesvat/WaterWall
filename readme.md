@@ -25,6 +25,7 @@ Explore projects that use the WaterWall core.
 
 | Project | Description | Status |
 | --- | --- | --- |
+| [Wave](https://github.com/radkesvat/wave) | Web panel for WaterWall on Linux. Connect nodes in a visual editor, manage users, and follow live logs from your browser. [Tour the panel](https://radkesvat.github.io/WaterWall-Docs/#wave). | Beta. |
 | [SRP VPN Connect](https://github.com/bigmoveus/SRP-VPN-Connect) | VPN client for Android and iOS ([TestFlight](https://testflight.apple.com/join/A1tAaYW4)). | Usable and under active development. |
 
 ## How it works
