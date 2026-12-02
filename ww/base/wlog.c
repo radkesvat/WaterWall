@@ -5,6 +5,7 @@
 
 #include "wlog.h"
 #include "wmutex.h"
+#include "wthread.h"
 
 // #include "wtime.h"
 #define SECONDS_PER_HOUR 3600
@@ -42,8 +43,27 @@ struct logger_s
 
     wmutex_t mutex_;         // protects handler + format (level/color/bufsize are lock-free atomics)
     wmutex_t handler_mutex_; // serializes sink/handler calls without blocking config or formatting
-    wmutex_t write_mutex_;   // protects file state
+    wmutex_t write_mutex_;   // protects file state; held by whoever writes queued lines to the file
+
+    // loggerWrite() only appends a length-prefixed line to file_queue; the writer
+    // thread does every open/rotate/fwrite/fflush, so a stalled disk delays the
+    // log file instead of the threads that log. Lock order: write_mutex_, then queue_mutex_.
+    wcond_mutex_t      queue_mutex_; // protects everything below
+    wcondvar_t         queue_cond_;
+    char              *file_queue; // DEFAULT_LOG_FILE_QUEUE_SIZE bytes, filled by loggerWrite()
+    size_t             file_queue_len;
+    char              *file_batch; // same size; swapped with file_queue by the write_mutex_ holder
+    unsigned long long file_queue_dropped;
+    wthread_t          writer_thread;
+    bool               writer_started; // on the first line for the file, so a logger without one starts no thread
+    bool               writer_stopping;
 };
+
+// set by loggerPrintVA() around the handler for a FATAL line: loggerWrite() then writes the line to the file
+// itself, after the queued lines, as it did before the queue (the process usually exits next)
+static thread_local bool s_write_through = false;
+
+static void loggerFlushQueueLocked(logger_t *logger);
 
 static bool loggerFilePathDisablesFile(const char *filepath)
 {
@@ -105,6 +125,34 @@ static bool initLogger(logger_t *logger)
         mutexDestroy(&logger->mutex_);
         return false;
     }
+#ifdef OS_WIN
+    bool queue_lock_ready = InitializeCriticalSectionEx(&logger->queue_mutex_, 0, 0) != FALSE;
+    bool queue_cond_ready = queue_lock_ready;
+    if (queue_cond_ready)
+    {
+        condvarInit(&logger->queue_cond_);
+    }
+#else
+    bool queue_lock_ready = condmutexInit(&logger->queue_mutex_) == 0;
+    bool queue_cond_ready = queue_lock_ready && condvarInit(&logger->queue_cond_) == 0;
+#endif
+    if (UNLIKELY(! queue_cond_ready))
+    {
+        if (queue_lock_ready)
+        {
+            condmutexDestroy(&logger->queue_mutex_);
+        }
+        mutexDestroy(&logger->write_mutex_);
+        mutexDestroy(&logger->handler_mutex_);
+        mutexDestroy(&logger->mutex_);
+        return false;
+    }
+    logger->file_queue         = NULL;
+    logger->file_queue_len     = 0;
+    logger->file_batch         = NULL;
+    logger->file_queue_dropped = 0;
+    logger->writer_started     = false;
+    logger->writer_stopping    = false;
     loggerSetFile(logger, DEFAULT_LOG_FILE);
     return true;
 }
@@ -145,6 +193,24 @@ void loggerDestroy(logger_t *logger)
 {
     if (logger)
     {
+        // the writer drains the queue before it exits
+        condmutexLock(&logger->queue_mutex_);
+        const bool writer_started = logger->writer_started;
+        logger->writer_stopping   = true;
+        condvarSignal(&logger->queue_cond_);
+        condmutexUnlock(&logger->queue_mutex_);
+        if (writer_started)
+        {
+            if (! safeThreadJoin(logger->writer_thread))
+            {
+                // the writer may still use the queue and the file; the logger cannot log about itself
+                printError("Logger: cannot join the log file writer thread\n");
+                abortProgramNow(1);
+            }
+            memoryFree(logger->file_queue);
+            memoryFree(logger->file_batch);
+        }
+
         mutexLock(&logger->mutex_);
         mutexLock(&logger->write_mutex_);
         if (logger->fp_)
@@ -154,6 +220,8 @@ void loggerDestroy(logger_t *logger)
         }
         mutexUnlock(&logger->write_mutex_);
         mutexUnlock(&logger->mutex_);
+        contvarDestroy(&logger->queue_cond_);
+        condmutexDestroy(&logger->queue_mutex_);
         mutexDestroy(&logger->write_mutex_);
         mutexDestroy(&logger->handler_mutex_);
         mutexDestroy(&logger->mutex_);
@@ -311,6 +379,8 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
 
     // when path ends with / means no log file
     mutexLock(&logger->write_mutex_);
+    // lines queued so far were logged for the previous file
+    loggerFlushQueueLocked(logger);
     if (loggerFilePathDisablesFile(filepath))
     {
         if (logger->fp_)
@@ -419,6 +489,7 @@ void loggerSyncFile(logger_t *logger)
         return;
     }
     mutexLock(&logger->write_mutex_);
+    loggerFlushQueueLocked(logger);
     if (logger->fp_)
     {
         fflush(logger->fp_);
@@ -577,24 +648,158 @@ static FILE *shiftLogFile(logger_t *logger)
     return logger->fp_;
 }
 
+/**
+ * @brief Append one line to the current logfile. Caller holds write_mutex_.
+ */
+static void loggerWriteFileLocked(logger_t *logger, const char *buf, size_t len)
+{
+    FILE *fp = shiftLogFile(logger);
+    if (fp)
+    {
+        fwrite(buf, 1, len, fp);
+        if (logger->enable_fsync)
+        {
+            fflush(fp);
+        }
+    }
+}
+
+/**
+ * @brief Write every queued line, then the count of dropped lines. Caller holds write_mutex_.
+ */
+static void loggerFlushQueueLocked(logger_t *logger)
+{
+    condmutexLock(&logger->queue_mutex_);
+    char                    *batch   = logger->file_queue;
+    const size_t             len     = logger->file_queue_len;
+    const unsigned long long dropped = logger->file_queue_dropped;
+    logger->file_queue               = logger->file_batch;
+    logger->file_queue_len           = 0;
+    logger->file_queue_dropped       = 0;
+    logger->file_batch               = batch;
+    condmutexUnlock(&logger->queue_mutex_);
+
+    size_t pos = 0;
+    while (pos < len)
+    {
+        uint32_t line_len;
+        memoryCopy(&line_len, batch + pos, sizeof(line_len));
+        pos += sizeof(line_len);
+        loggerWriteFileLocked(logger, batch + pos, line_len);
+        pos += line_len;
+    }
+    if (dropped > 0)
+    {
+        char note[128];
+        int  note_len = snprintf(
+            note, sizeof(note), "Logger: %llu log lines were dropped because the log file did not keep up\n", dropped);
+        if (note_len > 0)
+        {
+            loggerWriteFileLocked(logger, note, min((size_t) note_len, sizeof(note) - 1));
+        }
+    }
+}
+
+static WTHREAD_ROUTINE(loggerFileWriterThread) // NOLINT
+{
+    logger_t *logger = (logger_t *) userdata;
+
+    condmutexLock(&logger->queue_mutex_);
+    while (true)
+    {
+        while (logger->file_queue_len == 0 && logger->file_queue_dropped == 0 && ! logger->writer_stopping)
+        {
+#ifdef OS_WIN
+            bool waited = condvarWait(&logger->queue_cond_, &logger->queue_mutex_) != FALSE;
+#else
+            bool waited = condvarWait(&logger->queue_cond_, &logger->queue_mutex_) == 0;
+#endif
+            if (! waited)
+            {
+                printError("Logger: log file writer condition wait failed\n");
+                abortProgramNow(1);
+            }
+        }
+        if (logger->file_queue_len == 0 && logger->file_queue_dropped == 0)
+        {
+            break; // stopping, and nothing is left to write
+        }
+        condmutexUnlock(&logger->queue_mutex_);
+
+        mutexLock(&logger->write_mutex_);
+        loggerFlushQueueLocked(logger);
+        mutexUnlock(&logger->write_mutex_);
+
+        condmutexLock(&logger->queue_mutex_);
+    }
+    condmutexUnlock(&logger->queue_mutex_);
+    return 0;
+}
+
+/**
+ * @brief Start the file writer thread. Caller holds queue_mutex_, which the thread waits for.
+ *
+ * @return false when the thread cannot start.
+ */
+static bool loggerStartWriterLocked(logger_t *logger)
+{
+    if (threadCreate(&logger->writer_thread, loggerFileWriterThread, logger) != kWThreadErrorNone)
+    {
+        return false;
+    }
+    logger->file_queue     = (char *) memoryAllocate(DEFAULT_LOG_FILE_QUEUE_SIZE);
+    logger->file_batch     = (char *) memoryAllocate(DEFAULT_LOG_FILE_QUEUE_SIZE);
+    logger->writer_started = true;
+    return true;
+}
+
+/**
+ * @brief Write the queued lines, then this one, on the calling thread.
+ */
+static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len)
+{
+    mutexLock(&logger->write_mutex_);
+    loggerFlushQueueLocked(logger);
+    loggerWriteFileLocked(logger, buf, len);
+    mutexUnlock(&logger->write_mutex_);
+}
+
 void loggerWrite(logger_t *logger, const char *buf, int len)
 {
     if (logger == NULL || buf == NULL || len <= 0)
     {
         return;
     }
-
-    mutexLock(&logger->write_mutex_);
-    FILE *fp = shiftLogFile(logger);
-    if (fp)
+    if (s_write_through)
     {
-        fwrite(buf, 1, (size_t) len, fp);
-        if (logger->enable_fsync)
-        {
-            fflush(fp);
-        }
+        loggerWriteFileNow(logger, buf, (size_t) len);
+        return;
     }
-    mutexUnlock(&logger->write_mutex_);
+
+    const size_t need = sizeof(uint32_t) + (size_t) len;
+    condmutexLock(&logger->queue_mutex_);
+    if (UNLIKELY(! logger->writer_started) && ! loggerStartWriterLocked(logger))
+    {
+        // no writer thread: write on this thread, as before
+        condmutexUnlock(&logger->queue_mutex_);
+        loggerWriteFileNow(logger, buf, (size_t) len);
+        return;
+    }
+    // once a line is dropped, later lines are dropped too until the writer takes the queue, so the count
+    // written in their place covers exactly the gap
+    if (logger->file_queue_dropped == 0 && need <= DEFAULT_LOG_FILE_QUEUE_SIZE - logger->file_queue_len)
+    {
+        const uint32_t line_len = (uint32_t) len;
+        memoryCopy(logger->file_queue + logger->file_queue_len, &line_len, sizeof(line_len));
+        memoryCopy(logger->file_queue + logger->file_queue_len + sizeof(line_len), buf, (size_t) len);
+        logger->file_queue_len += need;
+    }
+    else
+    {
+        logger->file_queue_dropped += 1;
+    }
+    condvarSignal(&logger->queue_cond_);
+    condmutexUnlock(&logger->queue_mutex_);
 }
 
 /**
@@ -923,7 +1128,10 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
         // serialize sink calls so concurrent log lines are not interleaved,
         // without blocking logger configuration or formatting on mutex_.
         mutexLock(&logger->handler_mutex_);
+        const bool write_through = s_write_through;
+        s_write_through          = level == LOG_LEVEL_FATAL;
         handler(level, buf, len);
+        s_write_through = write_through;
         mutexUnlock(&logger->handler_mutex_);
     }
 
