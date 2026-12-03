@@ -1,24 +1,14 @@
 /*
- * Covers: capture linux command; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Cases: testInsertBuildsExactArgv, testDeleteBuildsExactArgv,
- * testEarlyQueueInspectionUsesRawPrerouting, testIptablesTimeoutIsDistinctFromNonzeroExit,
- * testInputInspectionUsesLargeSnapshotCap, testInputInspectionRejectsEmptySnapshot,
- * testQueueSelectionAvoidsReferencedNumbers; the driver lists the remaining cases
- * Checks: Assertion labels include: Capture must pass a complete request to the process runner; too many
- * recorded command calls; too many recorded command arguments; the iptables argv must have exactly
- * twenty-two elements
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: Linux Capture firewall command construction, lifecycle and sysctl settings.
+ * Setup: The process-runner wrap records argv and deadlines and injects command results
+ * and raw-table listings. Protocol-filter cases attach generated cBPF to local datagram sockets.
+ * Cases: Private-chain creation, admission jumps, queue selection, rollback, timeout reconciliation,
+ * reader failure, cleanup retry, protocol exclusions and sysctl policy.
+ * Checks: Exact predicates and ordering, exclusion of stale queues, preservation of unresolved
+ * ownership and continued reader service during supervised commands.
+ * Limits: The kernel firewall and packet throughput are exercised separately.
  * CTest: waterwall.capture_linux_command_unit
  */
-// Command-wiring coverage for the Linux capture device. The generic process
-// runner is replaced with a linker wrap so the exact file/argv/options Capture
-// builds can be inspected without opening a real NFQUEUE socket, touching the
-// kernel, or requiring root. Packet parsing is covered separately by
-// capture_linux_nfqueue_test.c.
 
 #include "devices/capture/capture_linux_internal.h"
 #include "devices/capture/capture_linux_rules.h"
@@ -29,6 +19,7 @@
 #define requireEqStr(actual, expected, message) TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, actual, expected, message)
 #include "wwapi.h"
 #include <linux/filter.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -49,6 +40,7 @@ typedef enum fake_outcome_e
 {
     kFakeOutcomeSuccess = 0,
     kFakeOutcomeNonzeroExit,
+    kFakeOutcomeSignaled,
     kFakeOutcomeTimeout,
     kFakeOutcomeSpawnFailure,
     kFakeOutcomeOutputTooLarge
@@ -70,7 +62,7 @@ static size_t          dropped_result_count = 0;
 static fake_outcome_t fake_outcome   = kFakeOutcomeSuccess;
 static size_t         fail_from_call = SIZE_MAX;
 static const char    *fake_success_output;
-static const char    *fake_prerouting_output;
+static const char    *fake_raw_output;
 static size_t         fake_success_output_len;
 static bool           fake_reader_operational   = true;
 static size_t         reader_failure_after_call = SIZE_MAX;
@@ -87,10 +79,10 @@ bool __wrap_capturedeviceReaderOperational(capture_device_t *cdev)
     return fake_reader_operational;
 }
 
-static bool completeSuccessfulCommand(proc_command_result_t *out, bool prerouting)
+static bool completeSuccessfulCommand(proc_command_result_t *out, bool raw_table)
 {
     out->exit_code = 0;
-    const char *output = prerouting && fake_prerouting_output != NULL ? fake_prerouting_output : fake_success_output;
+    const char *output = raw_table && fake_raw_output != NULL ? fake_raw_output : fake_success_output;
     if (output != NULL)
     {
         const size_t length = output == fake_success_output ? fake_success_output_len : stringLength(output);
@@ -120,7 +112,7 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
         ++call->argc;
     }
 
-    const bool   prerouting = call->argc > 5 && strcmp(argv[4], "raw") == 0 && strcmp(argv[5], "-S") == 0;
+    const bool   raw_table  = call->argc > 5 && strcmp(argv[4], "raw") == 0 && strcmp(argv[5], "-S") == 0;
     const size_t call_index = recorded_call_count++;
     if (recorded_call_count >= reader_failure_after_call)
     {
@@ -132,13 +124,16 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
 
     if (call_index < fail_from_call)
     {
-        return completeSuccessfulCommand(out, prerouting);
+        return completeSuccessfulCommand(out, raw_table);
     }
 
     switch (fake_outcome)
     {
     case kFakeOutcomeNonzeroExit:
         out->exit_code = 1;
+        return false;
+    case kFakeOutcomeSignaled:
+        out->exit_code = 128 + SIGTERM;
         return false;
     case kFakeOutcomeTimeout:
         out->timed_out = true;
@@ -151,7 +146,7 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
         return false;
     case kFakeOutcomeSuccess:
     default:
-        return completeSuccessfulCommand(out, prerouting);
+        return completeSuccessfulCommand(out, raw_table);
     }
 }
 
@@ -172,7 +167,7 @@ static void resetRecording(fake_outcome_t outcome, size_t first_failing_call)
     fake_outcome              = outcome;
     fail_from_call            = first_failing_call;
     fake_success_output       = NULL;
-    fake_prerouting_output    = NULL;
+    fake_raw_output           = NULL;
     fake_success_output_len   = 0;
     fake_reader_operational   = true;
     reader_failure_after_call = SIZE_MAX;
@@ -192,24 +187,26 @@ static void requireInspectionOptions(const recorded_call_t *call, const char *me
     require(call->options.max_output_bytes == kExpectedInspectionMaxOutputBytes, message);
 }
 
+static const char kPrivateChain[] = "WWCAP_1234567890ABCDEF";
+
 static void requireIptablesArgv(const recorded_call_t *call, const char *operation, const char *cidr,
                                 const char *queue_number, const char *rule_comment)
 {
-    const char *const expected[] = {"iptables",   "-w",
-                                    "5",          "-t",
-                                    "raw",        operation,
-                                    "PREROUTING", "-s",
-                                    cidr,         "-m",
-                                    "addrtype",   "--dst-type",
-                                    "LOCAL",      "-m",
-                                    "comment",    "--comment",
-                                    rule_comment, "-j",
-                                    "NFQUEUE",    "--queue-num",
-                                    queue_number, "--queue-bypass"};
+    const char *const expected[] = {"iptables",    "-w",
+                                    "5",           "-t",
+                                    "raw",         operation,
+                                    kPrivateChain, "-s",
+                                    cidr,          "-m",
+                                    "addrtype",    "--dst-type",
+                                    "LOCAL",       "-m",
+                                    "comment",     "--comment",
+                                    rule_comment,  "-j",
+                                    "NFQUEUE",     "--queue-num",
+                                    queue_number,  "--queue-bypass"};
     requireEqStr(call->file, "iptables", "iptables must be executed directly");
     require(call->argc == ARRAY_SIZE(expected), "capture rule argument count mismatch");
     for (size_t i = 0; i < ARRAY_SIZE(expected); ++i)
-        requireEqStr(call->argv[i], expected[i], "capture rule must use raw PREROUTING and local-unicast scope");
+        requireEqStr(call->argv[i], expected[i], "capture rule must use its private raw chain and local-unicast scope");
 }
 
 // Nothing Capture runs may be handed to a shell: neither the executable nor any
@@ -231,7 +228,7 @@ static void requireNoShellInvocation(void)
 static void testInsertBuildsExactArgv(void)
 {
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-    require(capturedeviceRunIptablesQueueRule("-I", "10.0.0.0/8", 7, "WWCAP_TEST_INSERT", "") ==
+    require(capturedeviceRunIptablesQueueRule("-I", kPrivateChain, "10.0.0.0/8", 7, "WWCAP_TEST_INSERT", "") ==
                 kCapturedeviceCommandOk,
             "a clean iptables insertion must succeed");
     require(recorded_call_count == 1, "insertion must run exactly one command");
@@ -245,7 +242,7 @@ static void testInsertBuildsExactArgv(void)
 static void testDeleteBuildsExactArgv(void)
 {
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-    require(capturedeviceRunIptablesQueueRule("-D", "192.168.1.0/24", 12, "WWCAP_TEST_DELETE", "") ==
+    require(capturedeviceRunIptablesQueueRule("-D", kPrivateChain, "192.168.1.0/24", 12, "WWCAP_TEST_DELETE", "") ==
                 kCapturedeviceCommandOk,
             "a clean iptables deletion must succeed");
     require(recorded_call_count == 1, "deletion must run exactly one command");
@@ -255,18 +252,17 @@ static void testDeleteBuildsExactArgv(void)
     require(dropped_result_count == 1, "deletion must drop its command result exactly once");
 }
 
-static void testEarlyQueueInspectionUsesRawPrerouting(void)
+static void testQueueInspectionUsesWholeRawTable(void)
 {
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     fake_success_output     = "-P PREROUTING ACCEPT\n";
     fake_success_output_len = strlen(fake_success_output);
     char *rules             = NULL;
-    require(capturedeviceReadIptablesPreroutingRules(&rules) == kCapturedeviceCommandOk,
-            "early queue rule inspection failed");
+    require(capturedeviceReadIptablesRawRules(&rules) == kCapturedeviceCommandOk, "early queue rule inspection failed");
     requireEqStr(rules, fake_success_output, "early queue inspection lost its snapshot");
     memoryFree(rules);
 
-    const char *const expected[] = {"iptables", "-w", "5", "-t", "raw", "-S", "PREROUTING"};
+    const char *const expected[] = {"iptables", "-w", "5", "-t", "raw", "-S"};
     require(recorded_call_count == 1, "early queue inspection must issue exactly one command");
     require(recorded_calls[0].argc == sizeof(expected) / sizeof(expected[0]),
             "early queue inspection argument count mismatch");
@@ -279,32 +275,32 @@ static void testEarlyQueueInspectionUsesRawPrerouting(void)
 
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     rules = NULL;
-    require(capturedeviceReadIptablesPreroutingRules(&rules) == kCapturedeviceCommandFailed && rules == NULL,
+    require(capturedeviceReadIptablesRawRules(&rules) == kCapturedeviceCommandFailed && rules == NULL,
             "early queue inspection must reject a lost snapshot");
 }
 
 static void testIptablesTimeoutIsDistinctFromNonzeroExit(void)
 {
     resetRecording(kFakeOutcomeNonzeroExit, 0);
-    require(capturedeviceRunIptablesQueueRule("-D", "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
+    require(capturedeviceRunIptablesQueueRule("-D", kPrivateChain, "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
                 kCapturedeviceCommandFailed,
             "a nonzero iptables exit must report a plain command failure");
     require(dropped_result_count == 1, "a failed command must still drop its result exactly once");
 
     resetRecording(kFakeOutcomeTimeout, 0);
-    require(capturedeviceRunIptablesQueueRule("-D", "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
+    require(capturedeviceRunIptablesQueueRule("-D", kPrivateChain, "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
                 kCapturedeviceCommandTimedOut,
             "an iptables timeout must be distinguishable from a nonzero exit");
     require(dropped_result_count == 1, "a timed-out command must still drop its result exactly once");
 
     resetRecording(kFakeOutcomeSpawnFailure, 0);
-    require(capturedeviceRunIptablesQueueRule("-I", "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
+    require(capturedeviceRunIptablesQueueRule("-I", kPrivateChain, "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
                 kCapturedeviceCommandSpawnFailed,
             "a spawn failure must be distinguishable from a nonzero exit");
     require(dropped_result_count == 1, "a spawn-failed command must still drop its result exactly once");
 
     resetRecording(kFakeOutcomeOutputTooLarge, 0);
-    require(capturedeviceRunIptablesQueueRule("-I", "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
+    require(capturedeviceRunIptablesQueueRule("-I", kPrivateChain, "10.0.0.0/8", 1, "WWCAP_TEST_STATUS", "") ==
                 kCapturedeviceCommandOutputTooLarge,
             "output-limit termination must be distinguishable from a nonzero exit");
     require(dropped_result_count == 1, "an output-limited command must still drop its result exactly once");
@@ -397,7 +393,7 @@ static void testQueueRangeSelection(void)
             selected == 123,
         "queue range exhaustion changed the caller's selection or accepted a partial range");
     const char *early = "-A PREROUTING -j NFQUEUE --queue-num 9\n"
-                        "-A PREROUTING -j NFQUEUE --queue-balance 15:17\n";
+                        "-A WWCAP_STALE -j NFQUEUE --queue-balance 15:17\n";
     require(capturedeviceSelectUnusedQueueRange(snapshot, early, 7, 3, &selected) && selected == 18,
             "selection reused an INPUT or raw PREROUTING reference");
     require(capturedeviceSelectUnusedQueueNumber("", early, 15, &selected) && selected == 18,
@@ -411,14 +407,14 @@ static void testQueueSelectionInspectsBothHooks(void)
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     fake_success_output     = "-A INPUT -j NFQUEUE --queue-num 7\n";
     fake_success_output_len = stringLength(fake_success_output);
-    fake_prerouting_output  = "-A PREROUTING -j NFQUEUE --queue-num 8\n";
+    fake_raw_output         = "-A WWCAP_STALE -j NFQUEUE --queue-num 8\n";
     uint16_t selected       = 123;
     require(capturedeviceChooseQueueRange(1, &selected) && selected == 9,
             "queue setup did not exclude both hooks' stale rules");
     require(recorded_call_count == 2 && dropped_result_count == 2, "queue setup did not inspect both hooks once");
     requireEqStr(recorded_calls[0].argv[6], "INPUT", "queue setup did not inspect INPUT");
     requireEqStr(recorded_calls[1].argv[4], "raw", "queue setup did not inspect raw");
-    requireEqStr(recorded_calls[1].argv[6], "PREROUTING", "queue setup did not inspect PREROUTING");
+    require(recorded_calls[1].argc == 6, "queue setup restricted inspection to one raw chain");
     for (size_t failure = 0; failure < 2; ++failure)
     {
         resetRecording(kFakeOutcomeTimeout, failure);
@@ -430,13 +426,24 @@ static void testQueueSelectionInspectsBothHooks(void)
         require(recorded_call_count == failure + 1 && dropped_result_count == failure + 1,
                 "failed queue inspection leaked its result or continued");
     }
+    resetRecording(kFakeOutcomeOutputTooLarge, 1);
+    fake_success_output     = "-P INPUT ACCEPT\n";
+    fake_success_output_len = stringLength(fake_success_output);
+    selected                = 123;
+    require(! capturedeviceChooseQueueRange(1, &selected) && selected == 123,
+            "a truncated raw table made occupied queues appear available");
     GSTATE.capturedevice_queue_start_number = saved_start;
 }
 
 enum
 {
-    kRuleTestRanges = 2,
-    kRuleTestQueues = 3
+    kRuleTestRanges         = 2,
+    kRuleTestQueues         = 3,
+    kRuleTestLanes          = kRuleTestRanges * kRuleTestQueues,
+    kRuleTestFirstFlow      = 1,
+    kRuleTestFirstOpaque    = kRuleTestFirstFlow + kRuleTestLanes,
+    kRuleTestFirstEntry     = kRuleTestFirstOpaque + kRuleTestLanes,
+    kRuleTestSpreadCommands = kRuleTestFirstEntry + kRuleTestRanges
 };
 
 typedef struct capture_rule_fixture_s
@@ -444,6 +451,7 @@ typedef struct capture_rule_fixture_s
     capture_device_t            device;
     capture_linux_queue_t       queues[kRuleTestQueues];
     capture_range_rule_states_t states[kRuleTestRanges * kRuleTestQueues];
+    capture_rule_state_t        entries[kRuleTestRanges];
     char                       *cidrs[kRuleTestRanges];
 } capture_rule_fixture_t;
 
@@ -458,6 +466,7 @@ static void prepareRuleFixture(capture_rule_fixture_t *fixture)
                                             .capture_cidrs       = fixture->cidrs,
                                             .capture_range_count = kRuleTestRanges,
                                             .rule_states         = fixture->states,
+                                            .entry_states        = fixture->entries,
                                             .rule_token          = UINT64_C(0x1234567890ABCDEF)};
     for (uint16_t lane = 0; lane < kRuleTestQueues; ++lane)
     {
@@ -469,6 +478,26 @@ static void prepareRuleFixture(capture_rule_fixture_t *fixture)
     capture_protocol_filter_t protocol_filter = {0};
     captureProtocolFilterExclude(&protocol_filter, 6);
     captureLinuxBuildProtocolFilter(&protocol_filter, fixture->device.protocol_filter);
+}
+
+static void markFixtureChainInstalled(capture_rule_fixture_t *fixture)
+{
+    fixture->device.chain_state = kCaptureRuleInstalled;
+    stringNPrintf(fixture->device.chain_name, sizeof(fixture->device.chain_name), "%s", kPrivateChain);
+}
+
+static void requireChainCommand(const recorded_call_t *call, const char *operation)
+{
+    const char *const expected[] = {"iptables", "-w", "5", "-t", "raw", operation, kPrivateChain};
+    require(call->argc == ARRAY_SIZE(expected), "chain command has unexpected arguments");
+    for (size_t arg = 0; arg < ARRAY_SIZE(expected); ++arg)
+        requireEqStr(call->argv[arg], expected[arg], "wrong private-chain mutation");
+}
+
+static void requireRawSnapshot(const recorded_call_t *call)
+{
+    require(call->argc == 6 && strcmp(call->argv[4], "raw") == 0 && strcmp(call->argv[5], "-S") == 0,
+            "reconciliation did not inspect the whole raw table");
 }
 
 static void requireRuleProgress(const recorded_call_t *call, capture_device_t *device)
@@ -501,17 +530,43 @@ static void testDeterministicModesInstallOnlyOwnedFlowRules(void)
             captureLinuxBuildSteeringFilter(kRuleTestQueues, lane, mode, fixture.queues[lane].steering_filter);
         resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
         require(capturedeviceInstallRules(&fixture.device), "deterministic mode installation failed");
-        require(recorded_call_count == kRuleTestRanges * kRuleTestQueues,
+        require(recorded_call_count == 1 + kRuleTestLanes + kRuleTestRanges,
                 "deterministic mode installed random opaque rules");
-        for (size_t i = 0; i < recorded_call_count; ++i)
+        for (size_t i = 0; i < kRuleTestLanes; ++i)
         {
             require(fixture.states[i].queue == kCaptureRuleInstalled && fixture.states[i].opaque == kCaptureRuleAbsent,
                     "deterministic mode published the wrong rule inventory");
-            require(recorded_calls[i].argc == 30, "deterministic rule acquired statistic matcher arguments");
+            require(recorded_calls[kRuleTestFirstFlow + i].argc == 30,
+                    "deterministic rule acquired statistic matcher arguments");
         }
         require(capturedeviceRemoveInstalledRules(&fixture.device), "deterministic mode cleanup failed");
         require(capturedevicePendingRangeCount(&fixture.device) == 0, "deterministic mode retained rule ownership");
     }
+}
+
+static void testSingleQueueWithoutProtocolExclusions(void)
+{
+    capture_rule_fixture_t fixture;
+    prepareRuleFixture(&fixture);
+    fixture.device.queue_count           = 1;
+    fixture.queues[0].steering_filter[0] = '\0';
+    fixture.device.protocol_filter[0]    = '\0';
+    resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+    require(capturedeviceInstallRules(&fixture.device), "single-queue installation failed");
+    require(recorded_call_count == 1 + 2 * kRuleTestRanges, "single queue acquired extra steering rules");
+    for (size_t range = 0; range < kRuleTestRanges; ++range)
+    {
+        const recorded_call_t *queue = &recorded_calls[1 + range];
+        const recorded_call_t *entry = &recorded_calls[1 + kRuleTestRanges + range];
+        require(queue->argc == 22 && entry->argc == 19, "unfiltered single queue acquired a BPF match");
+        requireEqStr(queue->argv[6], kPrivateChain, "single-queue rule escaped the private chain");
+        requireEqStr(queue->argv[8], fixture.cidrs[range], "single-queue rule used the wrong range");
+        requireEqStr(entry->argv[18], kPrivateChain, "single-queue jump targeted the wrong chain");
+        requireEqStr(entry->argv[8], fixture.cidrs[range], "single-queue jump used the wrong range");
+    }
+    require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
+            "single-queue rules survived removal");
 }
 
 static void testMultiqueueRulesRetainExactLifecycle(void)
@@ -520,17 +575,20 @@ static void testMultiqueueRulesRetainExactLifecycle(void)
     prepareRuleFixture(&fixture);
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     require(capturedeviceInstallRules(&fixture.device), "multiqueue rule installation failed");
-    require(recorded_call_count == 12, "multiqueue rules did not install both lane sets");
+    require(recorded_call_count == kRuleTestSpreadCommands, "multiqueue installation omitted a rule or chain");
+    requireChainCommand(&recorded_calls[0], "-N");
     require(capturedevicePendingRangeCount(&fixture.device) == kRuleTestRanges,
             "pending accounting counted queue lanes as capture ranges");
     for (size_t index = 0; index < kRuleTestRanges * kRuleTestQueues; ++index)
     {
-        const recorded_call_t *call = &recorded_calls[index];
+        const recorded_call_t *call = &recorded_calls[kRuleTestFirstFlow + index];
         const size_t           lane = index % kRuleTestQueues;
         char                   queue_number[16];
         char                   comment[48];
         stringNPrintf(queue_number, sizeof(queue_number), "%u", fixture.queues[lane].number);
         stringNPrintf(comment, sizeof(comment), "WWCAP_1234567890ABCDEF_%016zX", index);
+        requireEqStr(call->argv[5], "-I", "flow rule changed lane order");
+        requireEqStr(call->argv[6], kPrivateChain, "flow rule escaped the private chain");
         requireEqStr(
             call->argv[8], fixture.cidrs[index / kRuleTestQueues], "queue lane matched the wrong source range");
         requireEqStr(call->argv[16], comment, "queue lane did not get a unique rule comment");
@@ -539,10 +597,12 @@ static void testMultiqueueRulesRetainExactLifecycle(void)
         requireEqStr(call->argv[25], fixture.device.protocol_filter, "queue lane changed the protocol exclusion");
         requireEqStr(call->argv[29], fixture.queues[lane].steering_filter, "queue lane changed the steering predicate");
         require(fixture.states[index].queue == kCaptureRuleInstalled, "queue rule state was not published");
-        const recorded_call_t *opaque = &recorded_calls[6 + index];
+        const recorded_call_t *opaque = &recorded_calls[kRuleTestFirstOpaque + index];
         char                   opaque_filter[kCaptureLinuxSteeringFilterSize];
         captureLinuxBuildOpaqueFilter(opaque_filter);
         stringNPrintf(comment, sizeof(comment), "WWCAP_OPAQUE_1234567890ABCDEF_%016zX", index);
+        requireEqStr(opaque->argv[5], "-I", "opaque rule changed random cascade order");
+        requireEqStr(opaque->argv[6], kPrivateChain, "opaque rule escaped the private chain");
         requireEqStr(opaque->argv[16], comment, "opaque queue lost its independent owned identity");
         requireEqStr(opaque->argv[20], queue_number, "opaque queue targeted the wrong lane");
         requireEqStr(opaque->argv[25], fixture.device.protocol_filter, "opaque queue lost protocol exclusions");
@@ -561,14 +621,47 @@ static void testMultiqueueRulesRetainExactLifecycle(void)
         }
         require(fixture.states[index].opaque == kCaptureRuleInstalled, "opaque rule state was not published");
     }
-    require(capturedeviceRemoveInstalledRules(&fixture.device), "multiqueue cleanup failed");
-    require(recorded_call_count == 24 && capturedevicePendingRangeCount(&fixture.device) == 0,
-            "multiqueue cleanup did not retire every owned rule exactly once");
-    for (size_t index = 0; index < 6; ++index)
+    for (size_t range = 0; range < kRuleTestRanges; ++range)
     {
-        requireMatchingDelete(&recorded_calls[11 - index], &recorded_calls[12 + index], 5);
-        requireMatchingDelete(&recorded_calls[5 - index], &recorded_calls[18 + index], 5);
+        const recorded_call_t *entry = &recorded_calls[kRuleTestFirstEntry + range];
+        char                   comment[48];
+        stringNPrintf(comment, sizeof(comment), "WWCAP_ENTRY_1234567890ABCDEF_%016zX", range);
+        const char *const expected[] = {"iptables",
+                                        "-w",
+                                        "5",
+                                        "-t",
+                                        "raw",
+                                        "-I",
+                                        "PREROUTING",
+                                        "-s",
+                                        fixture.cidrs[range],
+                                        "-m",
+                                        "addrtype",
+                                        "--dst-type",
+                                        "LOCAL",
+                                        "-m",
+                                        "comment",
+                                        "--comment",
+                                        comment,
+                                        "-j",
+                                        kPrivateChain,
+                                        "-m",
+                                        "bpf",
+                                        "--bytecode",
+                                        fixture.device.protocol_filter};
+        require(entry->argc == ARRAY_SIZE(expected), "entry must contain only the admission tests and jump");
+        for (size_t arg = 0; arg < ARRAY_SIZE(expected); ++arg)
+            requireEqStr(entry->argv[arg], expected[arg], "entry lost its admission scope, order or identity");
     }
+    require(capturedeviceRemoveInstalledRules(&fixture.device), "multiqueue cleanup failed");
+    require(recorded_call_count == 2 * kRuleTestSpreadCommands &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
+            "multiqueue cleanup did not retire every owned firewall object");
+    for (size_t removed = 0; removed < kRuleTestSpreadCommands - 1; ++removed)
+        requireMatchingDelete(&recorded_calls[kRuleTestSpreadCommands - 1 - removed],
+                              &recorded_calls[kRuleTestSpreadCommands + removed],
+                              5);
+    requireChainCommand(&recorded_calls[recorded_call_count - 1], "-X");
     for (size_t call = 0; call < recorded_call_count; ++call)
     {
         requireRuleProgress(&recorded_calls[call], &fixture.device);
@@ -576,63 +669,158 @@ static void testMultiqueueRulesRetainExactLifecycle(void)
     requireNoShellInvocation();
 }
 
-static void testUnknownInsertReconciliation(void)
+static void testMultiqueuePartialInstallReconciliation(void)
 {
-    capture_rule_fixture_t fixture;
-    prepareRuleFixture(&fixture);
-    /* Reconcile a possibly committed early rule in the same table, including
-     * the case where the failed command did not actually install it. */
     for (unsigned present = 0; present < 2; ++present)
     {
-        resetRecording(kFakeOutcomeTimeout, 1);
-        require(! capturedeviceInstallRules(&fixture.device), "unknown early insertion was accepted");
+        capture_rule_fixture_t fixture;
+        prepareRuleFixture(&fixture);
+        resetRecording(kFakeOutcomeTimeout, kRuleTestFirstFlow + 1);
+        require(! capturedeviceInstallRules(&fixture.device), "timed-out queue insertion was accepted");
         require(fixture.states[0].queue == kCaptureRuleInstalled &&
-                    fixture.states[1].queue == kCaptureRuleOutcomeUnknown,
-                "early insertion lost ownership");
-        char snapshot[128];
+                    fixture.states[1].queue == kCaptureRuleOutcomeUnknown &&
+                    fixture.states[2].queue == kCaptureRuleAbsent,
+                "partial multiqueue insertion lost exact ownership");
+        require(capturedevicePendingRangeCount(&fixture.device) == 1, "partial insertion counted the untouched range");
+
+        const char *comment = "WWCAP_1234567890ABCDEF_0000000000000001";
+        char        snapshot[640];
         stringNPrintf(snapshot,
                       sizeof(snapshot),
-                      present
-                          ? "-A PREROUTING -m comment --comment WWCAP_1234567890ABCDEF_0000000000000001 -j NFQUEUE\n"
-                          : "-P PREROUTING ACCEPT\n");
+                      "-N %s\n-A ADMIN -m comment --comment %s -j NFQUEUE\n"
+                      "-A %s -m comment --comment %s_extra -j NFQUEUE\n"
+                      "-A %s -m comment --comment \"retired --comment %s\" -j NFQUEUE\n"
+                      "-A %s -m comment --comment \"%s\" -j NFQUEUE\n",
+                      kPrivateChain,
+                      comment,
+                      kPrivateChain,
+                      comment,
+                      kPrivateChain,
+                      comment,
+                      present ? kPrivateChain : "ADMIN",
+                      comment);
         resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-        fake_success_output     = snapshot;
-        fake_success_output_len = stringLength(snapshot);
-        require(capturedeviceRemoveInstalledRules(&fixture.device), "early reconciliation failed");
-        require(recorded_call_count == 2U + present && capturedevicePendingRangeCount(&fixture.device) == 0,
-                "early reconciliation deleted an absent rule or missed a present one");
-        requireEqStr(recorded_calls[0].argv[4], "raw", "early reconciliation read the wrong table");
-        requireEqStr(recorded_calls[0].argv[5], "-S", "early reconciliation did not inspect rules");
-        requireEqStr(recorded_calls[0].argv[6], "PREROUTING", "early reconciliation read the wrong chain");
+        fake_raw_output = snapshot;
+        require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                    ! capturedeviceFirewallCleanupPending(&fixture.device),
+                "reconciled partial multiqueue cleanup failed");
+        require(recorded_call_count == 3U + present, "partial cleanup deleted the wrong inventory");
+        requireRawSnapshot(&recorded_calls[0]);
+        if (present)
+            requireEqStr(recorded_calls[1].argv[20], "71", "unknown queue lane was not retired first");
+        requireEqStr(recorded_calls[1 + present].argv[20], "70", "previously installed queue lane was not retired");
+        requireChainCommand(&recorded_calls[2 + present], "-X");
+        for (size_t call = 0; call < recorded_call_count; ++call)
+            requireRuleProgress(&recorded_calls[call], &fixture.device);
     }
 }
 
-static void testMultiqueuePartialInstallReconciliation(void)
+static void testUncertainPublicationKeepsInnerRulesUntilDetached(void)
+{
+    for (unsigned present = 0; present < 2; ++present)
+    {
+        capture_rule_fixture_t fixture;
+        prepareRuleFixture(&fixture);
+        resetRecording(present ? kFakeOutcomeSignaled : kFakeOutcomeTimeout, kRuleTestFirstEntry + 1);
+        require(! capturedeviceInstallRules(&fixture.device) && fixture.entries[0] == kCaptureRuleInstalled &&
+                    fixture.entries[1] == kCaptureRuleOutcomeUnknown,
+                "partial publication lost an entry jump");
+        char listing[256];
+        stringNPrintf(listing,
+                      sizeof(listing),
+                      "-N %s\n-A %s -m comment --comment %s -j %s\n",
+                      kPrivateChain,
+                      present ? "PREROUTING" : "OTHER",
+                      "WWCAP_ENTRY_1234567890ABCDEF_0000000000000001",
+                      kPrivateChain);
+
+        resetRecording(kFakeOutcomeOutputTooLarge, 0);
+        require(! capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1,
+                "an incomplete entry snapshot allowed the child to be dismantled");
+        require(fixture.entries[1] == kCaptureRuleOutcomeUnknown &&
+                    capturedeviceFirewallCleanupPending(&fixture.device),
+                "entry inspection failure erased unresolved ownership");
+
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = listing;
+        require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                    ! capturedeviceFirewallCleanupPending(&fixture.device),
+                "partial publication rollback left firewall objects");
+        requireRawSnapshot(&recorded_calls[0]);
+        require(recorded_call_count == kRuleTestSpreadCommands + present,
+                "partial publication rollback inventory mismatch");
+        if (present)
+            requireEqStr(recorded_calls[1].argv[8], fixture.cidrs[1], "the uncertain parent jump survived rollback");
+        requireEqStr(
+            recorded_calls[1 + present].argv[6], "PREROUTING", "the published jump survived until child cleanup");
+        requireEqStr(recorded_calls[1 + present].argv[8], fixture.cidrs[0], "the published jump was not removed");
+        requireEqStr(recorded_calls[2 + present].argv[6], kPrivateChain, "child cleanup did not follow detachment");
+        requireChainCommand(&recorded_calls[recorded_call_count - 1], "-X");
+    }
+}
+
+static void testFailedJumpDeletionPreservesActiveChild(void)
 {
     capture_rule_fixture_t fixture;
     prepareRuleFixture(&fixture);
-    resetRecording(kFakeOutcomeTimeout, 1);
-    require(! capturedeviceInstallRules(&fixture.device), "timed-out queue insertion was accepted");
-    require(recorded_call_count == 2 && fixture.states[0].queue == kCaptureRuleInstalled &&
-                fixture.states[1].queue == kCaptureRuleOutcomeUnknown && fixture.states[2].queue == kCaptureRuleAbsent,
-            "partial multiqueue insertion lost exact known and unknown ownership");
-    require(capturedevicePendingRangeCount(&fixture.device) == 1, "partial insertion counted the untouched range");
-
-    char snapshot[kMaxArgLength + 64];
-    stringNPrintf(
-        snapshot, sizeof(snapshot), "-A PREROUTING -m comment --comment %s -j NFQUEUE\n", recorded_calls[1].argv[16]);
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-    fake_success_output     = snapshot;
-    fake_success_output_len = stringLength(snapshot);
-    require(capturedeviceRemoveInstalledRules(&fixture.device), "reconciled partial multiqueue cleanup failed");
-    require(recorded_call_count == 3 && capturedevicePendingRangeCount(&fixture.device) == 0,
-            "partial cleanup did not inspect once and delete exactly two rules");
-    requireEqStr(recorded_calls[0].argv[5], "-S", "unknown queue outcome was not inspected before deletion");
-    requireEqStr(recorded_calls[1].argv[20], "71", "unknown queue lane was not retired first");
-    requireEqStr(recorded_calls[2].argv[20], "70", "previously installed queue lane was not retired");
-    for (size_t call = 0; call < recorded_call_count; ++call)
+    require(capturedeviceInstallRules(&fixture.device), "capture did not publish its entries");
+
+    resetRecording(kFakeOutcomeTimeout, 1);
+    require(! capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 2,
+            "a failed jump deletion allowed additional mutations");
+    require(fixture.entries[1] == kCaptureRuleAbsent && fixture.entries[0] == kCaptureRuleOutcomeUnknown &&
+                fixture.states[0].queue == kCaptureRuleInstalled && fixture.states[0].opaque == kCaptureRuleInstalled,
+            "a possibly reachable chain lost its rules");
+    resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+    fake_raw_output = "-P PREROUTING ACCEPT\n-N WWCAP_1234567890ABCDEF\n";
+    require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
+            "a committed jump deletion could not be reconciled");
+    requireRawSnapshot(&recorded_calls[0]);
+    requireEqStr(recorded_calls[1].argv[6], kPrivateChain, "rollback tried to delete an already absent jump");
+    requireChainCommand(&recorded_calls[recorded_call_count - 1], "-X");
+}
+
+static void testChainCollisionsAndUncertainOwnership(void)
+{
+    capture_rule_fixture_t fixture;
+    prepareRuleFixture(&fixture);
+    resetRecording(kFakeOutcomeNonzeroExit, 0);
+    require(! capturedeviceInstallRules(&fixture.device), "a rejected chain creation was adopted");
+    require(capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1 &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
+            "a rejected creation left ownership of a foreign chain");
+    requireChainCommand(&recorded_calls[0], "-N");
+
+    for (unsigned deletion = 0; deletion < 2; ++deletion)
     {
-        requireRuleProgress(&recorded_calls[call], &fixture.device);
+        resetRecording(kFakeOutcomeTimeout, 0);
+        if (deletion)
+        {
+            markFixtureChainInstalled(&fixture);
+            require(! capturedeviceRemoveInstalledRules(&fixture.device), "unknown chain deletion was accepted");
+            requireChainCommand(&recorded_calls[0], "-X");
+        }
+        else
+            require(! capturedeviceInstallRules(&fixture.device), "unknown chain creation was accepted");
+        require(capturedevicePendingRangeCount(&fixture.device) == 0 &&
+                    capturedeviceFirewallCleanupPending(&fixture.device),
+                "unresolved chain alone did not block fallback");
+
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = "-P PREROUTING ACCEPT\n-N WWCAP_1234567890ABCDEF\n";
+        require(! capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1 &&
+                    capturedeviceFirewallCleanupPending(&fixture.device),
+                "chain name alone authorized deletion");
+        requireRawSnapshot(&recorded_calls[0]);
+
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = "-P PREROUTING ACCEPT\n-N WWCAP_1234567890ABCDEF0\n";
+        require(capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1 &&
+                    ! capturedeviceFirewallCleanupPending(&fixture.device),
+                "confirmed chain absence did not clear ownership");
+        requireRawSnapshot(&recorded_calls[0]);
     }
 }
 
@@ -640,6 +828,7 @@ static void testOpaqueFailureStillRemovesFlowRules(void)
 {
     capture_rule_fixture_t fixture;
     prepareRuleFixture(&fixture);
+    markFixtureChainInstalled(&fixture);
     for (size_t index = 0; index < ARRAY_SIZE(fixture.states); ++index)
     {
         fixture.states[index].queue = kCaptureRuleInstalled;
@@ -654,28 +843,31 @@ static void testOpaqueFailureStillRemovesFlowRules(void)
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     require(capturedeviceRemoveInstalledRules(&fixture.device) && capturedevicePendingRangeCount(&fixture.device) == 0,
             "cleanup retry did not settle retained rule ownership");
-    require(recorded_call_count == 8, "cleanup retry changed the exact retained rule inventory");
+    require(recorded_call_count == 9, "cleanup retry changed the exact retained rule inventory");
 }
 
 static void testOpaqueUnknownInstallCleanup(void)
 {
     capture_rule_fixture_t fixture;
     prepareRuleFixture(&fixture);
-    resetRecording(kFakeOutcomeTimeout, 7);
+    resetRecording(kFakeOutcomeTimeout, kRuleTestFirstOpaque + 1);
     require(! capturedeviceInstallRules(&fixture.device), "unknown opaque insertion was accepted");
     require(fixture.states[0].opaque == kCaptureRuleInstalled &&
                 fixture.states[1].opaque == kCaptureRuleOutcomeUnknown &&
                 fixture.states[2].opaque == kCaptureRuleAbsent,
             "partial opaque insertion lost exact ownership");
     char snapshot[kMaxArgLength + 64];
-    stringNPrintf(
-        snapshot, sizeof(snapshot), "-A PREROUTING -m comment --comment %s -j NFQUEUE\n", recorded_calls[7].argv[16]);
+    stringNPrintf(snapshot,
+                  sizeof(snapshot),
+                  "-A %s -m comment --comment %s -j NFQUEUE\n",
+                  kPrivateChain,
+                  recorded_calls[kRuleTestFirstOpaque + 1].argv[16]);
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     fake_success_output     = snapshot;
     fake_success_output_len = stringLength(snapshot);
     require(capturedeviceRemoveInstalledRules(&fixture.device) && capturedevicePendingRangeCount(&fixture.device) == 0,
             "opaque outcome reconciliation did not retire both rule sets");
-    require(recorded_call_count == 9 && strstr(recorded_calls[1].argv[16], "WWCAP_OPAQUE_") != NULL &&
+    require(recorded_call_count == 10 && strstr(recorded_calls[1].argv[16], "WWCAP_OPAQUE_") != NULL &&
                 strstr(recorded_calls[3].argv[16], "WWCAP_OPAQUE_") == NULL,
             "opaque cleanup inspected or removed the wrong rule family");
     require(recorded_calls[1].argc == 36 && recorded_calls[2].argc == 30,
@@ -690,6 +882,7 @@ static void testMultiqueueUnknownDeleteReconciliation(void)
     {
         capture_rule_fixture_t fixture;
         prepareRuleFixture(&fixture);
+        markFixtureChainInstalled(&fixture);
         for (size_t index = 0; index < ARRAY_SIZE(fixture.states); ++index)
         {
             fixture.states[index].queue = kCaptureRuleInstalled;
@@ -706,7 +899,8 @@ static void testMultiqueueUnknownDeleteReconciliation(void)
         {
             stringNPrintf(snapshot,
                           sizeof(snapshot),
-                          "-A PREROUTING -m comment --comment %s -j NFQUEUE\n",
+                          "-A %s -m comment --comment %s -j NFQUEUE\n",
+                          kPrivateChain,
                           recorded_calls[2].argv[16]);
         }
         else
@@ -718,7 +912,7 @@ static void testMultiqueueUnknownDeleteReconciliation(void)
         fake_success_output     = snapshot;
         fake_success_output_len = stringLength(snapshot);
         require(capturedeviceRemoveInstalledRules(&fixture.device), "unknown deletion could not be reconciled");
-        require(recorded_call_count == 4U + present && capturedevicePendingRangeCount(&fixture.device) == 0,
+        require(recorded_call_count == 5U + present && capturedevicePendingRangeCount(&fixture.device) == 0,
                 "reconciliation deleted an absent lane or missed a remaining lane");
         requireEqStr(recorded_calls[1].argv[8],
                      fixture.cidrs[present ? 1 : 0],
@@ -737,6 +931,7 @@ static void testUnknownOpaqueAndInspectionFailure(void)
 {
     capture_rule_fixture_t fixture;
     prepareRuleFixture(&fixture);
+    markFixtureChainInstalled(&fixture);
     fixture.states[0].opaque               = kCaptureRuleInstalled;
     fixture.states[kRuleTestQueues].opaque = kCaptureRuleOutcomeUnknown;
     fixture.states[2].queue                = kCaptureRuleInstalled;
@@ -748,15 +943,15 @@ static void testUnknownOpaqueAndInspectionFailure(void)
 
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     fake_success_output =
-        "-A PREROUTING -m comment --comment WWCAP_OPAQUE_1234567890ABCDEF_0000000000000003 -j NFQUEUE\n";
+        "-A WWCAP_1234567890ABCDEF -m comment --comment WWCAP_OPAQUE_1234567890ABCDEF_0000000000000003 -j NFQUEUE\n";
     fake_success_output_len = stringLength(fake_success_output);
     require(capturedeviceRemoveInstalledRules(&fixture.device) && capturedevicePendingRangeCount(&fixture.device) == 0,
             "retry did not settle uncertain opaque and flow outcomes");
-    require(recorded_call_count == 4, "retry did not inspect each rule kind and remove only present opaque rules");
-    requireEqStr(recorded_calls[0].argv[6], "PREROUTING", "opaque reconciliation inspected the wrong chain");
+    require(recorded_call_count == 5, "retry did not inspect each rule kind and remove only present opaque rules");
+    requireRawSnapshot(&recorded_calls[0]);
     requireEqStr(recorded_calls[1].argv[8], fixture.cidrs[1], "opaque state mapped to the wrong source range");
     requireEqStr(recorded_calls[2].argv[8], fixture.cidrs[0], "opaque cleanup skipped the first source range");
-    requireEqStr(recorded_calls[3].argv[6], "PREROUTING", "flow reconciliation inspected the wrong chain");
+    requireRawSnapshot(&recorded_calls[3]);
 }
 
 static void testRuleInstallationStopsWhenReaderFails(void)
@@ -768,12 +963,12 @@ static void testRuleInstallationStopsWhenReaderFails(void)
     require(! capturedeviceInstallRules(&fixture.device) && recorded_call_count == 0,
             "queue rules were installed without an operational reader");
     fake_reader_operational   = true;
-    reader_failure_after_call = 1;
-    require(! capturedeviceInstallRules(&fixture.device) && recorded_call_count == 1 &&
+    reader_failure_after_call = 2;
+    require(! capturedeviceInstallRules(&fixture.device) && recorded_call_count == 2 &&
                 fixture.states[0].queue == kCaptureRuleInstalled && fixture.states[1].queue == kCaptureRuleAbsent,
             "reader failure after mutation lost ownership or allowed later rule installation");
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-    require(capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1,
+    require(capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 2,
             "failed reader's single committed rule was not rolled back");
 }
 
@@ -883,7 +1078,8 @@ static void testProtocolFilterUsesTheSamePredicateForEveryRule(void)
     const char *const operations[] = {"-I", "-D"};
     for (size_t i = 0; i < ARRAY_SIZE(operations); ++i)
     {
-        require(capturedeviceRunIptablesQueueRule(operations[i], "192.0.2.0/24", 77, "WWCAP_TEST", bytecode) ==
+        require(capturedeviceRunIptablesQueueRule(
+                    operations[i], kPrivateChain, "192.0.2.0/24", 77, "WWCAP_TEST", bytecode) ==
                     kCapturedeviceCommandOk,
                 "filtered NFQUEUE mutation failed");
     }
@@ -1053,48 +1249,50 @@ static void testProtocolAndSteeringUseSeparateMatchesOnEveryRule(void)
 
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     require(capturedeviceInstallRules(&fixture.device), "protocol-filtered queue installation failed");
-    require(recorded_call_count == 12, "protocol-filtered capture changed the owned rule inventory");
-    for (size_t i = 0; i < 12; ++i)
+    require(recorded_call_count == kRuleTestSpreadCommands, "protocol-filtered capture changed the owned inventory");
+    char opaque_filter[kCaptureLinuxSteeringFilterSize];
+    captureLinuxBuildOpaqueFilter(opaque_filter);
+    for (size_t i = kRuleTestFirstFlow; i < kRuleTestFirstEntry; ++i)
     {
         const recorded_call_t *call = &recorded_calls[i];
-        const size_t           lane = (i % 6) % kRuleTestQueues;
-        char                   opaque_filter[kCaptureLinuxSteeringFilterSize];
-        captureLinuxBuildOpaqueFilter(opaque_filter);
-        requireEqStr(call->argv[6], "PREROUTING", "protocol-filtered capture rule left PREROUTING");
+        const size_t           lane = (i - kRuleTestFirstFlow) % kRuleTestQueues;
+        const bool             flow = i < kRuleTestFirstOpaque;
+        requireEqStr(call->argv[6], kPrivateChain, "protocol-filtered queue rule escaped its private chain");
         requireBpfMatch(call, 22, fixture.device.protocol_filter, "capture rule lost its protocol predicate");
         requireBpfMatch(call,
                         26,
-                        i < 6 ? fixture.queues[lane].steering_filter : opaque_filter,
+                        flow ? fixture.queues[lane].steering_filter : opaque_filter,
                         "capture rule lost its steering predicate");
-        require(call->argc == (i < 6 || lane == 0 ? 30 : 36), "capture rule has the wrong argument count");
+        require(call->argc == (flow || lane == 0 ? 30 : 36), "capture rule has the wrong argument count");
     }
+    for (size_t i = kRuleTestFirstEntry; i < recorded_call_count; ++i)
+        requireBpfMatch(
+            &recorded_calls[i], 19, fixture.device.protocol_filter, "entry lost the device's protocol filter");
     require(capturedeviceRemoveInstalledRules(&fixture.device), "protocol-filtered cleanup failed");
-    require(recorded_call_count == 24 && capturedevicePendingRangeCount(&fixture.device) == 0,
-            "protocol-filtered cleanup did not retire every owned rule");
-    for (size_t index = 0; index < 6; ++index)
-    {
-        requireMatchingDelete(&recorded_calls[11 - index], &recorded_calls[12 + index], 5);
-        requireMatchingDelete(&recorded_calls[5 - index], &recorded_calls[18 + index], 5);
-    }
+    require(recorded_call_count == 2 * kRuleTestSpreadCommands &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
+            "protocol-filtered cleanup did not retire every owned firewall object");
 
     /* Startup rollback after a failed insertion deletes the same predicates. */
-    resetRecording(kFakeOutcomeNonzeroExit, 2);
+    resetRecording(kFakeOutcomeNonzeroExit, kRuleTestFirstFlow + 2);
     require(! capturedeviceInstallRules(&fixture.device), "failed protocol-filtered insertion was accepted");
-    require(recorded_call_count == 3, "failed protocol-filtered insertion continued");
-    recorded_call_t inserted[2] = {recorded_calls[0], recorded_calls[1]};
+    require(recorded_call_count == kRuleTestFirstFlow + 3, "failed protocol-filtered insertion continued");
+    recorded_call_t inserted[2] = {recorded_calls[kRuleTestFirstFlow], recorded_calls[kRuleTestFirstFlow + 1]};
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
-    require(capturedeviceRemoveInstalledRules(&fixture.device) && capturedevicePendingRangeCount(&fixture.device) == 0,
+    require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                ! capturedeviceFirewallCleanupPending(&fixture.device),
             "protocol-filtered rollback did not settle ownership");
-    require(recorded_call_count == 2, "protocol-filtered rollback changed the installed inventory");
+    require(recorded_call_count == 3, "protocol-filtered rollback changed the installed inventory");
     requireMatchingDelete(&inserted[1], &recorded_calls[0], 5);
     requireMatchingDelete(&inserted[0], &recorded_calls[1], 5);
+    requireChainCommand(&recorded_calls[2], "-X");
     requireNoShellInvocation();
 }
 
 int main(void)
 {
     testCaseSet("capture_linux_command_test");
-    testEarlyQueueInspectionUsesRawPrerouting();
+    testQueueInspectionUsesWholeRawTable();
     testInsertBuildsExactArgv();
     testDeleteBuildsExactArgv();
     testIptablesTimeoutIsDistinctFromNonzeroExit();
@@ -1104,8 +1302,11 @@ int main(void)
     testQueueRangeSelection();
     testQueueSelectionInspectsBothHooks();
     testDeterministicModesInstallOnlyOwnedFlowRules();
+    testSingleQueueWithoutProtocolExclusions();
     testMultiqueueRulesRetainExactLifecycle();
-    testUnknownInsertReconciliation();
+    testUncertainPublicationKeepsInnerRulesUntilDetached();
+    testFailedJumpDeletionPreservesActiveChild();
+    testChainCollisionsAndUncertainOwnership();
     testMultiqueuePartialInstallReconciliation();
     testOpaqueUnknownInstallCleanup();
     testOpaqueFailureStillRemovesFlowRules();

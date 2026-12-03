@@ -80,6 +80,8 @@ static unsigned           probe_count, probe_close_count;
 static unsigned           socket_count, close_count, bind_count, failed_bind, receive_count;
 static fake_rule_t        rules[kMaxRules];
 static unsigned rule_count, installed_rules, steering_inserts, steering_deletes, single_inserts, failed_steering_insert;
+static const char private_chain[] = "WWCAP_1122334455667788";
+static bool       chain_exists, entry_published, refuse_chain_delete;
 static unsigned delivered_packets;
 static device_reader_session_t *tracked_session;
 static master_pool_t           *tracked_pool;
@@ -240,7 +242,7 @@ ssize_t __wrap_sendto(int fd, const void *data, size_t length, int flags, const 
             "fixture expected an acknowledged queue configuration message");
     const struct nfgenmsg *generic   = NLMSG_DATA(header);
     const struct nfattr   *attribute = NFM_NFA(generic);
-    require(installed_rules == 0, "queue configuration overlapped active capture rules");
+    require(! chain_exists && installed_rules == 0, "queue configuration overlapped owned firewall state");
     if (queue->ack_pending)
     {
         require(queue->stale_ack_sequence == 0, "fixture overflowed its delayed ACK slot");
@@ -366,6 +368,14 @@ uint64_t __wrap_fastRand64(void)
     return UINT64_C(0x1122334455667788);
 }
 
+static const char *ruleOption(const char *const argv[], const char *option)
+{
+    for (size_t i = 0; argv[i] != NULL; ++i)
+        if (strcmp(argv[i], option) == 0)
+            return argv[i + 1];
+    return NULL;
+}
+
 bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], const proc_command_options_t *options,
                                     proc_command_result_t *out)
 {
@@ -383,14 +393,46 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
     require(options->progress == captureReaderService && options->progress_context != NULL,
             "firewall mutation lost inactive queue service");
     options->progress(options->progress_context);
-    const size_t extra = 6;
-    require(strcmp(argv[operation + 1], "PREROUTING") == 0 && strcmp(argv[12 + extra], "NFQUEUE") == 0,
-            "fixture expected a Capture queue rule");
-    require(strcmp(argv[4], "raw") == 0 && strcmp(argv[11], "--dst-type") == 0 && strcmp(argv[12], "LOCAL") == 0,
-            "early capture lost local-unicast scope");
-    const char *comment  = argv[10 + extra];
-    const bool  steering = argv[16 + extra] != NULL;
-    if (strcmp(argv[operation], "-I") == 0)
+    const char *action = argv[operation];
+    const char *chain  = argv[operation + 1];
+    require(strcmp(argv[4], "raw") == 0, "unexpected capture table");
+    if (strcmp(action, "-N") == 0 || strcmp(action, "-X") == 0)
+    {
+        const bool create = strcmp(action, "-N") == 0;
+        require(strcmp(chain, private_chain) == 0 && create != chain_exists && ! entry_published &&
+                    installed_rules == 0,
+                "invalid private chain lifecycle");
+        if (! create && refuse_chain_delete)
+        {
+            out->exit_code = 1;
+            return false;
+        }
+        chain_exists = create;
+        return true;
+    }
+
+    const bool insert = strcmp(action, "-I") == 0;
+    require(insert || strcmp(action, "-D") == 0, "unexpected firewall operation");
+    const char *dst_type = ruleOption(argv, "--dst-type");
+    const char *target   = ruleOption(argv, "-j");
+    const char *comment  = ruleOption(argv, "--comment");
+    require(chain_exists && target != NULL && comment != NULL && dst_type != NULL && strcmp(dst_type, "LOCAL") == 0,
+            "capture rule lost its chain, identity or local-unicast scope");
+    if (strcmp(chain, "PREROUTING") == 0)
+    {
+        capture_device_t *device = options->progress_context;
+        unsigned          count  = device->queue_count;
+        if (count > 1 && device->opaque_flow_mode == kDeviceOpaqueFlowSpread)
+            count *= 2;
+        require(strcmp(target, private_chain) == 0 && insert != entry_published && installed_rules == count,
+                "parent jump exposed a partial chain or targeted the wrong device");
+        entry_published = insert;
+        return true;
+    }
+    require(strcmp(chain, private_chain) == 0 && strcmp(target, "NFQUEUE") == 0 && ! entry_published,
+            "capture modified the wrong chain or modified a published queue block");
+    const bool steering = ruleOption(argv, "--bytecode") != NULL;
+    if (insert)
     {
         if (steering && ++steering_inserts == failed_steering_insert)
         {
@@ -407,7 +449,6 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
         ++installed_rules;
         return true;
     }
-    require(strcmp(argv[operation], "-D") == 0, "unexpected firewall operation");
     for (unsigned i = 0; i < rule_count; ++i)
     {
         if (rules[i].installed && strcmp(rules[i].comment, comment) == 0)
@@ -466,7 +507,8 @@ static void resetCase(void)
 {
     for (unsigned i = 0; i < message_count; ++i)
         require(messages[i].settled, "previous case retained a queued message");
-    require(close_count == socket_count && installed_rules == 0, "previous case retained native ownership");
+    require(close_count == socket_count && installed_rules == 0 && ! chain_exists && ! entry_published,
+            "previous case retained native ownership");
     require(probe_count == probe_close_count && ! probe_socket.open, "previous case retained a socket probe");
     memoryZero(messages, sizeof(messages));
     memoryZero(sockets, sizeof(sockets));
@@ -475,6 +517,7 @@ static void resetCase(void)
     probe_socket                    = (fake_queue_t) {0};
     message_count = socket_count = close_count = bind_count = failed_bind = receive_count = 0;
     rule_count = installed_rules = steering_inserts = steering_deletes = single_inserts = failed_steering_insert = 0;
+    refuse_chain_delete = false;
     delivered_packets = session_frees = pool_destroys = packet_destroys = 0;
     tracked_session                                                     = NULL;
     tracked_pool                                                        = NULL;
@@ -550,7 +593,7 @@ static void testQueuedCancellationAfterDeviceDestruction(void)
 
 static void requireStartedQueues(capture_device_t *device, unsigned count)
 {
-    require(capturedeviceIsUp(device) && device->queue_count == count &&
+    require(capturedeviceIsUp(device) && device->queue_count == count && chain_exists && entry_published &&
                 installed_rules ==
                     (count > 1 && device->opaque_flow_mode == kDeviceOpaqueFlowSpread ? count * 2 : count),
             "Capture activated the wrong queue/rule count");
@@ -571,7 +614,8 @@ static void requireStartedQueues(capture_device_t *device, unsigned count)
 static void finishDevice(capture_device_t *device)
 {
     capturedeviceDestroy(device);
-    require(installed_rules == 0 && close_count == socket_count, "device destruction retained rules or queue sockets");
+    require(installed_rules == 0 && close_count == socket_count && ! chain_exists && ! entry_published,
+            "device destruction retained firewall state or queue sockets");
     require(probe_count == probe_close_count && ! probe_socket.open, "sizing retained an unbound probe socket");
     cancelMessages();
     require(delivered_packets == 0, "inactive setup or late cleanup published a packet");
@@ -622,6 +666,17 @@ static void testQueueSetupAndFallback(void)
     requireStartedQueues(device, 1);
     require(steering_inserts == kTestWorkers + 2 && steering_deletes == kTestWorkers + 1 && single_inserts == 1,
             "opaque rule fallback did not retire both partial rule sets");
+    finishDevice(device);
+
+    resetCase();
+    device                 = createDevice();
+    failed_steering_insert = 1;
+    refuse_chain_delete    = true;
+    require(! caputredeviceBringUp(device), "single-queue fallback ran with an orphaned private chain");
+    require(chain_exists && ! entry_published && installed_rules == 0 && single_inserts == 0 &&
+                close_count == socket_count && ! device->queue_restartable && ! capturedeviceIsUp(device),
+            "failed rollback lost the empty chain or left queues active");
+    refuse_chain_delete = false;
     finishDevice(device);
 
     resetCase();

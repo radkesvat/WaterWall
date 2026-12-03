@@ -36,39 +36,39 @@ void captureLinuxNetfilterExposePacket(sbuf_t *buff, const uint8_t *message, con
 #if defined(OS_LINUX)
 
 // Outcome of one supervised Capture command. Timeout, parent-side execution
-// failure, and output-limit termination are distinct from an ordinary nonzero
-// exit because an iptables mutation may already have committed before the
-// supervisor terminated or lost control of the child.
+// failure, lost or signaled exit, and output-limit termination can all follow
+// a committed iptables mutation. An ordinary rejected mutation is distinct.
 typedef enum capturedevice_command_status_e
 {
     kCapturedeviceCommandOk = 0,
     kCapturedeviceCommandFailed,
     kCapturedeviceCommandSpawnFailed,
     kCapturedeviceCommandTimedOut,
-    kCapturedeviceCommandOutputTooLarge
+    kCapturedeviceCommandOutputTooLarge,
+    kCapturedeviceCommandExitUnknown
 } capturedevice_command_status_t;
 
 // Command-layer seams. These are internal to the Linux capture device and are
 // exposed only so the command-wiring unit test can drive them without opening a
 // real NFQUEUE socket or requiring root.
-capturedevice_command_status_t capturedeviceRunIptablesQueueRule(const char *operation, const char *cidr,
-                                                                 uint32_t queue_number, const char *rule_comment,
-                                                                 const char *protocol_filter);
+capturedevice_command_status_t capturedeviceRunIptablesQueueRule(const char *operation, const char *chain,
+                                                                 const char *cidr, uint32_t queue_number,
+                                                                 const char *rule_comment, const char *protocol_filter);
 void                           captureLinuxBuildProtocolFilter(const capture_protocol_filter_t *filter,
                                                                char                             output[kCaptureLinuxProtocolFilterSize]);
 capturedevice_command_status_t capturedeviceReadIptablesInputRules(char **input_rules);
-capturedevice_command_status_t capturedeviceReadIptablesPreroutingRules(char **prerouting_rules);
+capturedevice_command_status_t capturedeviceReadIptablesRawRules(char **raw_rules);
 void                           capturedeviceApplySysctls(bool skip_sysctl);
 
 // Select the first queue at or after `start` (with uint16_t wraparound) that is
 // not referenced by a `--queue-num` or `--queue-balance` rule in either
-// filter INPUT or raw PREROUTING. This prevents an old fail-open rule from
+// filter INPUT or any raw chain. This prevents an old fail-open rule from
 // becoming active again merely because a later process reused its queue number.
-bool capturedeviceSelectUnusedQueueNumber(const char *input_rules, const char *prerouting_rules, uint16_t start,
+bool capturedeviceSelectUnusedQueueNumber(const char *input_rules, const char *raw_rules, uint16_t start,
                                           uint16_t *selected);
 /* Select count adjacent unreferenced queues. A selected range never wraps at
  * UINT16_MAX; the search for its first queue retains uint16_t wraparound. */
-bool capturedeviceSelectUnusedQueueRange(const char *input_rules, const char *prerouting_rules, uint16_t start,
-                                         uint16_t count, uint16_t *selected);
+bool capturedeviceSelectUnusedQueueRange(const char *input_rules, const char *raw_rules, uint16_t start, uint16_t count,
+                                         uint16_t *selected);
 
 #endif

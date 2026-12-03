@@ -28,12 +28,14 @@ static void captureCloseQueues(capture_device_t *cdev)
 
 static void captureReleaseQueues(capture_device_t *cdev)
 {
-    assert(capturedevicePendingRangeCount(cdev) == 0 && cdev->reader == NULL);
+    assert(! capturedeviceFirewallCleanupPending(cdev) && cdev->reader == NULL);
     captureCloseQueues(cdev);
     memoryFree(cdev->queues);
     memoryFree(cdev->rule_states);
+    memoryFree(cdev->entry_states);
     cdev->queues      = NULL;
     cdev->rule_states = NULL;
+    cdev->entry_states = NULL;
     cdev->queue_count = 0;
 }
 
@@ -203,7 +205,7 @@ failed:
 
 static bool captureUseSingleQueue(capture_device_t *cdev)
 {
-    assert(capturedevicePendingRangeCount(cdev) == 0 && cdev->reader == NULL);
+    assert(! capturedeviceFirewallCleanupPending(cdev) && cdev->reader == NULL);
     for (uint16_t i = 1; i < cdev->queue_count; ++i)
     {
         if (cdev->queues[i].fd >= 0)
@@ -228,8 +230,10 @@ static bool captureOpenQueues(capture_device_t *cdev)
     }
     size_t state_count;
     size_t state_bytes;
+    size_t entry_bytes;
     if (! memoryTryComputeArraySize(cdev->capture_range_count, count, &state_count) ||
-        ! memoryTryComputeArraySize(state_count, sizeof(*cdev->rule_states), &state_bytes))
+        ! memoryTryComputeArraySize(state_count, sizeof(*cdev->rule_states), &state_bytes) ||
+        ! memoryTryComputeArraySize(cdev->capture_range_count, sizeof(*cdev->entry_states), &entry_bytes))
     {
         LOGE("CaptureDevice: refusing queue setup: unrepresentable rule ledger geometry "
              "(capture_ranges=%u, queues=%u, state_bytes_per_entry=%zu)",
@@ -240,6 +244,7 @@ static bool captureOpenQueues(capture_device_t *cdev)
     }
     cdev->queues      = memoryAllocateZero((size_t) count * sizeof(*cdev->queues));
     cdev->rule_states = memoryAllocateZero(state_bytes);
+    cdev->entry_states = memoryAllocateZero(entry_bytes);
     cdev->queue_count = count;
     for (uint16_t i = 0; i < count; ++i)
     {
@@ -327,7 +332,7 @@ bool caputredeviceBringUp(capture_device_t *cdev)
     if (! capturedeviceInstallRules(cdev))
     {
         if (cdev->queue_count == 1 || ! capturedeviceRemoveInstalledRules(cdev) ||
-            capturedevicePendingRangeCount(cdev) != 0 || ! captureReaderDrain(cdev))
+            capturedeviceFirewallCleanupPending(cdev) || ! captureReaderDrain(cdev))
             goto failed;
         captureReaderDestroy(cdev);
         if (! captureUseSingleQueue(cdev))
@@ -378,13 +383,15 @@ bool caputredeviceBringDown(capture_device_t *cdev)
     captureCloseQueues(cdev);
     captureReaderDestroy(cdev);
     deviceReaderSessionRetireGenerationBuffers(cdev->reader_session);
-    if (capturedevicePendingRangeCount(cdev) == 0)
+    if (! capturedeviceFirewallCleanupPending(cdev))
         captureReleaseQueues(cdev);
     else
     {
         cdev->queue_restartable = false;
-        LOGE("CaptureDevice: rule cleanup incomplete; closed queues bypass capture. Remaining owned NFQUEUE rules "
-             "must be removed from raw PREROUTING");
+        LOGE("CaptureDevice: firewall cleanup incomplete for %s (raw chain %s and its PREROUTING entries); "
+             "closed queues bypass capture",
+             cdev->name,
+             cdev->chain_name);
     }
     captureLifecycleTransitionStoppingToDown(&cdev->lifecycle);
     return result;
@@ -465,16 +472,20 @@ capture_device_t *caputredeviceCreate(const char *name, const ipmask_t *capture_
 void capturedeviceDestroy(capture_device_t *cdev)
 {
     discard caputredeviceBringDown(cdev);
-    if (capturedevicePendingRangeCount(cdev) != 0)
+    if (capturedeviceFirewallCleanupPending(cdev))
     {
         discard capturedeviceRemoveInstalledRules(cdev);
-        if (capturedevicePendingRangeCount(cdev) != 0)
-            LOGE("CaptureDevice: %s destroyed with unresolved owned firewall rules", cdev->name);
+        if (capturedeviceFirewallCleanupPending(cdev))
+            LOGE("CaptureDevice: %s destroyed with unresolved firewall state; inspect raw chain %s and its "
+                 "PREROUTING entries",
+                 cdev->name,
+                 cdev->chain_name);
     }
     deviceReaderSessionRetireProducerBuffers(cdev->reader_session);
     bufferpoolDestroy(cdev->reader_buffer_pool);
     deviceReaderSessionUnref(cdev->reader_session);
     memoryFree(cdev->rule_states);
+    memoryFree(cdev->entry_states);
     memoryFree(cdev->queues);
     capturedeviceFreeCidrs(cdev->capture_cidrs, cdev->capture_range_count);
     memoryFree(cdev->name);

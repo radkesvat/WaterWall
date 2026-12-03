@@ -49,6 +49,9 @@ struct capture_device_s
     bool                                skip_sysctl;
     char                                protocol_filter[kCaptureLinuxProtocolFilterSize];
     capture_range_rule_states_t        *rule_states;
+    capture_rule_state_t               *entry_states;
+    capture_rule_state_t                chain_state;
+    char                                chain_name[24];
     uint64_t                            rule_token;
     bool                                queue_restartable;
     atomic_bool                         capture_active;

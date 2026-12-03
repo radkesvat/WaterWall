@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import selectors
+import shlex
 import socket
 import struct
 import sys
@@ -27,8 +28,32 @@ from wwtest.process import Process, install_termination_handler
 from wwtest.linux_commands import command, iptables
 
 
+def capture_entries(protocol_filter):
+    entries = {}
+    for line in iptables("-t", "raw", "-S", "PREROUTING").splitlines():
+        if "WWCAP_" not in line:
+            continue
+        fields = shlex.split(line)
+        assert fields[fields.index("--comment") + 1].startswith("WWCAP_ENTRY_"), line
+        assert fields[fields.index("--dst-type") + 1] == "LOCAL", line
+        assert ("--bytecode" in fields) == protocol_filter, line
+        chain = fields[fields.index("-j") + 1]
+        assert re.fullmatch(r"WWCAP_[0-9A-F]{16}", chain), line
+        source = fields[fields.index("-s") + 1].removesuffix("/32")
+        assert source not in entries, ("duplicate source entry", line)
+        entries[source] = chain
+    return entries
 
 
+def capture_queue_rules(chain):
+    rules = [line for line in iptables("-t", "raw", "-S", chain).splitlines() if line.startswith(f"-A {chain} ")]
+    assert rules and all("--dst-type LOCAL" in line and "-j NFQUEUE" in line and "--queue-bypass" in line
+                         for line in rules), rules
+    return rules
+
+
+def capture_queue_numbers(rules):
+    return {int(re.search(r"--queue-num (\d+)", line)[1]) for line in rules}
 
 
 def counters(chain="WWCAP_TEST_CT"):
@@ -153,6 +178,30 @@ def expect_no_delivery(receiver):
     raise AssertionError(f"captured packet reached the host UDP socket: {packet!r}")
 
 
+def exercise_overlapping_sources(sender, entries, startup_log):
+    primary = entries["127.0.0.2"]
+    secondary = entries["127.0.0.2/31"]
+    assert primary != secondary and secondary == entries["127.0.0.4"], entries
+    primary_queue, = capture_queue_numbers(capture_queue_rules(primary))
+    secondary_queue, = capture_queue_numbers(capture_queue_rules(secondary))
+    assert primary_queue != secondary_queue
+
+    # -I gives the later-started device precedence. Independent tunnel chains
+    # need not start in the order they appear in the configuration.
+    primary_first = startup_log.index("CaptureDevice: notrack-test up") > startup_log.index("CaptureDevice: overlap up")
+    sources = list(entries)
+    assert (sources.index("127.0.0.2") < sources.index("127.0.0.2/31")) == primary_first, entries
+    first_queue = primary_queue if primary_first else secondary_queue
+    # Both devices accept 252. Only the primary accepts 251 and only the
+    # secondary accepts 253, so an excluded protocol has to reach its peer.
+    for protocol, expected_queue in ((252, first_queue), (251, primary_queue), (253, secondary_queue)):
+        before = {q: row["sequence"] for q, row in queue_statistics().items()}
+        send_ipv4(sender, "127.0.0.2", "127.0.0.1", protocol, bytes(8), protocol)
+        expect_capture_count(sum(before.values()) + 1)
+        before[expected_queue] += 1
+        assert {q: row["sequence"] for q, row in queue_statistics().items()} == before, (protocol, expected_queue)
+
+
 def run(binary, directory, exclude_protocols):
     # Link-layer loopback injection starts at ingress, with no OUTPUT conntrack
     # attachment. These namespace-local settings admit its local source/route.
@@ -167,8 +216,18 @@ def run(binary, directory, exclude_protocols):
         }},
         {"name": "sink", "type": "BlackHole", "settings": {"mode": "passive"}},
     ]}
+    device_names = ["notrack-test"]
     if exclude_protocols:
-        config["nodes"][0]["settings"]["dont-capture-protocols"] = [0, 1, 6, 6, 255]
+        device_names.append("overlap")
+        config["nodes"][0]["settings"]["dont-capture-protocols"] = [0, 1, 6, 6, 253, 255]
+        config["nodes"].extend([
+            {"name": "overlap", "type": "RawSocket", "next": "overlap-sink", "settings": {
+                "fragment-policy": "preserve-fragments", "capture-device-name": "overlap",
+                "capture-ips": ["127.0.0.2/31", "127.0.0.4"], "capture-protocols": [252, 253],
+                "capture-filter-mode": "source-ip", "skip-sysctl": True,
+            }},
+            {"name": "overlap-sink", "type": "BlackHole", "settings": {"mode": "passive"}},
+        ])
     core = {
         "configs": ["config.json"],
         "misc": {"workers": 1, "ram-profile": "client", "mtu": 1500, "try-enabling-bbr": False},
@@ -198,17 +257,21 @@ def run(binary, directory, exclude_protocols):
         with (directory / "stdout.log").open("w") as log:
             with Process([binary], cwd=directory, log=log, cleanup_signal=signal.SIGTERM, terminate_timeout=15) as process:
                 deadline = time.monotonic() + 10
-                while "CaptureDevice: notrack-test up with 1 worker-owned receive queue(s)" not in (directory / "stdout.log").read_text():
+                while True:
+                    startup_log = (directory / "stdout.log").read_text()
+                    if all(f"CaptureDevice: {name} up with 1 worker-owned receive queue(s)" in startup_log
+                           for name in device_names):
+                        break
                     if process.poll() is not None or time.monotonic() >= deadline:
                         raise AssertionError("capture did not become ready")
                     time.sleep(0.05)
 
                 input_rules = iptables("-S", "INPUT")
-                early_rules = iptables("-t", "raw", "-S", "PREROUTING")
                 assert "WWCAP_" not in input_rules, input_rules
-                assert "WWCAP_" in early_rules, early_rules
-                assert "WWCAP_NOTRACK_" not in early_rules, early_rules
-                assert "--dst-type LOCAL" in early_rules, early_rules
+                entries = capture_entries(exclude_protocols)
+                expected_sources = {"127.0.0.2", "127.0.0.2/31", "127.0.0.4"} if exclude_protocols else {"127.0.0.2"}
+                assert set(entries) == expected_sources, entries
+                assert len(capture_queue_rules(entries["127.0.0.2"])) == 1
                 assert "WWRAW_NOTRACK_" in iptables("-t", "raw", "-S", "OUTPUT")
 
                 send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"captured", 2)
@@ -226,6 +289,12 @@ def run(binary, directory, exclude_protocols):
                 send_packet(sender, "127.0.0.3", "127.0.0.1", port, b"unrelated", 4)
                 assert receiver.recv(65535) == b"unrelated"
                 expect_counters((0, 2))
+                # The miss must also traverse later rules in the same raw chain.
+                late_drop = ("PREROUTING", "-s", "127.0.0.3", "-p", "udp", "--dport", str(port), "-j", "DROP")
+                iptables("-t", "raw", "-A", *late_drop)
+                send_packet(sender, "127.0.0.3", "127.0.0.1", port, b"blocked", 7)
+                expect_no_delivery(receiver)
+                expect_counters((0, 2))
 
                 # Same capture source, nonlocal destination: keep tracking.
                 # TTL 1 prevents recirculation if this namespace forwards on lo.
@@ -242,10 +311,12 @@ def run(binary, directory, exclude_protocols):
 
                 if exclude_protocols:
                     exercise_protocol_exclusions(sender)
+                    exercise_overlapping_sources(sender, entries, startup_log)
 
                 process.terminate()
                 assert process.wait(timeout=15) in (0, 143)
-                assert "WWCAP" not in iptables("-t", "raw", "-S", "PREROUTING")
+                assert "WWCAP" not in iptables("-t", "raw", "-S")
+                iptables("-t", "raw", "-C", *late_drop)
                 assert "WWCAP" not in iptables("-S", "INPUT")
                 assert "WWRAW_NOTRACK_" not in iptables("-t", "raw", "-S", "OUTPUT")
                 send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"restored", 6)
@@ -391,7 +462,7 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                 if not capture:
                     baseline_tasks = task_count
                     assert "WWCAP_" not in iptables("-S", "INPUT")
-                    assert "WWCAP_" not in iptables("-t", "raw", "-S", "PREROUTING")
+                    assert "WWCAP_" not in iptables("-t", "raw", "-S")
                 else:
                     assert task_count == baseline_tasks, ("capture added a reader thread", baseline_tasks, task_count)
                     requested_mode = opaque_mode or "prefix"
@@ -400,10 +471,11 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                     startup_log = (case / "stdout.log").read_text()
                     assert (f"opaque-flow-mode requested={requested_mode} effective={effective_mode} "
                             f"reason={selection_reason}") in startup_log
-                    rules = [line for line in iptables("-t", "raw", "-S", "PREROUTING").splitlines() if "WWCAP_" in line]
+                    entries = capture_entries(protocol_filter=True)
+                    assert set(entries) == {"127.0.0.2"}, entries
+                    rules = capture_queue_rules(entries["127.0.0.2"])
                     assert "WWCAP_" not in iptables("-S", "INPUT")
-                    assert all("--dst-type LOCAL" in line and "-j NFQUEUE" in line for line in rules), rules
-                    queue_numbers = {int(re.search(r"--queue-num (\d+)", line)[1]) for line in rules}
+                    queue_numbers = capture_queue_numbers(rules)
                     assert len(queue_numbers) == (1 if single_queue else workers), rules
                     assert f"up with {len(queue_numbers)} worker-owned receive queue(s), opaque-flow-mode={effective_mode}" in startup_log
                     spread = opaque_mode == "spread"
@@ -528,7 +600,7 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                 process.terminate()
                 assert process.wait(timeout=15) in (0, 143)
                 assert "WWCAP" not in iptables("-S", "INPUT")
-                assert "WWCAP" not in iptables("-t", "raw", "-S", "PREROUTING")
+                assert "WWCAP" not in iptables("-t", "raw", "-S")
                 assert "WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT")
                 if capture:
                     assert not queue_statistics(), "capture left a bound NFQUEUE after shutdown"
