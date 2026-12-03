@@ -393,13 +393,15 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
     require(options->progress == captureReaderService && options->progress_context != NULL,
             "firewall mutation lost inactive queue service");
     options->progress(options->progress_context);
+    capture_device_t *device          = options->progress_context;
+    const bool        multiple_queues = device->queue_count > 1;
     const char *action = argv[operation];
     const char *chain  = argv[operation + 1];
     require(strcmp(argv[4], "raw") == 0, "unexpected capture table");
     if (strcmp(action, "-N") == 0 || strcmp(action, "-X") == 0)
     {
         const bool create = strcmp(action, "-N") == 0;
-        require(strcmp(chain, private_chain) == 0 && create != chain_exists && ! entry_published &&
+        require(multiple_queues && strcmp(chain, private_chain) == 0 && create != chain_exists && ! entry_published &&
                     installed_rules == 0,
                 "invalid private chain lifecycle");
         if (! create && refuse_chain_delete)
@@ -416,20 +418,22 @@ bool __wrap_procRunArgvWithDeadline(const char *file, const char *const argv[], 
     const char *dst_type = ruleOption(argv, "--dst-type");
     const char *target   = ruleOption(argv, "-j");
     const char *comment  = ruleOption(argv, "--comment");
-    require(chain_exists && target != NULL && comment != NULL && dst_type != NULL && strcmp(dst_type, "LOCAL") == 0,
-            "capture rule lost its chain, identity or local-unicast scope");
-    if (strcmp(chain, "PREROUTING") == 0)
+    require(target != NULL && comment != NULL && dst_type != NULL && strcmp(dst_type, "LOCAL") == 0,
+            "capture rule lost its target, identity or local-unicast scope");
+    if (strcmp(target, private_chain) == 0)
     {
-        capture_device_t *device = options->progress_context;
-        unsigned          count  = device->queue_count;
-        if (count > 1 && device->opaque_flow_mode == kDeviceOpaqueFlowSpread)
+        unsigned count = device->queue_count;
+        if (device->opaque_flow_mode == kDeviceOpaqueFlowSpread)
             count *= 2;
-        require(strcmp(target, private_chain) == 0 && insert != entry_published && installed_rules == count,
+        require(multiple_queues && chain_exists && strcmp(chain, "PREROUTING") == 0 && insert != entry_published &&
+                    installed_rules == count,
                 "parent jump exposed a partial chain or targeted the wrong device");
         entry_published = insert;
         return true;
     }
-    require(strcmp(chain, private_chain) == 0 && strcmp(target, "NFQUEUE") == 0 && ! entry_published,
+    const char *queue_chain = multiple_queues ? private_chain : "PREROUTING";
+    require(strcmp(chain, queue_chain) == 0 && chain_exists == multiple_queues && strcmp(target, "NFQUEUE") == 0 &&
+                ! entry_published,
             "capture modified the wrong chain or modified a published queue block");
     const bool steering = ruleOption(argv, "--bytecode") != NULL;
     if (insert)
@@ -593,7 +597,8 @@ static void testQueuedCancellationAfterDeviceDestruction(void)
 
 static void requireStartedQueues(capture_device_t *device, unsigned count)
 {
-    require(capturedeviceIsUp(device) && device->queue_count == count && chain_exists && entry_published &&
+    require(capturedeviceIsUp(device) && device->queue_count == count && chain_exists == (count > 1) &&
+                entry_published == (count > 1) &&
                 installed_rules ==
                     (count > 1 && device->opaque_flow_mode == kDeviceOpaqueFlowSpread ? count * 2 : count),
             "Capture activated the wrong queue/rule count");

@@ -306,8 +306,8 @@ static void capturedeviceAppendProtocolFilter(const char **argv, size_t capacity
     argv[count]   = NULL;
 }
 
-/* A parent entry jumps to the private chain. A queue rule in that chain
- * targets NFQUEUE. Both use the same source/local/protocol admission. */
+/* Direct NFQUEUE rules, private-chain queue rules and parent jumps all
+ * use the same source/local/protocol admission. */
 static capturedevice_command_status_t capturedeviceRunIptablesRule(
     capture_device_t *cdev, const char *operation, const char *chain, const char *cidr, const char *jump_chain,
     uint32_t queue_number, const char *rule_comment, const char *protocol_filter, const char *steering_filter,
@@ -611,7 +611,7 @@ uint32_t capturedevicePendingRangeCount(const capture_device_t *cdev)
     for (uint32_t i = 0; i < cdev->capture_range_count; ++i)
     {
         const size_t first         = (size_t) i * cdev->queue_count;
-        bool         range_pending = cdev->entry_states[i] != kCaptureRuleAbsent;
+        bool         range_pending = cdev->entry_states != NULL && cdev->entry_states[i] != kCaptureRuleAbsent;
         for (uint16_t lane = 0; lane < cdev->queue_count && ! range_pending; ++lane)
         {
             range_pending = cdev->rule_states[first + lane].queue != kCaptureRuleAbsent ||
@@ -820,6 +820,7 @@ static bool capturedeviceRemoveRuleKind(capture_device_t *cdev, capture_owned_ru
 
 static bool capturedeviceChangeChain(capture_device_t *cdev, const char *operation, capture_rule_state_t success_state)
 {
+    assert(cdev->queue_count > 1);
     char lock_wait_arg[16];
     stringNPrintf(lock_wait_arg, sizeof(lock_wait_arg), "%d", kCaptureIptablesLockWaitSeconds);
     const char *const argv[] = {"iptables", "-w", lock_wait_arg, "-t", "raw", operation, cdev->chain_name, NULL};
@@ -840,6 +841,11 @@ static bool capturedeviceChangeChain(capture_device_t *cdev, const char *operati
 
 bool capturedeviceRemoveInstalledRules(capture_device_t *cdev)
 {
+    if (cdev->queue_count == 1)
+    {
+        assert(cdev->chain_state == kCaptureRuleAbsent);
+        return capturedeviceRemoveRuleKind(cdev, kCaptureOwnedFlow);
+    }
     if (cdev->chain_state == kCaptureRuleAbsent)
     {
         assert(capturedevicePendingRangeCount(cdev) == 0);
@@ -945,6 +951,11 @@ bool capturedeviceInstallRules(capture_device_t *cdev)
     assert(! capturedeviceFirewallCleanupPending(cdev));
     if (! capturedeviceReaderOperational(cdev))
         return false;
+    if (cdev->queue_count == 1)
+    {
+        stringCopyN(cdev->chain_name, "PREROUTING", sizeof(cdev->chain_name));
+        return capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedFlow);
+    }
     stringNPrintf(cdev->chain_name, sizeof(cdev->chain_name), "WWCAP_%016llX", (unsigned long long) cdev->rule_token);
     if (! capturedeviceChangeChain(cdev, "-N", kCaptureRuleInstalled))
         return false;

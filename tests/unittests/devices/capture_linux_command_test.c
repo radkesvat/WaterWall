@@ -189,24 +189,25 @@ static void requireInspectionOptions(const recorded_call_t *call, const char *me
 
 static const char kPrivateChain[] = "WWCAP_1234567890ABCDEF";
 
-static void requireIptablesArgv(const recorded_call_t *call, const char *operation, const char *cidr,
+static void requireIptablesArgv(const recorded_call_t *call, const char *operation, const char *chain, const char *cidr,
                                 const char *queue_number, const char *rule_comment)
 {
-    const char *const expected[] = {"iptables",    "-w",
-                                    "5",           "-t",
-                                    "raw",         operation,
-                                    kPrivateChain, "-s",
-                                    cidr,          "-m",
-                                    "addrtype",    "--dst-type",
-                                    "LOCAL",       "-m",
-                                    "comment",     "--comment",
-                                    rule_comment,  "-j",
-                                    "NFQUEUE",     "--queue-num",
-                                    queue_number,  "--queue-bypass"};
+    const char *const expected[] = {"iptables",   "-w",
+                                    "5",          "-t",
+                                    "raw",        operation,
+                                    chain,        "-s",
+                                    cidr,         "-m",
+                                    "addrtype",   "--dst-type",
+                                    "LOCAL",      "-m",
+                                    "comment",    "--comment",
+                                    rule_comment, "-j",
+                                    "NFQUEUE",    "--queue-num",
+                                    queue_number, "--queue-bypass"};
     requireEqStr(call->file, "iptables", "iptables must be executed directly");
     require(call->argc == ARRAY_SIZE(expected), "capture rule argument count mismatch");
     for (size_t i = 0; i < ARRAY_SIZE(expected); ++i)
-        requireEqStr(call->argv[i], expected[i], "capture rule must use its private raw chain and local-unicast scope");
+        requireEqStr(
+            call->argv[i], expected[i], "capture rule must use its selected raw chain and local-unicast scope");
 }
 
 // Nothing Capture runs may be handed to a shell: neither the executable nor any
@@ -232,7 +233,7 @@ static void testInsertBuildsExactArgv(void)
                 kCapturedeviceCommandOk,
             "a clean iptables insertion must succeed");
     require(recorded_call_count == 1, "insertion must run exactly one command");
-    requireIptablesArgv(&recorded_calls[0], "-I", "10.0.0.0/8", "7", "WWCAP_TEST_INSERT");
+    requireIptablesArgv(&recorded_calls[0], "-I", kPrivateChain, "10.0.0.0/8", "7", "WWCAP_TEST_INSERT");
     requireMutationOptions(&recorded_calls[0],
                            "insertion must use Capture's configured deadline, grace, and mutation output cap");
     requireNoShellInvocation();
@@ -246,7 +247,7 @@ static void testDeleteBuildsExactArgv(void)
                 kCapturedeviceCommandOk,
             "a clean iptables deletion must succeed");
     require(recorded_call_count == 1, "deletion must run exactly one command");
-    requireIptablesArgv(&recorded_calls[0], "-D", "192.168.1.0/24", "12", "WWCAP_TEST_DELETE");
+    requireIptablesArgv(&recorded_calls[0], "-D", kPrivateChain, "192.168.1.0/24", "12", "WWCAP_TEST_DELETE");
     requireMutationOptions(&recorded_calls[0], "deletion must use the same wait and deadline policy as insertion");
     requireNoShellInvocation();
     require(dropped_result_count == 1, "deletion must drop its command result exactly once");
@@ -549,24 +550,59 @@ static void testSingleQueueWithoutProtocolExclusions(void)
     capture_rule_fixture_t fixture;
     prepareRuleFixture(&fixture);
     fixture.device.queue_count           = 1;
+    fixture.device.entry_states          = NULL;
     fixture.queues[0].steering_filter[0] = '\0';
     fixture.device.protocol_filter[0]    = '\0';
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     require(capturedeviceInstallRules(&fixture.device), "single-queue installation failed");
-    require(recorded_call_count == 1 + 2 * kRuleTestRanges, "single queue acquired extra steering rules");
+    require(recorded_call_count == kRuleTestRanges, "single queue must install one direct rule per range");
     for (size_t range = 0; range < kRuleTestRanges; ++range)
     {
-        const recorded_call_t *queue = &recorded_calls[1 + range];
-        const recorded_call_t *entry = &recorded_calls[1 + kRuleTestRanges + range];
-        require(queue->argc == 22 && entry->argc == 19, "unfiltered single queue acquired a BPF match");
-        requireEqStr(queue->argv[6], kPrivateChain, "single-queue rule escaped the private chain");
-        requireEqStr(queue->argv[8], fixture.cidrs[range], "single-queue rule used the wrong range");
-        requireEqStr(entry->argv[18], kPrivateChain, "single-queue jump targeted the wrong chain");
-        requireEqStr(entry->argv[8], fixture.cidrs[range], "single-queue jump used the wrong range");
+        char comment[48];
+        stringNPrintf(comment, sizeof(comment), "WWCAP_1234567890ABCDEF_%016zX", range);
+        requireIptablesArgv(&recorded_calls[range], "-I", "PREROUTING", fixture.cidrs[range], "70", comment);
     }
     require(capturedeviceRemoveInstalledRules(&fixture.device) &&
                 ! capturedeviceFirewallCleanupPending(&fixture.device),
             "single-queue rules survived removal");
+    require(recorded_call_count == 2 * kRuleTestRanges, "single-queue cleanup issued extra mutations");
+    for (size_t range = 0; range < kRuleTestRanges; ++range)
+        requireMatchingDelete(&recorded_calls[range], &recorded_calls[2 * kRuleTestRanges - 1 - range], 5);
+}
+
+static void testSingleQueueUncertainInsertion(void)
+{
+    for (unsigned present = 0; present < 2; ++present)
+    {
+        capture_rule_fixture_t fixture;
+        prepareRuleFixture(&fixture);
+        fixture.device.queue_count           = 1;
+        fixture.device.entry_states          = NULL;
+        fixture.queues[0].steering_filter[0] = '\0';
+        resetRecording(kFakeOutcomeTimeout, 1);
+        require(! capturedeviceInstallRules(&fixture.device) && capturedevicePendingRangeCount(&fixture.device) == 2,
+                "partial direct insertion lost the installed or uncertain range");
+        require(recorded_calls[1].argc == 26, "single queue with protocol exclusions must apply one BPF predicate");
+        requireEqStr(recorded_calls[1].argv[25], fixture.device.protocol_filter, "direct rule lost protocol selection");
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output =
+            present
+                ? "-A PREROUTING -m comment --comment WWCAP_1234567890ABCDEF_0000000000000001 -j NFQUEUE\n"
+                : "-A WWCAP_1234567890ABCDEF -m comment --comment WWCAP_1234567890ABCDEF_0000000000000001 -j NFQUEUE\n";
+        require(capturedeviceRemoveInstalledRules(&fixture.device) &&
+                    ! capturedeviceFirewallCleanupPending(&fixture.device),
+                "failed to reconcile the uncertain direct rule");
+        requireRawSnapshot(&recorded_calls[0]);
+        require(recorded_call_count == 2U + present, "cleanup counted direct rules outside PREROUTING");
+        for (size_t i = 1; i < recorded_call_count; ++i)
+        {
+            const recorded_call_t *call = &recorded_calls[i];
+            requireEqStr(call->argv[5], "-D", "direct cleanup did not remove the reconciled rule");
+            requireEqStr(call->argv[6], "PREROUTING", "direct cleanup targeted the wrong chain");
+            requireEqStr(call->argv[8], fixture.cidrs[recorded_call_count - 1 - i], "direct cleanup missed a range");
+            requireEqStr(call->argv[25], fixture.device.protocol_filter, "direct cleanup lost the protocol predicate");
+        }
+    }
 }
 
 static void testMultiqueueRulesRetainExactLifecycle(void)
@@ -1303,6 +1339,7 @@ int main(void)
     testQueueSelectionInspectsBothHooks();
     testDeterministicModesInstallOnlyOwnedFlowRules();
     testSingleQueueWithoutProtocolExclusions();
+    testSingleQueueUncertainInsertion();
     testMultiqueueRulesRetainExactLifecycle();
     testUncertainPublicationKeepsInnerRulesUntilDetached();
     testFailedJumpDeletionPreservesActiveChild();

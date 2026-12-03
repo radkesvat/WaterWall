@@ -28,28 +28,34 @@ from wwtest.process import Process, install_termination_handler
 from wwtest.linux_commands import command, iptables
 
 
-def capture_entries(protocol_filter):
-    entries = {}
-    for line in iptables("-t", "raw", "-S", "PREROUTING").splitlines():
-        if "WWCAP_" not in line:
+def capture_rules_by_source(protocol_filter, direct_sources):
+    raw = iptables("-t", "raw", "-S").splitlines()
+    rules_by_source = {}
+    reached_chains = set()
+    for line in raw:
+        if not line.startswith("-A PREROUTING ") or "WWCAP_" not in line:
             continue
         fields = shlex.split(line)
-        assert fields[fields.index("--comment") + 1].startswith("WWCAP_ENTRY_"), line
         assert fields[fields.index("--dst-type") + 1] == "LOCAL", line
-        assert ("--bytecode" in fields) == protocol_filter, line
-        chain = fields[fields.index("-j") + 1]
-        assert re.fullmatch(r"WWCAP_[0-9A-F]{16}", chain), line
+        assert fields.count("--bytecode") == int(protocol_filter), line
+        comment = fields[fields.index("--comment") + 1]
+        target = fields[fields.index("-j") + 1]
         source = fields[fields.index("-s") + 1].removesuffix("/32")
-        assert source not in entries, ("duplicate source entry", line)
-        entries[source] = chain
-    return entries
-
-
-def capture_queue_rules(chain):
-    rules = [line for line in iptables("-t", "raw", "-S", chain).splitlines() if line.startswith(f"-A {chain} ")]
-    assert rules and all("--dst-type LOCAL" in line and "-j NFQUEUE" in line and "--queue-bypass" in line
-                         for line in rules), rules
-    return rules
+        assert source not in rules_by_source, ("duplicate source entry", line)
+        if source in direct_sources:
+            assert re.fullmatch(r"WWCAP_[0-9A-F]{16}_[0-9A-F]{16}", comment), line
+            assert target == "NFQUEUE" and "--queue-bypass" in fields, line
+            rules_by_source[source] = [line]
+        else:
+            assert comment.startswith("WWCAP_ENTRY_") and re.fullmatch(r"WWCAP_[0-9A-F]{16}", target), line
+            reached_chains.add(target)
+            rules = [rule for rule in raw if rule.startswith(f"-A {target} ")]
+            assert rules and all("--dst-type LOCAL" in rule and "-j NFQUEUE" in rule and "--queue-bypass" in rule
+                                 for rule in rules), rules
+            rules_by_source[source] = rules
+    declared_chains = {line.split()[1] for line in raw if line.startswith("-N WWCAP_")}
+    assert declared_chains == reached_chains, ("unexpected private chains", declared_chains, reached_chains)
+    return rules_by_source
 
 
 def capture_queue_numbers(rules):
@@ -178,28 +184,26 @@ def expect_no_delivery(receiver):
     raise AssertionError(f"captured packet reached the host UDP socket: {packet!r}")
 
 
-def exercise_overlapping_sources(sender, entries, startup_log):
-    primary = entries["127.0.0.2"]
-    secondary = entries["127.0.0.2/31"]
-    assert primary != secondary and secondary == entries["127.0.0.4"], entries
-    primary_queue, = capture_queue_numbers(capture_queue_rules(primary))
-    secondary_queue, = capture_queue_numbers(capture_queue_rules(secondary))
-    assert primary_queue != secondary_queue
+def exercise_overlapping_sources(sender, rules_by_source, startup_log):
+    primary = capture_queue_numbers(rules_by_source["127.0.0.2"])
+    secondary = capture_queue_numbers(rules_by_source["127.0.0.2/31"])
+    assert rules_by_source["127.0.0.2/31"] == rules_by_source["127.0.0.4"], rules_by_source
+    assert len(primary) == 1 and len(secondary) == 2 and primary.isdisjoint(secondary), (primary, secondary)
 
     # -I gives the later-started device precedence. Independent tunnel chains
     # need not start in the order they appear in the configuration.
     primary_first = startup_log.index("CaptureDevice: notrack-test up") > startup_log.index("CaptureDevice: overlap up")
-    sources = list(entries)
-    assert (sources.index("127.0.0.2") < sources.index("127.0.0.2/31")) == primary_first, entries
-    first_queue = primary_queue if primary_first else secondary_queue
+    sources = list(rules_by_source)
+    assert (sources.index("127.0.0.2") < sources.index("127.0.0.2/31")) == primary_first, sources
+    first_queues = primary if primary_first else secondary
     # Both devices accept 252. Only the primary accepts 251 and only the
     # secondary accepts 253, so an excluded protocol has to reach its peer.
-    for protocol, expected_queue in ((252, first_queue), (251, primary_queue), (253, secondary_queue)):
+    for protocol, expected_queues in ((252, first_queues), (251, primary), (253, secondary)):
         before = {q: row["sequence"] for q, row in queue_statistics().items()}
         send_ipv4(sender, "127.0.0.2", "127.0.0.1", protocol, bytes(8), protocol)
         expect_capture_count(sum(before.values()) + 1)
-        before[expected_queue] += 1
-        assert {q: row["sequence"] for q, row in queue_statistics().items()} == before, (protocol, expected_queue)
+        after = queue_statistics()
+        assert sum(after[q]["sequence"] - before[q] for q in expected_queues) == 1, (protocol, expected_queues, after)
 
 
 def run(binary, directory, exclude_protocols):
@@ -216,9 +220,11 @@ def run(binary, directory, exclude_protocols):
         }},
         {"name": "sink", "type": "BlackHole", "settings": {"mode": "passive"}},
     ]}
-    device_names = ["notrack-test"]
+    expected_queues = {"notrack-test": 1}
     if exclude_protocols:
-        device_names.append("overlap")
+        # A direct rule and a private-chain jump compete for the same source.
+        config["nodes"][0]["settings"]["multi-queue"] = False
+        expected_queues["overlap"] = 2
         config["nodes"][0]["settings"]["dont-capture-protocols"] = [0, 1, 6, 6, 253, 255]
         config["nodes"].extend([
             {"name": "overlap", "type": "RawSocket", "next": "overlap-sink", "settings": {
@@ -230,7 +236,8 @@ def run(binary, directory, exclude_protocols):
         ])
     core = {
         "configs": ["config.json"],
-        "misc": {"workers": 1, "ram-profile": "client", "mtu": 1500, "try-enabling-bbr": False},
+        "misc": {"workers": max(expected_queues.values()), "ram-profile": "client", "mtu": 1500,
+                 "try-enabling-bbr": False},
         "log": {"path": "log/", **{
             name: {"loglevel": "DEBUG", "file": name + ".log", "console": True}
             for name in ("internal", "core", "network", "dns")
@@ -259,8 +266,8 @@ def run(binary, directory, exclude_protocols):
                 deadline = time.monotonic() + 10
                 while True:
                     startup_log = (directory / "stdout.log").read_text()
-                    if all(f"CaptureDevice: {name} up with 1 worker-owned receive queue(s)" in startup_log
-                           for name in device_names):
+                    if all(f"CaptureDevice: {name} up with {count} worker-owned receive queue(s)" in startup_log
+                           for name, count in expected_queues.items()):
                         break
                     if process.poll() is not None or time.monotonic() >= deadline:
                         raise AssertionError("capture did not become ready")
@@ -268,10 +275,9 @@ def run(binary, directory, exclude_protocols):
 
                 input_rules = iptables("-S", "INPUT")
                 assert "WWCAP_" not in input_rules, input_rules
-                entries = capture_entries(exclude_protocols)
+                rules_by_source = capture_rules_by_source(exclude_protocols, direct_sources={"127.0.0.2"})
                 expected_sources = {"127.0.0.2", "127.0.0.2/31", "127.0.0.4"} if exclude_protocols else {"127.0.0.2"}
-                assert set(entries) == expected_sources, entries
-                assert len(capture_queue_rules(entries["127.0.0.2"])) == 1
+                assert set(rules_by_source) == expected_sources, rules_by_source
                 assert "WWRAW_NOTRACK_" in iptables("-t", "raw", "-S", "OUTPUT")
 
                 send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"captured", 2)
@@ -311,7 +317,7 @@ def run(binary, directory, exclude_protocols):
 
                 if exclude_protocols:
                     exercise_protocol_exclusions(sender)
-                    exercise_overlapping_sources(sender, entries, startup_log)
+                    exercise_overlapping_sources(sender, rules_by_source, startup_log)
 
                 process.terminate()
                 assert process.wait(timeout=15) in (0, 143)
@@ -471,9 +477,10 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                     startup_log = (case / "stdout.log").read_text()
                     assert (f"opaque-flow-mode requested={requested_mode} effective={effective_mode} "
                             f"reason={selection_reason}") in startup_log
-                    entries = capture_entries(protocol_filter=True)
-                    assert set(entries) == {"127.0.0.2"}, entries
-                    rules = capture_queue_rules(entries["127.0.0.2"])
+                    rules_by_source = capture_rules_by_source(protocol_filter=True,
+                                                             direct_sources={"127.0.0.2"} if single_queue else set())
+                    assert set(rules_by_source) == {"127.0.0.2"}, rules_by_source
+                    rules = rules_by_source["127.0.0.2"]
                     assert "WWCAP_" not in iptables("-S", "INPUT")
                     queue_numbers = capture_queue_numbers(rules)
                     assert len(queue_numbers) == (1 if single_queue else workers), rules

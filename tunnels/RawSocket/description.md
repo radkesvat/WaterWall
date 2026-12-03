@@ -372,10 +372,12 @@ backlogs and other TCP parameters before creating NFQUEUE resources. The core
 only Capture's sysctl tuning batch. Per-device `kernel-queue-tune`, the netlink
 operations and iptables commands needed to configure NFQUEUE remain independent.
 
-Linux capture installs one jump in `raw PREROUTING` per configured source range.
-Each jump checks the source, `--dst-type LOCAL` and the selected protocols before
-entering the device's private raw-table chain. That chain holds the NFQUEUE
-rules. Unrelated sources skip the device's queue rules. Ordinary transit traffic,
+Linux capture installs one rule per source range in `raw PREROUTING`. Each rule
+checks the source, `--dst-type LOCAL` and the selected protocols. With one
+active receive queue, the rule sends matching packets directly to NFQUEUE.
+This applies with one worker, with `multi-queue: false`, and after a successful
+fallback to one queue. With multiple receive queues, the rule jumps to the
+device's private raw-table chain for queue selection. Ordinary transit traffic,
 broadcasts and multicast continue through the host stack.
 Active capture returns `NF_DROP` before conntrack, DNAT and the normal routing
 decision, then dispatches the captured copy. Selected input does not traverse
@@ -387,11 +389,13 @@ PMTU discovery; necessary ICMP errors still need to reach the responsible stack.
 `skip-sysctl` does not disable queue-rule setup.
 
 The coordinator services prepared inactive queues with `NF_ACCEPT` during rule
-installation. WaterWall populates the private chain before publishing any entry
-jump and activates capture after all jumps succeed. Cleanup removes the jumps
-first, then the owned queue rules and the empty chain. Single-queue fallback
-requires complete cleanup. If a command times out, WaterWall inspects the raw
-table and reports unresolved ownership with the chain name. Reader failure
+installation. Capture activates after every range's rule is in place. With
+multiple queues, WaterWall populates the private chain before publishing its
+entry jumps. Cleanup removes the jumps first, then the queue rules and the
+empty chain. After a multiqueue rule installation fails, WaterWall completes
+cleanup and drains the queues before installing direct rules. If a command
+times out, WaterWall inspects the raw table and reports unresolved ownership
+with the chain name. Reader failure
 requests orderly shutdown, whose lifecycle owner performs cleanup.
 
 On Linux, the NFQUEUE rules use `--queue-bypass`. If WaterWall is not listening

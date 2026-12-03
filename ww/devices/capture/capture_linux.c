@@ -206,6 +206,8 @@ failed:
 static bool captureUseSingleQueue(capture_device_t *cdev)
 {
     assert(! capturedeviceFirewallCleanupPending(cdev) && cdev->reader == NULL);
+    memoryFree(cdev->entry_states);
+    cdev->entry_states = NULL;
     for (uint16_t i = 1; i < cdev->queue_count; ++i)
     {
         if (cdev->queues[i].fd >= 0)
@@ -244,7 +246,6 @@ static bool captureOpenQueues(capture_device_t *cdev)
     }
     cdev->queues      = memoryAllocateZero((size_t) count * sizeof(*cdev->queues));
     cdev->rule_states = memoryAllocateZero(state_bytes);
-    cdev->entry_states = memoryAllocateZero(entry_bytes);
     cdev->queue_count = count;
     for (uint16_t i = 0; i < count; ++i)
     {
@@ -266,6 +267,8 @@ static bool captureOpenQueues(capture_device_t *cdev)
         if (count > 1)
             captureLinuxBuildSteeringFilter(count, i, cdev->opaque_flow_mode, cdev->queues[i].steering_filter);
     }
+    if (cdev->queue_count > 1)
+        cdev->entry_states = memoryAllocateZero(entry_bytes);
     GSTATE.capturedevice_queue_start_number = (uint16_t) (first + cdev->queue_count);
     return true;
 }
@@ -388,10 +391,11 @@ bool caputredeviceBringDown(capture_device_t *cdev)
     else
     {
         cdev->queue_restartable = false;
-        LOGE("CaptureDevice: firewall cleanup incomplete for %s (raw chain %s and its PREROUTING entries); "
+        LOGE("CaptureDevice: firewall cleanup incomplete for %s (raw table, queue-rule chain %s, token %016llX); "
              "closed queues bypass capture",
              cdev->name,
-             cdev->chain_name);
+             cdev->chain_name,
+             (unsigned long long) cdev->rule_token);
     }
     captureLifecycleTransitionStoppingToDown(&cdev->lifecycle);
     return result;
@@ -476,9 +480,10 @@ void capturedeviceDestroy(capture_device_t *cdev)
     {
         discard capturedeviceRemoveInstalledRules(cdev);
         if (capturedeviceFirewallCleanupPending(cdev))
-            LOGE("CaptureDevice: %s destroyed with unresolved firewall state; inspect raw chain %s and its "
-                 "PREROUTING entries",
+            LOGE("CaptureDevice: %s destroyed with unresolved firewall state; inspect raw table for token %016llX "
+                 "(queue-rule chain %s)",
                  cdev->name,
+                 (unsigned long long) cdev->rule_token,
                  cdev->chain_name);
     }
     deviceReaderSessionRetireProducerBuffers(cdev->reader_session);
