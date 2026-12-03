@@ -120,6 +120,7 @@ logger_t *loggerCreate(void)
     localtime_s(&local_tm, &ts);
 #endif
     int local_hour = local_tm.tm_hour;
+    int local_min  = local_tm.tm_min;
 
 #ifdef OS_UNIX
     struct tm *gmt_tm = gmtime(&ts);
@@ -130,7 +131,9 @@ logger_t *loggerCreate(void)
 #endif
 
     int gmt_hour = gmt_tm->tm_hour;
-    s_gmtoff     = (local_hour - gmt_hour) * SECONDS_PER_HOUR;
+    int gmt_min  = gmt_tm->tm_min;
+    // count the minutes too: some offsets are not whole hours (Asia/Tehran is +03:30)
+    s_gmtoff = (local_hour - gmt_hour) * SECONDS_PER_HOUR + (local_min - gmt_min) * 60;
 
     logger_t *logger = (logger_t *) memoryAllocate(sizeof(logger_t));
     if (UNLIKELY(! initLogger(logger)))

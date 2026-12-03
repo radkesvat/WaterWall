@@ -216,6 +216,21 @@
     "unit;net;tun;windows;receive;drop"
   )
 
+  # 32-bit glibc with a 64-bit time_t calls __time64(), which --wrap=time does not catch
+  if(LINUX AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    waterwall_add_native_executable(wlog_day_file_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/wlog_day_file_test.c)
+    target_link_libraries(wlog_day_file_test PRIVATE ww_test_support)
+    target_link_options(wlog_day_file_test PRIVATE "-Wl,--wrap=time")
+    target_link_libraries(wlog_day_file_test PRIVATE ww)
+    add_dependencies(waterwall_unit_tests wlog_day_file_test)
+
+    add_waterwall_unit_test(
+      waterwall.wlog_day_file_unit
+      wlog_day_file_test
+      "unit;logger;file"
+    )
+  endif()
+
   waterwall_add_native_executable(log_rate_limiter_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/log_rate_limiter_test.c)
   target_link_libraries(log_rate_limiter_test PRIVATE ww_test_support)
   target_link_libraries(log_rate_limiter_test PRIVATE ww)
