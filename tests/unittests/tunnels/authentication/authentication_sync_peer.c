@@ -267,7 +267,7 @@ cJSON *authTestPeerApi(tunnel_t *t, const char *operation, const char *body, enu
     require(descriptor != NULL && descriptor->execution == kNodeApiCallingWorker &&
                 descriptor->read_only ==
                     (strcmp(operation, "update-user") != 0 && strcmp(operation, "create-user") != 0 &&
-                     strcmp(operation, "change-user-password") != 0),
+                     strcmp(operation, "change-user-password") != 0 && strcmp(operation, "reset-user-traffic") != 0),
             "peer API descriptor contract");
     const size_t length  = strlen(body);
     sbuf_t      *request = bufferpoolGetBestFit(getCurrentWorkerBufferPool(), (uint32_t) length, 0);

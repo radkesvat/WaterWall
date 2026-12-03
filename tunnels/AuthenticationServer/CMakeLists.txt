@@ -30,6 +30,7 @@ add_library(AuthenticationServer STATIC
                     api/create_user.c
                     api/password_request.c
                     api/change_user_password.c
+                    api/reset_user_traffic.c
                     api/update_request.c
                     api/update_user.c
                     modules/dispatcher.c

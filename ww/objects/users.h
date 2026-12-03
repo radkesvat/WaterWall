@@ -410,6 +410,8 @@ bool                  usersSetUserRecordStatInterval(users_t *users, user_t *use
 bool                  usersAddTraffic(users_t *users, user_t *user, uint64_t upload_bytes, uint64_t download_bytes);
 users_update_result_t usersAddTrafficByIdentifier(users_t *users, uint64_t id, uint64_t upload_bytes,
                                                   uint64_t download_bytes);
+/* Try collection read and stats write ownership. Only authoritative upload/download totals are cleared. */
+users_update_result_t usersTryResetTrafficByIdentifier(users_t *users, uint64_t id, uint64_t deadline_ms);
 /*
  * Moves process-local runtime enforcement state from matching users in src to
  * dest, keyed by durable id. The function acquires both database write locks
@@ -491,6 +493,10 @@ size_t usersCount(const users_t *users);
 user_public_result_t usersTryCount(const users_t *users, uint64_t deadline_ms, size_t *count_out);
 user_public_result_t usersCopyPublicDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
                                                        uint64_t deadline_ms, user_public_detail_t *out);
+/* Supplying password_out includes the stored credential in the same bounded
+ * snapshot. Release both outputs with userDetailDestroy(). */
+user_public_result_t usersCopyDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
+                                                 uint64_t deadline_ms, user_public_detail_t *out, char **password_out);
 user_public_result_t usersCopyPublicPage(const users_t *users, size_t position, size_t limit, uint64_t deadline_ms,
                                          user_public_summary_t *entries_out, size_t *count_out, size_t *total_out);
 bool                 usersIsEmpty(const users_t *users);

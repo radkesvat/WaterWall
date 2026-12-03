@@ -181,8 +181,8 @@ current `MAX_PATH` bound, including archive/lock suffixes and resolved parent
 names; it reports unsupported lengths/basenames, failed parent resolution and
 actual protected-file overlaps separately. A resolution failure refuses startup.
 
-The node records successful and samples rejected `create-user`, `update-user` and
-`change-user-password` attempts that reach their registered handlers. It also
+The node records successful and samples rejected `create-user`, `update-user`,
+`change-user-password` and `reset-user-traffic` attempts that reach their registered handlers. It also
 records the producer protocol's committed `AddNewUser` and `UpdateUser` outcomes and samples
 rejections, including permission refusals from an authenticated producer. Reads, authentication,
 traffic batches and gateway rejections before target dispatch do not create
@@ -202,7 +202,7 @@ Each UTF-8 JSON line contains these bounded, permitted fields:
 | `operation`, `user_id` | Fixed operation name and canonical decimal account ID, or `null` when parsing did not establish an ID. |
 | `outcome`, `error` | `committed` with `null` error, or `rejected` with a fixed error code. |
 | `config_revision` | Exact committed configuration revision as a decimal string; `null` for rejection. |
-| `fields` | Public configuration leaf names selected by an edit, without values; creation/password operations use `account` and/or `credentials` markers. Same-value edits can still name their selected fields. |
+| `fields` | Public configuration leaf names selected by an edit, without values; creation/password operations use `account` and/or `credentials` markers. Traffic resets record `stats.traffic`. Same-value edits can still name their selected fields. |
 | `node_suppressed_rejections` | Optional exact decimal-string count of intentionally omitted rejections across this server, not the sampled actor/error. |
 | `identity_truncated` | Whether an actor/gateway label exceeded the bounded copied identity. Configured target/producer labels are validated when auditing is enabled. |
 
@@ -639,8 +639,8 @@ account under a collection read lock; public status callers should use the exist
 
 ### Management API
 
-The server explicitly registers read-only `status`, `get-user` and `list-users`,
-and writable `update-user`, `create-user` and `change-user-password`, for
+The server explicitly registers read-only `status`, `get-user`, `get-user-with-password` and `list-users`,
+and writable `update-user`, `create-user`, `change-user-password` and `reset-user-traffic`, for
 [APIServer](../APIServer/description.md). Each operation takes an `application/json` body and
 returns UTF-8 JSON. Configure an independent operator token and exact permissions
 on the gateway, for example:
@@ -656,8 +656,7 @@ Read operations do not authenticate traffic users, change accounts, synchronize
 clients or trigger a database save. `update-user` conditionally edits configuration
 in memory; `create-user` creates a fresh account with a caller-supplied ID and
 password; `change-user-password` conditionally replaces an existing account's
-credentials while preserving its identity and accounting. Each write has its own explicit permission. They expose no passwords, hashes, UUID
-credentials, WireGuard keys, producer secrets or session tokens.
+credentials while preserving its identity and accounting. Only `get-user-with-password` includes the stored password in its response. Each privileged read or write requires its own exact gateway permission.
 
 All bodies are strict JSON objects: unknown/duplicate keys, malformed UTF-8, decoded
 NUL, trailing input and incorrect types are rejected. Read bodies are limited to
@@ -745,6 +744,13 @@ excluded along with client-local accounting and runtime enforcement state.
 A missing valid ID returns `not_found`. Complete details are never truncated:
 a permitted record that exceeds the bounded operation returns `record_too_large`;
 malformed stored UTF-8 returns `invalid_record_encoding`.
+
+#### `get-user-with-password`
+
+Grant this exact operation to operators who may read account passwords on the selected server.
+Send the same `{"id":"42"}` body as `get-user`. The detail response adds `user.password`,
+containing the stored plaintext, including any whitespace. The same size and encoding
+checks apply to the complete detail. Ordinary `get-user` and list results omit this field.
 
 #### `list-users`
 
@@ -944,8 +950,8 @@ Credentials are derived using the ordinary SHA-224, SHA-256 and WireGuard helper
 UUID identity exists only for a UUID-form password. Creation time is generated
 by the server's wall-clock constructor. Usage, first-use timestamp, runtime
 counters/reservations and client-local timing start empty or zero. Creation,
-readback and synchronization do not count as first traffic. Public responses,
-including reads, never expose the password or derived identities.
+readback and synchronization do not count as first traffic. The creation acknowledgement and ordinary reads omit credentials. An operator with
+`get-user-with-password` permission can retrieve the stored password.
 
 Success returns exactly the ID and the revision/token of this transaction:
 
@@ -1014,6 +1020,23 @@ IDs provide correlation, not idempotency. The caller allocates IDs and should no
 reassign an ID to another person/account; uniqueness covers the current
 collection, without a persistent history of all previously used IDs or a
 cross-crash exactly-once guarantee. The example client never retries writes.
+
+#### `reset-user-traffic`
+
+Grant `reset-user-traffic` on the selected AuthenticationServer. Read the account for its current
+`edit_token`, then send exactly `{"id":"42","if_match":"<edit_token>"}`. The server sets
+`usage.u` and `usage.d` to zero, preserving the account's quota limits and first-use/expiry times.
+It returns the standard write acknowledgement with `id`, `config_revision` and `edit_token`.
+
+The cutoff is the order in which the server accepts reports. An accepted batch stays acknowledged
+across a reset. Previously unreported bytes count when a producer submits them, even if measured
+earlier. AuthenticationClient sees the new baseline when it installs a snapshot captured after
+the reset. A pull already using an older snapshot can finish with the earlier totals.
+
+Each accepted reset advances both revisions once, even when both totals are already zero.
+Submitting the same token again returns `conflict`. Success marks the database dirty for
+normal saving. If the reply is lost, reread the account before deciding whether to reset again.
+A second reset with a fresh token would also clear any newly accepted traffic.
 
 #### `change-user-password`
 
@@ -1218,7 +1241,7 @@ reconciliation. With no uncertain batch, a client may enroll afresh and pull.
 An ACK confirms acceptance in server memory, not a disk save. Periodic/final database saving retains its normal
 semantics and does not save the producer checkpoint. A client restart can lose unreported usage; a server restart can
 lose acknowledged usage since its last successful save and loses its retry checkpoints. Shutdown does not guarantee
-final usage delivery. There is no accounting crash recovery or remote usage-reset operation.
+final usage delivery. An administrative traffic reset preserves the producer’s replay checkpoint.
 
 Traffic-serving nodes use AuthenticationClient handles and copy-out APIs; they never receive borrowed user pointers.
 Credential eligibility checks enabled state, expiry and cumulative traffic. Live connection/IP admission remains local
@@ -1505,8 +1528,8 @@ Future connection telemetry needs producer scope, sample order and expiry: a lat
 so repeated samples must not be added like traffic. Speed needs a measurement window/time and freshness; stale/missing
 samples are not measured zero and compatible producer windows are required before aggregation. Distinct-IP telemetry
 needs an identity set, observation window and cross-producer deduplication; adding client counts cannot produce a
-global distinct count. Device reporting needs defined device identity and collection. Reset requires a separate policy
-for delayed usage and distributed cutoffs; no reset operation is provided here.
+global distinct count. Device reporting needs defined device identity and collection. The management
+operation `reset-user-traffic` applies only to accepted upload and download totals.
 
 #### GetUsersPage Module
 

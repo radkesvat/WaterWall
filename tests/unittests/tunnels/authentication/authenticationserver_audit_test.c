@@ -183,11 +183,24 @@ static unsigned inspectFile(const char *path, bool outcomes)
             expectText(json, "actor", "administrator");
             expectText(json, "gateway_config", "gateway-config");
             expectText(json, "gateway_node", "gateway-node");
-            expectText(json, "outcome", count == 2 || count == 5 ? "rejected" : "committed");
-            if (count == 2)
-                expectText(json, "error", "id_exists");
-            if (count == 5)
-                expectText(json, "error", "invalid_request");
+            static const char *const errors[] = {NULL, "id_exists", NULL, NULL, "invalid_request", NULL, "conflict"};
+            twfRequire(count <= ARRAY_SIZE(errors), "unexpected mutation audit record");
+            const char *error = errors[count - 1];
+            expectText(json, "outcome", error == NULL ? "committed" : "rejected");
+            if (error != NULL)
+                expectText(json, "error", error);
+            else
+                twfRequire(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(json, "error")), "commit reported an error");
+            if (count == 6 || count == 7)
+            {
+                expectText(json, "operation", "reset-user-traffic");
+                expectText(json, "user_id", "42");
+                const cJSON *fields = cJSON_GetObjectItemCaseSensitive(json, "fields");
+                const cJSON *marker = cJSON_GetArrayItem(fields, 0);
+                twfRequire(cJSON_IsArray(fields) && cJSON_GetArraySize(fields) == 1 && cJSON_IsString(marker) &&
+                               strcmp(marker->valuestring, "stats.traffic") == 0,
+                           "reset audit record missing its traffic field");
+            }
         }
         cJSON_Delete(json);
     }
@@ -233,8 +246,13 @@ static void mutations(const char *path)
     atomic_fetch_add(&test_monotonic_us, UINT64_C(5000000));
     cJSON_Delete(call("change-user-password", "{\"password\":\"PRIVATE_PASSWORD_MALFORMED\",", "invalid_request"));
     waitFor(5, 0);
+    readToken(token);
+    snprintf(body, sizeof(body), "{\"id\":\"42\",\"if_match\":\"%s\"}", token);
+    cJSON_Delete(call("reset-user-traffic", body, NULL));
+    atomic_fetch_add(&test_monotonic_us, UINT64_C(5000000));
+    cJSON_Delete(call("reset-user-traffic", body, "conflict"));
     stopAudit();
-    twfRequire(inspectFile(path, true) == 5, "mutation outcomes missing from audit");
+    twfRequire(inspectFile(path, true) == 7, "mutation outcomes missing from audit");
 }
 
 static void queueAndDrain(const char *path)

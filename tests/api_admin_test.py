@@ -195,6 +195,37 @@ class AdminTest(unittest.TestCase):
         self.assertEqual(operation, "create-user")
         self.assertEqual(body, {"id": LARGE_ID, "password": PASSWORD})
 
+    def test_explicit_password_read_returns_exact_detail(self):
+        body = detail()
+        body["user"]["password"] = "  shown-Å\n"
+        result, text, errors, call, _ = self.invoke(["users", "get", LARGE_ID, "--show-password"], [reply(body)])
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(json.loads(text), body)
+        self.assertEqual(errors, "")
+        self.assertEqual(self.request(call), ("get-user-with-password", {"id": LARGE_ID}))
+        call.assert_called_once()
+
+    def test_password_read_errors_print_no_account_data(self):
+        wrong_user = detail("42")
+        wrong_user["user"]["password"] = PASSWORD
+        forbidden = {"error": {"code": "forbidden", "message": PASSWORD}, "result": None}
+        for response in (forbidden, reply(wrong_user), reply(detail())):
+            result, text, _, call, _ = self.invoke(["users", "get", LARGE_ID, "--show-password"], [response])
+            self.assertEqual(result, 2)
+            self.assertEqual(text, "")
+            call.assert_called_once()
+
+    def test_reset_traffic_uses_the_supplied_edit_token(self):
+        command = ["users", "reset-traffic", LARGE_ID]
+        result, text, errors, call, _ = self.invoke(command + ["--if-match", EDIT_TOKEN])
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(json.loads(text), acknowledgement())
+        self.assertEqual(self.request(call), ("reset-user-traffic", {"id": LARGE_ID, "if_match": EDIT_TOKEN}))
+        call.assert_called_once()
+        result, _, _, call, _ = self.invoke(command)
+        self.assertEqual(result, 2)
+        call.assert_not_called()
+
     def test_password_file_preserves_unicode_spaces_and_final_newline(self):
         with tempfile.TemporaryDirectory(prefix="ww-admin-test-") as directory:
             path = Path(directory) / "password"
@@ -373,6 +404,7 @@ class AdminTest(unittest.TestCase):
 
     def test_pre_dispatch_gateway_refusals_are_definite(self):
         for command in (["users", "create", LARGE_ID, "--password-stdin"],
+                        ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "disable", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]):
             for code in ("forbidden", "unauthorized", "unsupported_operation", "target_not_found", "ambiguous_target",
@@ -390,6 +422,7 @@ class AdminTest(unittest.TestCase):
         self.assertIn("invalid_response", CLIENT.GATEWAY_ERRORS)
         self.assertNotIn("invalid_response", CLIENT.PRE_DISPATCH_ERRORS)
         for command in (["users", "create", LARGE_ID, "--password-stdin"],
+                        ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "disable", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]):
             with self.subTest(command=command):
@@ -404,6 +437,7 @@ class AdminTest(unittest.TestCase):
 
     def test_transport_failures_distinguish_before_send_and_uncertain_writes(self):
         commands = [["users", "create", LARGE_ID, "--password-stdin"],
+                    ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                     ["users", "update", LARGE_ID, "--if-match", EDIT_TOKEN, "--set", "enabled=false"],
                     ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]]
         for command in commands:

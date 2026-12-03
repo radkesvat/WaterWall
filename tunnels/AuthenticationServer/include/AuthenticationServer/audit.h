@@ -12,7 +12,8 @@ enum
     kAuthenticationServerAuditRecordCap        = 16384,
     kAuthenticationServerAuditQueueCap         = 256,
     kAuthenticationServerAuditFieldAccount     = 1U << 18U,
-    kAuthenticationServerAuditFieldCredentials = 1U << 19U
+    kAuthenticationServerAuditFieldCredentials = 1U << 19U,
+    kAuthenticationServerAuditFieldTraffic     = 1U << 20U
 };
 
 typedef struct authenticationserver_audit_s authenticationserver_audit_t;
@@ -40,7 +41,7 @@ void authenticationserverAuditSnapshot(const authenticationserver_audit_t    *au
 
 /* error is NULL for a committed operation, otherwise a fixed, nonsecret code.
  * Committed calls run immediately after the revision bump while state_lock is
- * held. id == 0 means unknown. fields contains only kUserConfig* bits and the two
+ * held. id == 0 means unknown. fields contains only kUserConfig* bits and the
  * audit markers above; operation/error must be static strings, never body data.
  * Borrowed actor/gateway strings are copied before returning. Rejections share
  * one node-wide sample per five monotonic seconds and are admitted only below

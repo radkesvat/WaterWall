@@ -1,6 +1,6 @@
 #include "fixtures/user_runtime.h"
 /* CTest: waterwall.authenticationserver_api_unit
- * Direct registered provider: strict bodies, credential-free schemas, exact IDs,
+ * Direct registered provider: strict bodies, scoped password visibility, exact IDs,
  * bounded pagination/cursors, budgets, corrupt records and side-effect freedom.
  * Contention/lifecycle and real transport transactions have separate fixtures. */
 #include "AuthenticationServer/api.h"
@@ -60,16 +60,17 @@ static cJSON *callBytes(const char *operation, const char *body, size_t length, 
     const char *raw  = (const char *) sbufGetRawPtr(result.buffer);
     char       *text = memoryAllocate(last_body_size + 1);
     memoryCopy(text, raw, last_body_size);
-    text[last_body_size]         = '\0';
-    static const char *secrets[] = {"CREDENTIAL_SENTINEL",
-                                    "PRODUCER_SENTINEL",
+    text[last_body_size] = '\0';
+    if (expected_error != NULL || strcmp(operation, "get-user-with-password") != 0)
+        twfRequire(strstr(text, "CREDENTIAL_SENTINEL") == NULL && strstr(text, "password") == NULL,
+                   "traffic-user password leaked in response");
+    static const char *secrets[] = {"PRODUCER_SENTINEL",
                                     "SESSION_SENTINEL",
                                     "PRIVATE_PATH_SENTINEL",
                                     "sha224_pass",
                                     "sha256_pass",
                                     "uuid_pass",
                                     "wireguard_publickey",
-                                    "password",
                                     "client_time",
                                     "runtime"};
     for (size_t i = 0; i < sizeof(secrets) / sizeof(*secrets); ++i)
@@ -118,7 +119,7 @@ static void add(uint64_t id)
 {
     user_t source;
     char   password[80];
-    snprintf(password, sizeof(password), "CREDENTIAL_SENTINEL-%" PRIu64, id);
+    snprintf(password, sizeof(password), "CREDENTIAL_SENTINEL:\"\\\n\t\342\202\254-%" PRIu64, id);
     twfRequire(userCreate(&source, password), "user setup failed");
     source.id = id;
     if (id == UINT64_MAX)
@@ -237,6 +238,28 @@ static void detail(void)
     cJSON_Delete(body);
 }
 
+static void passwordDetail(void)
+{
+    const char *request = "{\"id\":\"18446744073709551615\"}";
+    expectError("get-user", "{\"id\":\"18446744073709551615\",\"include_password\":true}", "invalid_request");
+    expectError("get-user-with-password", "{}", "invalid_request");
+    expectError("get-user-with-password", "{\"id\":\"999\"}", "not_found");
+    cJSON       *public_view = call("get-user", request, NULL);
+    const size_t public_size = last_body_size;
+    cJSON       *privileged  = call("get-user-with-password", request, NULL);
+    cJSON       *user        = cJSON_GetObjectItemCaseSensitive(privileged, "user");
+    expectString(user, "password", "CREDENTIAL_SENTINEL:\"\\\n\t\342\202\254-18446744073709551615");
+    cJSON_DeleteItemFromObjectCaseSensitive(user, "password");
+    twfRequire(cJSON_Compare(user, field(public_view, "user"), true), "privileged read changed other user fields");
+    expectString(privileged, "edit_token", field(public_view, "edit_token")->valuestring);
+    cJSON_Delete(privileged);
+    cJSON_Delete(public_view);
+    size_t saved_limit             = context.max_response_body_size;
+    context.max_response_body_size = public_size;
+    expectError("get-user-with-password", request, "record_too_large");
+    context.max_response_body_size = saved_limit;
+}
+
 static void editTokenCodec(void)
 {
     uint8_t identity[16];
@@ -298,7 +321,7 @@ static void editTokens(void)
     authenticationserver_page_view_t   page;
     authenticationserver_api_request_t request = {.limit = 1};
     twfRequire(authenticationserverStatusSnapshot(server, 0, &status) == kAuthenticationServerStatusOk &&
-                   authenticationserverCopyUserView(server, UINT64_C(9007199254740993), 1024 * 1024, 0, &user) ==
+                   authenticationserverCopyUserView(server, UINT64_C(9007199254740993), false, 1024 * 1024, 0, &user) ==
                        NULL &&
                    authenticationserverCopyPageView(server, &request, 1024 * 1024, 0, &page) == NULL,
                "owned edit token snapshots failed");
@@ -545,6 +568,7 @@ int main(void)
     renderClockGranularity();
     parsing();
     detail();
+    passwordDetail();
     editTokenCodec();
     editTokens();
     for (uint64_t id = 1000; id < 1125; ++id)

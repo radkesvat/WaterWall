@@ -83,8 +83,8 @@ class ClientOutcomeTest(unittest.TestCase):
                 self.assertEqual(result, 2)
                 self.assertEqual(text, "")
                 self.assertIn("Password-change outcome unknown", diagnostic)
-                self.assertIn("public reads cannot prove which password", diagnostic)
-                self.assertIn("Explicitly decide whether to resubmit", diagnostic)
+                self.assertIn("get-user-with-password if permitted", diagnostic)
+                self.assertIn("explicitly decide whether to resubmit", diagnostic)
         for error in (OSError("PRIVATE_PASSWORD_SENTINEL"), ValueError("PRIVATE_PASSWORD_SENTINEL")):
             result, text, diagnostic = self.invoke(error=error)
             self.assertEqual(result, 2)
@@ -93,7 +93,7 @@ class ClientOutcomeTest(unittest.TestCase):
 
     def test_all_mutations_classify_success_refusal_and_uncertainty(self):
         acknowledgement = {"id": "42", "config_revision": "87", "edit_token": "0" * 48}
-        for operation in ("create-user", "update-user", "change-user-password"):
+        for operation in ("create-user", "update-user", "change-user-password", "reset-user-traffic"):
             with self.subTest(operation=operation):
                 result, text, diagnostic = self.invoke(self.reply(0, acknowledgement), operation=operation)
                 self.assertEqual(result, 0)
@@ -120,6 +120,8 @@ class ClientOutcomeTest(unittest.TestCase):
         _, _, diagnostic = self.invoke(None, operation="create-user")
         self.assertIn("retain the original ID and inputs", diagnostic)
         self.assertIn("Existence alone does not prove", diagnostic)
+        _, _, diagnostic = self.invoke(None, operation="reset-user-traffic")
+        self.assertIn("A second reset can clear traffic reported since the first attempt", diagnostic)
 
     def test_token_inputs_are_bounded_and_fail_without_transport(self):
         with tempfile.TemporaryDirectory(prefix="ww-api-token-") as directory:

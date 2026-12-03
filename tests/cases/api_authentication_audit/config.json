@@ -47,7 +47,8 @@
                   "get-user",
                   "create-user",
                   "update-user",
-                  "change-user-password"
+                  "change-user-password",
+                  "reset-user-traffic"
                 ]
               }
             ]

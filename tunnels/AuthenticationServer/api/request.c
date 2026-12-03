@@ -1,4 +1,5 @@
 #include "AuthenticationServer/api.h"
+#include "AuthenticationServer/edit_token.h"
 
 bool authenticationserverApiExpired(uint64_t deadline_ms)
 {
@@ -100,15 +101,23 @@ const char *authenticationserverApiParse(sbuf_t *message, const node_api_call_co
         if (! cJSON_IsObject(body) || ! integerLexemes(text, length))
             error = "invalid_request";
     }
-    bool has_id = false;
+    const bool needs_id = kind == kAuthenticationServerApiGetUser || kind == kAuthenticationServerApiResetUserTraffic;
+    bool       has_id = false, has_match = false;
     for (const cJSON *field = body != NULL ? body->child : NULL; error == NULL && field != NULL; field = field->next)
     {
-        if (kind == kAuthenticationServerApiGetUser && strcmp(field->string, "id") == 0)
+        if (needs_id && strcmp(field->string, "id") == 0)
         {
             if (! cJSON_IsString(field) ||
                 (! authenticationserverApiUnsignedDecimal(field->valuestring, &request->id) || request->id == 0))
                 error = "invalid_request";
             has_id = true;
+        }
+        else if (kind == kAuthenticationServerApiResetUserTraffic && strcmp(field->string, "if_match") == 0)
+        {
+            if (! cJSON_IsString(field) ||
+                ! authenticationserverEditTokenParse(field->valuestring, request->instance_id, &request->revision))
+                error = "invalid_request";
+            has_match = true;
         }
         else if (kind == kAuthenticationServerApiListUsers && strcmp(field->string, "limit") == 0)
         {
@@ -126,7 +135,7 @@ const char *authenticationserverApiParse(sbuf_t *message, const node_api_call_co
         else
             error = "invalid_request";
     }
-    if (error == NULL && kind == kAuthenticationServerApiGetUser && ! has_id)
+    if (error == NULL && ((needs_id && ! has_id) || (kind == kAuthenticationServerApiResetUserTraffic && ! has_match)))
         error = "invalid_request";
     cJSON_Delete(body);
     bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), message);

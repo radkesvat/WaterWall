@@ -618,7 +618,7 @@ counter rebasing clears it. Final tunnel destruction releases this RAM state wit
 The server retains a bounded checkpoint per configured client beyond session expiry/replacement. Independent client
 processes need different configured names. A lost/superseded epoch with an unresolved batch enters
 `kAuthenticationClientStateContinuityError`, keeps the batch, closes the transport and stops automatic synchronization
-until the operator resolves the accounting condition. No reconciliation/reset API is provided. With no uncertain batch, continuity loss during Authenticate can resume through fresh enrollment and pull; a contradiction inside a page remains terminal. This guarantee covers
+until the operator resolves the accounting condition. A server traffic reset preserves the producer checkpoint and cannot resolve a continuity error. With no uncertain batch, continuity loss during Authenticate can resume through fresh enrollment and pull; a contradiction inside a page remains terminal. This guarantee covers
 connection loss while both processes run; it does not provide accounting recovery across process crashes/restarts.
 An ACK means acceptance in server memory, not a disk save. Periodic/final database saving does not persist accounting
 checkpoints. Client restart may lose unreported usage; server restart may lose acknowledged usage since its last
@@ -627,13 +627,17 @@ successful save and loses retry checkpoints. Shutdown does not guarantee final u
 Cumulative traffic and the earliest accepted first-use timestamp belong to the server aggregate. Remote `UpdateUser` edits select a durable
 ID and patch configuration only, preserving counters, creation/first-use metadata, credentials and runtime state.
 Configuration patches require `allow-user-write`; traffic batches require `allow-stats-push`. These permissions are
-independent. There is no remote usage-reset operation.
+independent. An operator with the separate `reset-user-traffic` permission can clear one user's
+accepted upload and download on AuthenticationServer. A pull using a snapshot captured before the
+reset can still install the earlier totals. When the client installs a snapshot captured after the
+reset, it adds its outstanding local usage to the new baseline. A batch that already committed
+before the reset can be acknowledged again without charging it twice.
 
 Active outbound connections and IP reservations are local runtime admission state, not global telemetry. Stored/imported
 IP, device, connection and speed statistics are neither a reliable live global occupancy view nor admission input.
 Future connection reporting needs per-producer snapshots, ordering and expiry; speed needs measurement windows and
 freshness, with missing samples distinct from zero. Distinct-IP reporting needs identity sets, windows and deduplication
-across producers. Devices need defined identity and collection. No such reporting or reset mechanism is implemented.
+across producers. Devices need defined identity and collection. The traffic reset affects only the two byte counters.
 
 ## Implementation details
 

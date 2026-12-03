@@ -127,8 +127,9 @@ Startup preparation rejects missing targets or unregistered operations. Runtime
 requests without the exact permission return `forbidden`; admitted requests reuse
 the immutable descriptor resolved during preparation. An
 existing `TunnelApi` symbol does not automatically expose an external operation.
-Each write needs its own explicit operation permission; read, edit, create and
-password-administration permissions do not imply one another.
+For AuthenticationServer, grant `get-user-with-password` to read stored plaintext passwords and
+`reset-user-traffic` to clear accepted traffic. Both require their own exact entry in
+the operator’s `operations` list. Existing `get-user` and `list-users` grants return redacted views.
 
 Whenever an APIServer is configured, every loaded configuration needs a nonempty
 unique logical `name`. Selectors never name files or load another configuration.

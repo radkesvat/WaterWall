@@ -152,8 +152,10 @@ bool authenticationclientPrepareTableDebt(authenticationclient_tstate_t *ts, use
     {
         authenticationclient_accounting_entry_t *entry   = &entries[i];
         const bool                               present = usersLookupByIdentifier(dest, entry->id) != NULL;
-        if (entry->detached && present)
+        if (present && (entry->delta.u != 0 || entry->delta.d != 0))
         {
+            /* The first pass carried visible debt. Restore any remainder hidden by
+             * saturation when a reset frees headroom, or all debt for a returning ID. */
             user_ud_t visible = {0};
             user_t   *old     = usersLookupByIdentifier(ts->users, entry->id);
             if (old != NULL)
@@ -162,11 +164,10 @@ bool authenticationclientPrepareTableDebt(authenticationclient_tstate_t *ts, use
                 userGetAccountingSnapshot(old, &current);
                 visible = authenticationclientOwedTraffic(ts, &current);
             }
-            if (usersAddTrafficByIdentifier(dest,
-                                            entry->id,
-                                            authenticationclientCounterDelta(entry->delta.u, visible.u),
-                                            authenticationclientCounterDelta(entry->delta.d, visible.d)) !=
-                kUsersUpdateResultOk)
+            const user_ud_t missing = {.u = authenticationclientCounterDelta(entry->delta.u, visible.u),
+                                       .d = authenticationclientCounterDelta(entry->delta.d, visible.d)};
+            if ((missing.u != 0 || missing.d != 0) &&
+                usersAddTrafficByIdentifier(dest, entry->id, missing.u, missing.d) != kUsersUpdateResultOk)
                 goto failed;
         }
         entry->detached = ! present;
