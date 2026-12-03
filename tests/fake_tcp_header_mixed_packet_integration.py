@@ -335,7 +335,7 @@ def run(binary, directory, encrypted=False):
         assert not set(TUN_NAMES) & {item["ifname"] for item in json.loads(command("ip", "-j", "link", "show"))}, \
             "TUN interface survived peer shutdown"
         assert "WWCAP" not in iptables("-S", "INPUT"), "capture rules survived shutdown"
-        assert "WWCAP" not in iptables("-t", "raw", "-S", "PREROUTING"), "early capture rules survived shutdown"
+        assert "WWCAP" not in iptables("-t", "raw", "-S"), "capture rules or private chains survived shutdown"
         assert "WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT")
 
 

@@ -358,8 +358,8 @@ Current implementation behavior:
 
 On Linux, nonempty protocol exclusions, whether configured directly or derived
 from `capture-protocols`, require the iptables `bpf` match (`xt_bpf`). One
-fixed-size classic BPF predicate checks the IPv4 Protocol byte in every
-NFQUEUE rule. It also handles fragments and protocol zero
+fixed-size classic BPF predicate checks the IPv4 Protocol byte in each entry
+jump and NFQUEUE rule. It also handles fragments and protocol zero
 without interpreting transport headers. Insertion, rollback and deletion use
 identical predicates. Missing matcher support fails startup and rolls back
 installed rules. An unrestricted protocol selection adds no protocol matcher.
@@ -372,10 +372,13 @@ backlogs and other TCP parameters before creating NFQUEUE resources. The core
 only Capture's sysctl tuning batch. Per-device `kernel-queue-tune`, the netlink
 operations and iptables commands needed to configure NFQUEUE remain independent.
 
-Linux capture installs
-NFQUEUE rules in `raw PREROUTING`, matching each source range and its protocol
-filters with `--dst-type LOCAL`. This captures local-unicast destinations only;
-ordinary transit traffic, broadcasts and multicast remain in the host stack.
+Linux capture installs one rule per source range in `raw PREROUTING`. Each rule
+checks the source, `--dst-type LOCAL` and the selected protocols. With one
+active receive queue, the rule sends matching packets directly to NFQUEUE.
+This applies with one worker, with `multi-queue: false`, and after a successful
+fallback to one queue. With multiple receive queues, the rule jumps to the
+device's private raw-table chain for queue selection. Ordinary transit traffic,
+broadcasts and multicast continue through the host stack.
 Active capture returns `NF_DROP` before conntrack, DNAT and the normal routing
 decision, then dispatches the captured copy. Selected input does not traverse
 later host firewall hooks. No incoming NOTRACK rules are installed.
@@ -386,12 +389,14 @@ PMTU discovery; necessary ICMP errors still need to reach the responsible stack.
 `skip-sysctl` does not disable queue-rule setup.
 
 The coordinator services prepared inactive queues with `NF_ACCEPT` during rule
-installation. Capture activates once all selected queue rules are installed.
-If multiqueue installation fails, WaterWall removes the partial rules and retries
-one receive queue. Failed single-queue installation or incomplete rollback fails
-startup. Cleanup tracks failed or outcome-unknown queue commands against the
-raw PREROUTING chain, retaining ownership for retry. Reader failure requests
-orderly shutdown, whose lifecycle owner performs rule cleanup.
+installation. Capture activates after every range's rule is in place. With
+multiple queues, WaterWall populates the private chain before publishing its
+entry jumps. Cleanup removes the jumps first, then the queue rules and the
+empty chain. After a multiqueue rule installation fails, WaterWall completes
+cleanup and drains the queues before installing direct rules. If a command
+times out, WaterWall inspects the raw table and reports unresolved ownership
+with the chain name. Reader failure
+requests orderly shutdown, whose lifecycle owner performs cleanup.
 
 On Linux, the NFQUEUE rules use `--queue-bypass`. If WaterWall is not listening
 on the queue, matching packets continue through the host firewall instead of
@@ -400,9 +405,9 @@ rules in the queued table are skipped. With early capture, accepted input can
 undergo normal conntrack processing. This is a fail-open availability policy:
 packets are not captured or transformed while no listener exists. It does not
 make queue overflow fail-open while WaterWall remains bound to the queue.
-WaterWall avoids queue numbers already referenced by either filter INPUT or
-raw PREROUTING rules. A
-failed startup closes its queues; complete rollback permits a later restart.
+WaterWall avoids queue numbers referenced in `filter INPUT` or any raw-table
+chain, including private chains left by an earlier process. A failed startup
+closes its queues. Complete rollback permits a later restart.
 Unresolved rule cleanup or an inactive queue I/O failure makes that capture-device
 object non-restartable. Closing the queues activates `--queue-bypass` for any
 NFQUEUE rule that could not be removed. Before capture activation and
