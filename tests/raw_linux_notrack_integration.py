@@ -151,7 +151,7 @@ def run(binary, directory):
                 assert process.wait(timeout=15) in (0, 143)
                 remaining = iptables("-t", "raw", "-S", "OUTPUT")
                 assert "WWRAW_NOTRACK_" not in remaining and "foreign-notrack" in remaining, remaining
-                assert "WWCAP" not in iptables("-t", "raw", "-S", "PREROUTING")
+                assert "WWCAP" not in iptables("-t", "raw", "-S")
 
 
 def main():

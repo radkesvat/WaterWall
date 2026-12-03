@@ -163,6 +163,12 @@ static capturedevice_command_status_t capturedeviceRunCommandCapture(capture_dev
             LOGE("CaptureDevice: failed to execute command %s", command_name);
             status = kCapturedeviceCommandSpawnFailed;
         }
+        else if (result.exit_code < 0 || result.exit_code > 128)
+        {
+            /* The supervisor encodes a signal as 128 + signo. A lost
+             * wait status or signal can follow a committed mutation. */
+            status = kCapturedeviceCommandExitUnknown;
+        }
         else
         {
             status = kCapturedeviceCommandFailed;
@@ -300,25 +306,25 @@ static void capturedeviceAppendProtocolFilter(const char **argv, size_t capacity
     argv[count]   = NULL;
 }
 
-static capturedevice_command_status_t capturedeviceRunIptablesQueueRuleWithContext(
-    capture_device_t *cdev, const char *operation, const char *cidr, uint32_t queue_number, const char *rule_comment,
-    const char *protocol_filter, const char *steering_filter, unsigned remaining_queues)
+/* Direct NFQUEUE rules, private-chain queue rules and parent jumps all
+ * use the same source/local/protocol admission. */
+static capturedevice_command_status_t capturedeviceRunIptablesRule(
+    capture_device_t *cdev, const char *operation, const char *chain, const char *cidr, const char *jump_chain,
+    uint32_t queue_number, const char *rule_comment, const char *protocol_filter, const char *steering_filter,
+    unsigned remaining_queues)
 {
-    char queue_number_arg[16];
-    stringNPrintf(queue_number_arg, sizeof(queue_number_arg), "%u", queue_number);
-
     char lock_wait_arg[16];
     stringNPrintf(lock_wait_arg, sizeof(lock_wait_arg), "%d", kCaptureIptablesLockWaitSeconds);
 
-    /* Twenty-two base arguments, two four-argument BPF matches, six statistic
-     * arguments and the terminating NULL. */
+    /* A queue rule uses 22 base arguments, two four-argument BPF matches,
+     * six statistic arguments and the terminating NULL. */
     const char *argv[37] = {"iptables",
                             "-w",
                             lock_wait_arg,
                             "-t",
                             "raw",
                             operation,
-                            "PREROUTING",
+                            chain,
                             "-s",
                             cidr,
                             "-m",
@@ -330,11 +336,16 @@ static capturedevice_command_status_t capturedeviceRunIptablesQueueRuleWithConte
                             "--comment",
                             rule_comment,
                             "-j",
-                            "NFQUEUE",
-                            "--queue-num",
-                            queue_number_arg,
-                            "--queue-bypass",
+                            jump_chain == NULL ? "NFQUEUE" : jump_chain,
                             NULL};
+    char        queue_number_arg[16];
+    if (jump_chain == NULL)
+    {
+        stringNPrintf(queue_number_arg, sizeof(queue_number_arg), "%u", queue_number);
+        argv[19] = "--queue-num";
+        argv[20] = queue_number_arg;
+        argv[21] = "--queue-bypass";
+    }
     capturedeviceAppendProtocolFilter(argv, ARRAY_SIZE(argv), protocol_filter);
     capturedeviceAppendProtocolFilter(argv, ARRAY_SIZE(argv), steering_filter);
     char probability_arg[16];
@@ -359,12 +370,12 @@ static capturedevice_command_status_t capturedeviceRunIptablesQueueRuleWithConte
     return capturedeviceRunCommand(cdev, "iptables", argv);
 }
 
-capturedevice_command_status_t capturedeviceRunIptablesQueueRule(const char *operation, const char *cidr,
-                                                                 uint32_t queue_number, const char *rule_comment,
-                                                                 const char *protocol_filter)
+capturedevice_command_status_t capturedeviceRunIptablesQueueRule(const char *operation, const char *chain,
+                                                                 const char *cidr, uint32_t queue_number,
+                                                                 const char *rule_comment, const char *protocol_filter)
 {
-    return capturedeviceRunIptablesQueueRuleWithContext(
-        NULL, operation, cidr, queue_number, rule_comment, protocol_filter, "", 0);
+    return capturedeviceRunIptablesRule(
+        NULL, operation, chain, cidr, NULL, queue_number, rule_comment, protocol_filter, "", 0);
 }
 
 static capturedevice_command_status_t capturedeviceReadIptablesRules(capture_device_t *cdev, const char *table,
@@ -394,9 +405,9 @@ capturedevice_command_status_t capturedeviceReadIptablesInputRules(char **input_
     return capturedeviceReadIptablesRules(NULL, "filter", "INPUT", input_rules);
 }
 
-capturedevice_command_status_t capturedeviceReadIptablesPreroutingRules(char **prerouting_rules)
+capturedevice_command_status_t capturedeviceReadIptablesRawRules(char **raw_rules)
 {
-    return capturedeviceReadIptablesRules(NULL, "raw", "PREROUTING", prerouting_rules);
+    return capturedeviceReadIptablesRules(NULL, "raw", NULL, raw_rules);
 }
 
 static const char *capturedeviceCommandStatusName(capturedevice_command_status_t status)
@@ -413,6 +424,8 @@ static const char *capturedeviceCommandStatusName(capturedevice_command_status_t
         return "timeout";
     case kCapturedeviceCommandOutputTooLarge:
         return "output limit exceeded";
+    case kCapturedeviceCommandExitUnknown:
+        return "lost or signaled command exit";
     default:
         return "unknown failure";
     }
@@ -421,7 +434,7 @@ static const char *capturedeviceCommandStatusName(capturedevice_command_status_t
 static bool capturedeviceCommandOutcomeMayBeUnknown(capturedevice_command_status_t status)
 {
     return status == kCapturedeviceCommandTimedOut || status == kCapturedeviceCommandSpawnFailed ||
-           status == kCapturedeviceCommandOutputTooLarge;
+           status == kCapturedeviceCommandOutputTooLarge || status == kCapturedeviceCommandExitUnknown;
 }
 
 static void capturedeviceMarkQueueOption(const char *input_rules, const char *option, bool is_range, bool *used)
@@ -474,16 +487,16 @@ static void capturedeviceMarkQueueOption(const char *input_rules, const char *op
     }
 }
 
-bool capturedeviceSelectUnusedQueueRange(const char *input_rules, const char *prerouting_rules, uint16_t start,
-                                         uint16_t count, uint16_t *selected)
+bool capturedeviceSelectUnusedQueueRange(const char *input_rules, const char *raw_rules, uint16_t start, uint16_t count,
+                                         uint16_t *selected)
 {
-    assert(input_rules != NULL && prerouting_rules != NULL && selected != NULL && count > 0);
+    assert(input_rules != NULL && raw_rules != NULL && selected != NULL && count > 0);
 
     bool *used = memoryAllocateZero(((size_t) UINT16_MAX + 1U) * sizeof(*used));
     capturedeviceMarkQueueOption(input_rules, "--queue-num", false, used);
     capturedeviceMarkQueueOption(input_rules, "--queue-balance", true, used);
-    capturedeviceMarkQueueOption(prerouting_rules, "--queue-num", false, used);
-    capturedeviceMarkQueueOption(prerouting_rules, "--queue-balance", true, used);
+    capturedeviceMarkQueueOption(raw_rules, "--queue-num", false, used);
+    capturedeviceMarkQueueOption(raw_rules, "--queue-balance", true, used);
 
     for (uint32_t offset = 0; offset <= UINT16_MAX; ++offset)
     {
@@ -517,10 +530,10 @@ bool capturedeviceSelectUnusedQueueRange(const char *input_rules, const char *pr
     return false;
 }
 
-bool capturedeviceSelectUnusedQueueNumber(const char *input_rules, const char *prerouting_rules, uint16_t start,
+bool capturedeviceSelectUnusedQueueNumber(const char *input_rules, const char *raw_rules, uint16_t start,
                                           uint16_t *selected)
 {
-    return capturedeviceSelectUnusedQueueRange(input_rules, prerouting_rules, start, 1, selected);
+    return capturedeviceSelectUnusedQueueRange(input_rules, raw_rules, start, 1, selected);
 }
 
 bool capturedeviceChooseQueueRange(uint16_t count, uint16_t *selected)
@@ -534,20 +547,19 @@ bool capturedeviceChooseQueueRange(uint16_t count, uint16_t *selected)
         return false;
     }
 
-    char *prerouting_rules = NULL;
-    status                 = capturedeviceReadIptablesPreroutingRules(&prerouting_rules);
+    char *raw_rules = NULL;
+    status          = capturedeviceReadIptablesRawRules(&raw_rules);
     if (status != kCapturedeviceCommandOk)
     {
-        LOGE(
-            "CaptureDevice: cannot safely select an NFQUEUE number because raw PREROUTING rules could not be read (%s)",
-            capturedeviceCommandStatusName(status));
+        LOGE("CaptureDevice: cannot safely select an NFQUEUE number because raw table rules could not be read (%s)",
+             capturedeviceCommandStatusName(status));
         memoryFree(input_rules);
         return false;
     }
     const bool found = capturedeviceSelectUnusedQueueRange(
-        input_rules, prerouting_rules, GSTATE.capturedevice_queue_start_number, count, selected);
+        input_rules, raw_rules, GSTATE.capturedevice_queue_start_number, count, selected);
     memoryFree(input_rules);
-    memoryFree(prerouting_rules);
+    memoryFree(raw_rules);
     if (! found)
     {
         LOGE("CaptureDevice: no contiguous range of %u unreferenced NFQUEUE numbers is available",
@@ -571,18 +583,22 @@ enum
 typedef enum capture_owned_rule_kind_e
 {
     kCaptureOwnedFlow,
-    kCaptureOwnedOpaque
+    kCaptureOwnedOpaque,
+    kCaptureOwnedEntry
 } capture_owned_rule_kind_t;
+
+static const char *capturedeviceRuleKindName(capture_owned_rule_kind_t kind)
+{
+    static const char *const names[] = {"flow NFQUEUE", "opaque NFQUEUE", "entry jump"};
+    return names[kind];
+}
 
 static void capturedeviceFormatRuleComment(const capture_device_t *cdev, size_t index, capture_owned_rule_kind_t kind,
                                            char *comment, size_t comment_size)
 {
-    stringNPrintf(comment,
-                  comment_size,
-                  "%s_%016llX_%016zX",
-                  kind == kCaptureOwnedOpaque ? "WWCAP_OPAQUE" : "WWCAP",
-                  (unsigned long long) cdev->rule_token,
-                  index);
+    static const char *const prefixes[] = {"WWCAP", "WWCAP_OPAQUE", "WWCAP_ENTRY"};
+    stringNPrintf(
+        comment, comment_size, "%s_%016llX_%016zX", prefixes[kind], (unsigned long long) cdev->rule_token, index);
 }
 
 uint32_t capturedevicePendingRangeCount(const capture_device_t *cdev)
@@ -595,7 +611,7 @@ uint32_t capturedevicePendingRangeCount(const capture_device_t *cdev)
     for (uint32_t i = 0; i < cdev->capture_range_count; ++i)
     {
         const size_t first         = (size_t) i * cdev->queue_count;
-        bool         range_pending = false;
+        bool         range_pending = cdev->entry_states != NULL && cdev->entry_states[i] != kCaptureRuleAbsent;
         for (uint16_t lane = 0; lane < cdev->queue_count && ! range_pending; ++lane)
         {
             range_pending = cdev->rule_states[first + lane].queue != kCaptureRuleAbsent ||
@@ -609,31 +625,42 @@ uint32_t capturedevicePendingRangeCount(const capture_device_t *cdev)
     return pending;
 }
 
+bool capturedeviceFirewallCleanupPending(const capture_device_t *cdev)
+{
+    return cdev->chain_state != kCaptureRuleAbsent || capturedevicePendingRangeCount(cdev) != 0;
+}
+
 static size_t capturedeviceRuleCount(const capture_device_t *cdev, capture_owned_rule_kind_t kind)
 {
     if (cdev->queue_count == 0 || (kind == kCaptureOwnedOpaque && cdev->queue_count == 1))
     {
         return 0;
     }
-    return (size_t) cdev->capture_range_count * cdev->queue_count;
+    return kind == kCaptureOwnedEntry ? cdev->capture_range_count
+                                      : (size_t) cdev->capture_range_count * cdev->queue_count;
 }
 
 static capture_rule_state_t *capturedeviceRuleState(capture_device_t *cdev, size_t index,
                                                     capture_owned_rule_kind_t kind)
 {
+    if (kind == kCaptureOwnedEntry)
+        return &cdev->entry_states[index];
     return kind == kCaptureOwnedOpaque ? &cdev->rule_states[index].opaque : &cdev->rule_states[index].queue;
 }
 
-static const char *capturedeviceRuleCidr(const capture_device_t *cdev, size_t index)
+static const char *capturedeviceRuleCidr(const capture_device_t *cdev, size_t index, capture_owned_rule_kind_t kind)
 {
-    return cdev->capture_cidrs[index / cdev->queue_count];
+    return cdev->capture_cidrs[kind == kCaptureOwnedEntry ? index : index / cdev->queue_count];
 }
 
 static capturedevice_command_status_t capturedeviceRunOwnedRule(capture_device_t *cdev, size_t index,
                                                                 capture_owned_rule_kind_t kind, const char *operation,
                                                                 const char *comment)
 {
-    const char                         *cidr  = capturedeviceRuleCidr(cdev, index);
+    const char *cidr = capturedeviceRuleCidr(cdev, index, kind);
+    if (kind == kCaptureOwnedEntry)
+        return capturedeviceRunIptablesRule(
+            cdev, operation, "PREROUTING", cidr, cdev->chain_name, 0, comment, cdev->protocol_filter, "", 0);
     const struct capture_linux_queue_s *queue = &cdev->queues[index % cdev->queue_count];
     char                                opaque_filter[kCaptureLinuxSteeringFilterSize];
     if (kind == kCaptureOwnedOpaque)
@@ -641,15 +668,71 @@ static capturedevice_command_status_t capturedeviceRunOwnedRule(capture_device_t
     /* INSERT reverses ascending lane order. Conditional probabilities 1/N,
      * 1/(N-1), ... give each opaque queue the same expected share, with lane
      * zero's unconditional tail ensuring every eligible packet is selected. */
-    return capturedeviceRunIptablesQueueRuleWithContext(
-        cdev,
-        operation,
-        cidr,
-        queue->number,
-        comment,
-        cdev->protocol_filter,
-        kind == kCaptureOwnedOpaque ? opaque_filter : queue->steering_filter,
-        kind == kCaptureOwnedOpaque ? (unsigned) (index % cdev->queue_count) + 1 : 0);
+    return capturedeviceRunIptablesRule(cdev,
+                                        operation,
+                                        cdev->chain_name,
+                                        cidr,
+                                        NULL,
+                                        queue->number,
+                                        comment,
+                                        cdev->protocol_filter,
+                                        kind == kCaptureOwnedOpaque ? opaque_filter : queue->steering_filter,
+                                        kind == kCaptureOwnedOpaque ? (unsigned) (index % cdev->queue_count) + 1 : 0);
+}
+
+/* Consume one iptables -S argument without matching text inside another
+ * argument (e.g. a quoted comment or a multi-word BPF program). A newline
+ * outside a quoted argument delimits the rule. Our generated names and
+ * comments contain only letters, digits and underscores. */
+static bool capturedeviceMatchRuleWord(const char **cursor, const char *expected)
+{
+    const char *word  = *cursor + strspn(*cursor, " \t");
+    const char *end   = word;
+    char        quote = '\0';
+    while (*end != '\0' && (quote != '\0' || (*end != ' ' && *end != '\t' && *end != '\n')))
+    {
+        if (*end == '\\' && end[1] != '\0')
+        {
+            end += 2;
+            continue;
+        }
+        if (quote != '\0' && *end == quote)
+            quote = '\0';
+        else if (quote == '\0' && (*end == '"' || *end == '\''))
+            quote = *end;
+        ++end;
+    }
+
+    *cursor       = end + strspn(end, " \t");
+    size_t length = (size_t) (end - word);
+    if (length >= 2 && (*word == '"' || *word == '\'') && end[-1] == *word)
+    {
+        ++word;
+        length -= 2;
+    }
+    return length == strlen(expected) && memcmp(word, expected, length) == 0;
+}
+
+/* A chain declaration and a reference to its name are different objects.
+ * A rule identity is its exact comment within the expected chain. */
+static bool capturedeviceSnapshotContains(const char *rules, const char *chain, const char *comment)
+{
+    while (*rules != '\0')
+    {
+        const bool operation_matches = capturedeviceMatchRuleWord(&rules, comment == NULL ? "-N" : "-A");
+        const bool chain_matches     = capturedeviceMatchRuleWord(&rules, chain) && operation_matches;
+        if (chain_matches && comment == NULL && (*rules == '\n' || *rules == '\0'))
+            return true;
+        while (*rules != '\0' && *rules != '\n')
+        {
+            if (capturedeviceMatchRuleWord(&rules, "--comment") && comment != NULL &&
+                capturedeviceMatchRuleWord(&rules, comment) && chain_matches)
+                return true;
+        }
+        if (*rules == '\n')
+            ++rules;
+    }
+    return false;
 }
 
 static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, capture_owned_rule_kind_t kind)
@@ -666,11 +749,11 @@ static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, capture_o
     }
 
     char                          *rules  = NULL;
-    capturedevice_command_status_t status = capturedeviceReadIptablesRules(cdev, "raw", "PREROUTING", &rules);
+    capturedevice_command_status_t status = capturedeviceReadIptablesRules(cdev, "raw", NULL, &rules);
     if (status != kCapturedeviceCommandOk)
     {
         LOGE("CaptureDevice: could not reconcile outcome-unknown %s rules (%s)",
-             kind == kCaptureOwnedOpaque ? "opaque NFQUEUE" : "flow NFQUEUE",
+             capturedeviceRuleKindName(kind),
              capturedeviceCommandStatusName(status));
         return false;
     }
@@ -685,7 +768,8 @@ static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, capture_o
 
         char comment[kCaptureRuleCommentSize];
         capturedeviceFormatRuleComment(cdev, i, kind, comment, sizeof(comment));
-        *state = strstr(rules, comment) != NULL ? kCaptureRuleInstalled : kCaptureRuleAbsent;
+        const char *chain = kind == kCaptureOwnedEntry ? "PREROUTING" : cdev->chain_name;
+        *state = capturedeviceSnapshotContains(rules, chain, comment) ? kCaptureRuleInstalled : kCaptureRuleAbsent;
     }
 
     memoryFree(rules);
@@ -721,8 +805,8 @@ static bool capturedeviceRemoveRuleKind(capture_device_t *cdev, capture_owned_ru
 
             LOGE("CaptureDevice: failed to remove iptables %s rule for %s (%s); %u capture ranges remain pending or "
                  "outcome-unknown",
-                 kind == kCaptureOwnedOpaque ? "opaque NFQUEUE" : "flow NFQUEUE",
-                 capturedeviceRuleCidr(cdev, index),
+                 capturedeviceRuleKindName(kind),
+                 capturedeviceRuleCidr(cdev, index, kind),
                  capturedeviceCommandStatusName(status),
                  capturedevicePendingRangeCount(cdev));
             return false;
@@ -734,11 +818,69 @@ static bool capturedeviceRemoveRuleKind(capture_device_t *cdev, capture_owned_ru
     return true;
 }
 
+static bool capturedeviceChangeChain(capture_device_t *cdev, const char *operation, capture_rule_state_t success_state)
+{
+    assert(cdev->queue_count > 1);
+    char lock_wait_arg[16];
+    stringNPrintf(lock_wait_arg, sizeof(lock_wait_arg), "%d", kCaptureIptablesLockWaitSeconds);
+    const char *const argv[] = {"iptables", "-w", lock_wait_arg, "-t", "raw", operation, cdev->chain_name, NULL};
+    const capturedevice_command_status_t status = capturedeviceRunCommand(cdev, "iptables", argv);
+    if (status != kCapturedeviceCommandOk)
+    {
+        if (capturedeviceCommandOutcomeMayBeUnknown(status))
+            cdev->chain_state = kCaptureRuleOutcomeUnknown;
+        LOGE("CaptureDevice: iptables %s for raw chain %s failed (%s)",
+             operation,
+             cdev->chain_name,
+             capturedeviceCommandStatusName(status));
+        return false;
+    }
+    cdev->chain_state = success_state;
+    return true;
+}
+
 bool capturedeviceRemoveInstalledRules(capture_device_t *cdev)
 {
+    if (cdev->queue_count == 1)
+    {
+        assert(cdev->chain_state == kCaptureRuleAbsent);
+        return capturedeviceRemoveRuleKind(cdev, kCaptureOwnedFlow);
+    }
+    if (cdev->chain_state == kCaptureRuleAbsent)
+    {
+        assert(capturedevicePendingRangeCount(cdev) == 0);
+        return true;
+    }
+    if (cdev->chain_state == kCaptureRuleOutcomeUnknown)
+    {
+        /* -N and -X only run while there are no owned rules. On timeout,
+         * a same-named empty chain cannot identify who created it. */
+        assert(capturedevicePendingRangeCount(cdev) == 0);
+        char                                *rules  = NULL;
+        const capturedevice_command_status_t status = capturedeviceReadIptablesRules(cdev, "raw", NULL, &rules);
+        if (status != kCapturedeviceCommandOk)
+        {
+            LOGE("CaptureDevice: cannot reconcile raw chain %s (%s)",
+                 cdev->chain_name,
+                 capturedeviceCommandStatusName(status));
+            return false;
+        }
+        const bool present = capturedeviceSnapshotContains(rules, cdev->chain_name, NULL);
+        memoryFree(rules);
+        if (present)
+        {
+            LOGE("CaptureDevice: ownership of raw chain %s remains uncertain; leaving it untouched", cdev->chain_name);
+            return false;
+        }
+        cdev->chain_state = kCaptureRuleAbsent;
+        return true;
+    }
+    /* Stop publishing before dismantling either queue-rule family. */
+    if (! capturedeviceRemoveRuleKind(cdev, kCaptureOwnedEntry))
+        return false;
     const bool opaque_ok  = capturedeviceRemoveRuleKind(cdev, kCaptureOwnedOpaque);
     const bool queue_ok   = capturedeviceRemoveRuleKind(cdev, kCaptureOwnedFlow);
-    return opaque_ok && queue_ok;
+    return opaque_ok && queue_ok && capturedeviceChangeChain(cdev, "-X", kCaptureRuleAbsent);
 }
 
 char *capturedeviceFormatCidrString(const ipmask_t *range)
@@ -771,7 +913,7 @@ static bool capturedeviceInstallOwnedRuleKind(capture_device_t *cdev, capture_ow
         if (! capturedeviceReaderOperational(cdev))
         {
             LOGE("CaptureDevice: reader failed before %s rule %zu could be installed",
-                 kind == kCaptureOwnedOpaque ? "opaque NFQUEUE" : "flow NFQUEUE",
+                 capturedeviceRuleKindName(kind),
                  i);
             return false;
         }
@@ -788,8 +930,8 @@ static bool capturedeviceInstallOwnedRuleKind(capture_device_t *cdev, capture_ow
                 *state = kCaptureRuleOutcomeUnknown;
             }
             LOGE("CaptureDevice: failed to install iptables %s rule for %s (%s)",
-                 kind == kCaptureOwnedOpaque ? "opaque NFQUEUE" : "flow NFQUEUE",
-                 capturedeviceRuleCidr(cdev, i),
+                 capturedeviceRuleKindName(kind),
+                 capturedeviceRuleCidr(cdev, i, kind),
                  capturedeviceCommandStatusName(status));
             return false;
         }
@@ -797,9 +939,7 @@ static bool capturedeviceInstallOwnedRuleKind(capture_device_t *cdev, capture_ow
         *state = kCaptureRuleInstalled;
         if (! capturedeviceReaderOperational(cdev))
         {
-            LOGE("CaptureDevice: reader failed after %s rule %zu was installed",
-                 kind == kCaptureOwnedOpaque ? "opaque NFQUEUE" : "flow NFQUEUE",
-                 i);
+            LOGE("CaptureDevice: reader failed after %s rule %zu was installed", capturedeviceRuleKindName(kind), i);
             return false;
         }
     }
@@ -808,7 +948,22 @@ static bool capturedeviceInstallOwnedRuleKind(capture_device_t *cdev, capture_ow
 
 bool capturedeviceInstallRules(capture_device_t *cdev)
 {
+    assert(! capturedeviceFirewallCleanupPending(cdev));
+    if (! capturedeviceReaderOperational(cdev))
+        return false;
+    if (cdev->queue_count == 1)
+    {
+        stringCopyN(cdev->chain_name, "PREROUTING", sizeof(cdev->chain_name));
+        return capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedFlow);
+    }
+    stringNPrintf(cdev->chain_name, sizeof(cdev->chain_name), "WWCAP_%016llX", (unsigned long long) cdev->rule_token);
+    if (! capturedeviceChangeChain(cdev, "-N", kCaptureRuleInstalled))
+        return false;
+
+    /* -I preserves lane and device precedence. No entry reaches the new
+     * chain until every inner rule is installed. */
     return capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedFlow) &&
            (cdev->opaque_flow_mode != kDeviceOpaqueFlowSpread ||
-            capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedOpaque));
+            capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedOpaque)) &&
+           capturedeviceInstallOwnedRuleKind(cdev, kCaptureOwnedEntry);
 }
