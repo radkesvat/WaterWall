@@ -36,7 +36,7 @@ void authenticationserverJsonText(authenticationserver_json_writer_t *w, const c
     bytes(w, text, strlen(text));
 }
 
-/* Only owned, bounded, validated public strings reach the renderer. Rendering
+/* Only owned, bounded, validated strings reach the renderer. Rendering
  * directly into its final buffer avoids a second body-sized scratch allocation. */
 void authenticationserverJsonString(authenticationserver_json_writer_t *w, const char *text)
 {
@@ -133,6 +133,7 @@ api_result_t authenticationserverApiRenderMeasured(const node_api_call_context_t
     render(&writer, view);
     if (writer.timeout || authenticationserverApiExpired(context->deadline_ms))
     {
+        memorySecureZero(sbufGetMutablePtr(buffer), writer.used);
         bufferpoolReuseBuffer(pool, buffer);
         return (api_result_t) {.result_code = kApiResultError};
     }

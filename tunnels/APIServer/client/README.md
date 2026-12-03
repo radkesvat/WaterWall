@@ -36,6 +36,7 @@ Append one of these commands after the connection options:
 | --- | --- |
 | `status` | Read server status, database-save telemetry and audit health. |
 | `users get 42` | Read account details and a current edit token. |
+| `users get 42 --show-password` | Include the stored plaintext password in the JSON output. Requires `get-user-with-password`. |
 | `users list --limit 50` | Read one compact summary page. |
 | `users list --all --limit 50 --max-pages 100` | Follow cursors and print one complete page per JSON line. |
 | `users create 42 --set name=alice --set enabled=false` | Create the caller-selected ID and prompt twice for its initial password. |
@@ -75,6 +76,7 @@ uses uniqueness checks and needs no edit token.
 
 An uncertain write may already have committed. Read the account and explicitly
 decide what to do next. A public read cannot confirm which password is installed.
+An authorized `--show-password` read can confirm the current value.
 For a password change, explicit resubmission of the desired password with a fresh
 token establishes that password only if that new request succeeds. For creation,
 keep the original ID; finding it does not prove that this request created it or

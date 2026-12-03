@@ -36,6 +36,11 @@ static void detail(authenticationserver_json_writer_t *w, const void *value)
     AUTH_JSON_TEXT(u->enabled ? "true" : "false");
     AUTH_JSON_TEXT(",");
     STRING("name", u->name);
+    if (view->password != NULL)
+    {
+        AUTH_JSON_TEXT(",");
+        STRING("password", view->password);
+    }
     AUTH_JSON_TEXT(",");
     STRING("email", u->email);
     AUTH_JSON_TEXT(",");
@@ -80,15 +85,15 @@ static void detail(authenticationserver_json_writer_t *w, const void *value)
 #undef AUTH_JSON_TEXT
 }
 
-api_result_t authenticationserverApiGetUser(tunnel_t *t, sbuf_t *message, const node_api_call_context_t *context)
+static api_result_t getUser(tunnel_t *t, sbuf_t *message, const node_api_call_context_t *context, bool include_password)
 {
     authenticationserver_api_request_t request;
     const char *error = authenticationserverApiParse(message, context, kAuthenticationServerApiGetUser, &request);
     if (error != NULL)
         return authenticationserverApiError(context, error);
     authenticationserver_user_view_t view;
-    error =
-        authenticationserverCopyUserView(t, request.id, context->working_memory_allowance, context->deadline_ms, &view);
+    error = authenticationserverCopyUserView(
+        t, request.id, include_password, context->working_memory_allowance, context->deadline_ms, &view);
     if (error != NULL)
         return authenticationserverApiError(context, error);
     api_result_t result = authenticationserverApiRender(context,
@@ -97,9 +102,20 @@ api_result_t authenticationserverApiGetUser(tunnel_t *t, sbuf_t *message, const 
                                                             view.user.owned_string_bytes,
                                                         detail,
                                                         &view);
-    userPublicDetailDestroy(&view.user);
+    userDetailDestroy(&view.user, &view.password);
     if (result.buffer == NULL)
         return authenticationserverApiError(
             context, authenticationserverApiExpired(context->deadline_ms) ? "timeout" : "record_too_large");
     return result;
+}
+
+api_result_t authenticationserverApiGetUser(tunnel_t *t, sbuf_t *message, const node_api_call_context_t *context)
+{
+    return getUser(t, message, context, false);
+}
+
+api_result_t authenticationserverApiGetUserWithPassword(tunnel_t *t, sbuf_t *message,
+                                                        const node_api_call_context_t *context)
+{
+    return getUser(t, message, context, true);
 }

@@ -20,19 +20,27 @@ user_public_result_t usersTryCount(const users_t *users, uint64_t deadline_ms, s
 user_public_result_t usersCopyPublicDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
                                                        uint64_t deadline_ms, user_public_detail_t *out)
 {
+    return usersCopyDetailByIdentifier(users, id, max_string_bytes, deadline_ms, out, NULL);
+}
+
+user_public_result_t usersCopyDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
+                                                 uint64_t deadline_ms, user_public_detail_t *out, char **password_out)
+{
     assert(users != NULL && id != 0 && out != NULL);
     memoryZero(out, sizeof(*out));
+    if (password_out != NULL)
+        *password_out = NULL;
     if (userDeadlineExpired(deadline_ms))
         return kUserPublicTimeout;
     if (! rwlockTryReadLock((wrwlock_t *) &users->lock))
         return kUserPublicBusy;
     user_t              *user = usersIDTableLookupLocked(users, id);
     user_public_result_t result =
-        user == NULL ? kUserPublicNotFound : userCopyPublicDetail(user, max_string_bytes, deadline_ms, out);
+        user == NULL ? kUserPublicNotFound : userCopyDetail(user, max_string_bytes, deadline_ms, out, password_out);
     rwlockReadUnlock((wrwlock_t *) &users->lock);
     if (userDeadlineExpired(deadline_ms))
     {
-        userPublicDetailDestroy(out);
+        userDetailDestroy(out, password_out);
         result = kUserPublicTimeout;
     }
     return result;

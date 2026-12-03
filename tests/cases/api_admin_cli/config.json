@@ -24,12 +24,12 @@
           {
             "name": "admin",
             "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status", "get-user", "list-users", "create-user", "update-user", "change-user-password"]}]
+            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status", "get-user", "get-user-with-password", "list-users", "create-user", "update-user", "change-user-password"]}]
           },
           {
             "name": "monitor",
             "token": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status"]}]
+            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status", "get-user"]}]
           }
         ]
       }

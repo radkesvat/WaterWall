@@ -20,7 +20,7 @@ PASSWORD = "  CLI_PRIVATE_PASSWORD_SENTINEL_é\n"
 ROTATED_PASSWORD = "CLI_ROTATED_PASSWORD_SENTINEL\n"
 
 
-def command(arguments, *, stdin=None, expected=0, monitor=False, lines=False):
+def command(arguments, *, stdin=None, expected=0, monitor=False, lines=False, expected_password=None):
     environment = os.environ.copy()
     environment["WW_TEST_ADMIN_TOKEN"] = MONITOR_TOKEN if monitor else TOKEN
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -30,7 +30,12 @@ def command(arguments, *, stdin=None, expected=0, monitor=False, lines=False):
          "--config", "admin-fixture", "--node", "accounts", *arguments],
         input=stdin, capture_output=True, timeout=8, env=environment)
     stdout, stderr = result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
-    api.require(all(secret not in stdout + stderr for secret in
+    output_to_check = stdout
+    if expected_password is not None:
+        detail = json.loads(stdout)
+        api.require(detail["user"].pop("password") == expected_password, "Password read lost exact bytes")
+        output_to_check = json.dumps(detail)
+    api.require(all(secret not in output_to_check + stderr for secret in
                     (TOKEN, MONITOR_TOKEN, "CLI_PRIVATE_PASSWORD_SENTINEL", "CLI_ROTATED_PASSWORD_SENTINEL",
                      "CLIInitialAlicePassword", "CLIInitialBobPassword")), "CLI printed a credential")
     api.require(result.returncode == expected,
@@ -55,8 +60,10 @@ def main():
     initial = command(["status"])
     api.require(initial["user_count"] == "2" and initial["database_dirty"] is False
                 and initial["primary_checkpoint_valid"] is False, "Unexpected initial counts/save state")
-    first = command(["users", "get", LARGE_ID])
+    first = command(["users", "get", LARGE_ID], monitor=True)
     api.require(first["user"]["id"] == LARGE_ID, "CLI rounded an account ID")
+    diagnostic = command(["users", "get", LARGE_ID, "--show-password"], monitor=True, expected=2)
+    api.require("forbidden" in diagnostic, "Ordinary user read permission granted a privileged operation")
     created = command(["users", "create", MAX_ID, "--password-stdin", "--set", "name=CLI created"],
                       stdin=PASSWORD.encode("utf-8"))
     api.require(created["id"] == MAX_ID, "Creation acknowledgement lost the exact ID")
@@ -80,6 +87,7 @@ def main():
                        "--password-file", str(password_file)])
     api.require(int(rotated["config_revision"]) == int(enabled["config_revision"]) + 1,
                 "Password mutation did not advance revision once")
+    command(["users", "get", MAX_ID, "--show-password"], expected_password=ROTATED_PASSWORD)
     pages = command(["users", "list", "--all", "--limit", "1"], lines=True)
     api.require(len(pages) == 3 and pages[-1]["next_cursor"] is None, "CLI pagination did not complete")
     api.require({user["id"] for page in pages for user in page["users"]} == {LARGE_ID, MAX_ID, "42"},
@@ -89,8 +97,6 @@ def main():
     changed_status = command(["status"])
     api.require(changed_status["database_dirty"] is True and changed_status["primary_checkpoint_valid"] is False,
                 "Account writes lost dirty state or claimed a primary save")
-    diagnostic = command(["users", "get", LARGE_ID], monitor=True, expected=2)
-    api.require("forbidden" in diagnostic, "Operation permission was not enforced")
 
 
 if __name__ == "__main__":

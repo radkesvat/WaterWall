@@ -639,7 +639,7 @@ account under a collection read lock; public status callers should use the exist
 
 ### Management API
 
-The server explicitly registers read-only `status`, `get-user` and `list-users`,
+The server explicitly registers read-only `status`, `get-user`, `get-user-with-password` and `list-users`,
 and writable `update-user`, `create-user` and `change-user-password`, for
 [APIServer](../APIServer/description.md). Each operation takes an `application/json` body and
 returns UTF-8 JSON. Configure an independent operator token and exact permissions
@@ -656,8 +656,7 @@ Read operations do not authenticate traffic users, change accounts, synchronize
 clients or trigger a database save. `update-user` conditionally edits configuration
 in memory; `create-user` creates a fresh account with a caller-supplied ID and
 password; `change-user-password` conditionally replaces an existing account's
-credentials while preserving its identity and accounting. Each write has its own explicit permission. They expose no passwords, hashes, UUID
-credentials, WireGuard keys, producer secrets or session tokens.
+credentials while preserving its identity and accounting. Only `get-user-with-password` includes the stored password in its response. Each privileged read or write requires its own exact gateway permission.
 
 All bodies are strict JSON objects: unknown/duplicate keys, malformed UTF-8, decoded
 NUL, trailing input and incorrect types are rejected. Read bodies are limited to
@@ -745,6 +744,13 @@ excluded along with client-local accounting and runtime enforcement state.
 A missing valid ID returns `not_found`. Complete details are never truncated:
 a permitted record that exceeds the bounded operation returns `record_too_large`;
 malformed stored UTF-8 returns `invalid_record_encoding`.
+
+#### `get-user-with-password`
+
+Grant this exact operation to operators who may read account passwords on the selected server.
+Send the same `{"id":"42"}` body as `get-user`. The detail response adds `user.password`,
+containing the stored plaintext, including any whitespace. The same size and encoding
+checks apply to the complete detail. Ordinary `get-user` and list results omit this field.
 
 #### `list-users`
 
@@ -944,8 +950,8 @@ Credentials are derived using the ordinary SHA-224, SHA-256 and WireGuard helper
 UUID identity exists only for a UUID-form password. Creation time is generated
 by the server's wall-clock constructor. Usage, first-use timestamp, runtime
 counters/reservations and client-local timing start empty or zero. Creation,
-readback and synchronization do not count as first traffic. Public responses,
-including reads, never expose the password or derived identities.
+readback and synchronization do not count as first traffic. The creation acknowledgement and ordinary reads omit credentials. An operator with
+`get-user-with-password` permission can retrieve the stored password.
 
 Success returns exactly the ID and the revision/token of this transaction:
 

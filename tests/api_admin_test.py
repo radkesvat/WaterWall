@@ -195,6 +195,26 @@ class AdminTest(unittest.TestCase):
         self.assertEqual(operation, "create-user")
         self.assertEqual(body, {"id": LARGE_ID, "password": PASSWORD})
 
+    def test_explicit_password_read_returns_exact_detail(self):
+        body = detail()
+        body["user"]["password"] = "  shown-Å\n"
+        result, text, errors, call, _ = self.invoke(["users", "get", LARGE_ID, "--show-password"], [reply(body)])
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(json.loads(text), body)
+        self.assertEqual(errors, "")
+        self.assertEqual(self.request(call), ("get-user-with-password", {"id": LARGE_ID}))
+        call.assert_called_once()
+
+    def test_password_read_errors_print_no_account_data(self):
+        wrong_user = detail("42")
+        wrong_user["user"]["password"] = PASSWORD
+        forbidden = {"error": {"code": "forbidden", "message": PASSWORD}, "result": None}
+        for response in (forbidden, reply(wrong_user), reply(detail())):
+            result, text, _, call, _ = self.invoke(["users", "get", LARGE_ID, "--show-password"], [response])
+            self.assertEqual(result, 2)
+            self.assertEqual(text, "")
+            call.assert_called_once()
+
     def test_password_file_preserves_unicode_spaces_and_final_newline(self):
         with tempfile.TemporaryDirectory(prefix="ww-admin-test-") as directory:
             path = Path(directory) / "password"

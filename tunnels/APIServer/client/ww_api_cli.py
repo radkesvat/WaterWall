@@ -94,7 +94,8 @@ def unknown_outcome(operation):
                 "which password is stored. Explicitly decide whether to retry the same ID; do not select a new ID "
                 "automatically.")
     if operation == "change-user-password":
-        return ("Password-change outcome unknown: read the account again; public reads cannot prove which password "
-                "is stored. Explicitly decide whether to resubmit the desired password with the current edit token.")
+        return ("Password-change outcome unknown. Use get-user-with-password if permitted to inspect the installed "
+                "password. Otherwise read the account and explicitly decide whether to resubmit the desired password "
+                "with the current edit token.")
     return ("Update outcome unknown: read the account again and compare the intended changes before deciding "
             "whether to submit another patch with a current edit token.")

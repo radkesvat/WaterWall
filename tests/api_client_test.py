@@ -83,8 +83,8 @@ class ClientOutcomeTest(unittest.TestCase):
                 self.assertEqual(result, 2)
                 self.assertEqual(text, "")
                 self.assertIn("Password-change outcome unknown", diagnostic)
-                self.assertIn("public reads cannot prove which password", diagnostic)
-                self.assertIn("Explicitly decide whether to resubmit", diagnostic)
+                self.assertIn("get-user-with-password if permitted", diagnostic)
+                self.assertIn("explicitly decide whether to resubmit", diagnostic)
         for error in (OSError("PRIVATE_PASSWORD_SENTINEL"), ValueError("PRIVATE_PASSWORD_SENTINEL")):
             result, text, diagnostic = self.invoke(error=error)
             self.assertEqual(result, 2)

@@ -101,7 +101,22 @@ static void testOwnedDetail(void)
                 detail.timeinfo.expire_at_ms == 12 && detail.timeinfo.expire_after_first_usage_ms == 13 &&
                 detail.timeinfo.first_usage_at_ms == 14 && detail.usage.u == 15 && detail.usage.d == 16,
             "public scalar projection mismatch");
+    const char           expected_password[] = "secret-credential-18446744073709551615";
+    const size_t         with_password_size  = detail.owned_string_bytes + sizeof(expected_password);
+    user_public_detail_t privileged;
+    char                *password;
+    require(usersCopyDetailByIdentifier(&users, UINT64_MAX, with_password_size - 1, 0, &privileged, &password) ==
+                    kUserPublicTooLarge &&
+                password == NULL && privileged.name == NULL,
+            "insufficient password allowance retained a partial snapshot");
+    require(usersCopyDetailByIdentifier(&users, UINT64_MAX, with_password_size, 0, &privileged, &password) ==
+                    kUserPublicOk &&
+                privileged.owned_string_bytes == with_password_size,
+            "password detail did not account for its exact allocation");
     usersDestroy(&users);
+    require(password != NULL && strcmp(password, expected_password) == 0, "password was not an owned copy");
+    userDetailDestroy(&privileged, &password);
+    require(password == NULL, "password copy was not cleared");
     require(strcmp(detail.name, "Public name") == 0 && strcmp(detail.email, "public@example.test") == 0 &&
                 strcmp(detail.notes, "Public notes") == 0 && strcmp(detail.wireguard_allowed_ips, "10.1.0.0/24") == 0,
             "detail strings did not survive storage destruction");
