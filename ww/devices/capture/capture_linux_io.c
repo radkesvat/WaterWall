@@ -33,6 +33,7 @@ typedef struct capture_worker_reader_s
     unsigned                     pending_first;
     unsigned                     pending_count;
     log_rate_limiter_t           discard_log;
+    log_rate_limiter_t           stale_verdict_log;
     uint64_t                     received;
 } capture_worker_reader_t;
 
@@ -193,6 +194,21 @@ static void captureReaderDiscard(capture_worker_reader_t *lane, const netfilter_
              LLU(report.total));
 }
 
+/* The kernel rejected a verdict because the packet id was no longer queued
+ * (it already settled the packet, e.g. when a netfilter hook was removed).
+ * Nothing is lost on our side, so report it and keep reading. */
+static void captureReaderNoteStaleVerdict(capture_worker_reader_t *lane)
+{
+    const log_rate_limiter_report_t report =
+        logRateLimiterRecord(&lane->stale_verdict_log, kCaptureDiscardReportIntervalMs);
+    if (report.should_log)
+        LOGW("CaptureDevice: queue %u: kernel rejected %llu verdict message(s) for packets no longer queued "
+             "(total=%llu)",
+             lane->generation->device->queues[lane->wid].number,
+             LLU(report.events),
+             LLU(report.total));
+}
+
 static bool captureReaderRecordNeedsVerdict(const netfilter_packet_record_t *record)
 {
     return record->result == kNetfilterPacketReady || record->result == kNetfilterPacketDiscarded ||
@@ -292,6 +308,8 @@ static netfilter_packet_result_t captureReaderReceive(capture_worker_reader_t *l
         result = record->result = netfilterReceivePacketRecord(fd, record);
         if (captureReaderRecordNeedsVerdict(record))
             lane->record_count = 1;
+        else if (result == kNetfilterPacketStaleVerdict)
+            captureReaderNoteStaleVerdict(lane);
     }
     if (lane->record_count != 0)
     {
@@ -299,6 +317,8 @@ static netfilter_packet_result_t captureReaderReceive(capture_worker_reader_t *l
         {
             netfilter_packet_record_t *record = &lane->records[i];
             record->verdict                   = active ? NF_DROP : NF_ACCEPT;
+            if (record->result == kNetfilterPacketStaleVerdict)
+                captureReaderNoteStaleVerdict(lane);
             if (record->result == kNetfilterPacketError || record->result == kNetfilterPacketEof)
             {
                 if (lane->receive_error == 0)

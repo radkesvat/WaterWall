@@ -8,6 +8,7 @@ typedef enum netfilter_packet_result_e
     kNetfilterPacketYield,
     kNetfilterPacketEof,
     kNetfilterPacketAccepted,
+    kNetfilterPacketStaleVerdict,
     kNetfilterPacketDiscarded,
     kNetfilterPacketMalformedDiscarded,
     kNetfilterPacketReady

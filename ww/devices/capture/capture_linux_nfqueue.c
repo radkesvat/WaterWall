@@ -827,6 +827,24 @@ static netfilter_packet_result_t netfilterDecodeDatagram(sbuf_t *buff, const str
     }
 
     size_t copied_len = min(datagram_length, (size_t) kNetfilterReadBufferSize);
+    if (copied_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr)) && ((struct nlmsghdr *) message)->nlmsg_type == NLMSG_ERROR)
+    {
+        /* Verdicts carry no ACK request, so the kernel reports only failures.
+         * ENOENT means the packet id is no longer queued: the kernel already
+         * settled it, e.g. by flushing the queue when a netfilter hook was
+         * unregistered. Nothing remains to decide for that packet. */
+        struct nlmsgerr nl_err;
+        memoryCopy(&nl_err, message + NLMSG_HDRLEN, sizeof(nl_err));
+        if (nl_err.error == -ENOENT && NFNL_SUBSYS_ID(nl_err.msg.nlmsg_type) == NFNL_SUBSYS_QUEUE &&
+            (NFNL_MSG_TYPE(nl_err.msg.nlmsg_type) == NFQNL_MSG_VERDICT ||
+             NFNL_MSG_TYPE(nl_err.msg.nlmsg_type) == NFQNL_MSG_VERDICT_BATCH))
+        {
+            return kNetfilterPacketStaleVerdict;
+        }
+        /* Any other kernel error stays fatal, but reports the kernel's errno. */
+        errno = nl_err.error < 0 && nl_err.error > -4096 ? -nl_err.error : EBADMSG;
+        return kNetfilterPacketError;
+    }
     if ((msg->msg_flags & MSG_TRUNC) != 0 || datagram_length > (size_t) kNetfilterReadBufferSize)
     {
         uint32_t truncated_packet_id = 0;
