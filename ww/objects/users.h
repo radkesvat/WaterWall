@@ -410,6 +410,8 @@ bool                  usersSetUserRecordStatInterval(users_t *users, user_t *use
 bool                  usersAddTraffic(users_t *users, user_t *user, uint64_t upload_bytes, uint64_t download_bytes);
 users_update_result_t usersAddTrafficByIdentifier(users_t *users, uint64_t id, uint64_t upload_bytes,
                                                   uint64_t download_bytes);
+/* Try collection read and stats write ownership. Only authoritative upload/download totals are cleared. */
+users_update_result_t usersTryResetTrafficByIdentifier(users_t *users, uint64_t id, uint64_t deadline_ms);
 /*
  * Moves process-local runtime enforcement state from matching users in src to
  * dest, keyed by durable id. The function acquires both database write locks

@@ -40,6 +40,29 @@ users_update_result_t usersAddTrafficByIdentifier(users_t *users, uint64_t id, u
     return user != NULL ? kUsersUpdateResultOk : kUsersUpdateResultUserNotFound;
 }
 
+users_update_result_t usersTryResetTrafficByIdentifier(users_t *users, uint64_t id, uint64_t deadline_ms)
+{
+    assert(users != NULL && id != 0);
+    if (! rwlockTryReadLock(&users->lock))
+        return kUsersUpdateResultBusy;
+    user_t               *user   = usersIDTableLookupLocked(users, id);
+    users_update_result_t result = kUsersUpdateResultOk;
+    if (user == NULL)
+        result = kUsersUpdateResultUserNotFound;
+    else if (! rwlockTryWriteLock(&user->stats_lock))
+        result = kUsersUpdateResultBusy;
+    else
+    {
+        if (userDeadlineExpired(deadline_ms))
+            result = kUsersUpdateResultTimeout;
+        else
+            user->stats.traffic = (user_ud_t) {0};
+        rwlockWriteUnlock(&user->stats_lock);
+    }
+    rwlockReadUnlock(&users->lock);
+    return result;
+}
+
 void usersMoveRuntimeStateWithLocks(user_t *dest, user_t *src)
 {
     if (dest == src)

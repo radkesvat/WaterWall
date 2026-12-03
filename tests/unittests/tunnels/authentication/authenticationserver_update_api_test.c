@@ -86,7 +86,7 @@ static cJSON *callBytes(const void *body, size_t size, const char *error)
     sbufSetLength(input, (uint32_t) size);
     const bool     was_dirty = state()->database_dirty;
     const uint64_t revision  = state()->store.config_revision;
-    api_result_t   result    = nodeApiFind(server, "update-user")->handler(server, input, &context);
+    api_result_t   result    = nodeApiFind(server, context.operation)->handler(server, input, &context);
     twfRequire(result.result_code == (error == NULL ? kApiResultOk : kApiResultError), "incorrect update result");
     twfRequire(result.buffer != NULL, "missing update result body");
     twfRequire(state()->database_dirty == (was_dirty || error == NULL),
@@ -127,6 +127,66 @@ static void edit(uint64_t id, const char *patch, const char *error)
     token(match);
     requestText(body, sizeof(body), id, match, patch);
     call(body, error);
+}
+
+static void resetRequest(char body[128], uint64_t id)
+{
+    char match[49];
+    token(match);
+    snprintf(body, 128, "{\"id\":\"%" PRIu64 "\",\"if_match\":\"%s\"}", id, match);
+}
+
+static void resetTraffic(void)
+{
+    authenticationserver_tstate_t *ts   = state();
+    user_t                        *user = usersLookupByIdentifier(&ts->store.users, 42),
+           *other                       = usersLookupByIdentifier(&ts->store.users, 43);
+    const uint64_t stats_revision       = ts->store.stats_revision;
+    userAddTraffic(other, 11, 12);
+    userAddSpeed(user, 8, 9);
+    const user_traffic_limit_t limit = user->limit.traffic;
+    context.operation                = "reset-user-traffic";
+    ts->database_dirty               = false;
+    char body[128];
+    resetRequest(body, 999);
+    call(body, "not_found");
+    resetRequest(body, 42);
+    call("{\"id\":\"42\"}", "invalid_request");
+    call("{\"id\":\"42\",\"if_match\":\"\"}", "invalid_request");
+    char match[49], malformed[256];
+    token(match);
+    snprintf(malformed, sizeof(malformed), "{\"id\":\"042\",\"if_match\":\"%s\"}", match);
+    call(malformed, "invalid_request");
+    snprintf(malformed, sizeof(malformed), "{\"id\":\"42\",\"if_match\":\"%s\",\"usage\":{}}", match);
+    call(malformed, "invalid_request");
+    context.max_response_body_size = kAuthenticationServerUpdateAckCap - 1;
+    call(body, "response_too_large");
+    context.max_response_body_size = kAuthenticationServerApiBodyCap;
+    context.deadline_ms            = nodeApiNowMs();
+    call(body, "timeout");
+    context.deadline_ms      = UINT64_MAX;
+    ts->store.stats_revision = UINT64_MAX;
+    call(body, "revision_exhausted");
+    ts->store.stats_revision = stats_revision;
+    twfRequire(user->stats.traffic.u == 100 && user->stats.traffic.d == 200 && ! ts->database_dirty,
+               "refused reset mutated account");
+
+    cJSON *ack = callBytes(body, strlen(body), NULL);
+    twfRequire(strcmp(field(ack, "id")->valuestring, "42") == 0, "reset ACK named wrong account");
+    cJSON_Delete(ack);
+    twfRequire(ts->store.stats_revision == stats_revision + 1 && user->stats.traffic.u == 0 &&
+                   user->stats.traffic.d == 0 && user->stats.speed.u == 8 && user->stats.speed.d == 9 &&
+                   other->stats.traffic.u == 11 && other->stats.traffic.d == 12 &&
+                   user->timeinfo.first_usage_at_ms == 456 && user->timeinfo.created_at_ms == 123 &&
+                   user->limit.traffic.u == limit.u && user->limit.traffic.d == limit.d &&
+                   user->limit.traffic.total == limit.total && user->runtime.active_cons_out == 3,
+               "reset changed non-traffic state or failed to clear just this account");
+    userAddTraffic(user, 3, 5);
+    call(body, "conflict");
+    twfRequire(ts->store.stats_revision == stats_revision + 1 && user->stats.traffic.u == 3 &&
+                   user->stats.traffic.d == 5,
+               "replayed reset erased later usage");
+    context.operation = "update-user";
 }
 
 static void parsing(void)
@@ -487,6 +547,19 @@ static void laterPersistence(void)
     disk = readFile(backup);
     twfRequire(disk != NULL && strcmp(disk, initial) == 0, "explicit save lost previous primary recovery candidate");
     memoryFree(disk);
+    resetTraffic();
+    twfRequire(authenticationserverSaveDatabase(ts), "could not save traffic reset");
+    disk = readFile(primary);
+    twfRequire(disk != NULL, "could not read reset database");
+    saved = cJSON_Parse(disk);
+    memoryFree(disk);
+    twfRequire(usersCreate(&reloaded) && saved != NULL && usersFeedJson(&reloaded, saved),
+               "could not reload reset database");
+    cJSON_Delete(saved);
+    u = usersLookupByIdentifier(&reloaded, 42);
+    twfRequire(u != NULL && u->stats.traffic.u == 3 && u->stats.traffic.d == 5 && u->timeinfo.first_usage_at_ms == 456,
+               "saved account lost reset or later usage");
+    usersDestroy(&reloaded);
     ts->db_path     = previous_primary;
     ts->backup_path = previous_backup;
     twfRequire(unlink(primary) == 0 && unlink(backup) == 0 && rmdir(directory) == 0,
@@ -525,6 +598,14 @@ static void lockRefusal(void)
         twfRequire(threadCreate(&thread, holdLock, &holder) == kWThreadErrorNone, "lock holder start failed");
         twfRequire(semaphoreWait(&holder.acquired), "lock acquisition barrier failed");
         edit(42, "{\"enabled\":false}", i == 3 ? NULL : "busy");
+        if (locks[i] != &u->lock)
+        {
+            char body[128];
+            resetRequest(body, 42);
+            context.operation = "reset-user-traffic";
+            call(body, "busy");
+            context.operation = "update-user";
+        }
         twfRequire(atomic_load(&holder.held), "update waited for held lock");
         semaphorePost(&holder.release);
         twfRequire(threadJoin(thread) == 0, "lock holder join failed");

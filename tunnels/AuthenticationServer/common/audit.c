@@ -120,31 +120,34 @@ static void authenticationserverAuditJsonU64(authenticationserver_audit_json_t *
     authenticationserverAuditJsonBytes(json, number, (size_t) length);
 }
 
+static const char *const audit_field_names[] = {"name",
+                                                "email",
+                                                "notes",
+                                                "wireguard_allowed_ips",
+                                                "gid",
+                                                "enabled",
+                                                "record_stat_interval_ms",
+                                                "limit.traffic.u",
+                                                "limit.traffic.d",
+                                                "limit.traffic.total",
+                                                "limit.bandwidth.u",
+                                                "limit.bandwidth.d",
+                                                "limit.ips",
+                                                "limit.devices",
+                                                "limit.cons_in",
+                                                "limit.cons_out",
+                                                "time.expire_at_ms",
+                                                "time.expire_after_first_usage_ms",
+                                                "account",
+                                                "credentials",
+                                                "stats.traffic"};
+_Static_assert(ARRAY_SIZE(audit_field_names) <= 32, "audit field names must fit the 32-bit record mask");
+
 static void authenticationserverAuditRender(const authenticationserver_audit_t        *audit,
                                             const authenticationserver_audit_record_t *record,
                                             authenticationserver_audit_json_t         *json)
 {
-    static const char *const fields[] = {"name",
-                                         "email",
-                                         "notes",
-                                         "wireguard_allowed_ips",
-                                         "gid",
-                                         "enabled",
-                                         "record_stat_interval_ms",
-                                         "limit.traffic.u",
-                                         "limit.traffic.d",
-                                         "limit.traffic.total",
-                                         "limit.bandwidth.u",
-                                         "limit.bandwidth.d",
-                                         "limit.ips",
-                                         "limit.devices",
-                                         "limit.cons_in",
-                                         "limit.cons_out",
-                                         "time.expire_at_ms",
-                                         "time.expire_after_first_usage_ms",
-                                         "account",
-                                         "credentials"};
-    json->length                      = 0;
+    json->length = 0;
 #define AUTH_AUDIT_TEXT(value)   authenticationserverAuditJsonText(json, value)
 #define AUTH_AUDIT_STRING(value) authenticationserverAuditJsonString(json, value)
     AUTH_AUDIT_TEXT("{\"timestamp_ms\":");
@@ -183,13 +186,13 @@ static void authenticationserverAuditRender(const authenticationserver_audit_t  
         AUTH_AUDIT_TEXT("null");
     AUTH_AUDIT_TEXT(",\"fields\":[");
     bool comma = false;
-    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+    for (unsigned i = 0; i < ARRAY_SIZE(audit_field_names); ++i)
     {
         if ((record->fields & (1U << i)) == 0)
             continue;
         if (comma)
             AUTH_AUDIT_TEXT(",");
-        AUTH_AUDIT_STRING(fields[i]);
+        AUTH_AUDIT_STRING(audit_field_names[i]);
         comma = true;
     }
     if (record->error != NULL)
@@ -452,7 +455,7 @@ static void authenticationserverAuditSubmit(authenticationserver_audit_t *audit,
 {
     if (audit == NULL)
         return;
-    assert(operation != NULL && (fields & ~((1U << 20U) - 1U)) == 0);
+    assert(operation != NULL && ((uint64_t) fields >> ARRAY_SIZE(audit_field_names)) == 0);
     if (atomicLoadExplicit(&audit->writer_failed, memory_order_acquire))
     {
         atomicAddU64Explicit(&audit->dropped, 1, memory_order_relaxed);

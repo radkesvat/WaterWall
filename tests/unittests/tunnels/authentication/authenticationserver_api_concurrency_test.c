@@ -47,7 +47,8 @@ bool __wrap_nodeApiRegister(tunnel_t *t, const node_api_operation_t *operations,
                                                        {"get-user-with-password", true},
                                                        {"update-user", false},
                                                        {"create-user", false},
-                                                       {"change-user-password", false}};
+                                                       {"change-user-password", false},
+                                                       {"reset-user-traffic", false}};
     bool seen[sizeof(expected) / sizeof(*expected)] = {false};
     twfRequire(count == sizeof(expected) / sizeof(*expected), "AuthenticationServer operation count mismatch");
     for (size_t i = 0; i < count; ++i)

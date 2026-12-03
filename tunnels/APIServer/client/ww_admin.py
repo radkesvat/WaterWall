@@ -140,7 +140,7 @@ def parser():
     listing.add_argument("--cursor", help="Opaque cursor from the previous page")
     listing.add_argument("--all", action="store_true", help="Write one JSON page per line; never restart stale cursors")
     listing.add_argument("--max-pages", type=int, default=100, help="Safety cap for --all, 1..10000 (default: 100)")
-    for name in ("create", "update", "enable", "disable", "change-password"):
+    for name in ("create", "update", "enable", "disable", "change-password", "reset-traffic"):
         command = actions.add_parser(name)
         command.add_argument("id", help="Permanent nonzero unsigned decimal account ID")
         if name != "create":
@@ -250,7 +250,8 @@ def prepare(args):
         body["patch"] = {"enabled": args.action == "enable"}
     if args.action in ("create", "change-password"):
         body["password"] = password_input(args)
-    operation = {"create": "create-user", "change-password": "change-user-password"}.get(args.action, "update-user")
+    operation = {"create": "create-user", "change-password": "change-user-password",
+                 "reset-traffic": "reset-user-traffic"}.get(args.action, "update-user")
     return operation, body
 
 

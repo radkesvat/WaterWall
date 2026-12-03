@@ -1264,6 +1264,36 @@ static void testApiEditDuringOfflineCatchup(void)
     teardown();
 }
 
+static void testApiTrafficResetDuringOfflineCatchup(void)
+{
+    setup(1);
+    user_update_t initial = {.mask = kUserUpdateStats, .stats.traffic = {.u = 100, .d = 50}};
+    authTestPeerSetUser(server, 42, &initial);
+    start(0);
+    traffic(0, 10);
+    drop_ack = 1;
+    authenticationclientRequestPush(clients[0]);
+    const uint64_t first_use = authTestPeerFirstUse(server);
+    require(first_use != 0 && state(0)->pending_batch != NULL && authTestPeerStats(server, 42).traffic.u == 110,
+            "traffic reset lost-ACK setup failed");
+    traffic(0, 7);
+    char token[49], request[96];
+    serverEditToken(token);
+    snprintf(request, sizeof(request), "{\"id\":\"42\",\"if_match\":\"%s\"}", token);
+    cJSON_Delete(serverApi("reset-user-traffic", request, kApiResultOk));
+    const user_stat_t cleared = authTestPeerStats(server, 42);
+    require(cleared.traffic.u == 0 && cleared.traffic.d == 0 && authTestPeerSequence(server, 0) == 1,
+            "traffic reset did not clear both directions or changed the producer checkpoint");
+    pump(10);
+    pump(1);
+    pump(1);
+    require(state(0)->pending_batch == NULL && state(0)->catchup_entries_count == 0 && local(0, true) == 7 &&
+                local(0, false) == 7 && authTestPeerStats(server, 42).traffic.u == 7 &&
+                authTestPeerSequence(server, 0) == 2 && authTestPeerFirstUse(server) == first_use,
+            "traffic reset restored committed bytes, lost unreported bytes or changed first use");
+    teardown();
+}
+
 static cJSON *apiPasswordWithToken(const char *token, const char *password, const char *error)
 {
     char   *before  = authTestPeerSnapshot(server);
@@ -2430,7 +2460,7 @@ static void testMalformedUsageAcksPreserveAccounting(void)
     testCaseSet("authentication sync loss and continuity");
 }
 
-static void testCatchupSurvivesSaturatedRebase(void)
+static void setupSaturatedCatchup(uint64_t other_download)
 {
     setup(1);
     start(0);
@@ -2448,9 +2478,10 @@ static void testCatchupSurvivesSaturatedRebase(void)
     snprintf(text,
              sizeof(text),
              "{\"epoch\":\"%s\",\"sequence\":1,\"users\":[{\"id\":42,\"up\":\"18446744073709551615\","
-             "\"down\":\"18446744073709551615\","
+             "\"down\":\"%" PRIu64 "\","
              "\"first-usage-at-ms\":1}]}",
-             epoch);
+             epoch,
+             other_download);
     rawBatch(other, token, text);
     require(raw_response[0] == 0, "saturating other producer report");
     tunnelUpStreamFin(server, other);
@@ -2459,6 +2490,11 @@ static void testCatchupSurvivesSaturatedRebase(void)
      * visible counters to MAX; the captured relative debt must still settle. */
     authenticationclientRequestPull(clients[0]);
     require(local(0, false) == UINT64_MAX && local(0, true) == UINT64_MAX, "saturated rebase fixture");
+}
+
+static void testCatchupSurvivesSaturatedRebase(void)
+{
+    setupSaturatedCatchup(UINT64_MAX);
     disconnect(0);
     hold_pull = true;
     pump(10);
@@ -2494,6 +2530,30 @@ static void testCatchupSurvivesSaturatedRebase(void)
     const unsigned sent = pushes;
     pump(10);
     require(pushes == sent && state(0)->progress_timer == NULL, "saturated catch-up retained an empty retry loop");
+    teardown();
+}
+
+static void testTrafficResetRestoresSaturatedCatchup(void)
+{
+    /* Upload hides all 5 retained bytes. Download still shows 3 of its 7. */
+    setupSaturatedCatchup(UINT64_MAX - 3);
+    char token[49], request[96];
+    serverEditToken(token);
+    snprintf(request, sizeof(request), "{\"id\":\"42\",\"if_match\":\"%s\"}", token);
+    cJSON_Delete(serverApi("reset-user-traffic", request, kApiResultOk));
+    authenticationclientRequestPull(clients[0]);
+    require(local(0, true) == 0 && state(0)->catchup_entries_count == 1, "reset did not refresh the baseline");
+
+    user_handle_t handle;
+    userHandleSet(&handle, atomicLoadU64(&state(0)->users_generation), 42);
+    require(authenticationclientUserAddTraffic(clients[0], &handle, 2, 3), "post-reset traffic failed");
+    authenticationclientRequestPush(clients[0]);
+    pump(1);
+    pump(1);
+    const user_stat_t stats = authTestPeerStats(server, 42);
+    require(stats.traffic.u == 7 && stats.traffic.d == 10 && local(0, false) == 7 && local(0, true) == 7 &&
+                state(0)->catchup_entries_count == 0 && authTestPeerSequence(server, 0) == 1,
+            "reset lost retained or newly reported traffic after a saturated rebase");
     teardown();
 }
 
@@ -4093,6 +4153,7 @@ int main(void)
     testTrafficDuringRefresh();
     testCatchupInterruptionAndCaptureRefusal();
     testCatchupSurvivesSaturatedRebase();
+    testTrafficResetRestoresSaturatedCatchup();
     testCatchupRecaptureMergesOverlappingTraffic();
     testOfflineLocalQuotas();
     testCachedAdmissionAndRejection();
@@ -4105,6 +4166,7 @@ int main(void)
     testApiCreationDuringOfflineCatchup();
     testConfigRevisionExhaustion();
     testApiEditDuringOfflineCatchup();
+    testApiTrafficResetDuringOfflineCatchup();
     testApiPasswordDuringOfflineCatchup();
     testApiPasswordDuringHeldRefresh();
     testEditDuringAccounting();

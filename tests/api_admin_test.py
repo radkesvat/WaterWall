@@ -215,6 +215,17 @@ class AdminTest(unittest.TestCase):
             self.assertEqual(text, "")
             call.assert_called_once()
 
+    def test_reset_traffic_uses_the_supplied_edit_token(self):
+        command = ["users", "reset-traffic", LARGE_ID]
+        result, text, errors, call, _ = self.invoke(command + ["--if-match", EDIT_TOKEN])
+        self.assertEqual(result, 0, errors)
+        self.assertEqual(json.loads(text), acknowledgement())
+        self.assertEqual(self.request(call), ("reset-user-traffic", {"id": LARGE_ID, "if_match": EDIT_TOKEN}))
+        call.assert_called_once()
+        result, _, _, call, _ = self.invoke(command)
+        self.assertEqual(result, 2)
+        call.assert_not_called()
+
     def test_password_file_preserves_unicode_spaces_and_final_newline(self):
         with tempfile.TemporaryDirectory(prefix="ww-admin-test-") as directory:
             path = Path(directory) / "password"
@@ -393,6 +404,7 @@ class AdminTest(unittest.TestCase):
 
     def test_pre_dispatch_gateway_refusals_are_definite(self):
         for command in (["users", "create", LARGE_ID, "--password-stdin"],
+                        ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "disable", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]):
             for code in ("forbidden", "unauthorized", "unsupported_operation", "target_not_found", "ambiguous_target",
@@ -410,6 +422,7 @@ class AdminTest(unittest.TestCase):
         self.assertIn("invalid_response", CLIENT.GATEWAY_ERRORS)
         self.assertNotIn("invalid_response", CLIENT.PRE_DISPATCH_ERRORS)
         for command in (["users", "create", LARGE_ID, "--password-stdin"],
+                        ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "disable", LARGE_ID, "--if-match", EDIT_TOKEN],
                         ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]):
             with self.subTest(command=command):
@@ -424,6 +437,7 @@ class AdminTest(unittest.TestCase):
 
     def test_transport_failures_distinguish_before_send_and_uncertain_writes(self):
         commands = [["users", "create", LARGE_ID, "--password-stdin"],
+                    ["users", "reset-traffic", LARGE_ID, "--if-match", EDIT_TOKEN],
                     ["users", "update", LARGE_ID, "--if-match", EDIT_TOKEN, "--set", "enabled=false"],
                     ["users", "change-password", LARGE_ID, "--if-match", EDIT_TOKEN, "--password-stdin"]]
         for command in commands:

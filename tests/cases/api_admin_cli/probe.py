@@ -62,8 +62,18 @@ def main():
                 and initial["primary_checkpoint_valid"] is False, "Unexpected initial counts/save state")
     first = command(["users", "get", LARGE_ID], monitor=True)
     api.require(first["user"]["id"] == LARGE_ID, "CLI rounded an account ID")
-    diagnostic = command(["users", "get", LARGE_ID, "--show-password"], monitor=True, expected=2)
-    api.require("forbidden" in diagnostic, "Ordinary user read permission granted a privileged operation")
+    api.require(first["user"]["usage"] == {"u": "150", "d": "325"}, "Missing seeded traffic")
+    for action in (["users", "get", LARGE_ID, "--show-password"],
+                   ["users", "reset-traffic", LARGE_ID, "--if-match", first["edit_token"]]):
+        diagnostic = command(action, monitor=True, expected=2)
+        api.require("forbidden" in diagnostic, "Ordinary user read permission granted a privileged operation")
+    reset = command(["users", "reset-traffic", LARGE_ID, "--if-match", first["edit_token"]])
+    after = command(["users", "get", LARGE_ID])
+    api.require(after["user"] == dict(first["user"], usage={"u": "0", "d": "0"})
+                and after["edit_token"] == reset["edit_token"]
+                and int(after["stats_revision"]) == int(first["stats_revision"]) + 1, "Incorrect traffic reset")
+    diagnostic = command(["users", "reset-traffic", LARGE_ID, "--if-match", first["edit_token"]], expected=1)
+    api.require("conflict" in diagnostic, "Stale reset token succeeded")
     created = command(["users", "create", MAX_ID, "--password-stdin", "--set", "name=CLI created"],
                       stdin=PASSWORD.encode("utf-8"))
     api.require(created["id"] == MAX_ID, "Creation acknowledgement lost the exact ID")

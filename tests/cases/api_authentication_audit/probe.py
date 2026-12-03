@@ -66,6 +66,7 @@ def main():
                          "patch": {"enabled": False, "notes": SECRETS[6]}})
         rotated = query(stream, reader, "rotate", "change-user-password",
                         {"id": "42", "if_match": updated["edit_token"], "password": SECRETS[3]})
+        query(stream, reader, "reset", "reset-user-traffic", {"id": "42", "if_match": rotated["edit_token"]})
         query(stream, reader, "conflict", "update-user",
               {"id": "42", "if_match": created["edit_token"], "patch": {"enabled": True}}, error="conflict")
         query(stream, reader, "malformed", "change-user-password",
@@ -101,7 +102,7 @@ def main():
             health = query(stream, reader, "health", "status")["audit"]
             api.require(health["healthy"] and health["dropped_records"] == "0" and health["write_failures"] == "0",
                         "Healthy audit lost an event")
-            if int(health["written_records"]) + int(health["suppressed_rejections"]) == 10 and health["queued_records"] == "0":
+            if int(health["written_records"]) + int(health["suppressed_rejections"]) == 11 and health["queued_records"] == "0":
                 break
             api.require(time.monotonic() < deadline, "Background audit writer did not flush all outcomes")
             time.sleep(0.01)
@@ -110,7 +111,7 @@ def main():
     api.require(raw.endswith("\n") and all(secret not in raw for secret in SECRETS), "Audit leaked input or partial record")
     rows = [json.loads(line) for line in raw.splitlines()]
     rejections = [row for row in rows if row["outcome"] == "rejected"]
-    api.require(len(rows) + int(health["suppressed_rejections"]) == 10 and 1 <= len(rejections) <= 4,
+    api.require(len(rows) + int(health["suppressed_rejections"]) == 11 and 1 <= len(rejections) <= 4,
                 "Sampled rejections and intentional suppression do not account for all outcomes")
     fields = {"timestamp_ms", "server_instance", "sequence", "config", "node", "source", "actor",
               "gateway_config", "gateway_node", "operation", "user_id", "outcome", "error",
@@ -133,17 +134,19 @@ def main():
                         and row["gateway_config"] is None and row["gateway_node"] is None, "Wrong producer identity")
     committed = [row for row in rows if row["outcome"] == "committed"]
     api.require([row["operation"] for row in committed] ==
-                ["create-user", "update-user", "change-user-password", "AddNewUser", "UpdateUser", "update-user"],
+                ["create-user", "update-user", "change-user-password", "reset-user-traffic",
+                 "AddNewUser", "UpdateUser", "update-user"],
                 "Audit omitted, duplicated or reordered a committed operation")
     api.require(committed[1]["fields"] == ["enabled", "notes"] or
                 set(committed[1]["fields"]) == {"enabled", "notes"}, "Update audit omitted field names")
     api.require(committed[2]["fields"] == ["credentials"] and rejections[0]["error"] == "conflict",
                 "Password/conflict event classification changed")
+    api.require(committed[3]["fields"] == ["stats.traffic"], "Reset audit omitted traffic field")
     api.require(all(row["error"] in {"conflict", "invalid_request", "user-id-exists", "invalid-user-json"}
                     for row in rejections), "Sampled rejection classification changed")
     revisions = [int(row["config_revision"]) for row in rows if row["outcome"] == "committed"]
     api.require(revisions == list(range(int(initial["config_revision"]) + 1,
-                                        int(initial["config_revision"]) + 7)), "Audit lost committed revision order")
+                                        int(initial["config_revision"]) + 8)), "Audit lost committed revision order")
     api.require(all(row["config_revision"] is None for row in rows if row["outcome"] == "rejected"),
                 "Rejected event claimed a committed revision")
 

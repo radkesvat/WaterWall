@@ -15,7 +15,8 @@ typedef enum authenticationserver_api_kind_e
 {
     kAuthenticationServerApiStatus,
     kAuthenticationServerApiGetUser,
-    kAuthenticationServerApiListUsers
+    kAuthenticationServerApiListUsers,
+    kAuthenticationServerApiResetUserTraffic
 } authenticationserver_api_kind_t;
 
 typedef struct authenticationserver_api_request_s
@@ -82,6 +83,7 @@ api_result_t authenticationserverApiListUsers(tunnel_t *, sbuf_t *, const node_a
 api_result_t authenticationserverApiUpdateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiCreateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiChangeUserPassword(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
+api_result_t authenticationserverApiResetUserTraffic(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 
 bool         authenticationserverApiUnsignedDecimal(const char *text, uint64_t *value);
 void         authenticationserverWipeJsonStrings(cJSON *json);

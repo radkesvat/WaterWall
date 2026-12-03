@@ -24,7 +24,7 @@
           {
             "name": "admin",
             "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status", "get-user", "get-user-with-password", "list-users", "create-user", "update-user", "change-user-password"]}]
+            "allow": [{"config": "admin-fixture", "node": "accounts", "operations": ["status", "get-user", "get-user-with-password", "list-users", "create-user", "update-user", "change-user-password", "reset-user-traffic"]}]
           },
           {
             "name": "monitor",
