@@ -36,6 +36,7 @@ Append one of these commands after the connection options:
 | --- | --- |
 | `status` | Read server status, database-save telemetry and audit health. |
 | `users get 42` | Read account details and a current edit token. |
+| `users get 42 --show-password` | Include the stored plaintext password in the JSON output. Requires `get-user-with-password`. |
 | `users list --limit 50` | Read one compact summary page. |
 | `users list --all --limit 50 --max-pages 100` | Follow cursors and print one complete page per JSON line. |
 | `users create 42 --set name=alice --set enabled=false` | Create the caller-selected ID and prompt twice for its initial password. |
@@ -43,6 +44,7 @@ Append one of these commands after the connection options:
 | `users enable 42 --if-match TOKEN` | Set `enabled` to true. |
 | `users disable 42 --if-match TOKEN` | Set `enabled` to false. |
 | `users change-password 42 --if-match TOKEN` | Prompt twice for a replacement password. |
+| `users reset-traffic 42 --if-match TOKEN` | Clear the account's accepted upload and download. Requires `reset-user-traffic`. |
 
 The API token needs the exact operation permission for each command. Enable and
 disable use `update-user`; permission to read users does not grant write access.
@@ -75,6 +77,9 @@ uses uniqueness checks and needs no edit token.
 
 An uncertain write may already have committed. Read the account and explicitly
 decide what to do next. A public read cannot confirm which password is installed.
+An authorized `--show-password` read can confirm the current value. After a traffic
+reset, late producer reports can increase usage again. A second reset with a
+fresh token also clears those bytes.
 For a password change, explicit resubmission of the desired password with a fresh
 token establishes that password only if that new request succeeds. For creation,
 keep the original ID; finding it does not prove that this request created it or

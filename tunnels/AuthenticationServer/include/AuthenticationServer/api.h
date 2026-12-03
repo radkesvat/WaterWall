@@ -15,7 +15,8 @@ typedef enum authenticationserver_api_kind_e
 {
     kAuthenticationServerApiStatus,
     kAuthenticationServerApiGetUser,
-    kAuthenticationServerApiListUsers
+    kAuthenticationServerApiListUsers,
+    kAuthenticationServerApiResetUserTraffic
 } authenticationserver_api_kind_t;
 
 typedef struct authenticationserver_api_request_s
@@ -31,6 +32,7 @@ typedef struct authenticationserver_user_view_s
     uint64_t             config_revision, stats_revision, accounting_time_ms;
     uint8_t              instance_id[16];
     user_public_detail_t user;
+    char                *password;
 } authenticationserver_user_view_t;
 
 typedef struct authenticationserver_page_view_s
@@ -59,8 +61,8 @@ const char *authenticationserverApiParse(sbuf_t *message, const node_api_call_co
                                          authenticationserver_api_kind_t     kind,
                                          authenticationserver_api_request_t *request);
 const char *authenticationserverApiPublicError(user_public_result_t result);
-const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, size_t allowance, uint64_t deadline_ms,
-                                             authenticationserver_user_view_t *view);
+const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, bool include_password, size_t allowance,
+                                             uint64_t deadline_ms, authenticationserver_user_view_t *view);
 const char *authenticationserverCopyPageView(tunnel_t *t, const authenticationserver_api_request_t *request,
                                              size_t allowance, uint64_t deadline_ms,
                                              authenticationserver_page_view_t *view);
@@ -76,10 +78,12 @@ api_result_t authenticationserverApiRender(const node_api_call_context_t *contex
 
 api_result_t authenticationserverApiStatus(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiGetUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
+api_result_t authenticationserverApiGetUserWithPassword(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiListUsers(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiUpdateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiCreateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiChangeUserPassword(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
+api_result_t authenticationserverApiResetUserTraffic(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 
 bool         authenticationserverApiUnsignedDecimal(const char *text, uint64_t *value);
 void         authenticationserverWipeJsonStrings(cJSON *json);

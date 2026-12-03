@@ -25,8 +25,8 @@ const char *authenticationserverApiPublicError(user_public_result_t result)
     return NULL;
 }
 
-const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, size_t allowance, uint64_t deadline_ms,
-                                             authenticationserver_user_view_t *view)
+const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, bool include_password, size_t allowance,
+                                             uint64_t deadline_ms, authenticationserver_user_view_t *view)
 {
     *view = (authenticationserver_user_view_t) {0};
     if (authenticationserverApiExpired(deadline_ms))
@@ -38,8 +38,8 @@ const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, size_t al
         return "busy";
     size_t               string_allowance = min((size_t) kAuthenticationServerApiBodyCap,
                                   allowance - kAuthenticationServerApiScratchCharge - sizeof(*view));
-    user_public_result_t result =
-        usersCopyPublicDetailByIdentifier(&ts->store.users, id, string_allowance, deadline_ms, &view->user);
+    user_public_result_t result           = usersCopyDetailByIdentifier(
+        &ts->store.users, id, string_allowance, deadline_ms, &view->user, include_password ? &view->password : NULL);
     if (result == kUserPublicOk)
     {
         view->config_revision    = ts->store.config_revision;
@@ -50,7 +50,7 @@ const char *authenticationserverCopyUserView(tunnel_t *t, uint64_t id, size_t al
     rwlockReadUnlock(&ts->state_lock);
     if (authenticationserverApiExpired(deadline_ms))
     {
-        userPublicDetailDestroy(&view->user);
+        userDetailDestroy(&view->user, &view->password);
         return "timeout";
     }
     return authenticationserverApiPublicError(result);

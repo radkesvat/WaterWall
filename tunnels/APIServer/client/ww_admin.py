@@ -73,7 +73,7 @@ def valid_hex(value, length):
 
 
 def check(value, schema):
-    """Validate a permitted public view before writing any peer data to stdout."""
+    """Validate the requested operation's exact schema before printing peer data."""
     if isinstance(schema, dict):
         return (isinstance(value, dict) and value.keys() == schema.keys()
                 and all(check(value[key], rule) for key, rule in schema.items()))
@@ -116,6 +116,8 @@ SCHEMAS = {
                          "write_failures": valid_uint,
                          "last_error": lambda value: value is None or (isinstance(value, str) and value in AUDIT_ERRORS)}},
     "get-user": {**REVISION, "accounting_time_ms": valid_uint, "user": USER},
+    "get-user-with-password": {**REVISION, "accounting_time_ms": valid_uint,
+                               "user": {**USER, "password": lambda value: valid_text(value) and bool(value)}},
     "list-users": {**REVISION, "accounting_time_ms": valid_uint, "total_users": valid_uint,
                    "users": [SUMMARY], "next_cursor": CURSOR},
     **{operation: {"id": ID, "config_revision": ID, "edit_token": EDIT_TOKEN} for operation in WRITES},
@@ -129,13 +131,16 @@ def parser():
     commands.add_parser("status", help="Read server status, save telemetry and audit health")
     users = commands.add_parser("users", help="Read and manage accounts")
     actions = users.add_subparsers(dest="action", required=True)
-    actions.add_parser("get", help="Read permitted details and an edit token").add_argument("id")
+    detail = actions.add_parser("get", help="Read permitted details and an edit token")
+    detail.add_argument("id")
+    detail.add_argument("--show-password", action="store_true",
+                        help="Include the account password (requires get-user-with-password permission)")
     listing = actions.add_parser("list", help="Read one page, or stream all pages as JSON Lines")
     listing.add_argument("--limit", type=int, default=50, help="Maximum users per page, 1..100")
     listing.add_argument("--cursor", help="Opaque cursor from the previous page")
     listing.add_argument("--all", action="store_true", help="Write one JSON page per line; never restart stale cursors")
     listing.add_argument("--max-pages", type=int, default=100, help="Safety cap for --all, 1..10000 (default: 100)")
-    for name in ("create", "update", "enable", "disable", "change-password"):
+    for name in ("create", "update", "enable", "disable", "change-password", "reset-traffic"):
         command = actions.add_parser(name)
         command.add_argument("id", help="Permanent nonzero unsigned decimal account ID")
         if name != "create":
@@ -230,7 +235,7 @@ def prepare(args):
         raise CommandError("Account ID must be a nonzero canonical unsigned 64-bit decimal string.")
     body = {"id": args.id}
     if args.action == "get":
-        return "get-user", body
+        return ("get-user-with-password" if args.show_password else "get-user"), body
     if args.action != "create":
         if not valid_hex(args.if_match, 48):
             raise CommandError("Use the 48-character lowercase hexadecimal edit token from a prior read.")
@@ -245,7 +250,8 @@ def prepare(args):
         body["patch"] = {"enabled": args.action == "enable"}
     if args.action in ("create", "change-password"):
         body["password"] = password_input(args)
-    operation = {"create": "create-user", "change-password": "change-user-password"}.get(args.action, "update-user")
+    operation = {"create": "create-user", "change-password": "change-user-password",
+                 "reset-traffic": "reset-user-traffic"}.get(args.action, "update-user")
     return operation, body
 
 
@@ -305,7 +311,7 @@ def perform(args, token, operation, body):
             raise InvalidResponse()
         if operation in WRITES and value["id"] != body["id"]:
             raise InvalidResponse()
-        if operation == "get-user" and value["user"]["id"] != body["id"]:
+        if operation in ("get-user", "get-user-with-password") and value["user"]["id"] != body["id"]:
             raise InvalidResponse()
         if operation == "list-users":
             if len(value["users"]) > body["limit"] or (not value["users"] and value["next_cursor"] is not None):

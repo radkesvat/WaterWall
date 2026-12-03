@@ -13,7 +13,7 @@ import re
 from ww_api import DEFAULT_MAX_BYTES, strict_json
 
 
-WRITES = frozenset({"create-user", "update-user", "change-user-password"})
+WRITES = frozenset({"create-user", "update-user", "change-user-password", "reset-user-traffic"})
 # These fixed gateway refusals precede operation dispatch. Generic clients keep
 # unsupported_api/unsupported_operation vocabulary, although the current gateway
 # uses forbidden for an operation absent from its prepared allowlist.
@@ -94,7 +94,11 @@ def unknown_outcome(operation):
                 "which password is stored. Explicitly decide whether to retry the same ID; do not select a new ID "
                 "automatically.")
     if operation == "change-user-password":
-        return ("Password-change outcome unknown: read the account again; public reads cannot prove which password "
-                "is stored. Explicitly decide whether to resubmit the desired password with the current edit token.")
+        return ("Password-change outcome unknown. Use get-user-with-password if permitted to inspect the installed "
+                "password. Otherwise read the account and explicitly decide whether to resubmit the desired password "
+                "with the current edit token.")
+    if operation == "reset-user-traffic":
+        return ("Traffic-reset outcome unknown. Read the account's current usage before deciding whether to reset "
+                "again. A second reset can clear traffic reported since the first attempt.")
     return ("Update outcome unknown: read the account again and compare the intended changes before deciding "
             "whether to submit another patch with a current edit token.")

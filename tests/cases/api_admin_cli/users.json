@@ -1,6 +1,7 @@
 {
   "users": [
-    {"id": "9007199254740993", "name": "Alice", "password": "CLIInitialAlicePassword"},
+    {"id": "9007199254740993", "name": "Alice", "password": "CLIInitialAlicePassword",
+     "stats": {"traffic": {"up": 150, "down": 325}}, "time": {"first-usage-at-ms": 12345}},
     {"id": "42", "name": "Bob", "password": "CLIInitialBobPassword"}
   ]
 }

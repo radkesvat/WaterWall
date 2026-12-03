@@ -179,29 +179,52 @@ user_public_result_t userCopyPublicSummary(const user_t *user, uint64_t deadline
     return result;
 }
 
-void userPublicDetailDestroy(user_public_detail_t *detail)
+static void userFreePassword(char *password)
+{
+    if (password != NULL)
+    {
+        memorySecureZero(password, stringLength(password));
+        memoryFree(password);
+    }
+}
+
+void userDetailDestroy(user_public_detail_t *detail, char **password)
 {
     assert(detail != NULL);
     memoryFree(detail->name);
     memoryFree(detail->email);
     memoryFree(detail->notes);
     memoryFree(detail->wireguard_allowed_ips);
+    if (password != NULL)
+    {
+        userFreePassword(*password);
+        *password = NULL;
+    }
     memoryZero(detail, sizeof(*detail));
 }
 
-user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
-                                          user_public_detail_t *out)
+void userPublicDetailDestroy(user_public_detail_t *detail)
+{
+    userDetailDestroy(detail, NULL);
+}
+
+user_public_result_t userCopyDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
+                                    user_public_detail_t *out, char **password_out)
 {
     assert(user != NULL && user->initialized && out != NULL);
     memoryZero(out, sizeof(*out));
+    if (password_out != NULL)
+        *password_out = NULL;
     user_public_result_t result = userPublicAcquire(user, deadline_ms);
     if (result != kUserPublicOk)
         return result;
 
-    const char *strings[] = {user->name, user->email, user->notes, user->wireguard_allowed_ips};
-    size_t      sizes[4];
+    const char  *strings[]      = {user->name, user->email, user->notes, user->wireguard_allowed_ips, user->password};
+    char       **destinations[] = {&out->name, &out->email, &out->notes, &out->wireguard_allowed_ips, password_out};
+    const size_t count          = password_out == NULL ? ARRAY_SIZE(strings) - 1 : ARRAY_SIZE(strings);
+    size_t       sizes[ARRAY_SIZE(strings)];
     size_t      total = 0;
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         result = userPublicStringSize(strings[i], max_string_bytes - total, deadline_ms, &sizes[i]);
         if (result != kUserPublicOk)
@@ -221,8 +244,7 @@ user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_
     out->timeinfo                = user->timeinfo;
     out->usage                   = user->stats.traffic;
     out->owned_string_bytes      = total;
-    char **destinations[]        = {&out->name, &out->email, &out->notes, &out->wireguard_allowed_ips};
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         if (userDeadlineExpired(deadline_ms))
         {
@@ -237,8 +259,14 @@ user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_
 done:
     userPublicRelease(user);
     if (result != kUserPublicOk)
-        userPublicDetailDestroy(out);
+        userDetailDestroy(out, password_out);
     return result;
+}
+
+user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
+                                          user_public_detail_t *out)
+{
+    return userCopyDetail(user, max_string_bytes, deadline_ms, out, NULL);
 }
 
 _Static_assert(offsetof(user_t, sha224_pass) % 32U == 0, "user_t.sha224_pass must be 32-byte aligned");
@@ -296,17 +324,6 @@ user_export_string_measure_t userMeasureExportString(const char *text)
     if (! configLexicalCheckEncodingQuiet(text, length))
         measure.result = kUserPublicInvalidEncoding;
     return measure;
-}
-
-static void userFreePassword(char *password)
-{
-    if (UNLIKELY(password == NULL))
-    {
-        return;
-    }
-
-    memorySecureZero(password, stringLength(password));
-    memoryFree(password);
 }
 
 static void userDestroyStrings(User *user)

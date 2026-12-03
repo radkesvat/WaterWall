@@ -149,7 +149,7 @@ typedef struct user_public_detail_s
     user_limit_t     limit;
     user_time_info_t timeinfo;
     user_ud_t        usage;
-    /* Sum of string allocation sizes, including the four terminating NULs. */
+    /* Sum of all requested string allocations, including terminating NULs. */
     size_t owned_string_bytes;
 } user_public_detail_t;
 
@@ -409,6 +409,7 @@ user_public_result_t userCopyPublicSummary(const user_t *user, uint64_t deadline
 user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
                                           user_public_detail_t *out);
 void                 userPublicDetailDestroy(user_public_detail_t *detail);
+void                 userDetailDestroy(user_public_detail_t *detail, char **password);
 
 /*
  * Runtime enforcement-state lifecycle helpers. They own both the active-IP array

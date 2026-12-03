@@ -37,25 +37,33 @@ bool __wrap_nodeApiRegister(tunnel_t *, const node_api_operation_t *, size_t);
 bool __wrap_nodeApiRegister(tunnel_t *t, const node_api_operation_t *operations, size_t count)
 {
     ++registrations;
-    twfRequire(count == 6, "AuthenticationServer did not register exactly six operations");
-    bool                     seen[6] = {false};
-    static const char *const names[] = {
-        "status", "get-user", "list-users", "update-user", "create-user", "change-user-password"};
+    static const struct
+    {
+        const char *name;
+        bool        read_only;
+    } expected[]                                    = {{"status", true},
+                                                       {"get-user", true},
+                                                       {"list-users", true},
+                                                       {"get-user-with-password", true},
+                                                       {"update-user", false},
+                                                       {"create-user", false},
+                                                       {"change-user-password", false},
+                                                       {"reset-user-traffic", false}};
+    bool seen[sizeof(expected) / sizeof(*expected)] = {false};
+    twfRequire(count == sizeof(expected) / sizeof(*expected), "AuthenticationServer operation count mismatch");
     for (size_t i = 0; i < count; ++i)
     {
-        twfRequire(operations[i].read_only == (strcmp(operations[i].name, "update-user") != 0 &&
-                                               strcmp(operations[i].name, "create-user") != 0 &&
-                                               strcmp(operations[i].name, "change-user-password") != 0) &&
-                       operations[i].handler != NULL && operations[i].execution == kNodeApiCallingWorker &&
+        size_t match = 0;
+        while (match < count && strcmp(operations[i].name, expected[match].name) != 0)
+            ++match;
+        twfRequire(match < count && ! seen[match], "unexpected or duplicate operation registration");
+        seen[match] = true;
+        twfRequire(operations[i].read_only == expected[match].read_only && operations[i].handler != NULL &&
+                       operations[i].execution == kNodeApiCallingWorker &&
                        operations[i].response_encoding == kNodeApiEncodingUtf8 &&
                        strcmp(operations[i].request_content_type, "application/json") == 0 &&
                        strcmp(operations[i].response_content_type, "application/json") == 0,
                    "registered operation metadata mismatch");
-        size_t match = 0;
-        while (match < 6 && strcmp(operations[i].name, names[match]) != 0)
-            ++match;
-        twfRequire(match < 6 && ! seen[match], "unexpected or duplicate operation registration");
-        seen[match] = true;
     }
     if (refuse_registration)
     {
@@ -211,7 +219,7 @@ static WTHREAD_ROUTINE(readOwnedViews)
     do
     {
         authenticationserver_user_view_t view;
-        const char *error = authenticationserverCopyUserView(reader->server, 42, 1024U * 1024U, 0, &view);
+        const char *error = authenticationserverCopyUserView(reader->server, 42, false, 1024U * 1024U, 0, &view);
         if (error == NULL)
         {
             twfRequire(view.config_revision == view.user.gid + 1 && view.stats_revision == view.user.usage.u + 1 &&
