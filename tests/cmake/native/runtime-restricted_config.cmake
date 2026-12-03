@@ -237,7 +237,7 @@
     add_waterwall_unit_test(
       waterwall.wlog_file_queue_unit
       wlog_file_queue_test
-      "unit;logger;file"
+      "unit;logger;file;concurrency;tsan"
     )
   endif()
 
