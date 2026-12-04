@@ -1,0 +1,109 @@
+#pragma once
+
+#include "wwapi.h"
+
+typedef struct preconnectclient_spare_s preconnectclient_spare_t;
+
+typedef struct preconnectclient_thread_box_s
+{
+    /* Every spare this worker owns, in any phase; drained on worker stop. */
+    preconnectclient_spare_t *owned_spares;
+    /* Established spares not yet taken, oldest first. */
+    preconnectclient_spare_t *ready_head;
+    preconnectclient_spare_t *ready_tail;
+    /* Opens reserved on this worker: queued or delayed messages plus spares waiting for Est. */
+    uint32_t connecting_count;
+    uint32_t ready_count;
+    /* Untaken spares lost to the far side since the last one reached Est. */
+    uint32_t failure_streak;
+} preconnectclient_thread_box_t;
+
+typedef struct preconnectclient_tstate_s
+{
+    idle_table_t *unused_spares;
+    atomic_bool   stopping;
+    uint32_t      minimum_unused;
+    uint32_t      unused_timeout_ms;
+
+    MSVC_ATTR_ALIGNED_16 preconnectclient_thread_box_t threadlocal_pool[] GNU_ATTR_ALIGNED_16;
+} preconnectclient_tstate_t;
+
+typedef enum preconnectclient_spare_phase_e
+{
+    kPreConnectClientSpareConnecting = 0,
+    kPreConnectClientSpareReady,
+    kPreConnectClientSpareActive
+} preconnectclient_spare_phase_e;
+
+struct preconnectclient_spare_s
+{
+    preconnectclient_spare_t      *next;
+    preconnectclient_spare_t      *prev;
+    preconnectclient_spare_t      *ready_next;
+    preconnectclient_spare_t      *ready_prev;
+    idle_item_t                   *idle_handle;
+    tunnel_t                      *t;
+    line_t                        *u; /* owned, toward next */
+    line_t                        *d; /* borrowed from prev once taken */
+    preconnectclient_spare_phase_e phase;
+    /* Downstream payload from next before the spare is taken, and during the handoff. */
+    buffer_queue_t  held;
+    buffer_budget_t held_budget;
+    bool            held_pause : 1;
+    bool            handing_off : 1;
+};
+
+typedef struct preconnectclient_lstate_s
+{
+    preconnectclient_spare_t *spare;
+} preconnectclient_lstate_t;
+
+typedef enum preconnectclient_close_origin_e
+{
+    kPreConnectClientCloseInternal = 0,
+    kPreConnectClientCloseFromNext,
+    kPreConnectClientCloseFromPrev
+} preconnectclient_close_origin_e;
+
+enum
+{
+    kTunnelStateSize                      = sizeof(preconnectclient_tstate_t),
+    kLineStateSize                        = sizeof(preconnectclient_lstate_t),
+    kPreConnectClientDefaultMinimumUnused = 4,
+    kPreConnectClientDefaultUnusedTimeout = 30 * 1000,
+    kPreConnectClientHeldBytes            = 64 * 1024,
+    kPreConnectClientHeldCharge           = 256 * 1024,
+    kPreConnectClientRetryBaseMs          = 500,
+    kPreConnectClientRetryMaxMs           = 30 * 1000,
+    kPreConnectClientFailureStreakCap     = 16
+};
+
+WW_EXPORT void      preconnectclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
+WW_EXPORT tunnel_t *preconnectclientTunnelCreate(node_t *node);
+
+void preconnectclientTunnelOnStart(tunnel_t *t);
+void preconnectclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
+void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
+
+void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpStreamFinish(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectclientTunnelUpStreamPause(tunnel_t *t, line_t *l);
+void preconnectclientTunnelUpStreamResume(tunnel_t *t, line_t *l);
+
+void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownStreamFinish(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void preconnectclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
+void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
+
+void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
+void preconnectclientLinestateDestroy(preconnectclient_lstate_t *ls);
+
+void preconnectclientRefill(tunnel_t *t, wid_t wid);
+void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
+void preconnectclientMarkReady(preconnectclient_spare_t *spare);
+void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d);
+void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclient_close_origin_e origin);
+void preconnectclientOnUnusedSpareExpire(idle_item_t *item);

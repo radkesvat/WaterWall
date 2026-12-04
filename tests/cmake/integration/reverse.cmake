@@ -23,3 +23,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND TARGET Re
     endforeach()
   endforeach()
 endif()
+add_waterwall_probe_integration_test(waterwall.preconnect_probe preconnect_probe 60)

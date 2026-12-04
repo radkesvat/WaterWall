@@ -1,0 +1,39 @@
+{
+  "name": "preconnect-probe",
+  "nodes": [
+    {
+      "name": "application",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27110, "nodelay": true },
+      "next": "preconnect-client"
+    },
+    {
+      "name": "preconnect-client",
+      "type": "PreConnectClient",
+      "settings": { "minimum-unused": 2, "unused-timeout-ms": 2000 },
+      "next": "carrier-out"
+    },
+    {
+      "name": "carrier-out",
+      "type": "TcpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27111, "nodelay": true, "fastopen": false }
+    },
+    {
+      "name": "carrier-in",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27112, "nodelay": true },
+      "next": "preconnect-server"
+    },
+    {
+      "name": "preconnect-server",
+      "type": "PreConnectServer",
+      "settings": { "initial-idle-timeout-ms": 4000 },
+      "next": "destination"
+    },
+    {
+      "name": "destination",
+      "type": "TcpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27113, "nodelay": true, "fastopen": false }
+    }
+  ]
+}
