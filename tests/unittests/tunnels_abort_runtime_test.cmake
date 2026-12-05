@@ -32,6 +32,19 @@ if(TARGET ww)
     packet_lifecycle_anchor_downstream_finish
   )
 
+  if(TARGET PacketsToStream OR TARGET WireGuardServer)
+    list(APPEND tunnels_abort_runtime_sources
+      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_packet_role_case.c")
+  endif()
+  if(TARGET PacketsToStream)
+    list(APPEND tunnels_abort_runtime_libraries PacketsToStream)
+    list(APPEND tunnels_abort_runtime_definitions WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM=1)
+  endif()
+  if(TARGET WireGuardServer)
+    list(APPEND tunnels_abort_runtime_libraries WireGuardServer)
+    list(APPEND tunnels_abort_runtime_definitions WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER=1)
+  endif()
+
   if(TARGET TlsServer)
     list(APPEND tunnels_abort_runtime_cases tlsserver_disabled_upstream_est)
     list(APPEND tunnels_abort_runtime_sources "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_tlsserver_case.c")
@@ -200,43 +213,41 @@ if(TARGET ww AND tunnels_abort_runtime_cases)
     # Pipe-separated so the case list survives add_test() argument splitting.
     string(REPLACE ";" "|" tunnels_abort_runtime_case_arg "${tunnels_abort_runtime_cases}")
 
-    if(COMMAND waterwall_register_abort_runtime_unit_contract)
-      waterwall_register_abort_runtime_unit_contract(
-        waterwall.tunnels_abort_runtime_unit
-        tunnels_abort_runtime_test
-        "unit;tunnels;abort;runtime"
-      )
-    endif()
-    # Several invariant paths deliberately assert before their
-    # abortProgramNow(1) fallback. The exact numeric-exit contract this runner
-    # proves therefore applies only when NDEBUG is active.
-    add_test(
-      NAME waterwall.tunnels_abort_runtime_unit
-      COMMAND
-        "${CMAKE_COMMAND}"
+    function(waterwall_register_tunnel_abort_cases name cases diagnostic)
+      add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}"
         "-DABORT_TEST_TARGET=tunnels_abort_runtime_test"
         "-DABORT_TEST_CONFIG=$<CONFIG>"
-        "-DABORT_TEST_EXECUTABLE=$<TARGET_FILE:tunnels_abort_runtime_test>"
+        "-DABORT_TEST_EXECUTABLE=$<TARGET_FILE_DIR:tunnels_abort_runtime_test>/$<TARGET_FILE_NAME:tunnels_abort_runtime_test>"
         "-DABORT_TEST_BUILD_DIR=${CMAKE_BINARY_DIR}"
-        "-DABORT_TEST_NAME=waterwall.tunnels_abort_runtime_unit"
+        "-DABORT_TEST_NAME=${name}"
         "-DABORT_TEST_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
         "-DABORT_TEST_FIXTURE_DIR=${WATERWALL_ABORT_RUNTIME_DIR}/fixtures"
-        "-DABORT_TEST_CASES=${tunnels_abort_runtime_case_arg}"
+        "-DABORT_TEST_CASES=${cases}"
+        "-DABORT_TEST_EXPECTED_DIAGNOSTIC=${diagnostic}"
         -P "${WATERWALL_ABORT_RUNTIME_DIR}/run_tunnels_abort_runtime_test.cmake"
-      CONFIGURATIONS Release
-    )
+        ${ARGN})
+      set_tests_properties(${name} PROPERTIES TIMEOUT 215 LABELS "unit;tunnels;abort;runtime"
+        RESOURCE_LOCK waterwall_unit_test_build)
+      if(COMMAND waterwall_register_abort_runtime_unit_contract)
+        waterwall_register_abort_runtime_unit_contract(${name} tunnels_abort_runtime_test "unit;tunnels;abort;runtime")
+      endif()
+      if(COMMAND waterwall_register_platform_native_unit)
+        waterwall_register_platform_native_unit(${name} tunnels_abort_runtime_test "unit;tunnels;abort;runtime")
+      endif()
+    endfunction()
 
-    set_tests_properties(
-      waterwall.tunnels_abort_runtime_unit
-      PROPERTIES
-        TIMEOUT 215
-        LABELS "unit;tunnels;abort;runtime"
-        RESOURCE_LOCK waterwall_unit_test_build
-    )
+    # Several legacy cases assert before their numeric hard abort. The packet
+    # role checks explicitly abort even with assertions enabled.
+    waterwall_register_tunnel_abort_cases(waterwall.tunnels_abort_runtime_unit
+      "${tunnels_abort_runtime_case_arg}" "" CONFIGURATIONS Release)
 
-    if(COMMAND waterwall_register_platform_native_unit)
-      waterwall_register_platform_native_unit(
-        waterwall.tunnels_abort_runtime_unit tunnels_abort_runtime_test "unit;tunnels;abort;runtime")
+    if(TARGET PacketsToStream)
+      waterwall_register_tunnel_abort_cases(waterwall.packetstostream_packet_finish_abort_unit
+        packetstostream_packet_finish "PacketsToStream: unexpected downstream Finish on worker packet line 0")
+    endif()
+    if(TARGET WireGuardServer)
+      waterwall_register_tunnel_abort_cases(waterwall.wireguardserver_packet_finish_abort_unit
+        wireguardserver_packet_finish "WireGuardServer: unexpected upstream Finish on worker packet line 0")
     endif()
   endif()
 endif()

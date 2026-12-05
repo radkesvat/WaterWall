@@ -11,11 +11,9 @@ void wireguardclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         LOGF("WireGuardClient: Finish reached a normal line outside its carrier inventory");
         abortProgramNow(1);
     }
+    assert(state->carrier == l);
     memoryZeroAligned32(phase, t->lstate_size);
-    if (state->carrier == l)
-    {
-        state->carrier = NULL;
-        state->paused  = false;
-    }
+    state->carrier = NULL;
+    state->paused  = false;
     lineDestroy(l);
 }

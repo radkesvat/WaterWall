@@ -598,15 +598,13 @@ void streamtopacketsUnregisterLine(tunnel_t *t, line_t *l)
     streamtopackets_tstate_t *ts = tunnelGetState(t);
     streamtopackets_lstate_t *ls = lineGetState(l, t);
 
-    if (! ls->tracked)
-    {
-        return;
-    }
+    assert(ls->tracked);
 
     rwlockWriteLock(&ts->lines_lock);
 
     streamtopackets_line_entry_t *entry = streamtopacketsFindEntryLocked(ts, l, ls->line_id);
 
+    // A takeover can detach the entry before this worker receives Finish.
     if (entry != NULL)
     {
         streamtopacketsUnlinkEntryLocked(ts, entry);

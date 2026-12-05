@@ -249,6 +249,12 @@ static const abort_case_t kAbortCases[] = {
     {"adapter_chain_end_payload", caseAdapterChainEndPayload},
     {"packet_lifecycle_anchor_upstream_finish", casePacketLifecycleAnchorUpstreamFinish},
     {"packet_lifecycle_anchor_downstream_finish", casePacketLifecycleAnchorDownstreamFinish},
+#if defined(WATERWALL_ABORT_TEST_HAS_PACKETSTOSTREAM)
+    {"packetstostream_packet_finish", tunnelsAbortPacketsToStreamPacketFinish},
+#endif
+#if defined(WATERWALL_ABORT_TEST_HAS_WIREGUARDSERVER)
+    {"wireguardserver_packet_finish", tunnelsAbortWireGuardServerPacketFinish},
+#endif
 #if defined(WATERWALL_ABORT_TEST_HAS_TESTERCLIENT)
     {"testerclient_disabled_upstream_finish", caseTesterClientDisabledUpstreamFinish},
 #endif
@@ -274,9 +280,7 @@ int main(int argc, char **argv)
         return kAbortCaseUsageError;
     }
 
-    // None of these fixtures start a runtime; the worker count is the only
-    // global the production invariants below read. Two total workers leave
-    // exactly one event-loop worker.
+    // Install worker zero for cases that need an owner worker or a finalized packet chain.
     GSTATE.workers_count = 1;
     testWorkerRegistryInstall(&g_test_worker_registry);
 

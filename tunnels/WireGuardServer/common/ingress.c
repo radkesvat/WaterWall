@@ -165,9 +165,8 @@ void wireguardserverDetachIngress(tunnel_t *t, line_t *line)
     server_t      *state   = tunnelGetState(t);
     server_line_t *ls      = lineGetState(line, t);
     ingress_t     *ingress = ls->ingress;
-    ls->ingress            = NULL;
-    if (ingress == NULL)
-        return;
+    assert(ingress != NULL);
+    ls->ingress = NULL;
     if (ingress->previous != NULL)
         ingress->previous->next = ingress->next;
     else
