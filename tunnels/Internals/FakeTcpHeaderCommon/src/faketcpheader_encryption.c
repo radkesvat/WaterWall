@@ -2,12 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-bool faketcpheaderEncryptionIsNode(const node_t *node)
-{
-    return node != NULL && node->type != NULL &&
-           (stringCompare(node->type, "EncryptionClient") == 0 || stringCompare(node->type, "EncryptionServer") == 0);
-}
-
 bool faketcpheaderEncryptionCreate(faketcpheader_encryption_t *child, node_t *owner, faketcpheader_wire_side_t side)
 {
     assert(child != NULL && owner != NULL && child->tunnel == NULL && child->settings == NULL);

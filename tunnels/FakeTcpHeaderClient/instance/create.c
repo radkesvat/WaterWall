@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static void faketcpheaderclientDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                       context;
@@ -13,18 +11,7 @@ static void faketcpheaderclientDestroy(tunnel_t *t, const ww_lifecycle_context_t
 static void faketcpheaderclientChain(tunnel_t *t, tunnel_chain_t *chain)
 {
     faketcpheaderclient_tstate_t *state = tunnelGetState(t);
-    node_t                       *node  = tunnelGetNode(t);
-    if (node->hash_next != 0)
-    {
-        node_t *next = nodemanagerGetConfigNodeByHash(node->node_manager_config, node->hash_next);
-        if (faketcpheaderEncryptionIsNode(next))
-        {
-            LOGF("FakeTcpHeaderClient: password already inserts encryption; remove the adjacent Encryption node");
-            startupFailureRecord(1);
-            return;
-        }
-    }
-    tunnel_t *child = state->encryption.tunnel;
+    tunnel_t                     *child = state->encryption.tunnel;
     assert(child != NULL && t->next == NULL && child->prev == NULL && child->next == NULL && child->chain == NULL);
     tunnelBind(t, child);
     tunnelchainInsert(chain, t);

@@ -642,7 +642,8 @@ static void testEncryptionHelper(const node_case_t *c)
             "child construction refusal leaked settings or fell back to plaintext");
     encryption_child_refused = false;
 
-    for (unsigned int manual = 0; manual < 2; ++manual)
+    const char *const carrier_neighbors[] = {"PacketPeer", "EncryptionClient", "EncryptionServer"};
+    for (size_t i = 0; i < ARRAY_SIZE(carrier_neighbors); ++i)
     {
         node_t owner             = c->get();
         owner.name               = (char *) "fake";
@@ -666,16 +667,19 @@ static void testEncryptionHelper(const node_case_t *c)
                               "private test secret") == 0,
                 "private settings borrowed the parent's password");
 
-        node_t    previous_node = {.type = (char *) (manual && ! client ? "EncryptionServer" : "Previous")};
-        node_t    next_node     = {.type = (char *) (manual && client ? "EncryptionClient" : "Next"), .hash_name = 17};
-        tunnel_t *previous      = tunnelCreate(&previous_node, 0, 0);
-        tunnel_t *next          = tunnelCreate(&next_node, 0, 0);
+        node_t  previous_node   = {.type = (char *) (client ? "Previous" : carrier_neighbors[i])};
+        node_t  next_node       = {.type = (char *) (client ? carrier_neighbors[i] : "Next"), .hash_name = 17};
+        node_t *carrier_node    = client ? &next_node : &previous_node;
+        carrier_node->hash_type = calcHashBytes(carrier_node->type, stringLength(carrier_node->type));
+        carrier_node->required_padding_left = i == 0 ? 0 : 24;
+        tunnel_t *previous                  = tunnelCreate(&previous_node, 0, 0);
+        tunnel_t *next                      = tunnelCreate(&next_node, 0, 0);
         require(previous != NULL && next != NULL, "encryption chain neighbor construction");
         next_node.instance           = next;
         encryption_configured_next   = &next_node;
         ww_startup_context_t startup = {0};
         wwStartupContextBegin(&startup);
-        if (! client && manual == 0)
+        if (! client && i == 0)
         {
             tunnel_chain_t *deferred = tunnelchainCreate(1);
             t->onChain(t, deferred); /* The server releases an empty chain until its predecessor is bound. */
@@ -685,26 +689,21 @@ static void testEncryptionHelper(const node_case_t *c)
         }
         tunnelBind(previous, t);
         tunnel_chain_t *chain = tunnelchainCreate(1);
+        tunnelchainInsert(chain, previous);
         t->onChain(t, chain);
-        const bool succeeded = wwStartupSucceeded(wwStartupContextEnd(&startup));
-        if (manual)
+        const bool      succeeded = wwStartupSucceeded(wwStartupContextEnd(&startup));
+        tunnel_t *const ordered[] = {previous, client ? t : child->tunnel, client ? child->tunnel : t, next};
+        require(succeeded && chain->tunnels.len == ARRAY_SIZE(ordered) &&
+                    chain->sum_padding_left == 85 + carrier_node->required_padding_left,
+                "password helper or configured neighbor is missing from the chain or padding");
+        for (size_t j = 0; j < ARRAY_SIZE(ordered); ++j)
         {
-            require(! succeeded && chain->tunnels.len == 0 && t->chain == NULL && child->tunnel->chain == NULL,
-                    "password accepted an adjacent manual Encryption node");
-            require(strstr(log_capture, "adjacent Encryption") != NULL, "duplicate encryption diagnostic missing");
+            require(chain->tunnels.tuns[j] == ordered[j], "private helper or configured node is out of order");
+            if (j != 0)
+                require(ordered[j - 1]->next == ordered[j] && ordered[j]->prev == ordered[j - 1],
+                        "private helper or configured neighbor lost its upstream or downstream link");
         }
-        else
-        {
-            require(succeeded && chain->tunnels.len == 3 && chain->sum_padding_left == 85,
-                    "private helper is absent from chain indexing/padding");
-            require(client ? previous->next == t && t->next == child->tunnel && child->tunnel->prev == t &&
-                                 child->tunnel->next == next && next->prev == child->tunnel
-                           : previous->next == child->tunnel && child->tunnel->prev == previous &&
-                                 child->tunnel->next == t && t->prev == child->tunnel && t->next == next,
-                    "encryption helper is on the wrong side or broke neighbor links");
-            require(tunnelGetBranchEntry(previous, t) == (client ? t : child->tunnel),
-                    "encryption helper changed the callable branch entry");
-        }
+        require(tunnelGetBranchEntry(previous, t) == ordered[1], "encryption helper changed the callable branch entry");
         destroyTunnel(t);
         require(encryption_live == 0 && encryption_owned_settings == NULL,
                 "parent destruction leaked its child or settings");
@@ -714,7 +713,7 @@ static void testEncryptionHelper(const node_case_t *c)
         memoryFree(owner.type);
         encryption_configured_next = NULL;
     }
-    require(encryption_destroys == 2, "private helper destruction was missing or repeated");
+    require(encryption_destroys == ARRAY_SIZE(carrier_neighbors), "private helper destruction was missing or repeated");
     encryption_module_available = false;
     encryption_expected_type    = NULL;
 }

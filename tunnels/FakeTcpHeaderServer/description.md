@@ -122,7 +122,7 @@ The original application port is kept in the original transport header;
 
 Set the same nonempty `password` on both FakeTcpHeader peers to encrypt the
 protocol byte and the complete original IP payload. Use a long random secret.
-Omitting `password` keeps the plain carrier format shown elsewhere on this page.
+Omitting `password` leaves encryption to any stages you configure separately.
 An empty string, `null` or any non-string value is invalid.
 
 ```json
@@ -133,9 +133,9 @@ An empty string, `null` or any non-string value is invalid.
 }
 ```
 
-You do not add another node to the JSON chain. During construction the client
-adds a private `EncryptionClient` immediately after itself; the server adds a
-private `EncryptionServer` immediately before itself. Both helpers use
+The client uses its own `password` setting to insert a private `EncryptionClient`
+immediately after itself. The server uses its own setting to insert a private
+`EncryptionServer` immediately before itself. Both helpers use
 `packet-mode: true` and `algorithm: "xchacha20-poly1305"`, with the Encryption
 nodes' default salt and KDF iteration count. The expanded chains are:
 
@@ -169,13 +169,16 @@ sequence fixed; ACK behavior is unchanged. Encryption never changes either field
 With no fake TCP options the maximum native IPv4 packet is **1439 bytes**
 (1411 application bytes for a 20-byte IPv4 header plus UDP). With four option
 bytes it is 1435; with forty it is 1399. Set the TUN or packet-bridge MTU to fit
-both peers' largest overhead. Only this automatically created helper's overhead
-is included; additional manually configured transforms need their own size and
-sequence planning.
+both peers' largest overhead.
 
-Do not also configure an Encryption node immediately outside this helper:
-`FakeTcpHeaderClient -> Encryption...` or `Encryption... -> FakeTcpHeaderServer`
-with `password` is rejected to avoid accidental duplicate encryption.
+You can connect `FakeTcpHeaderClient -> FakeTcpHeaderServer` directly in a
+packet chain. With matching passwords, the two private helpers encrypt and
+decrypt between the nodes. You can also configure an adjacent packet-mode
+Encryption node as an additional stage. Match its settings at the peer and
+decrypt the stages in reverse order. FakeTcpHeader accounts only for its own
+helper when it reserves sequence numbers and checks the carrier length. For
+example, two encryption stages add 80 bytes in total, so a 1500-byte path
+with no fake TCP options allows a native IPv4 packet of at most 1399 bytes.
 
 The corresponding Encryption module must be available when `password` is set;
 otherwise construction fails clearly. Without a password, FakeTcpHeader has no
