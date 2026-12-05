@@ -261,7 +261,9 @@ bool speedtestserverVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t str
 
 static bool speedtestserverSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf);
+    speedtestserver_lstate_t *ls = lineGetState(l, t);
+    /* The receiver can finish this borrowed stream and keep its line alive. */
+    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) && ls->recv_stream != NULL;
 }
 
 static bool speedtestserverReadHelloPayload(speedtestserver_lstate_t *ls, const speedtestserver_frame_t *frame)
@@ -373,7 +375,7 @@ void speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_
 
 void speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    if (ls->report_scheduled || ls->closing)
+    if (ls->recv_stream == NULL || ls->report_scheduled || ls->closing)
     {
         return;
     }
@@ -629,6 +631,11 @@ void speedtestserverReportTask(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
+    /* Finish clears the latch even if the owner keeps the line alive until the timer fires. */
+    if (! ls->report_scheduled)
+    {
+        return;
+    }
     ls->report_scheduled = false;
     if (ls->closing)
     {
@@ -979,16 +986,10 @@ static void speedtestserverAddStats(speedtestserver_stats_t *dst, const speedtes
     }
 }
 
-static void speedtestserverCloseLineInternal(tunnel_t *t, line_t *l, bool count_complete, bool already_closing)
+static void speedtestserverCloseLine(tunnel_t *t, line_t *l, bool count_complete)
 {
     speedtestserver_tstate_t *state = tunnelGetState(t);
     speedtestserver_lstate_t *ls    = lineGetState(l, t);
-
-    if (! already_closing && ls->closing)
-    {
-        return;
-    }
-    ls->closing = true;
 
     mutexLock(&state->aggregate_mutex);
     speedtestserverAddStats(&state->aggregate_sender, &ls->sender);
@@ -1018,11 +1019,6 @@ static void speedtestserverCloseLineInternal(tunnel_t *t, line_t *l, bool count_
     speedtestserverLinestateDestroy(ls);
     tunnelPrevDownStreamFinish(t, l);
     lineUnref(l);
-}
-
-static void speedtestserverCloseLine(tunnel_t *t, line_t *l, bool count_complete)
-{
-    speedtestserverCloseLineInternal(t, l, count_complete, false);
 }
 
 void speedtestserverMaybeComplete(tunnel_t *t, line_t *l)
@@ -1076,5 +1072,5 @@ void speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason)
         return;
     }
 
-    speedtestserverCloseLineInternal(t, l, false, true);
+    speedtestserverCloseLine(t, l, false);
 }
