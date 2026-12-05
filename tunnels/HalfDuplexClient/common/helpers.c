@@ -12,7 +12,7 @@ void halfduplexclientNotifyEstablished(halfduplexclient_pair_t *pair)
 void halfduplexclientSetPrevPaused(tunnel_t *t, line_t *main, bool paused)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    if (pair == NULL || pair->ending)
+    if (pair->ending)
         return;
     if (pair->download == NULL)
     {
@@ -33,7 +33,7 @@ void halfduplexclientSetPrevPaused(tunnel_t *t, line_t *main, bool paused)
 void halfduplexclientSetNextPaused(tunnel_t *t, line_t *child, bool paused)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, child);
-    if (pair == NULL || pair->ending)
+    if (pair->ending)
         return;
     if (child == pair->upload)
         pair->upload_paused = paused;

@@ -21,8 +21,7 @@ void halfduplexclientCloseChild(halfduplexclient_pair_t *pair, line_t **slot, bo
 
 void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
 {
-    if (pair->ending)
-        return;
+    assert(! pair->ending);
     pair->ending = true;
     line_t *main = pair->main;
     if (main != NULL)

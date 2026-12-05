@@ -8,7 +8,7 @@ void realityserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
-    bool cutoff_complete = ls->mode == kRealityServerModeHandoffAwaitConfirm && ls->destination_downstream_cutoff;
+    bool cutoff_complete        = ls->mode == kRealityServerModeHandoffAwaitConfirm;
     bool final_record_in_flight = ls->mode == kRealityServerModeHandoffAwaitBoundary &&
                                   ls->destination_downstream_forward_depth != 0 &&
                                   realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary);

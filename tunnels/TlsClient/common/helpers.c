@@ -4,11 +4,6 @@
 
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
 
     tlsclient_lstate_t *ls = lineGetState(l, t);
@@ -232,7 +227,7 @@ bool tlsclientUpdateSourcePressure(tunnel_t *t, line_t *l)
         return false;
     }
     ls = lineGetState(l, t);
-    return ls->tunnel == t && ! ls->upstream_finished;
+    return ls->tunnel == t;
 }
 
 static bool tlsclientTryRetireShaping(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)

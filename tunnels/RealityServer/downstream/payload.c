@@ -190,7 +190,7 @@ void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->closing_destination_for_authorized || ls->terminal_closing || ls->prev_finished)
+    if (ls->closing_destination_for_authorized || ls->terminal_closing)
     {
         lineReuseBuffer(l, buf);
         return;

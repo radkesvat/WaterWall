@@ -278,11 +278,7 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
     lineRef(child_l);
 
     connectionfisherclient_lstate_t *child_ls = lineGetState(child_l, t);
-    if (child_ls->role != kConnectionFisherClientRoleChild)
-    {
-        lineUnref(child_l);
-        return;
-    }
+    assert(child_ls->role == kConnectionFisherClientRoleChild);
 
     line_t  *main_l            = child_ls->main_line;
     uint32_t child_slot        = child_ls->child_slot;
@@ -294,13 +290,12 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
 
         if (main_ls->role == kConnectionFisherClientRoleMain)
         {
-            if (child_slot < main_ls->child_count && main_ls->child_lines[child_slot] == child_l)
+            assert(child_slot < main_ls->child_count);
+            if (main_ls->child_lines[child_slot] == child_l)
             {
+                assert(main_ls->open_child_count > 0);
                 main_ls->child_lines[child_slot] = NULL;
-                if (main_ls->open_child_count > 0)
-                {
-                    main_ls->open_child_count -= 1;
-                }
+                main_ls->open_child_count -= 1;
             }
 
             if (main_ls->selected_child == child_l)

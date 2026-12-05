@@ -1149,6 +1149,7 @@ void realityserverCloseLineBidirectional(tunnel_t *t, line_t *l)
 static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert, bool received_prev_finish,
                                        bool received_next_finish)
 {
+    assert(alert == kRealityV2AlertInvalid || ! received_prev_finish);
     if (! lineIsAlive(l))
     {
         return;
@@ -1206,8 +1207,7 @@ static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert, bo
         }
     }
 
-    if (alert != kRealityV2AlertInvalid && ls->mode == kRealityServerModeAuthorized && ls->session_keys_ready &&
-        ! ls->prev_finished)
+    if (alert != kRealityV2AlertInvalid && ls->mode == kRealityServerModeAuthorized && ls->session_keys_ready)
     {
         uint8_t alert_bytes[kRealityV2AlertMessageSize];
         sbuf_t *frame = NULL;
@@ -1280,8 +1280,5 @@ void realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l)
 
 void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)
 {
-    realityserver_lstate_t *ls = lineGetState(l, t);
-    uint8_t alert = ls->mode == kRealityServerModeAuthorized && ls->session_keys_ready ? kRealityV2AlertCloseNotify
-                                                                                       : kRealityV2AlertInvalid;
-    realityserverTerminalClose(t, l, alert, false, true);
+    realityserverTerminalClose(t, l, kRealityV2AlertCloseNotify, false, true);
 }
