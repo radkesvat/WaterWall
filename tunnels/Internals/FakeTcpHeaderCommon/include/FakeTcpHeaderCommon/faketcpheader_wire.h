@@ -127,10 +127,14 @@ static inline uint16_t faketcpheaderWireEncryptionOverhead(const faketcpheader_w
     return config->encryption_enabled ? kFakeTcpHeaderWireEncryptionOverhead : 0;
 }
 
+static inline uint16_t faketcpheaderWireTotalOverhead(const faketcpheader_wire_config_t *config)
+{
+    return (uint16_t) (faketcpheaderWireOverhead(config) + faketcpheaderWireEncryptionOverhead(config));
+}
+
 static inline uint16_t faketcpheaderWireMaxNativeLength(const faketcpheader_wire_config_t *config)
 {
-    return (uint16_t) (kFakeTcpHeaderWireMaxCarrierLength - faketcpheaderWireOverhead(config) -
-                       faketcpheaderWireEncryptionOverhead(config));
+    return (uint16_t) (kFakeTcpHeaderWireMaxCarrierLength - faketcpheaderWireTotalOverhead(config));
 }
 
 /* Short static description of a result, for drop diagnostics. */

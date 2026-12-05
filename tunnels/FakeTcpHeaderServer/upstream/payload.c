@@ -15,7 +15,7 @@ void faketcpheaderserverUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             LOGE("FakeTcpHeaderServer: dropping incoming carrier: %s (packet-bytes=%zu, max-carrier-bytes=%u)",
                  faketcpheaderWireResultName(result),
-                 sbufGetLength(buf),
+                 sbufGetLength(buf) + faketcpheaderWireEncryptionOverhead(&state->wire),
                  (unsigned int) kFakeTcpHeaderWireMaxCarrierLength);
         }
         lineReuseBuffer(l, buf);

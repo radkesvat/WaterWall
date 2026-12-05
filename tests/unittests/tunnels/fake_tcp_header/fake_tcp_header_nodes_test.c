@@ -826,6 +826,69 @@ static sbuf_t *pooledPacket(line_t *line, const uint8_t *packet, uint32_t length
     memoryCopy(sbufGetMutablePtr(buf), packet, length);
     return buf;
 }
+
+static void testMtuDiagnostics(const node_case_t *c)
+{
+    const bool client           = c->get == nodeFakeTcpHeaderClientGet;
+    encryption_expected_type    = client ? "EncryptionClient" : "EncryptionServer";
+    encryption_module_available = true;
+    twf_worker_env_t env;
+    twfWorkerEnvSetupWithSmallBuffers(&env, 8192, 2048, 85);
+    line_t        *line    = twfLineCreate(0);
+    line_t        *lines[] = {line};
+    tunnel_chain_t chain = {.workers_count = 1, .contains_packet_node = true, .finalized = true, .packet_lines = lines};
+    const struct
+    {
+        const char *settings;
+        uint16_t    native_bytes;
+        uint16_t    decoded_carrier_bytes;
+        const char *outgoing_log;
+    } cases[] = {
+        {"{}", 1480, 1501, "packet-bytes=1480, max-native-bytes=1479, overhead-bytes=21,"},
+        {"{\"password\":\"private test secret\"}",
+         1440,
+         1461,
+         "packet-bytes=1440, max-native-bytes=1439, overhead-bytes=61,"},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        for (unsigned direction = 0; direction < 2; ++direction)
+        {
+            const bool     encode       = direction == 0;
+            const uint16_t length       = encode ? cases[i].native_bytes : cases[i].decoded_carrier_bytes;
+            uint8_t        packet[1501] = {0};
+            makeNative(packet, IPPROTO_TCP);
+            PUT_BE16(packet + 2, length);
+            if (! encode)
+            {
+                PUT_BE16(packet + 20, client ? 40000 : 40001);
+                PUT_BE16(packet + 22, client ? 40001 : 40000);
+                packet[40] = 253; /* Opaque native protocol after the fake TCP header. */
+            }
+            require(calcFullPacketChecksum(packet, length), "oversized packet fixture checksum");
+            /* A fresh node gives each direction the first drop in its logging interval. */
+            tunnel_t *t = createWithSettings(c, cases[i].settings);
+            require(t != NULL, "MTU diagnostic fixture constructor");
+            t->chain                = &chain;
+            sbuf_t        *buf      = pooledPacket(line, packet, length);
+            const uint32_t recycled = twfRecycleCount();
+            resetLogCapture();
+            if (client == encode)
+                t->fnPayloadU(t, line, buf);
+            else
+                t->fnPayloadD(t, line, buf);
+            const char *expected = encode ? cases[i].outgoing_log : "packet-bytes=1501, max-carrier-bytes=1500";
+            require(strstr(log_capture, expected) != NULL, "MTU drop diagnostic uses inconsistent wire sizes");
+            require(twfRecycleCount() == recycled + 1, "oversized packet was not recycled");
+            destroyTunnel(t);
+        }
+    }
+    twfLineDestroy(line);
+    twfWorkerEnvTeardown(&env);
+    encryption_module_available = false;
+    encryption_expected_type    = NULL;
+}
+
 static void requireForwarded(bool upstream, line_t *line, sbuf_t *buf)
 {
     require(forwarded_up == (upstream ? 1U : 0U) && forwarded_down == (upstream ? 0U : 1U),
@@ -1136,6 +1199,7 @@ int main(void)
         testRejections(&cases[i]);
 #if FAKE_TCP_HEADER_CALLBACK_FIXTURE
         testEncryptionHelper(&cases[i]);
+        testMtuDiagnostics(&cases[i]);
         testPayloadCallbacks(&cases[i], NULL);
         testPayloadCallbacks(&cases[i], "{\"increment-sequence\":true,\"sequence\":4294967270,\"acknowledgment\":321}");
         testPayloadCallbacks(&cases[i], "{\"increment-sequence\":false,\"sequence\":123,\"acknowledgment\":321}");

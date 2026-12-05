@@ -724,8 +724,10 @@ See [client validation](../FakeTcpHeaderClient/description.md#mtu-and-validation
 for the complete rules.
 
 Drop diagnostics name the refusal reason at network `ERROR` level. Incoming logs
-include packet/max-carrier bytes; outgoing logs include packet/max-native bytes,
-overhead and headroom. One log per node is allowed every five seconds across
+compare the carrier size before private decryption with the 1500-byte carrier
+limit. Outgoing logs include the native packet size, native size limit, headroom
+and total overhead from fake TCP framing and the optional 40-byte password
+helper. One log per node is allowed every five seconds across
 all workers, reasons and both directions. The worker packet line remains alive.
 
 ## Implementation details

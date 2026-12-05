@@ -809,10 +809,11 @@ Decode normally verifies visible IPv4 and fake TCP checksums, including the tag.
 
 Every refusal preserves buffer bytes, headroom, cursor, length and checksum
 intent before the node recycles it. Drop diagnostics name the reason and use
-the network logger at `ERROR`. Outgoing diagnostics include packet size, maximum
-native size, overhead and headroom; incoming diagnostics include packet size
-and maximum carrier size. At most one diagnostic per node is emitted every five
-seconds, shared by both directions, all reasons and all workers.
+the network logger at `ERROR`. Outgoing logs include the native packet size,
+native size limit, headroom and total overhead from fake TCP framing and the
+optional 40-byte password helper. Incoming logs compare the carrier size before
+private decryption with the 1500-byte carrier limit. Each node emits at most one
+diagnostic every five seconds across both directions, all reasons and all workers.
 
 ## Implementation details
 
