@@ -45,7 +45,7 @@ static bool faketcpheaderSettingsKeyIsKnown(const char *key)
            stringCompare(key, kSettingsPassword) == 0;
 }
 
-static bool faketcpheaderSettingsKeysAreKnown(const cJSON *settings, const char *node_name)
+static bool faketcpheaderSettingsValidateKeys(const cJSON *settings, const char *node_name)
 {
     const cJSON *item = NULL;
     cJSON_ArrayForEach(item, settings)
@@ -62,6 +62,11 @@ static bool faketcpheaderSettingsKeysAreKnown(const cJSON *settings, const char 
             LOGF("JSON Error: %s->settings->%s : expected a key and value without embedded NUL or invalid UTF-8",
                  node_name,
                  item->string);
+            return false;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(settings, item->string) != item)
+        {
+            LOGF("JSON Error: %s->settings->%s : duplicate setting", node_name, item->string);
             return false;
         }
     }
@@ -91,26 +96,18 @@ static bool faketcpheaderSettingsLoadInteger(const cJSON *settings, const char *
 static bool faketcpheaderSettingsLoadPassword(const cJSON *settings, const char *node_name,
                                               faketcpheader_wire_config_t *config)
 {
-    const cJSON *item = NULL;
-    cJSON_ArrayForEach(item, settings)
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, kSettingsPassword);
+    if (item == NULL)
     {
-        if (stringCompare(item->string, kSettingsPassword) != 0)
-        {
-            continue;
-        }
-        if (config->encryption_enabled)
-        {
-            LOGF("JSON Error: %s->settings->password : duplicate setting", node_name);
-            return false;
-        }
-        const char *password = cJSON_GetStringValue(item);
-        if (password == NULL || password[0] == '\0')
-        {
-            LOGF("JSON Error: %s->settings->password : expected a nonempty string", node_name);
-            return false;
-        }
-        config->encryption_enabled = true;
+        return true;
     }
+    const char *password = cJSON_GetStringValue(item);
+    if (password == NULL || password[0] == '\0')
+    {
+        LOGF("JSON Error: %s->settings->password : expected a nonempty string", node_name);
+        return false;
+    }
+    config->encryption_enabled = true;
     return true;
 }
 
@@ -217,20 +214,7 @@ static bool faketcpheaderSettingsLoadField(const cJSON *settings, const char *no
 static bool faketcpheaderSettingsLoadFlags(const cJSON *settings, const char *node_name,
                                            faketcpheader_wire_config_t *config)
 {
-    const cJSON *array = NULL;
-    const cJSON *field = NULL;
-    cJSON_ArrayForEach(field, settings)
-    {
-        if (stringCompare(field->string, kSettingsFlags) == 0)
-        {
-            if (array != NULL)
-            {
-                LOGF("JSON Error: %s->settings->flags : duplicate setting", node_name);
-                return false;
-            }
-            array = field;
-        }
-    }
+    const cJSON *array = cJSON_GetObjectItemCaseSensitive(settings, kSettingsFlags);
     if (array == NULL)
     {
         return true;
@@ -265,6 +249,7 @@ static bool faketcpheaderSettingsLoadFlags(const cJSON *settings, const char *no
             return false;
         }
         uint8_t flags = 0, seen = 0;
+        const cJSON *field = NULL;
         cJSON_ArrayForEach(field, entry)
         {
             size_t bit = 0;
@@ -338,7 +323,7 @@ bool faketcpheaderWireLoadSettings(const cJSON *settings, const char *node_name,
         LOGF("JSON Error: %s->settings : expected an object", node_name);
         return false;
     }
-    if (! faketcpheaderSettingsKeysAreKnown(settings, node_name))
+    if (! faketcpheaderSettingsValidateKeys(settings, node_name))
     {
         return false;
     }

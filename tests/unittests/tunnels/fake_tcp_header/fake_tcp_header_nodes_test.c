@@ -376,6 +376,34 @@ static void testFlagSettings(const node_case_t *c)
 
 static void testRejections(const node_case_t *c)
 {
+    static const struct
+    {
+        const char *key;
+        const char *value;
+    } duplicate_settings[] = {
+        {"server-port", "40000"},
+        {"client-port", "40001"},
+        {"client-port-range", "[40001,40016]"},
+        {"sequence", "0"},
+        {"increment-sequence", "true"},
+        {"acknowledgment", "0"},
+        {"increment-acknowledgment", "false"},
+        {"window", "65535"},
+        {"urgent-pointer", "0"},
+        {"options", "\"\""},
+        {"flags", "[{}]"},
+        {"password", "\"secret\""},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(duplicate_settings); ++i)
+    {
+        char        json[128];
+        const char *key = duplicate_settings[i].key;
+        snprintf(json, sizeof(json), "{\"%s\":%s,\"%s\":null}", key, duplicate_settings[i].value, key);
+        requireRejected(c, json, key);
+        require(strstr(log_capture, "duplicate setting") != NULL, "duplicate setting diagnostic missing");
+    }
+    requireRejected(c, "{\"server-port\":40000,\"window\":0,\"server-port\":39000}", "server-port");
+
     const char *const bad_modes[] = {"null", "0", "1", "\"true\"", "[]", "{}"};
     for (size_t i = 0; i < ARRAY_SIZE(bad_modes); ++i)
     {

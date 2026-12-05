@@ -176,7 +176,7 @@ WW_EXPORT faketcpheader_wire_result_t faketcpheaderWireDecode(const faketcpheade
  * inclusive endpoints. These settings are mutually exclusive. Omitting both
  * selects 40001..40016; omitted settings and {} select ordinary defaults.
  * A nonempty password enables private packet encryption; config retains only
- * the enabled flag, never the password. Unknown settings are refused. Failures
+ * the enabled flag, never the password. Unknown or duplicate settings are refused. Failures
  * name the node/settings key and leave *out unchanged. */
 WW_EXPORT bool faketcpheaderWireLoadSettings(const cJSON *settings, const char *node_name,
                                              faketcpheader_wire_config_t *out);

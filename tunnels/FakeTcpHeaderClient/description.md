@@ -106,6 +106,9 @@ list of separate ports. Supplying both keys is invalid. With neither key, the
 client range is `40001..40016`. `server-port` must be outside the selected client
 ports, including when the default range is used.
 
+Each key in the `settings` object may appear only once. A repeated key fails startup
+even when both values are identical.
+
 Unknown keys, including `payload-protocol` and `client-port-count`, wrong types, fractions and
 out-of-range template values fail creation with a diagnostic naming the key,
 for example `FakeTcpHeaderClient->settings->server-port`. A non-object `settings`
