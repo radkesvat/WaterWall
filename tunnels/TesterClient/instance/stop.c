@@ -51,7 +51,7 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     }
 
     testerclient_worker_state_t *slot = &ts->workers[wid];
-    if (slot->line == NULL || slot->closed)
+    if (slot->line == NULL)
     {
         return;
     }

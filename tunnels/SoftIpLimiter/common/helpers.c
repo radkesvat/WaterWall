@@ -626,17 +626,8 @@ void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lst
 void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t origin)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->closing)
-    {
-        return;
-    }
-
-    bool close_next = origin != kSoftIpLimiterCloseFromNext && ls->next_init_sent;
-    bool close_prev = origin != kSoftIpLimiterCloseFromPrev;
-
-    ls->closing = true;
-    ls->phase   = kSoftIpLimiterPhaseClosing;
+    bool                    close_next = origin != kSoftIpLimiterCloseFromNext && ls->next_init_sent;
+    bool                    close_prev = origin != kSoftIpLimiterCloseFromPrev;
     lineRef(l);
 
     softiplimiterReleaseLine(t, ls);

@@ -139,8 +139,7 @@ typedef struct speedtestclient_lstate_s
     bool                    remote_receiver_report_received;
     bool                    upstream_init_sent;
     /* A synchronous Resume may update pressure while next Init is still running. */
-    bool                    init_in_progress;
-    bool                    line_complete;
+    bool init_in_progress;
 } speedtestclient_lstate_t;
 
 WW_EXPORT void         speedtestclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);

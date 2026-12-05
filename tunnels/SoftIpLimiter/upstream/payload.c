@@ -4,12 +4,6 @@ void softiplimiterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->closing || ls->phase == kSoftIpLimiterPhaseClosing))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
     if (! softiplimiterPhaseForwards(ls->phase))
     {
         softiplimiterHandleInitialPayload(t, l, buf);

@@ -190,16 +190,14 @@ void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l)
     ls->downstream_publication_open = false;
 }
 
-/* The caller holds a reference to a live line. Success leaves the line alive
- * and publication open, including when the batch sends nothing. */
+/* The caller holds a reference to a live line and has admitted publication in
+ * this direction. Success preserves both conditions, even for an empty batch. */
 bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction)
 {
+    assert(junkdatagramsenderCanPublish(lineGetState(l, t), direction));
+
     junkdatagramsender_tstate_t *ts = tunnelGetState(t);
 
-    if (! junkdatagramsenderCanPublish(lineGetState(l, t), direction))
-    {
-        return false;
-    }
     if (ts->packet_count_max == 0 || ts->selected_protocol_mask == 0)
     {
         return true;

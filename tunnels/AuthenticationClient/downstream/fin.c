@@ -4,11 +4,11 @@
 
 void authenticationclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    authenticationclient_tstate_t *ts               = tunnelGetState(t);
-    bool                           should_reconnect = false;
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
 
     mutexLock(&ts->control_mutex);
-    should_reconnect = ts->started && ! ts->stopping && ts->control_line == l;
+    assert(ts->control_line == l);
+    const bool should_reconnect = ts->started && ! ts->stopping;
     mutexUnlock(&ts->control_mutex);
 
     if (ts->verbose)

@@ -29,8 +29,7 @@ typedef enum softiplimiter_phase_e
 {
     kSoftIpLimiterPhaseWaitIdentity = 0,
     kSoftIpLimiterPhaseEstablished,
-    kSoftIpLimiterPhasePassthrough,
-    kSoftIpLimiterPhaseClosing
+    kSoftIpLimiterPhasePassthrough
 } softiplimiter_phase_t;
 
 typedef enum softiplimiter_close_origin_e
@@ -112,7 +111,6 @@ typedef struct softiplimiter_lstate_s
     uint64_t               generation;
     softiplimiter_ip_key_t ip_key;
     softiplimiter_phase_t  phase;
-    bool                   closing;
     bool                   admitted;
     bool                   next_init_sent;
     bool                   ip_key_valid;

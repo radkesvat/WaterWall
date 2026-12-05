@@ -351,16 +351,16 @@ void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin
     if (ls->phase == kUserControllerNotifyingOwner)
     {
         /* The creator initiated its own close during our first notification. */
-        if (origin != kUserControllerCloseInternal)
-            ls->phase = kUserControllerClosed;
+        assert(origin != kUserControllerCloseInternal);
+        ls->phase = kUserControllerClosed;
         return;
     }
     if (ls->phase == kUserControllerFlushingToPrev || ls->phase == kUserControllerFlushingToNext)
     {
-        bool next = ls->phase == kUserControllerFlushingToNext;
+        /* Both shapers are quiesced. Only the receiver can send Finish during final Payload. */
+        assert(origin == (ls->phase == kUserControllerFlushingToNext ? kUserControllerCloseFromNext
+                                                                     : kUserControllerCloseFromPrev));
         usercontrollerLinestateDestroy(t, l);
-        if (origin == kUserControllerCloseInternal)
-            usercontrollerFinishNeighbor(t, l, next);
         return;
     }
     assert(ls->phase == kUserControllerOpen);
