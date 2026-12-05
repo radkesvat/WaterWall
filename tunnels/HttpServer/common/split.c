@@ -505,41 +505,28 @@ static bool splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l, httpserver_lsta
     while ((queued = bufferqueuePopFront(&ls->receive.pending)) != NULL)
         bufferqueuePushBack(&pending, queued);
 
-    const bool paused = ls->prev_paused;
     splitRemoveFromMaps(t, ls);
     httpserverLinestateDestroy(ls);
 
-    if (pipeTo(t, l, target_wid))
+    const bool piped = pipeTo(t, l, target_wid);
+    if (piped)
     {
-        tunnel_t *prev_tunnel = t->prev;
-        if (paused && ! lineCallWithRef(l, tunnelUpStreamPause, prev_tunnel))
+        bool attached = pipeReplayUpStreamPayload(t, l, raw);
+        if (attached && active != NULL)
         {
-            bufferpoolReuseBuffer(pool, raw);
-            if (active != NULL)
-                bufferpoolReuseBuffer(pool, active);
-            bufferqueueDestroy(&pending);
-            return true;
+            attached = pipeReplayUpStreamPayload(t, l, active);
+            active   = NULL;
         }
-        tunnelUpStreamPayload(prev_tunnel, l, raw);
-        if (active != NULL && lineIsAlive(l))
-        {
-            sbuf_t *suffix = active;
-            active         = NULL;
-            tunnelUpStreamPayload(prev_tunnel, l, suffix);
-        }
-        while (lineIsAlive(l) && (queued = bufferqueuePopFront(&pending)) != NULL)
-            tunnelUpStreamPayload(prev_tunnel, l, queued);
-        if (active != NULL)
-            bufferpoolReuseBuffer(pool, active);
-        bufferqueueDestroy(&pending);
-        return true;
+        while (attached && (queued = bufferqueuePopFront(&pending)) != NULL)
+            attached = pipeReplayUpStreamPayload(t, l, queued);
     }
-
-    bufferpoolReuseBuffer(pool, raw);
+    else
+        bufferpoolReuseBuffer(pool, raw);
     if (active != NULL)
         bufferpoolReuseBuffer(pool, active);
     bufferqueueDestroy(&pending);
-    tunnelPrevDownStreamFinish(t, l);
+    if (! piped)
+        tunnelPrevDownStreamFinish(t, l);
     return true;
 }
 

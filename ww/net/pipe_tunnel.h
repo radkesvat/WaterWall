@@ -25,12 +25,21 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 /**
  * @brief Pipe to a specific WID.
  * Copies ingress metadata, the source line's current mark and destination transport
- * offer before destination-worker Init. An outstanding Pause from the source
- * transport continues to hold traffic returning to it. Each receiving worker
- * retains payload for its paused direction in FIFO order until Resume.
+ * offer before destination-worker Init. A source transport's outstanding write
+ * hold parks return traffic and notifies the initialized target before upstream
+ * replay. Each receiving worker retains paused payload in FIFO order until Resume.
  *
  * @param t Pointer to the tunnel.
  * @param l Pointer to the line.
  * @param wid_to WID to pipe to.
  */
 bool pipeTo(tunnel_t *t, line_t *l, wid_t wid_to);
+
+/**
+ * Replay one saved upstream payload on the borrowed line's worker immediately
+ * after a successful pipeTo() or a true return from the preceding replay.
+ * Ownership of the payload transfers on every call. A true return allows the
+ * caller to submit the next piece immediately without an intervening callback.
+ * On false, release the remaining locally owned pieces.
+ */
+bool pipeReplayUpStreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload);

@@ -220,21 +220,10 @@ done:
 
 static void handlePipeToWorker(tunnel_t *t, line_t *l, sbuf_t *buf, wid_t target_wid, halfduplexserver_lstate_t *ls)
 {
-    const bool paused = ls->transport_paused;
     halfduplexserverLinestateDestroy(ls);
     if (pipeTo(t, l, target_wid))
     {
-        tunnel_t *prev_tun = t->prev;
-        if (paused)
-        {
-            buffer_pool_t *pool = lineGetBufferPool(l);
-            if (! lineCallWithRef(l, tunnelUpStreamPause, prev_tun))
-            {
-                bufferpoolReuseBuffer(pool, buf);
-                return;
-            }
-        }
-        tunnelUpStreamPayload(prev_tun, l, buf);
+        discard pipeReplayUpStreamPayload(t, l, buf);
         return;
     }
 

@@ -108,7 +108,8 @@ if(TARGET HttpServer)
   waterwall_add_native_executable(httpserver_split_callback_boundary_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http/httpserver_split_callback_boundary_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(httpserver_split_callback_boundary_test HttpServer)
-  target_link_options(httpserver_split_callback_boundary_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=pipeTo" "-Wl,--wrap=sbufAppendMerge")
+  target_link_options(httpserver_split_callback_boundary_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+    "-Wl,--wrap=pipeTo" "-Wl,--wrap=pipeReplayUpStreamPayload" "-Wl,--wrap=sbufAppendMerge")
   target_link_libraries(httpserver_split_callback_boundary_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests httpserver_split_callback_boundary_test)
 

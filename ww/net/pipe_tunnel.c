@@ -78,6 +78,7 @@ struct pipe_pair_s
 typedef enum pipe_message_type_e
 {
     kPipeMessageInit,
+    kPipeMessageInitPaused,
     kPipeMessageEst,
     kPipeMessageFin,
     kPipeMessagePayload,
@@ -476,8 +477,17 @@ static void pipeApplyUp(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, pip
     switch (type)
     {
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
         atomicStoreExplicit(&pair->owned_init_delivered, true, memory_order_release);
         tunnelUpStreamInit(next, line_to);
+        if (type == kPipeMessageInitPaused)
+        {
+            if (! pipeMessageLineIsUsable(pair, line_to, NULL))
+                return;
+            /* A return write from Init may already have notified this producer. */
+            if (pipeApplyPressure(&pair->down, true))
+                tunnelUpStreamPause(next, line_to);
+        }
         break;
     case kPipeMessageEst:
         tunnelUpStreamEst(next, line_to);
@@ -544,6 +554,7 @@ static void pipeApplyDown(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, p
             tunnelDownStreamResume(prev, line_to);
         break;
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
     case kPipeMessageFin:
         assert(false);
         break;
@@ -568,6 +579,7 @@ static void pipeApplyDown(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, p
     }
 
 PIPE_UP_RECEIVER(onMsgReceivedUpInit, kPipeMessageInit)
+PIPE_UP_RECEIVER(onMsgReceivedUpInitPaused, kPipeMessageInitPaused)
 PIPE_UP_RECEIVER(onMsgReceivedUpEst, kPipeMessageEst)
 PIPE_UP_RECEIVER(onMsgReceivedUpFin, kPipeMessageFin)
 PIPE_UP_RECEIVER(onMsgReceivedUpPayload, kPipeMessagePayload)
@@ -588,6 +600,8 @@ static WorkerMessageCallback pipeUpCallback(pipe_message_type_t type)
     {
     case kPipeMessageInit:
         return (WorkerMessageCallback) onMsgReceivedUpInit;
+    case kPipeMessageInitPaused:
+        return (WorkerMessageCallback) onMsgReceivedUpInitPaused;
     case kPipeMessageEst:
         return (WorkerMessageCallback) onMsgReceivedUpEst;
     case kPipeMessageFin:
@@ -617,6 +631,7 @@ static WorkerMessageCallback pipeDownCallback(pipe_message_type_t type)
     case kPipeMessageResume:
         return (WorkerMessageCallback) onMsgReceivedDownResume;
     case kPipeMessageInit:
+    case kPipeMessageInitPaused:
         return NULL;
     }
     return NULL;
@@ -832,6 +847,22 @@ static void pipetunnelDefaultUpStreamResume(tunnel_t *t, line_t *line)
     }
     assert(line == pair->borrowed_line);
     pipeReceivePressure(pair, line, &pair->down, false);
+}
+
+bool pipeReplayUpStreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload)
+{
+    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
+    tunnel_t    *wrapper = getParentTunnel(child);
+    pipe_pair_t *pair    = pipeLinePair(wrapper, line);
+    assert(pair != NULL && pair->borrowed_line == line);
+
+    pipePairRef(pair); /* Pins both lines across synchronous refusal or producer Pause. */
+    tunnelUpStreamPayload(wrapper, line, payload);
+    const bool can_continue = lineIsAlive(line) && pipeLinePair(wrapper, line) == pair &&
+                              atomicLoadExplicit(&pair->owned_attached, memory_order_acquire) &&
+                              ! atomicLoadExplicit(&pair->terminal, memory_order_acquire);
+    pipePairUnref(pair);
+    return can_continue;
 }
 
 static void pipetunnelDefaultDownStreamInit(tunnel_t *t, line_t *line)
@@ -1247,8 +1278,9 @@ bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
     state->pairs = pair;
     mutexUnlock(&state->pairs_lock);
 
-    const pipe_send_result_t result   = pipeSend(pair, owned, kPipeMessageInit, NULL, true);
-    const bool               admitted = result == kPipeSendAdmitted;
+    const pipe_message_type_t init     = pair->down.paused ? kPipeMessageInitPaused : kPipeMessageInit;
+    const pipe_send_result_t  result   = pipeSend(pair, owned, init, NULL, true);
+    const bool                admitted = result == kPipeSendAdmitted;
     if (! admitted)
     {
         LOGE("PipeTunnel: failed to admit required Init from worker %d to worker %d",

@@ -924,22 +924,14 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
         memoryCopy(sbufGetMutablePtr(replay), ls->intro, kStripeJoinSize);
         sbufReadRangeToMemory(buf, sbufGetMutablePtr(replay) + kStripeJoinSize, sbufGetLength(buf));
         bufferpoolReuseBuffer(pool, buf);
-        const bool paused = ls->paused;
         stripeLineClear(t, line);
-        lineRef(line);
         if (pipeTo(t, line, target))
-        {
-            if (! paused || lineCallWithRef(line, tunnelUpStreamPause, t->prev))
-                tunnelUpStreamPayload(t->prev, line, replay);
-            else
-                bufferpoolReuseBuffer(pool, replay);
-        }
+            discard pipeReplayUpStreamPayload(t, line, replay);
         else
         {
             bufferpoolReuseBuffer(pool, replay);
             ts->output->transport_finish(t, line);
         }
-        lineUnref(line);
         return;
     }
     stripe_worker_t  *w     = stripeWorker(t, target);

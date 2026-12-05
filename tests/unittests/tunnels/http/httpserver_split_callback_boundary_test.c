@@ -10,7 +10,7 @@
  * Checks: Assertion labels include: next callback capture overflow; the main line did not initialize next
  * exactly once; the main line initialized next with the wrong line pointer; HttpServer line state was
  * not destroyed during test teardown
- * Limits: Migration substitutes pipeTo and the replay receiver; real cross-worker delivery remains
+ * Limits: Migration substitutes pipeTo and pipeReplayUpStreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit
  */
@@ -641,19 +641,26 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
     waiting_upload                               = NULL;
 }
 
+typedef enum migration_result_e
+{
+    kMigrationComplete,
+    kMigrationRefused,
+    kMigrationDetached,
+    kMigrationDestroyed
+} migration_result_t;
+
 typedef struct migration_capture_s
 {
-    tunnel_t      *http;
-    line_t        *upload;
-    const uint8_t *expected;
-    size_t         expected_length;
-    size_t         received;
-    unsigned       calls;
-    bool           allow_pipe;
-    bool           close_first;
-    bool           close_on_pause;
-    bool           piped;
-    bool           pause_replayed;
+    tunnel_t          *http;
+    line_t            *upload;
+    const uint8_t     *expected;
+    size_t             expected_length;
+    size_t             received;
+    migration_result_t result;
+    unsigned           deliveries, expected_deliveries;
+    size_t             piece_lengths[4];
+    bool               piped;
+    bool               attached;
 } migration_capture_t;
 
 static migration_capture_t *migration_capture;
@@ -665,39 +672,42 @@ bool __wrap_pipeTo(tunnel_t *t, line_t *l, wid_t target_wid)
                    target_wid == 1,
                "unexpected split migration boundary");
     twfRequireLineStateZeroed(l, t, "migration started before retiring source HTTP state");
-    migration_capture->piped = true;
-    return migration_capture->allow_pipe;
+    migration_capture->piped    = true;
+    migration_capture->attached = migration_capture->result != kMigrationRefused;
+    return migration_capture->attached;
 }
 
-static void migrationPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool __wrap_pipeReplayUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool __wrap_pipeReplayUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard              t;
     migration_capture_t *capture = migration_capture;
-    twfRequire(capture != NULL && l == capture->upload, "migration replay used the wrong line");
-    twfRequire(capture->pause_replayed, "split migration sent the headers before the transport's Pause");
-    const size_t length = sbufGetLength(buf);
-    twfRequire(length <= capture->expected_length - capture->received, "migration replay duplicated bytes");
-    twfRequire(memcmp(sbufGetRawPtr(buf), capture->expected + capture->received, length) == 0,
-               "migration replay changed prefix, active suffix or nested FIFO order");
-    capture->received += length;
-    ++capture->calls;
+    twfRequire(capture != NULL && t == capture->http && l == capture->upload && capture->attached && lineIsAlive(l),
+               "migration replay submitted a buffer after detachment or on the wrong pipe");
+    /* With zero deliveries the pipe retires during the first submission, before forwarding it. */
+    if (capture->expected_deliveries != 0)
+    {
+        const size_t length = sbufGetLength(buf);
+        twfRequire(capture->deliveries < capture->expected_deliveries &&
+                       length == capture->piece_lengths[capture->deliveries] &&
+                       length <= capture->expected_length - capture->received,
+                   "migration replay changed the prefix, suffix or FIFO delivery boundaries");
+        twfRequire(memcmp(sbufGetRawPtr(buf), capture->expected + capture->received, length) == 0,
+                   "migration replay changed byte contents or order");
+        capture->received += length;
+        ++capture->deliveries;
+    }
     lineReuseBuffer(l, buf);
-    if (capture->close_first)
-        lineDestroy(l);
+    if (capture->result != kMigrationComplete && capture->deliveries == capture->expected_deliveries)
+    {
+        capture->attached = false;
+        tunnelPrevDownStreamFinish(t, l);
+        if (capture->result == kMigrationDestroyed)
+            lineDestroy(l);
+    }
+    return capture->attached;
 }
 
-static void migrationPause(tunnel_t *t, line_t *l)
-{
-    discard              t;
-    migration_capture_t *capture = migration_capture;
-    twfRequire(capture->piped && l == capture->upload && ! capture->pause_replayed,
-               "split migration replayed a duplicate or misrouted Pause");
-    capture->pause_replayed = true;
-    if (capture->close_on_pause)
-        lineDestroy(l);
-}
-
-static void caseMigrationReplay(unsigned mode)
+static void caseMigrationReplay(bool nested_input, bool paused, migration_result_t result, unsigned expected_deliveries)
 {
     twfSetCase("HttpServer split migration preserves active and queued receive bytes");
     httpserver_split_callback_fixture_t fixture;
@@ -737,7 +747,7 @@ static void caseMigrationReplay(unsigned mode)
         "POST /upload?id=remote HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1073741824\r\n\r\n";
     const uint32_t body_length   = 65537;
     const uint32_t input_length  = sizeof(request) - 1 + body_length;
-    const uint32_t nested_length = mode == 0 ? 0 : 19;
+    const uint32_t nested_length = nested_input ? 19 : 0;
     uint8_t       *expected      = memoryAllocate(input_length + nested_length);
     memoryCopy(expected, request, sizeof(request) - 1);
     memorySet(expected + sizeof(request) - 1, 'q', body_length);
@@ -746,18 +756,18 @@ static void caseMigrationReplay(unsigned mode)
     sbufWriteLarge(input, expected, input_length);
     sbufSetLength(input, input_length);
 
-    migration_capture_t capture = {.http            = fixture.http,
-                                   .upload          = upload,
-                                   .expected        = expected,
-                                   .expected_length = input_length + nested_length,
-                                   .allow_pipe      = mode != 3,
-                                   .close_on_pause  = mode == 4,
-                                   .close_first     = mode == 2};
-    migration_capture           = &capture;
-    fixture.prev->fnPayloadU    = migrationPayload;
-    fixture.prev->fnPauseU      = migrationPause;
-    httpserverTunnelUpStreamPause(fixture.http, upload);
-    if (mode == 0)
+    migration_capture_t capture = {
+        .http                = fixture.http,
+        .upload              = upload,
+        .expected            = expected,
+        .expected_length     = input_length + nested_length,
+        .result              = result,
+        .expected_deliveries = expected_deliveries,
+        .piece_lengths       = {kHttpReceiveSliceBytes, input_length - kHttpReceiveSliceBytes, 7, 12}};
+    migration_capture = &capture;
+    if (paused)
+        httpserverTunnelUpStreamPause(fixture.http, upload);
+    if (! nested_input)
         httpserverTunnelUpStreamPayload(fixture.http, upload, input);
     else
     {
@@ -779,15 +789,11 @@ static void caseMigrationReplay(unsigned mode)
         httpserverSplitProcessUpStreamPayload(fixture.http, upload, first);
     }
     twfRequire(capture.piped, "coalesced split input did not request remote pairing");
-    if (mode == 2)
-        twfRequire(capture.calls == 1 && capture.received == kHttpReceiveSliceBytes,
-                   "migration continued replay after its line closed");
-    else if (mode == 3)
-        twfRequire(capture.calls == 0 && fixture.prev_trace.prev_finish == 1,
-                   "refused migration forwarded bytes or failed to close its source");
-    else if (mode == 4)
-        twfRequire(capture.pause_replayed && capture.calls == 0, "migration sent bytes after Pause closed its source");
-    else
+    twfRequire(capture.deliveries == expected_deliveries && lineIsAlive(upload) == (result != kMigrationDestroyed),
+               "migration stopped at the wrong delivery or changed the borrowed line's lifetime");
+    twfRequire(fixture.prev_trace.prev_finish == (result == kMigrationComplete ? 0U : 1U),
+               "migration missed or duplicated Finish");
+    if (result == kMigrationComplete)
         twfRequire(capture.received == capture.expected_length, "migration lost a coalesced or queued suffix");
     twfRequireLineStateZeroed(upload, fixture.http, "migration retained source receive state");
     migration_capture = NULL;
@@ -808,8 +814,14 @@ static void caseMigrationReplay(unsigned mode)
 
 int main(void)
 {
-    for (unsigned mode = 0; mode < 5; ++mode)
-        caseMigrationReplay(mode);
+    caseMigrationReplay(false, true, kMigrationComplete, 2);
+    caseMigrationReplay(true, true, kMigrationComplete, 4);
+    caseMigrationReplay(true, false, kMigrationComplete, 4);
+    caseMigrationReplay(true, true, kMigrationRefused, 0);
+    caseMigrationReplay(true, true, kMigrationDestroyed, 0);
+    caseMigrationReplay(true, true, kMigrationDestroyed, 1);
+    caseMigrationReplay(true, true, kMigrationDetached, 1);
+    caseMigrationReplay(true, false, kMigrationDetached, 3);
     casePendingDownloadPressure(false, false, NULL, false, "IUB");
     casePendingDownloadPressure(true, true, NULL, false, "IB");
     casePendingDownloadPressure(true, false, httpserverTunnelUpStreamPause, false, "IUB");

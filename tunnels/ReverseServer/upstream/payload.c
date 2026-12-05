@@ -11,9 +11,8 @@ static bool pipeToRemoteWorker(tunnel_t *t, line_t *d, reverseserver_lstate_t *d
     if (! pipeTo(t, d, target))
         return false;
 
-    const bool output_paused = dls->output_paused;
-    sbuf_t    *replay        = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
-    uint8_t   *bytes         = sbufGetMutablePtr(replay);
+    sbuf_t  *replay = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    uint8_t *bytes  = sbufGetMutablePtr(replay);
     memoryCopy(bytes, ts->handshake_bytes, ts->handshake_length);
     size_t offset = ts->handshake_length;
     while (bufferqueueGetEntryCount(&dls->pending) != 0)
@@ -28,15 +27,8 @@ static bool pipeToRemoteWorker(tunnel_t *t, line_t *d, reverseserver_lstate_t *d
     reverseserverLeaveWaiting(&box->reverse_links, dls, kReverseHalfClosed);
     reverseserverLinestateDestroy(dls);
 
-    /* Keep the physical source paused. The target's complete handshake repeats
-     * that hold through PipeTunnel, then pairing releases it on the source worker.
-     * Consumer pressure must also precede the replay on the target. */
-    if (output_paused && ! lineCallWithRef(d, tunnelUpStreamPause, t->prev))
-    {
-        bufferpoolReuseBuffer(pool, replay);
-        return true;
-    }
-    tunnelUpStreamPayload(t->prev, d, replay);
+    /* Pairing on the target releases the waiting reverse source. */
+    discard pipeReplayUpStreamPayload(t, d, replay);
     return true;
 }
 
