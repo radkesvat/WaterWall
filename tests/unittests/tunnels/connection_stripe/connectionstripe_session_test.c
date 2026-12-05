@@ -79,6 +79,7 @@ static fixture_t f;
 static bool     splice_inputs;
 static unsigned input_serial;
 static bool     short_deadline;
+static bool     short_setup_deadline;
 static bool     alternate_ordinary;
 #endif
 
@@ -401,6 +402,8 @@ static void setupWithSplicePolicy(unsigned count, bool disable_splice)
 #if WW_HAVE_SPLICE
     if (short_deadline)
         cJSON_AddNumberToObject(f.client_node.node_settings_json, "drain-timeout-ms", 1);
+    if (short_setup_deadline)
+        cJSON_AddNumberToObject(f.client_node.node_settings_json, "setup-timeout-ms", 1);
 #endif
     f.client         = connectionstripeclientTunnelCreate(&f.client_node);
     f.server_wrapper = connectionstripeserverTunnelCreate(&f.server_node);
@@ -627,6 +630,44 @@ static void caseServerFirst(void)
     start(1);
     twfRequire(f.download_length == 12 && memoryEqual(f.download, "server first", 12),
                "server-first protocol waited for application upload");
+    teardown();
+}
+
+static void pauseClientTransportDuringInit(tunnel_t *t, line_t *line)
+{
+    clientTransportInit(t, line);
+    tunnelPrevDownStreamPause(t, line);
+    if (line != f.lanes[0].client)
+        tunnelPrevDownStreamResume(t, line);
+    twfRequire(findLane(line, true)->upload_bytes == 0, "client dispatched JOIN before transport Init returned");
+}
+
+static void resumeDuringFinalJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    t->fnPayloadU = clientTransportPayload;
+    clientTransportPayload(t, line, buf);
+    tunnelPrevDownStreamResume(t, line);
+    twfRequire(deliver(0, true, SIZE_MAX) && deliver(0, false, SIZE_MAX),
+               "peer did not return READY during final JOIN");
+}
+
+static void casePausedClientJoin(void)
+{
+    twfSetCase("ConnectionStripe sends each member's JOIN once after its Init and Resume");
+    setup(2);
+    f.client_transport->fnInitU = pauseClientTransportDuringInit;
+    start(SIZE_MAX);
+    twfRequire(f.lanes[0].upload_bytes == 0 && f.lanes[1].upload_bytes == kStripeJoinSize && f.backend_inits == 0,
+               "startup did not respect each member's Init pressure independently");
+
+    f.client_transport->fnPayloadU = resumeDuringFinalJoin;
+    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
+    tunnelPrevDownStreamResume(f.client_transport, f.lanes[0].client);
+    twfRequire(f.lanes[0].upload_bytes == kStripeJoinSize && f.backend_inits == 1 && f.app_resumes == 1,
+               "reentrant READY or duplicate Resume changed the final JOIN handoff");
+    sendPattern(true, 59, 17);
+    pump(SIZE_MAX);
+    requirePattern(true, 59, 17);
     teardown();
 }
 
@@ -1197,6 +1238,22 @@ static void caseStripePreReadyFinish(void)
 }
 
 #if WW_HAVE_SPLICE
+static void casePausedClientJoinDeadline(void)
+{
+    twfSetCase("ConnectionStripe setup deadline closes a member still waiting for its JOIN");
+    short_setup_deadline = true;
+    setup(2);
+    short_setup_deadline        = false;
+    f.client_transport->fnInitU = pauseClientTransportDuringInit;
+    start(SIZE_MAX);
+    wwSleepMS(1100);
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.lanes[0].upload_bytes == 0 && f.backend_inits == 0 && f.app_finishes == 1 &&
+                   ! lineIsAlive(f.lanes[0].client) && ! lineIsAlive(f.lanes[1].client),
+               "setup timeout did not retire the incomplete group");
+    teardown();
+}
+
 static void caseStripePreReadyDeadline(void)
 {
     twfSetCase("READY leaves the pre-existing client drain deadline armed");
@@ -1286,6 +1343,7 @@ static void runCases(void)
     caseCompletingJoinWithFramePrefix(true);
     caseCompletingJoinWithFramePrefix(false);
     caseServerFirst();
+    casePausedClientJoin();
     caseServerFirstFinishDuringInit();
     caseServerFirstDataBeforeReady();
     caseResumePayload(true, false);
@@ -1473,6 +1531,7 @@ int main(void)
     splice_inputs = true;
     caseSpliceDisabled();
     caseStripePreReadyDeadline();
+    casePausedClientJoinDeadline();
     caseSplicePreservation(false);
     caseSplicePreservation(true);
     caseSpliceBatch(true);

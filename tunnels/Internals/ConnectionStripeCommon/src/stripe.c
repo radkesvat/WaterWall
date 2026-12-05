@@ -80,6 +80,7 @@ struct stripe_line_s
     stripe_line_role_t    role;
     bool                  pending;
     bool                  paused;
+    bool                  client_join_pending;
 };
 
 typedef struct stripe_record_s
@@ -382,6 +383,22 @@ static void stripeSend(stripe_session_t *s, unsigned index, sbuf_t *buf)
     lineRef(line);
     stripeState(s->tunnel)->output->transport_payload(s->tunnel, line, buf);
     lineUnref(line);
+}
+
+static void stripeClientSendJoin(stripe_session_t *s, stripe_line_t *ls)
+{
+    assert(ls->client_join_pending && ! ls->paused);
+    sbuf_t  *intro = stripeBuffer(s, kStripeJoinSize);
+    uint8_t *p     = sbufGetMutablePtr(intro);
+    stripeHeader(p, kStripeJoin, kStripeJoinBodySize, 0, 0);
+    memoryCopy(p + kStripeHeaderSize, s->id.bytes, sizeof(s->id.bytes));
+    PUT_BE16(p + 40, ls->index);
+    PUT_BE16(p + 42, s->count);
+    PUT_BE32(p + 44, stripeState(s->tunnel)->receive_window);
+    /* A transport can return Resume or the final READY during this handoff. */
+    ls->client_join_pending = false;
+    ++s->joined;
+    stripeSend(s, ls->index, intro);
 }
 
 static void stripeControl(stripe_session_t *s, uint8_t type, uint64_t offset, uint64_t aux)
@@ -712,8 +729,8 @@ static bool stripeAcceptControl(stripe_session_t *s, uint8_t type, uint64_t offs
     switch (type)
     {
     case kStripeReady:
-        if (ts->role != kStripeClientEndpoint || s->ready || aux != s->count || offset < kStripeMinReceiveWindow ||
-            offset > kStripeMaxReceiveWindow)
+        if (ts->role != kStripeClientEndpoint || s->ready || s->joined != s->count || aux != s->count ||
+            offset < kStripeMinReceiveWindow || offset > kStripeMaxReceiveWindow)
             return false;
         s->peer_window = (uint32_t) offset;
         s->ready       = true;
@@ -1009,19 +1026,14 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(lane), IP_PROTO_TCP);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(lane), IP_PROTO_TCP);
         s->lanes[i] = lane;
-        ++s->joined;
         lineRef(lane);
         ts->output->init_owned(t, lane);
-        if (! s->closed)
+        if (lineIsAlive(lane))
         {
-            sbuf_t  *intro = stripeBuffer(s, kStripeJoinSize);
-            uint8_t *p     = sbufGetMutablePtr(intro);
-            stripeHeader(p, kStripeJoin, kStripeJoinBodySize, 0, 0);
-            memoryCopy(p + kStripeHeaderSize, id.bytes, sizeof(id.bytes));
-            PUT_BE16(p + 40, (uint16_t) i);
-            PUT_BE16(p + 42, s->count);
-            PUT_BE32(p + 44, ts->receive_window);
-            stripeSend(s, i, intro);
+            stripe_line_t *ls       = lineGetState(lane, t);
+            ls->client_join_pending = true;
+            if (! ls->paused)
+                stripeClientSendJoin(s, ls);
         }
         lineUnref(lane);
     }
@@ -1139,6 +1151,8 @@ static void stripePressure(tunnel_t *t, line_t *line, stripe_line_role_t role, b
     stripeRef(s);
     if (role == kStripeApplicationLine)
         s->receive_paused = paused;
+    else if (ls->client_join_pending && ! paused && ! s->closed)
+        stripeClientSendJoin(s, ls);
     stripePump(s);
     stripeUnref(s);
 }
