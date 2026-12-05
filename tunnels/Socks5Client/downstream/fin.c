@@ -47,10 +47,7 @@ void socks5clientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         }
 
         socks5clientLinestateDestroy(ls);
-        if (lineIsAlive(l))
-        {
-            lineDestroy(l);
-        }
+        lineDestroy(l);
 
         socks5clientCloseOwnedLine(t, udp_l);
         socks5clientCloseOwnedLine(t, control_l);

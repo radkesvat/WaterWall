@@ -494,11 +494,6 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->sender_finished)
-    {
-        return;
-    }
-
     while (! ls->send_paused && ! ls->sender_finished && burst < kSpeedTestClientMaxBurstFrames)
     {
         const uint64_t now_ms = speedtestclientNowMs();
@@ -572,10 +567,7 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
         }
     }
 
-    if (! ls->send_paused && ! ls->sender_finished)
-    {
-        discard speedtestclientScheduleSend(t, l, ls);
-    }
+    discard speedtestclientScheduleSend(t, l, ls);
 }
 
 static void speedtestclientLogInterval(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls, bool final)

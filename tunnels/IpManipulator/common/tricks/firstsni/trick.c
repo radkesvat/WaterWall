@@ -163,7 +163,7 @@ static void firstsnitrickSendPreparedBatchNow(tunnel_t *t, line_t *l, sbuf_t **p
 
     lineRef(l);
 
-    bool alive = lineIsAlive(l);
+    bool alive = true;
     for (uint8_t i = 0; i < count; ++i)
     {
         if (packets[i] == NULL)

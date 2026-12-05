@@ -264,10 +264,8 @@ void quicPump(quic_context_t *context)
         break;
     }
     uint64_t generation = context->input_generation;
-    if (quicSurvived(context))
-    {
-        quicPressure(context);
-    }
+    /* Retirement clears the application slot, so pressure has nothing to signal. */
+    quicPressure(context);
     if (quicSurvived(context))
     {
         quicReconcileFinal(context);

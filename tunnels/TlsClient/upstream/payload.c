@@ -53,8 +53,8 @@ static bool tlsclientWritePlaintextChunk(tunnel_t *t, line_t *l, tlsclient_lstat
     return tlsclientFlushSslOutput(t, l, ls);
 }
 
-/* Finish takes over the published head from any suspended normal pump. The
- * normal pump must check the association after each handoff before using it. */
+/* Finish takes over the published head from any suspended normal pump. Once
+ * the write confirms the association survived, check whether the pump can continue. */
 static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool final)
 {
     while (final || ! ls->shaping_producer_paused || ls->pending_reservation.budget == &ls->direct_budget)
@@ -74,8 +74,8 @@ static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *l
             bufferbudgetReservationRelease(&ls->pending_reservation);
             continue;
         }
-        if (UNLIKELY(! tlsclientWritePlaintextChunk(t, l, ls) || ! lineIsAlive(l) || ls->tunnel != t ||
-                     ls->resources_released || (! final && ls->upstream_finished)))
+        if (UNLIKELY(! tlsclientWritePlaintextChunk(t, l, ls) || ls->resources_released ||
+                     (! final && ls->upstream_finished)))
         {
             return false;
         }

@@ -391,11 +391,11 @@ static void promoteSession(kcpserver_carrier_t *carrier)
         session->init_entered = true;
         lineRef(service);
         tunnelNextUpStreamInit(carrier->tunnel, service);
-        bool attached = lineIsAlive(service) && session->service == service;
+        bool service_alive = lineIsAlive(service);
         lineUnref(service);
         if (touSessionIsAlive(engine))
         {
-            if (attached && carrier->transport_paused && ! session->carrier_pause_delivered)
+            if (service_alive && carrier->transport_paused && ! session->carrier_pause_delivered)
             {
                 session->carrier_pause_delivered = true;
                 lineRef(service);

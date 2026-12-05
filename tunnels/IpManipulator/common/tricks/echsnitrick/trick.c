@@ -359,9 +359,7 @@ static bool echsnitrickSendUpstreamDirect(tunnel_t *t, line_t *l, sbuf_t *buf)
         return false;
     }
 
-    sbufSetRecalculateChecksum(buf, true);
-    ipmanipulatorEmitUpstream(t, l, buf, tunnelNextUpStreamPayload);
-    return lineIsAlive(l);
+    return ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 static void echsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)

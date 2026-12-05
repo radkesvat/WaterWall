@@ -167,6 +167,7 @@ typedef struct authenticationclient_tstate_s
     bool     push_requested;
     uint64_t pull_retry_not_before_ms;
 
+    /* Worker 0 clears this slot under control_mutex before destroying the line. */
     line_t                        *control_line;
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;

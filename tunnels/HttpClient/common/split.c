@@ -156,13 +156,7 @@ static void httpclientSplitCloseFromTransport(tunnel_t *t, line_t *transport_lin
         }
     }
 
-    if (lineIsAlive(transport_line))
-    {
-        // The transport line is one we created, so finish its next side (unless our caller
-        // already received that Finish) and destroy it. We hold an extra line reference above,
-        // so the allocation survives until the unref below.
-        httpclientSplitDestroyCreatedLine(t, transport_line, finish_sender);
-    }
+    httpclientSplitDestroyCreatedLine(t, transport_line, finish_sender);
 
     if (download_ref_held)
     {
@@ -301,10 +295,7 @@ void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
     bool download_init_ok = lineCallWithRef(download_line, tunnelNextUpStreamInit, t);
     if (! download_init_ok)
     {
-        if (lineIsAlive(upload_line))
-        {
-            httpclientSplitDestroyCreatedLine(t, upload_line, true);
-        }
+        httpclientSplitDestroyCreatedLine(t, upload_line, true);
         lineUnref(upload_line);
         if (lineIsAlive(l))
         {
@@ -330,25 +321,9 @@ void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    bool ok = true;
-    lineRef(upload_line);
-    if (! httpclientTransportSendHttp1SplitRequestHeaders(t, upload_line) || ! lineIsAlive(upload_line))
-    {
-        ok = false;
-    }
-    lineUnref(upload_line);
-
-    if (ok)
-    {
-        lineRef(download_line);
-        if (! httpclientTransportSendHttp1SplitRequestHeaders(t, download_line) || ! lineIsAlive(download_line))
-        {
-            ok = false;
-        }
-        lineUnref(download_line);
-    }
-
-    if (! ok && lineIsAlive(l))
+    /* Closing download during the upload send also closes its tracked upload. */
+    if (! httpclientTransportSendHttp1SplitRequestHeaders(t, upload_line) ||
+        ! httpclientTransportSendHttp1SplitRequestHeaders(t, download_line))
     {
         httpclientSplitFailMain(t, l);
     }
@@ -373,15 +348,12 @@ void httpclientSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     lineRef(l);
-    lineRef(upload_line);
 
-    bool ok = httpclientTransportSendHttp1ChunkedPayload(t, upload_line, buf);
-    if ((! ok || ! lineIsAlive(upload_line)) && lineIsAlive(l))
+    if (! httpclientTransportSendHttp1ChunkedPayload(t, upload_line, buf))
     {
         httpclientSplitFailMain(t, l);
     }
 
-    lineUnref(upload_line);
     lineUnref(l);
 }
 
@@ -418,10 +390,7 @@ void httpclientSplitUpStreamFinish(tunnel_t *t, line_t *l)
         // Upload backpressure is re-homed to main's prev, which has already finished this split trio.
         upload_ls->prev_finished = true;
         discard httpclientTransportSendHttp1FinalChunk(t, upload_line);
-        if (lineIsAlive(upload_line))
-        {
-            httpclientSplitDestroyCreatedLine(t, upload_line, true);
-        }
+        httpclientSplitDestroyCreatedLine(t, upload_line, true);
     }
 
     if (download_ref_held)
@@ -489,7 +458,7 @@ void httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     bufferstreamPush(&ls->in_stream, buf);
 
     bool ok = httpclientTransportHandleHttp1ResponseHeaderPhase(t, l, ls);
-    if (ok && lineIsAlive(l) && lineIsAlive(main_line) && ls->h1_headers_parsed)
+    if (ok && lineIsAlive(main_line) && ls->h1_headers_parsed)
     {
         ok = httpclientTransportDrainHttp1Body(t, l, ls);
     }

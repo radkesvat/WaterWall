@@ -85,7 +85,7 @@ void kcpclientReleaseReadHold(void *user)
     if (held && ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[session->wid].quiescing &&
         wloopNormalDispatchAllowed(loop))
         tunnelNextUpStreamResume(session->tunnel, transport);
-    if (lineIsAlive(transport) && session->transport == transport &&
+    if (lineIsAlive(transport) &&
         (atomicLoadRelaxed(&ts->stopping) || ts->workers[session->wid].quiescing || ! wloopNormalDispatchAllowed(loop)))
         touSessionAbort(session->driver, kTouAborted);
     lineUnref(transport);
@@ -244,7 +244,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     lineRef(transport);
     session->next_init_entered = true;
     tunnelNextUpStreamInit(t, transport);
-    if (lineIsAlive(transport) && touSessionIsAlive(driver))
+    if (lineIsAlive(transport))
         touSessionStart(driver);
     lineUnref(transport);
     touSessionRelease(driver);

@@ -282,7 +282,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
         }
     }
 
-    if (alive && ls->queue_pause_sent && bufferbudgetGetUsage(&ls->write_budget).charge == 0 && ! ls->write_paused)
+    if (alive && ls->queue_pause_sent && bufferbudgetGetUsage(&ls->write_budget).charge == 0)
     {
         ls->queue_pause_sent = false;
         tunnelPrevDownStreamResume(t, l);

@@ -2,13 +2,12 @@
 
 bool vmessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line)
 {
-    /* A nested TCP exchange can retire our state while the line stays alive. */
-    if (! lineIsAlive(next_line) || ! lineIsAlive(prev_line) || ! tunnelIsActiveForLine(t, next_line))
+    if (! lineIsAlive(next_line))
         return false;
-    vmessclient_lstate_t *ls      = lineGetState(next_line, t);
-    vmessclient_lstate_t *prev_ls = lineGetState(prev_line, t);
-    return ls->phase != kVmessClientPhaseClosed && prev_ls->phase != kVmessClientPhaseClosed &&
-           (next_line == prev_line || (ls->application_line == prev_line && prev_ls->carrier_line == next_line));
+    /* UDP teardown kills the owned carrier before the interrupted dispatch
+     * resumes. TCP teardown can clear the slot on the live borrowed line. */
+    return next_line != prev_line ||
+           ((vmessclient_lstate_t *) lineGetState(next_line, t))->phase != kVmessClientPhaseClosed;
 }
 
 void vmessclientSendDueRequest(tunnel_t *t, line_t *l)
@@ -125,7 +124,10 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
             ls->transmit_head = bufferqueuePopFrontReserved(&ls->pending_up, &ls->transmit_reservation);
         bool header_only = ls->transmit_head == NULL;
         if (header_only && (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload)))
+        {
+            ls->transmitting = false;
             break;
+        }
         size_t available = header_only ? 0 : sbufGetLength(ls->transmit_head);
         size_t take =
             ls->kind == kVmessClientLineKindUdpCarrier ? available : min(available, (size_t) kVmessClientTcpRecordSize);
@@ -190,8 +192,6 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
         /* Request marker and both cipher contexts are published before this callback. */
         tunnelNextUpStreamPayload(t, l, frame);
     }
-    if (vmessclientAssociationAlive(t, l, application))
-        ls->transmitting = false;
     if (application != l)
         lineUnref(application);
     lineUnref(l);

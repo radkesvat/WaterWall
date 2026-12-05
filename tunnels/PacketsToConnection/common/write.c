@@ -344,15 +344,9 @@ err_t ptcTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
 
 void ptcWriteRetryTask(tunnel_t *t, line_t *l)
 {
-    ptc_lstate_t      *ls;
+    ptc_lstate_t      *ls     = lineGetState(l, t);
     ptc_flush_result_t result = kPtcFlushTerminal;
 
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
-    ls = lineGetState(l, t);
     ww_lwip_engine_t *previous;
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);

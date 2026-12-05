@@ -36,18 +36,6 @@ void tlsclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             LOGW("TlsClient: could not synchronously drain final shaped ciphertext; discarding the remainder");
             goto finish;
         }
-
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-        ls = lineGetState(l, t);
-        if (ls->tunnel != t)
-        {
-            lineUnref(l);
-            return;
-        }
     }
 
     if (ls->ssl != NULL && ! tlsclientDrainFinalPlaintext(t, l))

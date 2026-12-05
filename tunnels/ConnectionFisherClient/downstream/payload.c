@@ -32,7 +32,7 @@ void connectionfisherclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_
     }
 
     connectionfisherclient_lstate_t *main_ls = lineGetState(ls->main_line, t);
-    if (main_ls->role != kConnectionFisherClientRoleMain || main_ls->selected_child != l)
+    if (main_ls->selected_child != l)
     {
         lineReuseBuffer(l, buf);
         connectionfisherclientCloseChildLine(t, l, false);

@@ -57,12 +57,7 @@ static void realityserverHandlePendingDestinationPayload(tunnel_t *t, line_t *l,
         {
             return;
         }
-        realityserver_lstate_t *ls = lineGetState(l, t);
-        if (ls->mode == kRealityServerModeHandoffAwaitBoundary &&
-            realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary))
-        {
-            realityserverSendHandoffAckAtBoundary(t, l);
-        }
+        realityserverSendHandoffAckAtBoundary(t, l);
         return;
     }
 
@@ -133,10 +128,7 @@ static void realityserverHandlePendingDestinationPayload(tunnel_t *t, line_t *l,
         if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
         {
             bufferpoolReuseBuffer(pool, buf);
-            if (realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary))
-            {
-                realityserverSendHandoffAckAtBoundary(t, l);
-            }
+            realityserverSendHandoffAckAtBoundary(t, l);
             return;
         }
     }
@@ -191,11 +183,7 @@ static void realityserverHandleBoundaryDestinationPayload(tunnel_t *t, line_t *l
         return;
     }
 
-    ls = lineGetState(l, t);
-    if (realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary))
-    {
-        realityserverSendHandoffAckAtBoundary(t, l);
-    }
+    realityserverSendHandoffAckAtBoundary(t, l);
 }
 
 void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)

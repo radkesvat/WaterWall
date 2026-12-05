@@ -3,8 +3,6 @@
 
 void vlessserverTryBypassTcp(tunnel_t *t, line_t *l)
 {
-    if (! tunnelIsActiveForLine(t, l))
-        return;
     vlessserver_lstate_t *ls = lineGetState(l, t);
     if (ls->line_kind != kVlessServerLineKindClient ||
         (ls->phase != kVlessServerPhaseTcpConnecting && ls->phase != kVlessServerPhaseTcpEstablished) ||

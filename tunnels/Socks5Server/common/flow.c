@@ -88,8 +88,7 @@ bool socks5serverDrainControl(tunnel_t *t, line_t *l)
     } while (! ls->input_draining &&
              (! bufferstreamIsEmpty(&ls->in_stream) || bufferqueueGetEntryCount(&ls->pending_up)));
     ls->control_draining = false;
-    if (ls->kind == kSocks5ServerLineKindControlTcp && ls->phase == kSocks5ServerPhaseTcpEstablished &&
-        ! ls->input_draining && ! ls->pending_read_pause)
+    if (ls->phase == kSocks5ServerPhaseTcpEstablished && ! ls->input_draining && ! ls->pending_read_pause)
     {
         assert(ls->next_initialized && ls->connect_reply_sent);
         assert(bufferstreamIsEmpty(&ls->in_stream) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&

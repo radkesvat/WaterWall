@@ -528,7 +528,7 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
 
     testerclientLinestateDestroy(ls);
 
-    if (send_upstream_finish && lineIsAlive(l))
+    if (send_upstream_finish)
     {
         tunnelNextUpStreamFinish(t, l);
     }
@@ -937,7 +937,7 @@ void testerclientCloseCompletedOwnedLine(tunnel_t *t, line_t *l, bool send_upstr
 
     testerclientLinestateDestroy(ls);
 
-    if (send_upstream_finish && lineIsAlive(l))
+    if (send_upstream_finish)
     {
         tunnelNextUpStreamFinish(t, l);
     }

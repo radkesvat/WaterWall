@@ -13,7 +13,6 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application);
 void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls);
 void trojanclientCloseLine(tunnel_t *t, line_t *l, trojanclient_close_origin_t origin);
 
-bool trojanclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_line);
 void trojanclientSendDueRequest(tunnel_t *t, line_t *l);
 void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 

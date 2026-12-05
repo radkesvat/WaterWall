@@ -55,7 +55,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     /* A nested call publishes its separately bounded FIFO entry before returning.
      * All admitted batches complete here; Pause never converts ready frames into
      * an independent output backlog. Only an incomplete suffix survives return. */
-    while (trojanclientAssociationAlive(t, l, application))
+    while (lineIsAlive(l))
     {
 
         int header = trojanclientReadUdpHeader(ls);
@@ -70,7 +70,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* Parser cursor and accounting are committed before any reentrant callback. */
         tunnelPrevDownStreamPayload(t, application, body);
     }
-    if (trojanclientAssociationAlive(t, l, application))
+    if (lineIsAlive(l))
     {
         /* Complete frames drain first; only incomplete input survives return. */
         if (! bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))

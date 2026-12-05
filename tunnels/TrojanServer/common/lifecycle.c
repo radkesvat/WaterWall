@@ -40,7 +40,8 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
     trojanserverCloseUdpRemoteLines(t, ls);
     trojanserverLinestateDestroy(ls);
 
-    if (close_next && LIKELY(lineIsAlive(l)))
+    /* TCP and fallback have no UDP remotes to notify during cleanup. */
+    if (close_next)
     {
         if (use_target)
         {

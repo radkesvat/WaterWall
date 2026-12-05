@@ -133,22 +133,22 @@ static void serverPromote(enet_association_t *a)
     *service_ls                        = (enet_endpoint_lstate_t) {.association = a, .role = kEnetApplicationLine};
     a->application                     = service;
 
-    /* Init can finish the service, the carrier or both. Each step checks the association again. */
+    /* Detaching this owned service destroys it before either callback returns. */
     enet_session_t *session = a->session;
     enetSessionRetain(session);
     lineRef(service);
     const bool pending_est = a->carrier_established;
     a->owned_init_entered  = true;
     ts->output->init_owned(t, service);
-    bool attached = lineIsAlive(service) && a->application == service;
-    if (attached && a->carrier_paused)
+    bool service_alive = lineIsAlive(service);
+    if (service_alive && a->carrier_paused)
     {
         /* The carrier paused before the service existed. Deliver that hold now. */
         ts->output->application_pause(t, service);
-        attached = lineIsAlive(service) && a->application == service;
+        service_alive = lineIsAlive(service);
     }
     /* An Est first received during Init or Pause already reached this service. */
-    if (attached && pending_est)
+    if (service_alive && pending_est)
     {
         ts->output->application_est(t, service);
     }
@@ -341,7 +341,8 @@ bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
     lineRef(carrier);
     a->owned_init_entered = true;
     ts->output->init_owned(t, carrier);
-    if (lineIsAlive(carrier) && enetSessionIsAlive(session))
+    /* The terminal callback destroys this owned carrier before returning. */
+    if (lineIsAlive(carrier))
     {
         enetSessionStart(session);
     }

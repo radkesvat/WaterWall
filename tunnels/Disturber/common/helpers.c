@@ -231,7 +231,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
         }
         disturberScheduleForwardPayload(t, l, buf, direction);
 
-        discard lineCallWithRefWithBuf(l, forward, t, held_buf);
+        forward(t, l, held_buf);
         return;
     }
 

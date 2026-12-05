@@ -17,8 +17,7 @@ void httpproxyserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         s->established = true;
         tunnelPrevDownStreamEst(t, s->client);
     }
-    if (hpsIsActive(s))
-        hpsPump(s);
+    hpsPump(s);
     lineUnref(l);
     hpsRelease(s);
 }

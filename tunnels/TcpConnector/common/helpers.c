@@ -181,7 +181,7 @@ void tcpconnectorOnWriteComplete(wio_t *io)
     line_t   *line = ls->line;
     tunnel_t *t    = ls->tunnel;
     lineRef(line);
-    if (resumeWriteQueue(ls) && lineIsAlive(line))
+    if (resumeWriteQueue(ls))
     {
         if (awqTakeResume(&ls->write_queue))
             tunnelPrevDownStreamResume(t, line);

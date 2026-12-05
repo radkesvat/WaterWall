@@ -52,7 +52,7 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (! tunnelIsActiveForLine(t, l) || ls->line == NULL)
+    if (ls->line == NULL)
     {
         lineUnref(l);
         return;

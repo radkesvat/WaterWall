@@ -2144,7 +2144,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
                                                      payload == NULL ? 0 : sbufGetLength(payload));
         if (payload != NULL)
             lineReuseBuffer(l, payload);
-        if (! ok || ! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
+        if (! ok)
             return false;
         if (close)
             return true;
@@ -2325,7 +2325,7 @@ static bool httpclientTransportDrainRawDown(tunnel_t *t, line_t *l, httpclient_l
             continue;
         }
 
-        if (! httpclientForwardDownstreamPayload(t, l, ls, buf) || ! httpclientLinestateIsActive(ls))
+        if (! httpclientForwardDownstreamPayload(t, l, ls, buf))
         {
             return false;
         }
@@ -2509,9 +2509,8 @@ bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate
 
         ptr += (size_t) ret;
         len -= (uint32_t) ret;
-        /* Neighbor callbacks run only after nghttp2 has returned. A callback
-         * can retire the session, so validate before feeding another slice. */
-        if (! httpclientTransportDrainHttp2Received(t, l, ls) || ! lineIsAlive(l) || ! httpclientLinestateIsActive(ls))
+        /* Drain decoded events outside nghttp2 before feeding another slice. */
+        if (! httpclientTransportDrainHttp2Received(t, l, ls))
         {
             lineReuseBuffer(l, buf);
             return false;

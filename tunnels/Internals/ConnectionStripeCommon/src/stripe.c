@@ -592,8 +592,6 @@ static void stripePump(stripe_session_t *s)
                 s->application = NULL;
                 if (app)
                     stripeFinishLine(s, app, kStripeApplicationLine, kStripeFinishInitiated);
-                if (s->closed)
-                    break;
                 progress = true;
             }
             while (! s->closed && stripeTransmit(s))
@@ -1110,7 +1108,7 @@ static void stripeFinish(tunnel_t *t, line_t *line, stripe_line_role_t role)
             else
             {
                 stripePump(s);
-                if (! s->closed && ! s->lanes[0])
+                if (! s->lanes[0])
                     stripeAbort(s, "control transport closed");
             }
         }

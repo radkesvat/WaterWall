@@ -18,8 +18,7 @@ void httpproxyserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++up->receiving;
     hpsAcceptPayload(s, l, buf, kHpsUpstream);
     --up->receiving;
-    if (hpsIsActive(s))
-        hpsPump(s);
+    hpsPump(s);
     lineUnref(l);
     hpsRelease(s);
 }
@@ -82,9 +81,11 @@ bool hpsProcessRequest(hps_session_t *s)
                      hpsAuthorityEqual(&s->authority, &h.authority) && identity.generation == s->identity.generation &&
                      identity.user_id == s->identity.user_id && ! stringCompare(key, s->credentials);
         if (! reuse)
+        {
             hpsCloseChild(s, false);
-        if (! hpsIsActive(s))
-            goto cleanup;
+            if (! hpsIsActive(s))
+                goto cleanup;
+        }
         s->http10          = h.http10;
         s->head            = h.head;
         s->close_after     = h.close;

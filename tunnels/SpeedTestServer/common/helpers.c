@@ -551,10 +551,7 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         }
     }
 
-    if (! ls->send_paused && ! ls->sender_finished)
-    {
-        speedtestserverScheduleSend(t, l, ls);
-    }
+    speedtestserverScheduleSend(t, l, ls);
 }
 
 static void speedtestserverLogInterval(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls, bool final)
@@ -845,7 +842,7 @@ static void speedtestserverHandleFrame(tunnel_t *t, line_t *l, const speedtestse
     }
 }
 
-static bool speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
+static void speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
 {
     speedtestserver_frame_t frame;
 
@@ -858,23 +855,19 @@ static bool speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *fr
         if (header_valid && speedtestserverShouldIgnoreDuplicateUdpEnd(t, l, &frame))
         {
             lineReuseBuffer(l, frame_buf);
-            bool alive = lineIsAlive(l);
             lineUnref(l);
-            return alive;
+            return;
         }
 
         lineReuseBuffer(l, frame_buf);
         speedtestserverFailLine(t, l, "received an invalid speed-test frame");
-        bool alive = lineIsAlive(l);
         lineUnref(l);
-        return alive;
+        return;
     }
 
     speedtestserverHandleFrame(t, l, &frame);
     lineReuseBuffer(l, frame_buf);
-    bool alive = lineIsAlive(l);
     lineUnref(l);
-    return alive;
 }
 
 static void speedtestserverBoundReceiveStorage(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
@@ -898,7 +891,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->mode == kSpeedTestServerModeUdp)
     {
         buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        discard speedtestserverProcessFrameBuffer(t, l, buf);
+        speedtestserverProcessFrameBuffer(t, l, buf);
         return;
     }
 
@@ -909,7 +902,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (speedtestserverReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &probe) &&
             ((probe.flags & kSpeedTestServerFlagUdp) != 0))
         {
-            discard speedtestserverProcessFrameBuffer(t, l, buf);
+            speedtestserverProcessFrameBuffer(t, l, buf);
             return;
         }
     }

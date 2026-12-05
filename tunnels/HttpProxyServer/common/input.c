@@ -253,7 +253,7 @@ static bool canRelaySplice(hps_session_t *s, hps_direction_t d)
         return false;
     if (s->phase == kHpsRelay && (! s->final_committed || s->directions[kHpsDownstream].output))
         return false; /* CONNECT success must already have been handed off. */
-    if (! s->child || ! s->child_entry || ! lineIsAlive(s->child))
+    if (! s->child)
         return false;
     return d != kHpsUpstream || ! s->upload_stopped;
 }

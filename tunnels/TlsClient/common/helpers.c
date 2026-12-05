@@ -276,15 +276,6 @@ static bool tlsclientTryRetireShaping(tunnel_t *t, line_t *l, tlsclient_lstate_t
 
 static bool tlsclientUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
 {
-    if (ls->shaping_retired)
-    {
-        return true;
-    }
-    if (ls->resources_released || ! ls->shaping_output.initialized)
-    {
-        return false;
-    }
-
     tlsclient_tstate_t *ts     = tunnelGetState(t);
     size_t              queued = tlsrecordshapingOutputQueueBytes(&ls->shaping_output);
 
@@ -340,10 +331,6 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
         if (ls->shaping_retired)
         {
             return true;
-        }
-        if (! ls->shaping_output.initialized)
-        {
-            return false;
         }
         now_ms = wloopNowMS(getWorkerLoop(lineGetWID(l)));
     }
@@ -526,18 +513,14 @@ bool tlsclientFlushSslOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
         return false;
     }
 
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t || ls->resources_released)
+    /* A pressure callback can release TLS resources on the live association. */
+    if (ls->resources_released)
     {
         return false;
     }
     if (ls->shaping_retired)
     {
         return true;
-    }
-    if (! ls->shaping_output.initialized)
-    {
-        return false;
     }
     if (tlsrecordshapingOutputQueueBytes(&ls->shaping_output) >= kTlsRecordShapingQueueHardLimit)
     {
@@ -700,10 +683,7 @@ bool tlsclientTunnelBeginTakeoverDrain(tunnel_t *t, line_t *l, sbuf_t **pending_
 
 static tlsclient_post_handshake_result_t tlsclientPostHandshakeClose(tunnel_t *t, line_t *l, bool fatal)
 {
-    if (lineIsAlive(l))
-    {
-        tlsclientCloseLineBidirectional(t, l);
-    }
+    tlsclientCloseLineBidirectional(t, l);
     return fatal ? kTlsClientPostHandshakeFatal : kTlsClientPostHandshakeClose;
 }
 

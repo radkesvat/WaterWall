@@ -161,7 +161,8 @@ void halfduplexserverPumpClose(tunnel_t *t, line_t *main)
     wloop_t *loop = getWorkerLoop(lineGetWID(main));
     lineRef(main);
     ++ls->handoff_depth;
-    while (lineIsAlive(main) && closeDrainIsActive(&ls->close_drain))
+    // Ending the service drain also destroys the owned line before returning.
+    while (lineIsAlive(main))
     {
         if (ls->startup_initial == NULL && bufferqueueGetEntryCount(&ls->startup_pending) == 0)
         {
@@ -195,7 +196,7 @@ void halfduplexserverSendServicePayload(tunnel_t *t, line_t *main, sbuf_t *buf)
     lineRef(main);
     ++ls->handoff_depth;
     tunnelNextUpStreamPayload(t, main, buf);
-    if (lineIsAlive(main) && ls->main_line == main)
+    if (lineIsAlive(main))
     {
         --ls->handoff_depth;
         halfduplexserverPumpClose(t, main);

@@ -125,12 +125,7 @@ static bool junkdatagramsenderGeneratePayload(tunnel_t *t, line_t *l, sbuf_t *bu
 static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction)
 {
     junkdatagramsender_tstate_t *ts = tunnelGetState(t);
-    junkdatagramsender_lstate_t *ls = lineGetState(l, t);
 
-    if (! junkdatagramsenderCanPublish(ls, direction))
-    {
-        return false;
-    }
     if (ts->selected_protocol_mask == 0)
     {
         return true;
@@ -195,6 +190,8 @@ void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l)
     ls->downstream_publication_open = false;
 }
 
+/* The caller holds a reference to a live line. Success leaves the line alive
+ * and publication open, including when the batch sends nothing. */
 bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction)
 {
     junkdatagramsender_tstate_t *ts = tunnelGetState(t);
@@ -211,16 +208,11 @@ bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direc
     uint32_t packet_count = fastRandRange32(ts->packet_count_min, ts->packet_count_max);
     for (uint32_t i = 0; i < packet_count; ++i)
     {
-        if (! lineIsAlive(l))
-        {
-            return false;
-        }
-
         if (! junkdatagramsenderSendOne(t, l, direction))
         {
             return false;
         }
     }
 
-    return lineIsAlive(l);
+    return true;
 }

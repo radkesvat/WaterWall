@@ -68,7 +68,7 @@ void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lif
     line = ts->control_line;
     mutexUnlock(&ts->control_mutex);
 
-    if (LIKELY(line != NULL && lineIsAlive(line)))
+    if (LIKELY(line != NULL))
     {
         authenticationclientCloseControlLine(t, line, true);
     }

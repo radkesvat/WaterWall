@@ -668,10 +668,7 @@ static void splitCloseFromTransport(tunnel_t *t, line_t *l, bool finish_sender)
             dls->fin_sent = true;
             discard httpserverTransportSendHttp1FinalChunk(t, download_line);
         }
-        if (lineIsAlive(download_line))
-        {
-            splitCloseTransport(t, download_line, true);
-        }
+        splitCloseTransport(t, download_line, true);
         lineUnref(download_line);
     }
 
@@ -1110,36 +1107,24 @@ void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l)
                     splitCloseFromTransport(t, download_line, true);
                 }
                 lineUnref(download_line);
-                if (lineIsAlive(l))
-                {
-                    splitCloseMain(t, l, false);
-                }
+                splitCloseMain(t, l, false);
                 lineUnref(l);
                 return;
             }
-            if (lineIsAlive(download_line))
-            {
-                dls->h1_response_headers_sent = true;
-            }
+            dls->h1_response_headers_sent = true;
         }
-        if (lineIsAlive(download_line) && ! dls->fin_sent)
+        if (! dls->fin_sent)
         {
             dls->fin_sent = true;
             if (! httpserverTransportSendHttp1FinalChunk(t, download_line) && ! lineIsAlive(download_line))
             {
                 lineUnref(download_line);
-                if (lineIsAlive(l))
-                {
-                    splitCloseMain(t, l, false);
-                }
+                splitCloseMain(t, l, false);
                 lineUnref(l);
                 return;
             }
         }
-        if (lineIsAlive(download_line))
-        {
-            splitCloseTransport(t, download_line, true);
-        }
+        splitCloseTransport(t, download_line, true);
         lineUnref(download_line);
     }
 
@@ -1150,10 +1135,7 @@ void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l)
         lineUnref(upload_line);
     }
 
-    if (lineIsAlive(l))
-    {
-        splitCloseMain(t, l, false);
-    }
+    splitCloseMain(t, l, false);
     lineUnref(l);
 }
 

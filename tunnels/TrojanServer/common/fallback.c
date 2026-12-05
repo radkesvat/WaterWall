@@ -20,7 +20,7 @@ static void trojanserverFallbackTask(tunnel_t *t, line_t *l)
         ls->pumping = true;
     const bool ready =
         trojanserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l, trojanserverFallbackTask));
-    if (ready && owns_pump && lineIsAlive(l) && ls->line == l)
+    if (ready && owns_pump)
     {
         ls->pumping = false;
         trojanserverPump(t, l);
@@ -44,7 +44,7 @@ bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate
         ls->pumping = true;
     bool ready =
         trojanserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, trojanserverFallbackTask));
-    if (ready && owns_pump && lineIsAlive(l) && ls->line == l)
+    if (ready && owns_pump)
     {
         ls->pumping = false;
         trojanserverPump(t, l);
@@ -105,8 +105,7 @@ void trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls
     fallbackReplayMarkInitialized(&ls->fallback);
     if (ls->prev_paused && ! ls->next_pause_sent && ! lineCallWithRef(l, tunnelUpStreamPause, t))
         return;
-    if (ls->line != l)
-        return;
+    /* InitDone handles replay retired by a nested close during Pause. */
     discard trojanserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, trojanserverFallbackTask));
     return;
 failed:

@@ -160,7 +160,7 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
         if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
             streamfragmenterCandidateFallback(t, l);
         if (! streamfragmenterUpdatePressure(t, l))
-            break;
+            goto release_line;
         /* Pressure callbacks can append work or destroy the complete FIFO. */
         if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
             streamfragmenterCandidateFallback(t, l);
@@ -186,12 +186,10 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
             {
                 LOGW("StreamFragmenter: timer admission refused; closing line");
                 streamfragmenterCloseLine(t, l);
+                goto release_line;
             }
-            else
-            {
-                ls->timer_kind = kStreamFragmenterTimerDelay;
-                weventSetUserData(ls->timer, ls);
-            }
+            ls->timer_kind = kStreamFragmenterTimerDelay;
+            weventSetUserData(ls->timer, ls);
             break;
         }
         sbuf_t *output;
@@ -229,12 +227,11 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
         /* Publish remainder ownership and accounting before the handoff. Nested
          * arrivals append behind it; Finish can release it synchronously. */
         if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, output) || ls->tunnel != t)
-            break;
+            goto release_line;
     }
-    if (lineIsAlive(l) && ls->tunnel == t)
-    {
-        ls->draining = false;
-        streamfragmenterTryBypass(t, l);
-    }
+    ls->draining = false;
+    streamfragmenterTryBypass(t, l);
+
+release_line:
     lineUnref(l);
 }

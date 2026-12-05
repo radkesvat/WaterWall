@@ -5,9 +5,8 @@ bool halfduplexserverPairAlive(tunnel_t *t, line_t *main, line_t *upload, line_t
     if (! lineIsAlive(main) || ! lineIsAlive(upload) || ! lineIsAlive(download))
         return false;
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    return ls->main_line == main && ls->upload_line == upload && ls->download_line == download &&
-           ((halfduplexserver_lstate_t *) lineGetState(upload, ls->upload_tunnel))->main_line == main &&
-           ((halfduplexserver_lstate_t *) lineGetState(download, ls->download_tunnel))->main_line == main;
+    // Detaching either transport also clears its slot on a surviving service line.
+    return ls->upload_line == upload && ls->download_line == download;
 }
 
 void halfduplexserverAbortPair(tunnel_t *t, line_t *main)
@@ -81,8 +80,7 @@ void halfduplexserverReplayStartup(tunnel_t *t, line_t *main)
         ls->source_paused       = false;
         ls->startup_dispatching = false;
         tunnelPrevDownStreamResume(ls->upload_tunnel, upload);
-        if (! halfduplexserverPairAlive(t, main, upload, download))
-            goto done;
+        goto done;
     }
 live_done:
     ls->startup_dispatching = false;

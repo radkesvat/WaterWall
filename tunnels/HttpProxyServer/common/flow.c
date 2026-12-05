@@ -242,7 +242,8 @@ void hpsPump(hps_session_t *s)
             break;
         if (admitDeferred(s, kHpsDownstream))
             s->again = true;
-        if (hpsIsActive(s) && admitDeferred(s, kHpsUpstream))
+        /* A downstream admission failure moves to Error or clears both deferred buffers on close. */
+        if (admitDeferred(s, kHpsUpstream))
             s->again = true;
         if (! hpsIsActive(s))
             break;
@@ -318,7 +319,8 @@ void hpsPump(hps_session_t *s)
                 else
                     needs_input = true;
             }
-            if (! hpsIsActive(s) || s->phase != kHpsExchange)
+            /* Response parsing can call out only through hpsFail(), which leaves this phase first. */
+            if (s->phase != kHpsExchange)
                 continue;
             if (flush(s, kHpsUpstream))
                 s->again = true;

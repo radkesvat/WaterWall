@@ -61,8 +61,7 @@ void trojanclientCloseLine(tunnel_t *t, line_t *l, trojanclient_close_origin_t o
     trojanclientLinestateDestroy(carrier_ls);
     if (from_application || origin != kTrojanClientCloseFromNext)
         tunnelNextUpStreamFinish(t, carrier);
-    if (lineIsAlive(carrier))
-        lineDestroy(carrier);
+    lineDestroy(carrier);
     if (lineIsAlive(application) && (! from_application || origin != kTrojanClientCloseFromPrev))
         tunnelPrevDownStreamFinish(t, application);
     lineUnref(carrier);

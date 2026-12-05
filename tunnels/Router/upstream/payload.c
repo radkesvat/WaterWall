@@ -111,7 +111,7 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
         tunnelNextUpStreamInit(t, l);
     }
 
-    if (lineIsAlive(l) && ls->replaying && ls->pending_pause)
+    if (lineIsAlive(l) && ls->pending_pause)
     {
         // Keep startup input queued until this notification returns, including reentry.
         routerTunnelUpStreamPause(t, l);

@@ -28,7 +28,7 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     state->paused                          = false;
     addresscontextCopy(lineGetDestinationAddressContext(line), &state->endpoint);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_UDP);
-    if (! lineCallWithRef(line, tunnelNextUpStreamInit, state->tunnel) || state->carrier != line)
+    if (! lineCallWithRef(line, tunnelNextUpStreamInit, state->tunnel))
         return NULL;
     *phase = kCarrierOpen;
     return line;

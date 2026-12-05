@@ -16,10 +16,10 @@ void connectionfisherclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
         return;
     lineRef(l);
     lineRef(main_l);
-    if (! connectionfisherclientSendPing(t, l) || ! lineIsAlive(main_l) || ! lineIsAlive(l))
+    if (! connectionfisherclientSendPing(t, l) || ! lineIsAlive(main_l))
         goto done;
     connectionfisherclient_lstate_t *main_ls = lineGetState(main_l, t);
-    if (main_ls->role != kConnectionFisherClientRoleMain || main_ls->selected_child != l)
+    if (main_ls->selected_child != l)
         goto done;
     discard connectionfisherclientFlushPendingToSelected(t, main_l, l);
 done:

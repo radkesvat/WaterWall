@@ -64,16 +64,13 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
         {
             lineRef(child_l);
             const bool parent_alive = muxclientQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
-            if (parent_alive && lineIsAlive(child_l) && child_ls->is_child && child_ls->parent == parent_ls &&
+            if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
                 child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused)
                 discard muxclientDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
             lineUnref(child_l);
             return lineIsAlive(parent_l);
         }
-        if (! lineCallWithRefWithBuf(child_l, tunnelPrevDownStreamPayload, t, frame_buffer))
-        {
-            return lineIsAlive(parent_l);
-        }
+        tunnelPrevDownStreamPayload(t, child_l, frame_buffer);
         break;
 
     default:
@@ -112,7 +109,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
         return;
     }
 
-    while (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && ! parent_ls->parent_finishing &&
+    while (lineIsAlive(parent_l) && ! parent_ls->parent_finishing &&
            ! ts->worker_states[lineGetWID(parent_l)].quiescing)
     {
         muxclient_parent_state_t *state  = parent_ls->parent_state;
@@ -187,7 +184,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     }
 
     // Ready DATA chunks drain before checking the retained carrier suffix.
-    if (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && isOverFlow(parent_ls->parent_state->read_stream))
+    if (lineIsAlive(parent_l) && isOverFlow(parent_ls->parent_state->read_stream))
         handleOverFlow(t, parent_l);
 }
 
@@ -200,7 +197,7 @@ static void receiveParentInput(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     lineRef(parent_l);
     ++parent->parent_state->receive_depth;
     processParentPayload(t, parent_l, buf);
-    if (lineIsAlive(parent_l) && parent->parent_state != NULL && ! parent->parent_finishing)
+    if (lineIsAlive(parent_l) && ! parent->parent_finishing)
     {
         assert(parent->parent_state->receive_depth != 0);
         --parent->parent_state->receive_depth;

@@ -122,7 +122,7 @@ static sbuf_t *fallbackReplayTakeBatch(fallback_replay_t *replay, buffer_pool_t 
 static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                                        LineTaskFnNoBuf task)
 {
-    if (replay->branch == NULL || replay->closing)
+    if (replay->closing)
         return kFallbackReplayGone;
     if (replay->startup || replay->dispatching || replay->scheduled || bufferqueueGetEntryCount(&replay->pending) == 0)
         return kFallbackReplayOk;

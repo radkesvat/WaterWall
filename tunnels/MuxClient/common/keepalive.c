@@ -55,9 +55,7 @@ uint64_t muxclientUnansweredPingMS(const muxclient_tstate_t *ts, const muxclient
 static bool muxclientProbeParent(tunnel_t *t, line_t *l)
 {
     assert(lineIsOnCurrentWorker(l));
-    muxclient_tstate_t *ts = tunnelGetState(t);
-    if (! lineIsAlive(l))
-        return false;
+    muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(l, t);
     if (ts->worker_states[lineGetWID(l)].quiescing || parent->parent_finishing || parent->selection_retired)
         return true;
@@ -88,7 +86,7 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
 static void muxclientRearmPing(muxclient_lstate_t *parent)
 {
     muxclient_parent_state_t *state = parent->parent_state;
-    if (state == NULL || state->ping_item == NULL)
+    if (state->ping_item == NULL)
         return;
     const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(parent->l)));
     const uint64_t age = state->next_ping_at_ms > now ? state->next_ping_at_ms - now : kMuxKeepaliveRetryMs;
@@ -131,7 +129,7 @@ static void muxclientPongDeadlineExpired(local_idle_item_t *item)
         assert(state->selection_slot != NULL && *state->selection_slot == l);
         muxclient_tstate_t *ts = tunnelGetState(t);
         muxclientRetireUnresponsiveParent(t, ts, lineGetWID(l), state->selection_slot);
-        if (lineIsAlive(l) && parent->parent_state != NULL && parent->parent_state->pong_deadline_item == item)
+        if (lineIsAlive(l) && parent->parent_state->pong_deadline_item == item)
         {
             /* Retirement capacity can be occupied. Retry without moving the
              * original send time, including while output is paused. */

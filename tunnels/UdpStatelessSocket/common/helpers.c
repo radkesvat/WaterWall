@@ -368,12 +368,6 @@ static void udpstatelesssocketHandleRecvFrom(tunnel_t *t, wio_t *io, sbuf_t *buf
     }
 
     udpstatelesssocket_lstate_t *ls = idle->userdata;
-    if (ls == NULL)
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-        return;
-    }
-
     if (ls->read_paused)
     {
         bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);

@@ -115,7 +115,6 @@ void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     buffer_pool_t *pool = lineGetBufferPool(l);
     ls->write_draining  = true;
     ls->write_active    = buf;
-    lineRef(l);
     while (ls->write_active != NULL)
     {
         sbuf_t        *source = ls->write_active;
@@ -134,22 +133,17 @@ void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* The untransferred suffix is published before any reentrant callback. */
         if (! keepaliveclientSendFrame(t, l, frame, kKeepAliveFrameKindNormal) ||
             ! spliceframereaderIsAttached(&ls->reader))
-        {
-            lineUnref(l);
             return;
-        }
         if (ls->write_active == NULL)
             ls->write_active = bufferqueuePopFront(&ls->write_reentry);
     }
     ls->write_draining = false;
-    lineUnref(l);
 }
 
 void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
 {
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    lineRef(l);
     for (;;)
     {
         const uint8_t *header = spliceframereaderPeekHeader(&ls->reader);
@@ -169,7 +163,6 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
                      (unsigned) kKeepAliveFrameTypeSize,
                      (unsigned) kKeepAliveMaxFrameBodyLength);
                 keepaliveclientCloseLineFromProtocolError(t, l);
-                lineUnref(l);
                 return;
             }
             spliceframereaderBeginFrame(&ls->reader, body_length - kKeepAliveFrameTypeSize);
@@ -206,10 +199,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
             }
         }
         if (! alive || ! spliceframereaderIsAttached(&ls->reader))
-        {
-            lineUnref(l);
             return;
-        }
     }
     /* Draining leaves an incomplete validated frame; retained capacity still needs a bound. */
     assert(spliceframereaderLength(&ls->reader) < kKeepAliveMaxPayloadChunkSize + kKeepAliveFramePrefixSize);
@@ -220,10 +210,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
              spliceframereaderCharge(&ls->reader),
              (unsigned) kKeepAliveReadChargeLimit);
         keepaliveclientCloseLineFromProtocolError(t, l);
-        lineUnref(l);
-        return;
     }
-    lineUnref(l);
 }
 
 void keepaliveclientTrackLine(tunnel_t *t, line_t *l)

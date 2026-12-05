@@ -52,7 +52,7 @@ static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l,
     vlessserverDetachRemoteFromClient(remote_ls);
     vlessserverLinestateDestroy(remote_ls);
 
-    if (close_next && LIKELY(lineIsAlive(remote_l)))
+    if (close_next)
     {
         tunnelNextUpStreamFinish(t, remote_l);
     }
@@ -115,7 +115,7 @@ static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origi
     vlessserverCloseOwnedUdpRemoteLine(t, ls, origin != kVlessServerCloseFromNext);
     vlessserverLinestateDestroy(ls);
 
-    if (close_next && LIKELY(lineIsAlive(l)))
+    if (close_next)
     {
         if (use_target && target != NULL)
         {

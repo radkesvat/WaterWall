@@ -110,14 +110,8 @@ void headerserverCloseLineFromProtocolError(tunnel_t *t, line_t *l)
 {
     lineRef(l);
 
-    headerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kHeaderServerPhaseNone)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    bool close_next = ls->phase == kHeaderServerPhaseEstablished;
+    headerserver_lstate_t *ls         = lineGetState(l, t);
+    bool                   close_next = ls->phase == kHeaderServerPhaseEstablished;
 
     headerserverLinestateDestroy(ls);
 

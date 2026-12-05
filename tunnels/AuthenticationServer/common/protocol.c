@@ -557,10 +557,7 @@ static bool authenticationserverBuildResponseMessage(tunnel_t *t, line_t *l,
 bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
-    if (ls->processing_requests)
-    {
-        return true;
-    }
+    assert(! ls->processing_requests);
     ls->processing_requests = true;
 
     while (true)

@@ -95,13 +95,10 @@ bool wireguardserverOutput(void *context, sbuf_t *packet, wireguard_peer_t *sele
 
 void wireguardserverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer)
 {
-    server_t  *state   = context;
-    binding_t *binding = peer->context;
-    if (UNLIKELY(! wireguardserverBindingCurrent(binding)))
-    {
-        reuseBuffer(packet);
-        return;
-    }
-    line_t *line = tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
+    discard peer;
+
+    /* The authenticated callback publishes the usable binding before delivery on worker 0. */
+    server_t *state = context;
+    line_t   *line  = tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
     tunnelNextUpStreamPayload(state->tunnel, line, packet);
 }

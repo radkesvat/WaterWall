@@ -102,7 +102,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
             if (lineIsAlive(carrier))
                 httpclientCarrierClose(t, carrier, true);
         }
-        else if (lineIsAlive(carrier))
+        else
             httpclientProgressClose(t, carrier, ls);
     }
     lineUnref(carrier);

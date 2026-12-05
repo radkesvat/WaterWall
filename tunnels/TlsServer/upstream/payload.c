@@ -233,10 +233,6 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             {
                 return false;
             }
-            if (ls->upstream_finished || ls->downstream_finishing)
-            {
-                return true;
-            }
             continue;
         }
 
@@ -252,11 +248,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             return false;
         }
 
-        ls = lineGetState(l, t);
-        if (ls->tunnel != t || ls->resources_released)
-        {
-            return false;
-        }
+        /* A successful flush preserves the TLS association. Reentry can still begin closure. */
         if (ls->upstream_finished || ls->downstream_finishing)
         {
             return true;

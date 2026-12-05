@@ -174,10 +174,7 @@ void ctpDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid)
             return;
         }
 
-        if (lineIsAlive(line))
-        {
-            ctpCloseLineTowardPrevWithoutDrain(t, line);
-        }
+        ctpCloseLineTowardPrevWithoutDrain(t, line);
         /* Release the terminal registry's preallocated handoff reference. */
         lineUnref(line);
     }

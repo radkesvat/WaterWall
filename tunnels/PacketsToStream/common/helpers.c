@@ -108,18 +108,7 @@ static bool packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, p
     ls->pong_deadline_us  = now_us + (uint64_t) ts->tolerance_ms * 1000U;
     ls->awaiting_pong     = true;
 
-    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf))
-    {
-        return true;
-    }
-
-    if (ls->line == stream_line)
-    {
-        packetstostreamResetOutputLineState(t, packet_line, ls);
-        packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
-    }
-
-    return false;
+    return lineCallWithRefWithBuf(stream_line, tunnelNextUpStreamPayload, t, buf);
 }
 
 // Detects a heartbeat packet produced by packetstostreamCreateHeartbeatPacket / the peer's
@@ -301,23 +290,14 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(new_line), ts->transport_offer);
     ls->line         = new_line;
 
-    if (! lineCallWithRef(new_line, tunnelNextUpStreamInit, t))
-    {
-        if (ls->line == new_line)
-        {
-            ls->line = NULL;
-        }
-        return ls->line;
-    }
-
-    *created = ls->line == new_line;
+    *created = lineCallWithRef(new_line, tunnelNextUpStreamInit, t);
     return ls->line;
 }
 
 void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
                                        line_t *stream_line)
 {
-    if (stream_line != NULL && ls->line == stream_line && lineIsAlive(stream_line) && ! ls->paused)
+    if (stream_line != NULL && ls->line == stream_line && ! ls->paused)
     {
         // A former stream may have paused this persistent packet producer. Est
         // does not release that hold; repeatable Resume needs no extra latch.

@@ -59,11 +59,8 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     {
         return NULL;
     }
-    if (UNLIKELY(client_ls->response_paused && ! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t)))
-    {
-        return NULL;
-    }
-    if (! lineIsAlive(client_l) || client_ls->tunnel != t || client_ls->udp_remote_line != remote_l)
+    if (client_ls->response_paused && (! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t) ||
+                                       ! lineIsAlive(client_l) || client_ls->udp_remote_line != remote_l))
         return NULL;
     return remote_l;
 }
@@ -74,21 +71,16 @@ bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
     ls->phase = kVlessServerPhaseUdpConnecting;
 
     lineRef(l);
-    line_t *remote_l     = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
-    bool    client_alive = lineIsAlive(l);
-    lineUnref(l);
-
-    if (UNLIKELY(! client_alive || ls->tunnel != t))
-    {
-        return false;
-    }
-
+    line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
     if (UNLIKELY(remote_l == NULL))
     {
-        vlessserverCloseLineBidirectional(t, l);
+        bool client_open = lineIsAlive(l) && ls->tunnel == t;
+        lineUnref(l);
+        if (client_open)
+            vlessserverCloseLineBidirectional(t, l);
         return false;
     }
-
+    lineUnref(l);
     return true;
 }
 
@@ -112,26 +104,19 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         sbuf_t        *packet = vlessserverExtractUdpBody(ls, packet_size);
 
         lineRef(l);
-        line_t *remote_l     = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
-        bool    client_alive = lineIsAlive(l);
-        lineUnref(l);
-
-        if (UNLIKELY(! client_alive || ls->tunnel != t))
-        {
-            bufferpoolReuseBuffer(pool, packet);
-            return false;
-        }
-
+        line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
         if (UNLIKELY(remote_l == NULL))
         {
+            bool client_open = lineIsAlive(l) && ls->tunnel == t;
+            lineUnref(l);
             bufferpoolReuseBuffer(pool, packet);
-            vlessserverCloseLineBidirectional(t, l);
+            if (client_open)
+                vlessserverCloseLineBidirectional(t, l);
             return false;
         }
 
-        lineRef(l);
         discard lineCallWithRefWithBuf(remote_l, tunnelNextUpStreamPayload, t, packet);
-        client_alive = lineIsAlive(l);
+        bool    client_alive = lineIsAlive(l);
         lineUnref(l);
 
         if (UNLIKELY(! client_alive || ls->tunnel != t))

@@ -18,8 +18,7 @@ void httpproxyserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++down->receiving;
     hpsAcceptPayload(s, l, buf, kHpsDownstream);
     --down->receiving;
-    if (hpsIsActive(s))
-        hpsPump(s);
+    hpsPump(s);
     lineUnref(l);
     hpsRelease(s);
 }

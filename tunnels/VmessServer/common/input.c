@@ -130,14 +130,8 @@ void vmessserverProcessInput(tunnel_t *t, line_t *l)
         return;
     lineRef(l);
     ls->input_dispatching = true;
-    bool ok               = vmessserverDrainInput(t, l, ls);
-    if (ok && lineIsAlive(l))
-    {
-        ls = lineGetState(l, t);
-        if (ls->tunnel == t)
-        {
-            ls->input_dispatching = false;
-        }
-    }
+    /* A successful drain leaves this client and its state usable. */
+    if (vmessserverDrainInput(t, l, ls))
+        ls->input_dispatching = false;
     lineUnref(l);
 }

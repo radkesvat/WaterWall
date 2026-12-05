@@ -723,9 +723,7 @@ static bool overlapsnitrickSendUpstreamDirect(tunnel_t *t, line_t *l, sbuf_t *bu
         return false;
     }
 
-    sbufSetRecalculateChecksum(buf, true);
-    ipmanipulatorEmitUpstream(t, l, buf, tunnelNextUpStreamPayload);
-    return lineIsAlive(l);
+    return ipmanipulatorSendUpstreamMaybeSegmented(t, l, buf);
 }
 
 static void overlapsnitrickSendNormalNow(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -1251,8 +1249,7 @@ bool overlapsnitrickUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return true;
         }
 
-        bool alive = ipmanipulatorDelayBatchSendUpstream(t, &release_batch);
-        if (alive && lineIsAlive(l))
+        if (ipmanipulatorDelayBatchSendUpstream(t, &release_batch))
         {
             overlapsnitrickSendNormalNow(t, l, buf);
         }

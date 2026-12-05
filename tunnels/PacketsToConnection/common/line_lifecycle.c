@@ -146,11 +146,6 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
 
 static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool finish_next)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
 
     ptc_lstate_t *ls = lineGetState(l, t);

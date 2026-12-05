@@ -104,7 +104,7 @@ static bool handleOpenFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
     new_child_ls->child_flow.source_starting = true;
     lineRef(child_l);
     tunnelNextUpStreamInit(t, child_l);
-    if (lineIsAlive(child_l) && ((muxserver_lstate_t *) lineGetState(child_l, t))->is_child)
+    if (lineIsAlive(child_l))
         muxserverChildSourceStarted(t, child_l);
     lineUnref(child_l);
     bool    parent_alive = lineIsAlive(parent_l);
@@ -174,16 +174,13 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
         {
             lineRef(child_l);
             const bool parent_alive = muxserverQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
-            if (parent_alive && lineIsAlive(child_l) && child_ls->is_child && child_ls->parent == parent_ls &&
+            if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
                 child_ls->close_state == kMuxServerChildCloseOpen && ! child_ls->paused)
                 discard muxserverDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
             lineUnref(child_l);
             return lineIsAlive(parent_l);
         }
-        if (! lineCallWithRefWithBuf(child_l, tunnelNextUpStreamPayload, t, frame_buffer))
-        {
-            return lineIsAlive(parent_l);
-        }
+        tunnelNextUpStreamPayload(t, child_l, frame_buffer);
         break;
 
     default:

@@ -154,7 +154,7 @@ void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_ori
 
     socks5serverLinestateDestroy(ls);
 
-    if (send_next_finish && lineIsAlive(l))
+    if (send_next_finish)
     {
         tunnelNextUpStreamFinish(t, l);
     }
@@ -240,12 +240,6 @@ static bool socks5serverDrainUdpClientRemoteLines(tunnel_t *t, line_t *client_l,
         }
         lineDestroy(remote_l);
         lineUnref(remote_l);
-
-        if (! lineIsAlive(client_l))
-        {
-            lineUnref(client_l);
-            return false;
-        }
     }
 }
 

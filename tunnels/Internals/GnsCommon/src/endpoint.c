@@ -162,7 +162,7 @@ static void serverPromote(gns_association_t *a)
     a->carrier_pause_pending = a->carrier_paused;
     a->application           = service;
 
-    /* Init can finish the service, the carrier or both. Each step checks the association again. */
+    /* Detaching this owned service destroys it before either callback returns. */
     gns_session_t *session = a->session;
     gnsSessionRetain(session);
     lineRef(service);
@@ -170,14 +170,14 @@ static void serverPromote(gns_association_t *a)
     ts->output->init_owned(t, service);
     const bool pending_pause = a->carrier_pause_pending;
     a->carrier_pause_pending = false;
-    bool attached            = lineIsAlive(service) && a->application == service;
-    if (attached && pending_pause)
+    bool service_alive       = lineIsAlive(service);
+    if (service_alive && pending_pause)
     {
         /* No carrier pressure update superseded this Pause during Init. */
         ts->output->application_pause(t, service);
-        attached = lineIsAlive(service) && a->application == service;
+        service_alive = lineIsAlive(service);
     }
-    if (attached && pending_est)
+    if (service_alive && pending_est)
     {
         ts->output->application_est(t, service);
     }
@@ -371,7 +371,8 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     lineRef(carrier);
     a->owned_init_entered = true;
     ts->output->init_owned(t, carrier);
-    if (lineIsAlive(carrier) && a->carrier == carrier && a->session == session)
+    /* The terminal callback destroys this owned carrier before returning. */
+    if (lineIsAlive(carrier))
     {
         gnsSessionStart(session);
     }
@@ -530,9 +531,8 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
         line_t *carrier = a->carrier;
         lineRef(carrier);
         gnsSessionAppFinish(session);
-        /* A detached application cannot release its hold. Reopen carrier ingress for the remaining ACKs. */
-        if (release_read_hold && lineIsAlive(carrier) && a->carrier == carrier && a->session == session &&
-            ! a->carrier_finished && endpointAdmissionOpen(ts, a->wid))
+        /* Reopen carrier ingress for remaining ACKs. A borrowed carrier can stay live after session detachment. */
+        if (release_read_hold && lineIsAlive(carrier) && a->session == session && endpointAdmissionOpen(ts, a->wid))
         {
             ts->output->carrier_resume(t, carrier);
         }

@@ -303,11 +303,7 @@ void usercontrollerSweepTimerCallback(wtimer_t *timer)
         }
 
         usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
-        if (! ls->managed)
-        {
-            i += 1U;
-            continue;
-        }
+        assert(ls->registered && ls->managed);
 
         if (authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
         {
@@ -328,10 +324,7 @@ static void usercontrollerReleaseAccounting(tunnel_t *t, line_t *l, usercontroll
     }
 
     usercontroller_tstate_t *ts = tunnelGetState(t);
-    if (ls->registered)
-    {
-        usercontrollerUnregisterLine(t, l, ls);
-    }
+    usercontrollerUnregisterLine(t, l, ls);
     ls->managed = false;
     authenticationclientUserReleaseConnection(ts->auth_client_tunnel, &ls->handle, &ls->ip_key);
 }

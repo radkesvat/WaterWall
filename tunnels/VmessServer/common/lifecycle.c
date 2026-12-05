@@ -76,7 +76,7 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
     vmessserverDetachRemoteFromClient(remote_ls);
     vmessserverLinestateDestroy(remote_ls);
 
-    if (close_next && LIKELY(lineIsAlive(remote_l)))
+    if (close_next)
     {
         tunnelNextUpStreamFinish(t, remote_l);
     }
@@ -125,7 +125,7 @@ static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t
     }
     line_t *remote_l = client_ls->udp_remote_line;
 
-    if (remote_l == NULL || ! lineIsAlive(remote_l))
+    if (remote_l == NULL)
     {
         return;
     }

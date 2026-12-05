@@ -30,10 +30,8 @@ bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
 
 bool domainresolverDrainPending(tunnel_t *t, line_t *l)
 {
-    /* A nested pressure callback may have retired this node already. */
-    if (! tunnelIsActiveForLine(t, l))
-        return true;
     domainresolver_lstate_t *ls = lineGetState(l, t);
+    /* Finish and bypass both clear the slot to Idle. */
     if (ls->phase != kDomainResolverPhaseOpen || ls->init_dispatching || ls->draining)
         return true;
     lineRef(l);
@@ -73,15 +71,17 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l)
     ls->phase            = kDomainResolverPhaseOpen;
     ls->init_dispatching = true;
     tunnelNextUpStreamInit(t, l);
-    if (lineIsAlive(l) && ls->phase == kDomainResolverPhaseOpen)
+    bool alive = lineIsAlive(l);
+    if (alive && ls->phase == kDomainResolverPhaseOpen)
     {
         ls->init_dispatching = false;
         if (ls->prev_paused && ! ls->read_pause_sent)
         {
             ls->read_pause_sent = true;
             tunnelNextUpStreamPause(t, l);
+            alive = lineIsAlive(l);
         }
-        if (lineIsAlive(l))
+        if (alive)
             discard domainresolverDrainPending(t, l);
     }
     lineUnref(l);

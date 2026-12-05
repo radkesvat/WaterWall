@@ -255,7 +255,7 @@ bool realityclientSetSourcePaused(tunnel_t *t, line_t *l, bool paused)
         return false;
     }
     ls = lineGetState(l, t);
-    return ! ls->terminal_closing && ! ls->prev_finished && ls->read_stream.pool != NULL;
+    return ! ls->terminal_closing && ls->read_stream.pool != NULL;
 }
 
 bool realityclientFlushPendingUpstream(tunnel_t *t, line_t *l)
@@ -309,7 +309,7 @@ bool realityclientFlushPendingUpstream(tunnel_t *t, line_t *l)
             return false;
         }
         ls = lineGetState(l, t);
-        if (UNLIKELY(ls->terminal_closing || ls->phase != kRealityClientPhaseRealityActive))
+        if (UNLIKELY(ls->phase != kRealityClientPhaseRealityActive))
         {
             lineUnref(l);
             return false;
@@ -357,7 +357,7 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
         return false;
     }
     ls = lineGetState(l, t);
-    if (ls->terminal_closing || ls->phase != kRealityClientPhaseRealityActive || ! ls->handoff_confirm_sent)
+    if (ls->phase != kRealityClientPhaseRealityActive)
     {
         return false;
     }
@@ -401,14 +401,8 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
         return true;
     }
 
-    while (lineIsAlive(l))
+    while (true)
     {
-        ls = lineGetState(l, t);
-        if (ls->phase != kRealityClientPhaseTls13AwaitAck)
-        {
-            return ls->phase == kRealityClientPhaseRealityActive;
-        }
-
         sbuf_t *record      = NULL;
         int     read_result = realityclientTryReadCompleteTlsRecord(&ls->handoff_stream, &record);
         if (read_result == kRealityFrameNeedMore)
@@ -478,8 +472,8 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
 
         ls = lineGetState(l, t);
-        if (ls->phase != kRealityClientPhaseTls13AwaitAck || ! ls->session_keys_ready || ! ls->handoff_request_sent ||
-            ls->terminal_closing)
+        /* Teardown clears the handoff flags and changes the phase. */
+        if (ls->phase != kRealityClientPhaseTls13AwaitAck)
         {
             lineUnref(l);
             return false;
@@ -491,7 +485,6 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             return false;
         }
     }
-    return false;
 }
 
 bool realityclientEncryptAndSend(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -542,7 +535,7 @@ bool realityclientEncryptAndSend(tunnel_t *t, line_t *l, sbuf_t *buf)
                 return false;
             }
             ls = lineGetState(l, t);
-            if (ls->terminal_closing || ls->next_finished)
+            if (ls->terminal_closing)
             {
                 bufferpoolReuseBuffer(pool, buf);
                 return false;
@@ -751,7 +744,7 @@ bool realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             return false;
         }
         ls = lineGetState(l, t);
-        if (ls->terminal_closing || ls->prev_finished)
+        if (ls->terminal_closing)
         {
             return false;
         }

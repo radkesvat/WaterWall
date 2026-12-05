@@ -496,7 +496,7 @@ void rtmpCarrierFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
     if (ls->session == NULL)
         return;
     assert(origin != kRtmpCloseFromNext || ls->next_admitted);
-    if (ls->draining_from == kRtmpOpen && rtmpSessionPeekPlain(ls->session) != 0)
+    if (ls->draining_from == kRtmpOpen)
     {
         rtmpFinishDecoded(t, l, origin);
         return;

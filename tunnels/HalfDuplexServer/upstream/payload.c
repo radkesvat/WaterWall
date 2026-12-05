@@ -193,7 +193,7 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
     ls->startup_active       = true;
     ls->startup_initializing = true;
     tunnelNextUpStreamInit(t, main);
-    if (lineIsAlive(main) && ls->main_line == main)
+    if (lineIsAlive(main))
     {
         ls->startup_initializing = false;
         if (ls->download_line == download)
@@ -202,7 +202,7 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
             if (download_ls->transport_paused)
             {
                 tunnelNextUpStreamPause(t, main);
-                if (! lineIsAlive(main) || ls->main_line != main)
+                if (! lineIsAlive(main))
                     goto done;
             }
         }

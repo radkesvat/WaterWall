@@ -353,8 +353,7 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
 bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authenticationclient_lstate_t *ls)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    if (ls->processing_responses)
-        return true;
+    assert(! ls->processing_responses);
     ls->processing_responses = true;
 
     while (true)

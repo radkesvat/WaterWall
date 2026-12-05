@@ -10,8 +10,6 @@ static bool vlessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_re
 static void vlessserverFallbackTask(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-        return;
     discard vlessserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l, vlessserverFallbackTask));
 }
 
@@ -53,8 +51,6 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
     if (ls->response_paused && ! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
-        return false;
-    if (ls->tunnel != t)
         return false;
     return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
 failed:

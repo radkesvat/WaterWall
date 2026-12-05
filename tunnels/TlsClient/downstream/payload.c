@@ -134,7 +134,7 @@ static int performTakeoverHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *
                     return -2;
                 }
                 ls = lineGetState(l, t);
-                if (UNLIKELY(ls->tunnel != t || ! ls->handshake_completed))
+                if (UNLIKELY(ls->tunnel != t))
                 {
                     return -2;
                 }
@@ -211,11 +211,7 @@ static void processTakeoverHandshakePayload(tunnel_t *t, line_t *l, tlsclient_ls
     }
 
 failed:
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
-    }
+    /* A dead line returns through the handshake driver's -2 path. */
     ls = lineGetState(l, t);
     if (ls->tunnel != t || ls->resources_released)
     {

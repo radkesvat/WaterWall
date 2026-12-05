@@ -643,7 +643,7 @@ void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t
     /* Finish must not reflect to the initiating side; close targets are captured before destroying this state. */
     softiplimiterLinestateDestroy(ls);
 
-    if (close_next && lineIsAlive(l))
+    if (close_next)
     {
         tunnelNextUpStreamFinish(t, l);
     }
@@ -659,7 +659,7 @@ void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t
 static bool softiplimiterStartupStillActive(tunnel_t *t, line_t *l)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-    return ls->next_init_sent && ! ls->closing && softiplimiterPhaseForwards(ls->phase);
+    return softiplimiterPhaseForwards(ls->phase);
 }
 
 static void softiplimiterEnsureNextInitAndFlushAs(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls,

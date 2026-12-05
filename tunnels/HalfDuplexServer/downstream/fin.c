@@ -60,10 +60,7 @@ void halfduplexserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
             lineScheduleTask(upload_line, localAsyncCloseLineDownStream, upload_tunnel, NULL);
         if (result == kLineTaskSubmitRejectedSettled)
         {
-            if (lineIsAlive(upload_line))
-            {
-                localAsyncCloseLineDownStream(upload_tunnel, upload_line);
-            }
+            localAsyncCloseLineDownStream(upload_tunnel, upload_line);
         }
         else
         {

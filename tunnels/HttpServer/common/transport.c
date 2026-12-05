@@ -1853,7 +1853,7 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
                                                      payload == NULL ? 0 : sbufGetLength(payload));
         if (payload != NULL)
             lineReuseBuffer(l, payload);
-        if (! ok || ! lineIsAlive(l) || ! httpserverLinestateIsActive(ls))
+        if (! ok)
             return false;
         if (close)
             return true;
@@ -2122,9 +2122,9 @@ bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate
 
         ptr += (size_t) ret;
         len -= (uint32_t) ret;
-        /* Neighbor callbacks run only after nghttp2 has returned. A callback
-         * can retire the session, so validate before feeding another slice. */
-        if (! httpserverTransportDrainHttp2Received(t, l, ls) || ! lineIsAlive(l) || ! httpserverLinestateIsActive(ls))
+        /* Drain only after nghttp2 returns. Success preserves the carrier and
+         * its session across the drain's neighbor callbacks. */
+        if (! httpserverTransportDrainHttp2Received(t, l, ls))
         {
             lineReuseBuffer(l, buf);
             return false;

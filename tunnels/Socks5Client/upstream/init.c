@@ -35,8 +35,8 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && tunnelIsActiveForLine(t, l) && socks5clientHasLineState(t, l))
-        discard socks5clientSendGreeting(t, l, lineGetState(l, t));
+    if (lineCallWithRef(l, tunnelNextUpStreamInit, t) && socks5clientHasLineState(t, l))
+        discard socks5clientSendGreeting(t, l, ls);
 }
 
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate)

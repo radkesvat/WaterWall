@@ -17,8 +17,7 @@ void junkdatagramsenderTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         ls->remaining_resend_again_times--;
 
         lineRef(l);
-        bool can_publish = junkdatagramsenderSendJunk(t, l, kJunkDatagramSenderDirectionUpstream);
-        if (! lineIsAlive(l) || ! can_publish)
+        if (! junkdatagramsenderSendJunk(t, l, kJunkDatagramSenderDirectionUpstream))
         {
             lineUnref(l);
             bufferpoolReuseBuffer(pool, buf);

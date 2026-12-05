@@ -176,9 +176,9 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
     if (ls->tunnel != t)
         return false;
     ls->branch_initializing = false;
-    if (ls->response_paused && ! lineCallWithRef(line, tunnelNextUpStreamPause, t))
-        return false;
-    return ls->tunnel == t;
+    if (! ls->response_paused)
+        return true;
+    return lineCallWithRef(line, tunnelNextUpStreamPause, t) && ls->tunnel == t;
 failed:
     vmessserverReason(ls, kVmessServerReasonHeader);
     vmessserverCloseLineBidirectional(t, line);

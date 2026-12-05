@@ -32,7 +32,7 @@ void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
         lineRef(l);
         state->owned_lines[stream_id] = NULL;
         speedtestclientLinestateDestroy(ls);
-        if (upstream_init_sent && lineIsAlive(l))
+        if (upstream_init_sent)
         {
             tunnelNextUpStreamFinish(t, l);
         }

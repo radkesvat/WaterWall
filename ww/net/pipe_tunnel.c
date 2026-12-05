@@ -273,15 +273,14 @@ static void pipeCloseOwned(pipe_pair_t *pair)
     lineRefForce(line);
     pipePairDetach(pair, line);
 
-    if (lineIsAlive(line) && atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire) &&
+    /* Reconciliation entered with the owned side attached. Detaching it keeps
+     * nested reconciliation from closing it while next receives Finish. */
+    if (atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire) &&
         ! atomicLoadExplicit(&pair->next_finished, memory_order_acquire))
     {
         tunnelNextUpStreamFinish(t, line);
     }
-    if (lineIsAlive(line))
-    {
-        lineDestroy(line);
-    }
+    lineDestroy(line);
     lineUnref(line);
     pipePairUnref(pair);
 }
@@ -887,10 +886,8 @@ static void pipetunnelDefaultDownStreamFin(tunnel_t *t, line_t *line)
             pipeEscalateRefusal();
         }
     }
-    if (lineIsAlive(line))
-    {
-        lineDestroy(line);
-    }
+    /* The queued Finish can only reconcile the borrowed side. */
+    lineDestroy(line);
     pipePairUnref(pair);
 }
 

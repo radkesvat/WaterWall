@@ -61,10 +61,7 @@ void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line,
             lineScheduleTask(sibling_line, localAsyncCloseLineUpStream, sibling_tunnel, NULL);
         if (result == kLineTaskSubmitRejectedSettled)
         {
-            if (lineIsAlive(sibling_line))
-            {
-                localAsyncCloseLineUpStream(sibling_tunnel, sibling_line);
-            }
+            localAsyncCloseLineUpStream(sibling_tunnel, sibling_line);
         }
         else
         {

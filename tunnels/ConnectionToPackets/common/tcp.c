@@ -578,7 +578,7 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
-    if (! ls->write_blocked && ls->write_paused && lineIsAlive(ls->line))
+    if (! ls->write_blocked && ls->write_paused)
     {
         // Still inside lwIP with the owner engine held, so the Resume toward prev
         // has to be scheduled rather than called here.

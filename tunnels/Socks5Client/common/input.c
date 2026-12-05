@@ -200,11 +200,6 @@ static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *l
 
                 line_t *application_l = ls->application_line;
                 addresscontextReset(&relay_addr);
-                if (application_l == NULL || ! lineIsAlive(application_l))
-                {
-                    return false;
-                }
-
                 socks5client_lstate_t *application_ls = lineGetState(application_l, t);
                 application_ls->udp_control_ready     = true;
 

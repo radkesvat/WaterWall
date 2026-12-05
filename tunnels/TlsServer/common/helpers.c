@@ -303,7 +303,7 @@ void tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls)
 static bool tlsserverShapingStateIsActive(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
-    return ls->tunnel == t && ! ls->resources_released && (ls->shaping_retired || ls->shaping_output.initialized);
+    return ls->tunnel == t && ! ls->resources_released;
 }
 
 static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
@@ -356,15 +356,6 @@ static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t
 
 static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    if (ls->shaping_retired)
-    {
-        return true;
-    }
-    if (ls->resources_released || ! ls->shaping_output.initialized)
-    {
-        return false;
-    }
-
     tlsserver_tstate_t *ts     = tunnelGetState(t);
     size_t              queued = tlsrecordshapingOutputQueueBytes(&ls->shaping_output);
 
@@ -452,10 +443,6 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
         if (ls->shaping_retired)
         {
             return true;
-        }
-        if (! ls->shaping_output.initialized)
-        {
-            return false;
         }
         now_ms = wloopNowMS(getWorkerLoop(lineGetWID(l)));
     }
@@ -661,18 +648,10 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
         return false;
     }
 
-    ls = lineGetState(l, t);
-    if (ls->tunnel != t || ls->resources_released)
-    {
-        return false;
-    }
+    /* A successful drain preserves the TLS association and either keeps or retires its shaping queue. */
     if (ls->shaping_retired)
     {
         return true;
-    }
-    if (! ls->shaping_output.initialized)
-    {
-        return false;
     }
     if (tlsrecordshapingOutputQueueBytes(&ls->shaping_output) >= kTlsRecordShapingQueueHardLimit)
     {
@@ -811,11 +790,7 @@ static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_resu
 static void tlsserverDelayedFallbackPayloadTask(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->tunnel != t)
-    {
-        return;
-    }
-    discard tlsserverFallbackResult(
+    discard             tlsserverFallbackResult(
         t, l, fallbackReplayOnTask(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
 }
 
@@ -929,10 +904,6 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     {
         ls->pending_branch_pause = false;
         if (! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
-        {
-            return false;
-        }
-        if (ls->tunnel != t)
         {
             return false;
         }

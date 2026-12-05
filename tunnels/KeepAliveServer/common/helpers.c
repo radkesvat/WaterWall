@@ -74,7 +74,6 @@ void keepaliveserverSendNormalFrameDownstream(tunnel_t *t, line_t *l, sbuf_t *bu
     buffer_pool_t *pool = lineGetBufferPool(l);
     ls->write_draining  = true;
     ls->write_active    = buf;
-    lineRef(l);
     while (ls->write_active != NULL)
     {
         sbuf_t        *source = ls->write_active;
@@ -93,21 +92,16 @@ void keepaliveserverSendNormalFrameDownstream(tunnel_t *t, line_t *l, sbuf_t *bu
         /* The untransferred suffix is published before any reentrant callback. */
         if (! keepaliveserverSendFrame(t, l, frame, kKeepAliveServerFrameKindNormal) ||
             ! spliceframereaderIsAttached(&ls->reader))
-        {
-            lineUnref(l);
             return;
-        }
         if (ls->write_active == NULL)
             ls->write_active = bufferqueuePopFront(&ls->write_reentry);
     }
     ls->write_draining = false;
-    lineUnref(l);
 }
 
 void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
 {
     keepaliveserver_lstate_t *ls = lineGetState(l, t);
-    lineRef(l);
     for (;;)
     {
         const uint8_t *header = spliceframereaderPeekHeader(&ls->reader);
@@ -127,7 +121,6 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
                      (unsigned) kKeepAliveServerFrameTypeSize,
                      (unsigned) kKeepAliveServerMaxFrameBodyLength);
                 keepaliveserverCloseLineFromProtocolError(t, l);
-                lineUnref(l);
                 return;
             }
             spliceframereaderBeginFrame(&ls->reader, body_length - kKeepAliveServerFrameTypeSize);
@@ -150,10 +143,7 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
                 alive = keepaliveserverSendControlFrame(t, l, kKeepAliveServerFrameKindPong);
         }
         if (! alive || ! spliceframereaderIsAttached(&ls->reader))
-        {
-            lineUnref(l);
             return;
-        }
     }
     /* Draining leaves an incomplete validated frame; retained capacity still needs a bound. */
     assert(spliceframereaderLength(&ls->reader) <
@@ -165,10 +155,7 @@ void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l)
              spliceframereaderCharge(&ls->reader),
              (unsigned) kKeepAliveServerReadChargeLimit);
         keepaliveserverCloseLineFromProtocolError(t, l);
-        lineUnref(l);
-        return;
     }
-    lineUnref(l);
 }
 
 void keepaliveserverCloseLineFromUpstream(tunnel_t *t, line_t *l)

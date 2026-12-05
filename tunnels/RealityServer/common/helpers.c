@@ -289,7 +289,7 @@ bool realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l)
     ls->handoff_ack_dispatching = true;
     ls->mode                    = kRealityServerModeHandoffAwaitConfirm;
     if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame) || ! ls->handoff_ack_dispatching ||
-        ls->terminal_closing || ls->prev_finished)
+        ls->terminal_closing)
     {
         return false;
     }
@@ -668,7 +668,7 @@ bool realityserverEncryptAndSendDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
                 return false;
             }
             ls = lineGetState(l, t);
-            if (ls->terminal_closing || ls->prev_finished)
+            if (ls->terminal_closing)
             {
                 bufferpoolReuseBuffer(pool, buf);
                 return false;
@@ -1034,7 +1034,7 @@ bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
                 return false;
             }
             ls = lineGetState(l, t);
-            if (ls->terminal_closing || ls->next_finished)
+            if (ls->terminal_closing)
             {
                 return false;
             }

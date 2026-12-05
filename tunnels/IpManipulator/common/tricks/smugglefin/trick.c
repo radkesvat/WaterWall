@@ -580,12 +580,6 @@ static void smugglefintrickForceReleaseAfterQueueLimit(tunnel_t *t, line_t *l,
     {
         memoryFree(queued_packets);
     }
-
-    if (! lineIsAlive(l))
-    {
-        LOGF("IpManipulator: worker packet line died while releasing a full smuggle-fin queue");
-        abortProgramNow(1);
-    }
 }
 
 static sbuf_t *smugglefintrickCreateHandoffBuffer(line_t *owner_line, uint32_t packet_length)

@@ -519,10 +519,6 @@ static void packetgeneratorSendReadyPackets(packetgenerator_worker_state_t *slot
         }
 
         slot->next_packet_index = current_index + 1U;
-        if (slot->stopped)
-        {
-            return;
-        }
     }
 
     if (slot->stopped)

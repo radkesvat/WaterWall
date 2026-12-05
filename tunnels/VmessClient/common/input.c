@@ -165,21 +165,16 @@ void vmessclientReceive(tunnel_t *t, line_t *l)
     if (application != l)
         lineRef(application);
     ls->receiving = true;
-    bool ready    = true;
-    if (! ls->response_complete)
+    int result    = ls->response_complete ? 1 : readResponse(ls);
+    if (result < 0)
     {
-        int result = readResponse(ls);
-        ready      = result == 1;
-        if (result < 0)
-        {
-            vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
-            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-        }
+        vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
+        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
     }
-    if (ready && vmessclientAssociationAlive(t, l, application))
-        discard drainRecords(t, l, application, ls);
-    if (vmessclientAssociationAlive(t, l, application))
+    else if (result == 0 || drainRecords(t, l, application, ls))
+    {
         ls->receiving = false;
+    }
     if (application != l)
         lineUnref(application);
     lineUnref(l);

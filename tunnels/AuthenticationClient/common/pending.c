@@ -149,8 +149,7 @@ bool authenticationclientCloseTimedOutControlLine(tunnel_t *t)
     const uint64_t                         now_ms  = wloopNowMonotonicMS(getWorkerLoop(0));
 
     mutexLock(&ts->control_mutex);
-    if (UNLIKELY(ts->control_line != NULL && lineIsAlive(ts->control_line) &&
-                 authenticationclientPendingFindTimedOutLocked(ts, now_ms, &pending)))
+    if (UNLIKELY(ts->control_line != NULL && authenticationclientPendingFindTimedOutLocked(ts, now_ms, &pending)))
     {
         line = ts->control_line;
         lineRef(line);

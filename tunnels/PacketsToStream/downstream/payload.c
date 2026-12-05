@@ -44,8 +44,8 @@ void packetstostreamTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
      * Delivering a decoded packet runs an inter-tunnel callback that can close
      * this stream line re-entrantly, so hold a reference across the extraction
      * loop and re-check the line's logical state before touching parser state
-     * again. Parser, heartbeat and output-line recreation state stay owned by
-     * this stream line's worker; decoded packets use that worker's packet line.
+     * again. Closing or replacing the current stream destroys this owned line
+     * before the packet callback returns. The packet line stays alive.
      */
     lineRef(l);
 
@@ -97,7 +97,7 @@ void packetstostreamTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
          * boundary only changes from the normal line to its worker packet line. */
         packetstostreamForwardDecodedPacket(t, l, packet_buffer);
 
-        if (! lineIsAlive(l) || ls->line != l || ls->read_stream.pool == NULL)
+        if (! lineIsAlive(l))
         {
             lineUnref(l);
             return;

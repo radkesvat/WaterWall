@@ -4,8 +4,7 @@
 
 static void tryBypass(tunnel_t *t, line_t *l)
 {
-    if (! tunnelIsActiveForLine(t, l) || ! socks5clientHasLineState(t, l))
-        return;
+    /* A successful source-pressure update leaves this line and its state live. */
     socks5client_lstate_t *ls = lineGetState(l, t);
     if (ls->kind != kSocks5ClientLineKindDirect || ls->phase != kSocks5ClientPhaseEstablished || ls->input_draining ||
         ls->draining_up || ls->source_pause_sent || bufferqueueGetEntryCount(&ls->pending_up) != 0 ||

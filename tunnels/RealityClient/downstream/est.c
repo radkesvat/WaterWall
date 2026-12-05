@@ -127,12 +127,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
 
     if (! realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffRequest))
     {
-        if (lineIsAlive(l))
-        {
-            lineUnref(l);
-            realityclientCloseLineBidirectional(t, l);
-            return;
-        }
+        realityclientCloseLineBidirectional(t, l);
         lineUnref(l);
         return;
     }

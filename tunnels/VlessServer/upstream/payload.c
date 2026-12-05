@@ -43,7 +43,7 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineRef(l);
     ls->input_dispatching = true;
     bool ok               = vlessserverDrainInput(t, l, ls, short_uuid);
-    if (ok && lineIsAlive(l))
+    if (ok)
     {
         ls = lineGetState(l, t);
         if (ls->tunnel == t && ls->phase != kVlessServerPhaseClosing)

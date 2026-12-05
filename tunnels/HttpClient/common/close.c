@@ -98,8 +98,6 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         goto waiting;
     if (! httpclientTransportFlushPendingUp(t, l, ls))
         goto close;
-    if (! lineIsAlive(l))
-        goto done;
 
     if (! ls->fin_sent)
     {
@@ -114,8 +112,6 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         else if (! ts->websocket_enabled && ! httpclientTransportSendHttp1FinalChunk(t, l))
             goto close;
     }
-    if (! lineIsAlive(l))
-        goto done;
     if (ls->runtime_proto == kHttpClientRuntimeHttp2)
     {
         if (! ls->h2_end_stream_emitted)

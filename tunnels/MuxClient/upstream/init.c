@@ -43,7 +43,7 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
     child_ls->child_flow.source_starting = true;
     lineRef(parent_l);
     tunnelPrevDownStreamEst(t, child_l);
-    if (lineIsAlive(child_l) && ((muxclient_lstate_t *) lineGetState(child_l, t))->is_child)
+    if (lineIsAlive(child_l))
         muxclientChildSourceStarted(t, child_l);
     lineUnref(child_l);
     lineUnref(parent_l);

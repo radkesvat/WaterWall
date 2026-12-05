@@ -70,11 +70,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineUnref(l);
             return;
         }
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
         lineUnref(l);
         return;
     }
@@ -128,12 +123,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
-    }
-
     if (ls->runtime_proto == kHttpServerRuntimeHttp2)
     {
         if (! bufferstreamIsEmpty(&ls->in_stream))
@@ -142,12 +131,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (! httpserverTransportFeedHttp2Input(t, l, ls, frame))
             {
                 failAndCloseU(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-
-            if (! lineIsAlive(l))
-            {
                 lineUnref(l);
                 return;
             }
@@ -174,19 +157,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (! httpserverTransportHandleHttp1RequestHeaderPhase(t, l, ls))
     {
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-
         failAndCloseU(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    if (! lineIsAlive(l))
-    {
         lineUnref(l);
         return;
     }
@@ -205,12 +176,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (! httpserverTransportFeedHttp2Input(t, l, ls, frame))
             {
                 failAndCloseU(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-
-            if (! lineIsAlive(l))
-            {
                 lineUnref(l);
                 return;
             }
@@ -252,12 +217,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
-    }
-
     if (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received)
     {
         httpserverTransportCloseBothDirections(t, l, ls);
@@ -282,7 +241,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
     {
         processPayload(t, l, slice);
-        if (! lineIsAlive(l) || ls->line == NULL || ! tunnelIsActiveForLine(t, l))
+        if (! lineIsAlive(l) || ls->line == NULL)
         {
             return false;
         }
