@@ -48,7 +48,7 @@ static void quicDetachSide(quic_context_t *context, bool application, bool notif
     bool                 owned = application != state->client;
     lineRef(line);
     memoryZeroAligned32(lineGetState(line, t), tunnelGetCorrectAlignedLineStateSize(sizeof(quic_lstate_t)));
-    if (notify && (! owned || context->next_init_sent))
+    if (notify)
     {
         if (owned)
             tunnelNextUpStreamFinish(t, line);
@@ -196,9 +196,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     bool entered = quicEnter(context);
     assert(entered);
     discard entered;
-    /* The caller dispatches next Init immediately; nested callbacks may finish
-     * either line before that dispatch returns. */
-    context->next_init_sent = true;
+    /* Next Init is the first callout after publication and can finish either line. */
     return context;
 }
 
@@ -219,8 +217,7 @@ void quicCompleteLineInit(quic_context_t *context)
 static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
 {
     line_t *carrier = context->carrier_line;
-    if (carrier == NULL || ! lineIsAlive(carrier))
-        return false;
+    assert(context->attached && carrier != NULL && lineIsAlive(carrier));
     tunnel_t            *t      = context->tunnel;
     const quic_tstate_t *state  = tunnelGetState(t);
     LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpStreamPause : tunnelNextUpStreamResume)
@@ -292,9 +289,8 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
 void quicRelayEst(tunnel_t *t, line_t *l)
 {
     quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL);
-    if (! context->attached)
-        return;
+    /* Retirement clears the next-side association before its first callout. */
+    assert(context != NULL && context->attached && quicNextLine(context) == l);
     const quic_tstate_t *state  = tunnelGetState(t);
     line_t              *target = state->client ? context->application_line : context->carrier_line;
     if (target == NULL)

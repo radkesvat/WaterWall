@@ -9,7 +9,7 @@ void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     tcpconnector_lstate_t *ls = lineGetState(l, t);
     tcpconnector_tstate_t *ts = tunnelGetState(t);
 
-    if (UNLIKELY(ls->io == NULL || wioIsClosed(ls->io)))
+    if (UNLIKELY(wioIsClosed(ls->io)))
     {
         LOGF("TcpConnector: upstream finish reached an unavailable TCP socket");
         abortProgramNow(1);

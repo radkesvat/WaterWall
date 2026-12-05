@@ -34,7 +34,6 @@ struct quic_context
     bool                        attached : 1;
     bool                        driving : 1;
     bool                        started : 1;
-    bool                        next_init_sent : 1;
     bool                        pressure : 1;
     bool                        carrier_paused : 1;
     bool                        application_paused_carrier : 1;

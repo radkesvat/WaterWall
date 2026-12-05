@@ -43,7 +43,7 @@ static void clientEmit(void *user, sbuf_t *packet)
 {
     kcpclient_session_t *session   = user;
     line_t              *transport = session->transport;
-    assert(transport != NULL && session->next_init_entered);
+    assert(transport != NULL);
     lineRef(transport);
     tunnelNextUpStreamPayload(session->tunnel, transport, packet);
     lineUnref(transport);
@@ -142,7 +142,7 @@ static void clientTerminal(void *user, tou_result_t result)
     if (lineIsAlive(transport))
     {
         kcpclientLinestateDestroy(lineGetState(transport, t));
-        if (session->next_init_entered && ! session->transport_finished)
+        if (! session->transport_finished)
             tunnelNextUpStreamFinish(t, transport);
         lineDestroy(transport);
     }
@@ -242,7 +242,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     tou_session_t *driver = session->driver;
     touSessionRetain(driver);
     lineRef(transport);
-    session->next_init_entered = true;
+    /* No callback can reach the published driver before carrier Init is entered. */
     tunnelNextUpStreamInit(t, transport);
     if (lineIsAlive(transport))
         touSessionStart(driver);

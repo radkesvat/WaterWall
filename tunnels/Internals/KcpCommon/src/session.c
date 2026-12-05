@@ -916,13 +916,13 @@ void touSessionInput(tou_session_t *s, sbuf_t *packet)
 
 void touSessionAppFinish(tou_session_t *s, void (*before_drain)(void *user))
 {
-    assert(before_drain != NULL);
+    assert(before_drain != NULL && ! s->local_finish);
     touSessionRetain(s);
     if (s->quiesced)
     {
         touSessionAbort(s, kTouAborted);
     }
-    else if (! s->dead && ! s->local_finish)
+    else if (! s->dead)
     {
         s->local_finish = true;
         beginClose(s, sessionNow(s));

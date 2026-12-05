@@ -481,21 +481,23 @@ void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
     rtmpPump(t, l, ls);
 }
 
+/* rtmpClose clears the slot before notifying next, then prev. Only prev can
+ * still send its first Finish once the slot has been cleared. */
 void rtmpApplicationFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->session == NULL)
+    if (ls->session == NULL && origin == kRtmpCloseFromPrev)
         return;
-    assert(origin != kRtmpCloseFromNext || ls->next_admitted);
+    assert(ls->session != NULL && (origin != kRtmpCloseFromNext || ls->next_admitted));
     rtmpClose(t, l, origin);
 }
 
 void rtmpCarrierFinish(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->session == NULL)
+    if (ls->session == NULL && origin == kRtmpCloseFromPrev)
         return;
-    assert(origin != kRtmpCloseFromNext || ls->next_admitted);
+    assert(ls->session != NULL && (origin != kRtmpCloseFromNext || ls->next_admitted));
     if (ls->draining_from == kRtmpOpen)
     {
         rtmpFinishDecoded(t, l, origin);
