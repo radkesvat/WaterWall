@@ -4,26 +4,19 @@
 
 void packetstostreamTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
-
-    if (ls->line == l)
+    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
+    if (UNLIKELY(l == packet_line))
     {
-        LOGD("PacketsToStream: got fin, recreating line");
-        packetstostreamResetOutputLineState(t, packet_line, ls);
-
-        if (lineIsAlive(l))
-        {
-            lineDestroy(l);
-        }
-
-        packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
-
-        return;
+        LOGF("PacketsToStream: unexpected downstream Finish on worker packet line %d", workerWIDForLog(lineGetWID(l)));
+        abortProgramNow(1);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    packetstostream_lstate_t *ls = lineGetState(packet_line, t);
+    // Local close detaches the carrier before notifying next, which cannot reflect Finish.
+    assert(ls->line == l);
+
+    LOGD("PacketsToStream: got fin, recreating line");
+    packetstostreamResetOutputLineState(t, packet_line, ls);
+    lineDestroy(l);
+    packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
 }

@@ -35,6 +35,8 @@ enum
  * collide.
  */
 int tunnelsAbortUdpStatelessSocketDestroyCase(void);
+int tunnelsAbortPacketsToStreamPacketFinish(void);
+int tunnelsAbortWireGuardServerPacketFinish(void);
 int tunnelsAbortKcpClientMtuCase(void);
 int tunnelsAbortKcpServerMtuCase(void);
 int tunnelsAbortRouterGeoipUnopenedDatabaseCase(void);

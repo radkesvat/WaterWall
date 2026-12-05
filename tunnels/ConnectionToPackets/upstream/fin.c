@@ -15,7 +15,8 @@ void ctpTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->tunnel == NULL)
     {
-        // A network-originated close already released this state and reported it.
+        /* A rejected Init can release this state while shutdown blocks the
+         * downstream notification. The source can still send its first Finish. */
         return;
     }
 
