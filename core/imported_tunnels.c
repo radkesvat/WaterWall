@@ -361,11 +361,11 @@ static IMPORTED_TUNNEL_REGISTRATION_BOUNDARY void registerImportedTunnel(node_t 
 #endif
 
 #ifdef INCLUDE_PRECONNECT_SERVER
-#include "tunnels/server/preconnect/preconnect_server.h"
+#include "PreConnectServer/interface.h"
 #endif
 
 #ifdef INCLUDE_PRECONNECT_CLIENT
-#include "tunnels/client/preconnect/preconnect_client.h"
+#include "PreConnectClient/interface.h"
 #endif
 
 #ifdef INCLUDE_SOCKS_5_SERVER
