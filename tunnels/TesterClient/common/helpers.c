@@ -511,6 +511,7 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
     testerclient_lstate_t       *ls   = lineGetState(l, t);
 
     assert(! ts->packet_mode);
+    assert(slot->line == l);
 
     // lineDestroy() below can drop the last reference. A line reference keeps
     // the allocation readable long enough for the verdict helper to still name
@@ -519,10 +520,7 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
 
     // Detach before destroying: the completion sweep schedules close tasks
     // straight off this slot, and it must not find a line that is about to die.
-    if (slot->line == l)
-    {
-        slot->line = NULL;
-    }
+    slot->line            = NULL;
     slot->close_scheduled = true;
     slot->closed          = true;
 
@@ -860,7 +858,7 @@ static void testerclientScheduleCompletedStreamCloseOnWorker(void *worker, void 
     discard arg2;
     discard arg3;
 
-    if (slot->line != NULL && slot->completed && ! slot->close_scheduled && ! slot->closed)
+    if (slot->line != NULL && slot->completed && ! slot->close_scheduled)
     {
         slot->close_scheduled = true;
         const line_task_submit_result_e result =
@@ -962,10 +960,7 @@ void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
     testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
     testerclient_lstate_t       *ls   = lineGetState(l, t);
 
-    if (slot->closed)
-    {
-        return;
-    }
+    assert(slot->line == l && ! slot->closed);
 
     if (! ls->response_complete)
     {

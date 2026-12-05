@@ -433,7 +433,7 @@ bool speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstat
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
 
-    if (ls->report_scheduled || ls->line_complete)
+    if (ls->report_scheduled)
     {
         return true;
     }
@@ -459,7 +459,7 @@ void speedtestclientSendTask(tunnel_t *t, line_t *l)
 
     ls->send_scheduled = false;
 
-    if (ls->line_complete || ls->send_paused)
+    if (ls->send_paused)
     {
         return;
     }
@@ -638,11 +638,6 @@ void speedtestclientReportTask(tunnel_t *t, line_t *l)
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
     ls->report_scheduled = false;
-    if (ls->line_complete)
-    {
-        return;
-    }
-
     speedtestclientLogInterval(t, l, ls, false);
     discard speedtestclientScheduleReport(t, l, ls);
 }
@@ -1031,13 +1026,6 @@ static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool
     speedtestclient_tstate_t *state = tunnelGetState(t);
     speedtestclient_lstate_t *ls    = lineGetState(l, t);
 
-    if (ls->line_complete)
-    {
-        return;
-    }
-
-    ls->line_complete = true;
-
     speedtestclientLogInterval(t, l, ls, true);
 
     mutexLock(&state->aggregate_mutex);
@@ -1096,11 +1084,6 @@ void speedtestclientMaybeComplete(tunnel_t *t, line_t *l)
 {
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->line_complete)
-    {
-        return;
-    }
-
     if (! ls->sender_finished || ! ls->receiver_finished)
     {
         return;
@@ -1118,11 +1101,6 @@ void speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason)
 {
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->line_complete)
-    {
-        return;
-    }
-
     LOGE("SpeedTestClient: stream %u failed: %s", (unsigned int) ls->stream_id, reason);
     speedtestclientFinishLine(t, l, false, true);
 }
@@ -1130,11 +1108,6 @@ void speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason)
 void speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool success, const char *reason)
 {
     speedtestclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->line_complete)
-    {
-        return;
-    }
 
     if (! success)
     {
@@ -1146,12 +1119,5 @@ void speedtestclientFinishFromDownstreamFinish(tunnel_t *t, line_t *l, bool succ
 
 void speedtestclientWatchdogTask(tunnel_t *t, line_t *l)
 {
-    speedtestclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->line_complete)
-    {
-        return;
-    }
-
     speedtestclientFailLine(t, l, "test timed out before completion");
 }

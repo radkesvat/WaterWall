@@ -12,7 +12,8 @@ void authenticationclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
     }
 
     mutexLock(&ts->control_mutex);
-    if (ts->control_line == l && ! ts->connected)
+    assert(ts->control_line == l);
+    if (! ts->connected)
     {
         ts->connected = true;
         if (ts->verbose)

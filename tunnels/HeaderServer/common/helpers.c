@@ -93,14 +93,7 @@ void headerserverCloseLineFromDownstream(tunnel_t *t, line_t *l)
 {
     lineRef(l);
 
-    headerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kHeaderServerPhaseNone)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    headerserverLinestateDestroy(ls);
+    headerserverLinestateDestroy(lineGetState(l, t));
     tunnelPrevDownStreamFinish(t, l);
 
     lineUnref(l);

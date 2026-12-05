@@ -104,14 +104,13 @@ void authenticationclientOpenControlLine(tunnel_t *t)
 
 void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate_finish)
 {
+    assert(currentThreadOwnsWorker(0));
     authenticationclient_tstate_t *ts      = tunnelGetState(t);
     const bool                     verbose = ts->verbose;
 
     mutexLock(&ts->control_mutex);
-    if (LIKELY(ts->control_line == l))
-    {
-        ts->control_line = NULL;
-    }
+    assert(ts->control_line == l);
+    ts->control_line   = NULL;
     ts->connected      = false;
     ts->write_admitted = false;
     ts->write_paused   = false;

@@ -33,7 +33,6 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
         .remote_sender_report_received   = false,
         .remote_receiver_report_received = false,
         .upstream_init_sent              = false,
-        .line_complete                   = false,
     };
 }
 
