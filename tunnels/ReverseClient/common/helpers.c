@@ -127,14 +127,10 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
         tunnelPrevDownStreamFinish(t, dl);
     }
 
-    if (lineIsAlive(ul))
-    {
-        lineDestroy(ul);
-    }
-    if (lineIsAlive(dl))
-    {
-        lineDestroy(dl);
-    }
+    /* Both lines are owned here. With their slots and idle entry detached,
+     * neither a neighbor nor a nested pair close can destroy them. */
+    lineDestroy(ul);
+    lineDestroy(dl);
 
     memoryFree(pair);
     if (! atomicLoadRelaxed(&ts->stopping))

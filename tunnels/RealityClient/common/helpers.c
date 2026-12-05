@@ -236,7 +236,7 @@ bool realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind
 bool realityclientSetSourcePaused(tunnel_t *t, line_t *l, bool paused)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_closing || ls->prev_finished)
+    if (ls->terminal_closing)
     {
         return false;
     }
@@ -822,22 +822,12 @@ void realityclientCloseLineBidirectional(tunnel_t *t, line_t *l)
         return;
     }
 
-    bool close_next      = ! ls->next_finished;
-    bool close_prev      = ! ls->prev_finished;
     ls->terminal_closing = true;
     ls->phase            = kRealityClientPhaseTerminal;
     realityclientLinestateDestroy(ls);
 
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-    }
-    if (close_prev)
+    tunnelNextUpStreamFinish(t, l);
+    if (lineIsAlive(l))
     {
         tunnelPrevDownStreamFinish(t, l);
     }
@@ -846,23 +836,19 @@ void realityclientCloseLineBidirectional(tunnel_t *t, line_t *l)
 
 static void realityclientFinishFromSide(tunnel_t *t, line_t *l, bool received_prev_finish)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (received_prev_finish)
-    {
-        ls->prev_finished = true;
-    }
-    else
-    {
-        ls->next_finished = true;
-    }
     if (ls->terminal_closing)
     {
+        /* The frame sending the final alert will finish each side still open. */
+        if (received_prev_finish)
+        {
+            ls->prev_finished = true;
+        }
+        else
+        {
+            ls->next_finished = true;
+        }
         lineUnref(l);
         return;
     }
@@ -884,23 +870,13 @@ static void realityclientFinishFromSide(tunnel_t *t, line_t *l, bool received_pr
 
 static void realityclientSendFatalAndClose(tunnel_t *t, line_t *l)
 {
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
     lineRef(l);
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_closing)
-    {
-        lineUnref(l);
-        return;
-    }
 
     ls->terminal_closing = true;
     ls->phase            = kRealityClientPhaseTerminal;
 
-    if (ls->session_keys_ready && ! ls->next_finished)
+    if (ls->session_keys_ready)
     {
         uint8_t alert_bytes[kRealityV2AlertMessageSize];
         sbuf_t *frame = NULL;

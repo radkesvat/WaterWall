@@ -5,7 +5,7 @@
 static bool tlsclientPlaintextStateIsActive(tunnel_t *t, line_t *l)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
-    return ls->tunnel == t && ! ls->resources_released && ! ls->upstream_finished && ls->ssl != NULL;
+    return ls->tunnel == t && ! ls->resources_released && ls->ssl != NULL;
 }
 
 static bool tlsclientQueuePlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -53,8 +53,8 @@ static bool tlsclientWritePlaintextChunk(tunnel_t *t, line_t *l, tlsclient_lstat
     return tlsclientFlushSslOutput(t, l, ls);
 }
 
-/* Finish takes over the published head from any suspended normal pump. Once
- * the write confirms the association survived, check whether the pump can continue. */
+/* Finish can take over the published head while a normal pump is suspended at
+ * a ciphertext handoff. */
 static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool final)
 {
     while (final || ! ls->shaping_producer_paused || ls->pending_reservation.budget == &ls->direct_budget)
@@ -74,8 +74,7 @@ static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *l
             bufferbudgetReservationRelease(&ls->pending_reservation);
             continue;
         }
-        if (UNLIKELY(! tlsclientWritePlaintextChunk(t, l, ls) || ls->resources_released ||
-                     (! final && ls->upstream_finished)))
+        if (UNLIKELY(! tlsclientWritePlaintextChunk(t, l, ls) || ls->resources_released))
         {
             return false;
         }
@@ -105,7 +104,7 @@ bool tlsclientDrainFinalPlaintext(tunnel_t *t, line_t *l)
 bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->plaintext_write_in_progress || ! ls->handshake_completed || ls->upstream_finished)
+    if (ls->plaintext_write_in_progress || ! ls->handshake_completed)
         return true;
 
     lineRef(l);
@@ -131,11 +130,6 @@ bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l)
 void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(ls->upstream_finished))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
     if (ls->takeover_phase == kTlsClientTakeoverDrain || ls->takeover_phase == kTlsClientTakeoverPassthrough)
     {
         tunnelNextUpStreamPayload(t, l, buf);

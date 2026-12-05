@@ -378,11 +378,7 @@ static void stripeHeader(uint8_t *p, uint8_t type, uint32_t length, uint64_t off
 static void stripeSend(stripe_session_t *s, unsigned index, sbuf_t *buf)
 {
     line_t *line = s->lanes[index];
-    if (s->closed || ! line)
-    {
-        bufferpoolReuseBuffer(s->pool, buf);
-        return;
-    }
+    assert(! s->closed && line);
     lineRef(line);
     stripeState(s->tunnel)->output->transport_payload(s->tunnel, line, buf);
     lineUnref(line);
@@ -390,6 +386,8 @@ static void stripeSend(stripe_session_t *s, unsigned index, sbuf_t *buf)
 
 static void stripeControl(stripe_session_t *s, uint8_t type, uint64_t offset, uint64_t aux)
 {
+    /* A Finish on lane zero can enter the pump only after submitting CLOSE and
+     * CLOSE_ACK. The final WINDOW precedes CLOSE_ACK. */
     sbuf_t *buf = stripeBuffer(s, kStripeHeaderSize);
     stripeHeader(sbufGetMutablePtr(buf), type, 0, offset, aux);
     stripeSend(s, 0, buf);
@@ -417,8 +415,10 @@ static bool stripeHasCredit(const stripe_session_t *s)
 
 static void stripeSourcePressure(stripe_session_t *s)
 {
-    if (s->closed || ! s->application || s->initializing || s->local_close)
+    assert(! s->closed && ! s->initializing);
+    if (! s->application)
         return;
+    assert(! s->local_close);
     stripe_state_t *ts     = stripeState(s->tunnel);
     const size_t    charge = bufferbudgetGetUsage(&s->tx_budget).charge;
     bool            pause  = ! s->ready || ! stripeHasCredit(s) || stripeWritableLane(s) < 0 ||
@@ -466,7 +466,8 @@ static bool stripeStartDrain(stripe_session_t *s)
 
 static void stripeBeginClose(stripe_session_t *s)
 {
-    if (s->closed || s->local_close)
+    assert(! s->closed);
+    if (s->local_close)
         return;
     s->local_close    = true;
     s->receive_paused = false;
@@ -626,12 +627,13 @@ void connectionstripeApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     assert(s && ls->role == kStripeApplicationLine);
     stripeRef(s);
     size_t length = sbufGetLength(buf);
-    if (s->closed || s->local_close || length == 0)
+    if (s->closed || length == 0)
     {
         bufferpoolReuseBuffer(s->pool, buf);
         stripeUnref(s);
         return;
     }
+    assert(! s->local_close);
     if (length > stripeState(t)->max_buffered || UINT64_MAX - s->tx_accepted < length)
     {
         bufferpoolReuseBuffer(s->pool, buf);

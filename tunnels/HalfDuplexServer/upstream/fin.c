@@ -46,7 +46,7 @@ void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line,
     /* No direct-pair state may be read after the first cross-line callback. */
     halfduplexserverLinestateDestroy(current_ls);
 
-    if (main_line != NULL && lineIsAlive(main_line))
+    if (main_line != NULL)
     {
         tunnelNextUpStreamFinish(owner, main_line);
         if (lineIsAlive(main_line))

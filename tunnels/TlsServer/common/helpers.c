@@ -554,8 +554,9 @@ bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
 bool tlsserverTryCompleteDeferredFinish(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     bool output_drained = tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output);
-    if (output_drained && ls->shaping_retired && ls->ssl != NULL)
+    if (output_drained && ls->shaping_retired)
     {
+        assert(ls->ssl != NULL);
         output_drained = BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) == 0;
     }
 
@@ -882,13 +883,12 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
         return false;
     }
 
-    ls->fallback_mode = true;
     lineMarkFallback(l);
     tlsserverDisarmHandshakeDeadline(ls);
     tlsserverLinestateRelease(ls);
 
-    /* Replay owns the complete transcript before Init can admit later bytes. */
-    ls->fallback_init_sent = true;
+    /* Publish the selected branch and transcript before Init can admit later bytes. */
+    ls->fallback_mode = true;
     if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
     {
         return false;
@@ -934,14 +934,12 @@ void tlsserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, tlsserver_lstate
 
 bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    if (ls->resources_released || ls->ssl == NULL || ! ls->handshake_completed)
+    assert(! ls->resources_released && ls->ssl != NULL);
+    if (! ls->handshake_completed)
     {
         if (ls->verbose)
         {
-            LOGD("TlsServer: skipping close_notify (released=%d, ssl=%p, handshake=%d)",
-                 (int) ls->resources_released,
-                 (void *) ls->ssl,
-                 (int) ls->handshake_completed);
+            LOGD("TlsServer: skipping close_notify before handshake completion");
         }
         return true;
     }
@@ -1010,9 +1008,10 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l)
         return;
     }
 
-    bool output_pending = ls->shaping_output.initialized && ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output);
-    if (ls->shaping_retired && ls->ssl != NULL)
+    bool output_pending = ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output);
+    if (ls->shaping_retired)
     {
+        assert(ls->ssl != NULL);
         output_pending = BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) != 0;
     }
     if (output_pending)
@@ -1038,19 +1037,11 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l)
 
 void tlsserverCloseLineFatal(tunnel_t *t, line_t *l)
 {
-    if (! lineIsAlive(l))
-    {
-        tlsserver_tstate_t *ts = tunnelGetState(t);
-        if (ts->verbose)
-        {
-            LOGD("TlsServer: fatal close requested after line was already closed");
-        }
-        return;
-    }
+    assert(lineIsAlive(l));
 
     tlsserver_lstate_t *ls              = lineGetState(l, t);
     tlsserver_tstate_t *ts              = tunnelGetState(t);
-    bool                fallback_branch = ls->fallback_mode && ls->fallback_init_sent;
+    bool                fallback_branch = ls->fallback_mode;
     tunnel_t           *target     = fallback_branch ? ts->fallback_tunnel : (ls->protected_init_sent ? t->next : NULL);
     bool                close_next = target != NULL && (fallback_branch || ! ls->upstream_finished);
 

@@ -85,7 +85,9 @@ void halfduplexclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 static inline halfduplexclient_pair_t *halfduplexclientGetPair(tunnel_t *t, line_t *line)
 {
-    return ((halfduplexclient_lstate_t *) lineGetState(line, t))->pair;
+    halfduplexclient_lstate_t *ls = lineGetState(line, t);
+    assert(ls->pair != NULL);
+    return ls->pair;
 }
 
 static inline void halfduplexclientSetPair(tunnel_t *t, line_t *line, halfduplexclient_pair_t *pair)

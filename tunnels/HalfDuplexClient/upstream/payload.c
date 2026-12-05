@@ -149,7 +149,7 @@ void halfduplexclientPump(halfduplexclient_pair_t *pair, sbuf_t *direct)
 void halfduplexclientTunnelUpStreamPayload(tunnel_t *t, line_t *main, sbuf_t *buf)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    if (pair == NULL || pair->ending || pair->upload == NULL)
+    if (pair->ending || pair->upload == NULL)
     {
         lineReuseBuffer(main, buf);
         return;

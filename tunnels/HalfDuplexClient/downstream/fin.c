@@ -2,13 +2,8 @@
 
 void halfduplexclientTunnelDownStreamFinish(tunnel_t *t, line_t *child)
 {
-    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, child);
-    if (pair == NULL)
-    {
-        lineDestroy(child);
-        return;
-    }
-    const bool upload = pair->upload == child;
+    halfduplexclient_pair_t *pair   = halfduplexclientGetPair(t, child);
+    const bool               upload = pair->upload == child;
     halfduplexclientCloseChild(pair, upload ? &pair->upload : &pair->download, false);
     if (pair->ending)
         return;

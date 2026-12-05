@@ -208,6 +208,8 @@ static void pipePairMaybeUnregister(pipe_pair_t *pair)
     }
 }
 
+/* Callers hold an attached side on its worker, or are rolling back an owned
+ * side before any Init could reach its worker. */
 static void pipePairDetach(pipe_pair_t *pair, line_t *line)
 {
     atomic_bool *attached;
@@ -227,19 +229,16 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
         attached = &pair->owned_attached;
     }
 
-    if (! atomicExchangeExplicit(attached, false, memory_order_acq_rel))
-    {
-        return;
-    }
+    const bool was_attached = atomicExchangeExplicit(attached, false, memory_order_acq_rel);
+    assert(was_attached);
+    discard was_attached;
 
     pipe_flow_t *incoming = line == pair->owned_line ? &pair->up : &pair->down;
     closeDrainEnd(&incoming->finish);
     bufferqueueDestroy(&incoming->pending);
     pipetunnel_line_state_t *ls = lineGetState(line, pair->wrapper);
-    if (ls->pair == pair)
-    {
-        memoryZero(ls, sizeof(*ls));
-    }
+    assert(ls->pair == pair);
+    memoryZero(ls, sizeof(*ls));
 
     /* This attached side's pair reference. The pair-held line references are
      * released together only after both sides and all messages detach. */
@@ -252,11 +251,13 @@ static void pipeCloseBorrowed(pipe_pair_t *pair)
     line_t   *line = pair->borrowed_line;
     tunnel_t *t    = pair->wrapper;
 
+    /* The direct upstream Finish sets this flag and detaches on this worker. */
+    assert(! atomicLoadExplicit(&pair->prev_finished, memory_order_acquire));
     pipePairRef(pair);
     lineRefForce(line);
     pipePairDetach(pair, line);
 
-    if (lineIsAlive(line) && ! atomicLoadExplicit(&pair->prev_finished, memory_order_acquire))
+    if (lineIsAlive(line))
     {
         tunnelPrevDownStreamFinish(t, line);
     }
@@ -269,14 +270,16 @@ static void pipeCloseOwned(pipe_pair_t *pair)
     line_t   *line = pair->owned_line;
     tunnel_t *t    = pair->wrapper;
 
+    /* The direct downstream Finish sets this flag and detaches on this worker.
+     * A source-worker rollback reaches here only before the companion's Init. */
+    assert(! atomicLoadExplicit(&pair->next_finished, memory_order_acquire));
     pipePairRef(pair);
     lineRefForce(line);
     pipePairDetach(pair, line);
 
     /* Reconciliation entered with the owned side attached. Detaching it keeps
      * nested reconciliation from closing it while next receives Finish. */
-    if (atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire) &&
-        ! atomicLoadExplicit(&pair->next_finished, memory_order_acquire))
+    if (atomicLoadExplicit(&pair->owned_init_delivered, memory_order_acquire))
     {
         tunnelNextUpStreamFinish(t, line);
     }
@@ -348,11 +351,10 @@ static bool pipeMessageLineIsUsable(pipe_pair_t *pair, line_t *line_to, sbuf_t *
 
     if (alive && attached && ! terminal)
     {
-        pipetunnel_line_state_t *ls = lineGetState(line_to, pair->wrapper);
-        if (ls->pair == pair)
-        {
-            return true;
-        }
+        /* Dispatch runs on the receiving worker. A slot can only be cleared
+         * or reused after that side's attachment has been cleared. */
+        assert(((pipetunnel_line_state_t *) lineGetState(line_to, pair->wrapper))->pair == pair);
+        return true;
     }
 
     // A message queued before this exact side sent Finish cannot be delivered

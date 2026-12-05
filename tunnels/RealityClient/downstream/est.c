@@ -14,7 +14,7 @@ static void realityclientClearHandshakeTemporaries(tlsclient_handshake_binding_t
 void realityclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_closing || ls->prev_finished || ls->downstream_est_sent)
+    if (ls->terminal_closing || ls->downstream_est_sent)
     {
         return;
     }
@@ -34,7 +34,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     lineRef(l);
     buffer_pool_t          *pool = lineGetBufferPool(l);
     realityclient_lstate_t *ls   = lineGetState(l, t);
-    if (ls->terminal_closing || ls->prev_finished || ls->phase != kRealityClientPhaseTlsHandshake)
+    if (ls->phase != kRealityClientPhaseTlsHandshake)
     {
         lineUnref(l);
         return;

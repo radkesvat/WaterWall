@@ -65,7 +65,6 @@ typedef struct tlsserver_lstate_s
     bool sni_fallback_requested;
     bool protected_init_sent;
     bool fallback_mode;
-    bool fallback_init_sent;
     bool fallback_close_draining;
     bool prev_est_sent;
     bool upstream_finished;
