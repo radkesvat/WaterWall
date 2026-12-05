@@ -2152,8 +2152,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
     return true;
 }
 
-static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, bool close_next,
-                                               bool close_prev)
+static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, bool close_prev)
 {
     /*
      * A failed transport operation can mean a re-entrant Finish already
@@ -2166,15 +2165,9 @@ static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclien
         return;
     }
 
-    if (ls->line_role == kHttpClientLineCarrier)
-    {
-        httpclientCarrierClose(t, l, close_prev);
-        return;
-    }
-
     lineRef(l);
 
-    bool send_next = close_next && ! ls->next_finished;
+    bool send_next = ! ls->next_finished;
     bool send_prev = close_prev && ! ls->prev_finished;
 
     ls->next_finished     = true;
@@ -2198,12 +2191,18 @@ static void httpclientTransportCloseDirections(tunnel_t *t, line_t *l, httpclien
 
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    httpclientTransportCloseDirections(t, l, ls, true, true);
+    if (ls->line_role == kHttpClientLineCarrier)
+    {
+        httpclientCarrierClose(t, l);
+        return;
+    }
+    httpclientTransportCloseDirections(t, l, ls, true);
 }
 
 void httpclientTransportCloseNextDirection(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    httpclientTransportCloseDirections(t, l, ls, true, false);
+    assert(ls->line_role != kHttpClientLineCarrier);
+    httpclientTransportCloseDirections(t, l, ls, false);
 }
 
 bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload,

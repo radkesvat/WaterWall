@@ -3,8 +3,8 @@
 void trojanclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        ls->carrier_paused || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused ||
+        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
         return;
     /* Encoding consumes no caller input and performs its sole callback last. */
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
@@ -76,7 +76,8 @@ void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t
 void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed || ls->kind == kTrojanClientLineKindUdpApplication)
+    assert(ls->phase != kTrojanClientPhaseClosed);
+    if (ls->kind == kTrojanClientLineKindUdpApplication)
         return;
     if (ls->kind == kTrojanClientLineKindDirect)
     {

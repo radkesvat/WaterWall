@@ -70,8 +70,7 @@ void hpsCloseChild(hps_session_t *s, bool from_child)
 
 void hpsClose(hps_session_t *s, bool from_client)
 {
-    if (s->phase == kHpsClosed)
-        return;
+    assert(s->phase != kHpsClosed);
     s->phase = kHpsClosed;
     hpsDetachTimer(s);
     hpsClearLineState(s->client, s->t);

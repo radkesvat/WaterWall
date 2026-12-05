@@ -49,8 +49,7 @@ bool socks5serverQueueControl(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream
 
 bool socks5serverDrainControl(tunnel_t *t, line_t *l)
 {
-    if (! socks5serverHasControlState(t, l))
-        return false;
+    assert(socks5serverHasControlState(t, l));
     socks5server_lstate_t *ls = lineGetState(l, t);
     if (ls->control_draining || ls->next_initializing)
         return true;

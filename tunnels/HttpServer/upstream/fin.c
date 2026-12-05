@@ -38,10 +38,7 @@ void httpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (ts->websocket_enabled && ls->websocket_active)
     {
-        if (lineIsAlive(l))
-        {
-            httpserverTransportCloseNextDirection(t, l, ls);
-        }
+        httpserverTransportCloseNextDirection(t, l, ls);
         lineUnref(l);
         return;
     }

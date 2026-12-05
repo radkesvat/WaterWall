@@ -26,6 +26,8 @@ void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->finish_dispatching)
     {
+        /* Wire input can observe END_STREAM during its final write and
+         * invoke this continuation before the active Finish returns. */
         return;
     }
 
@@ -42,16 +44,6 @@ void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     if (! httpserverTransportFlushPendingDown(t, l, ls))
     {
         failAndCloseD(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    if (ls->prev_finished)
-    {
-        // prev finished us re-entrantly (e.g. its write queue overflowed) while we were
-        // flushing queued response data. It owns nothing here, but it has finished the
-        // direction back toward us: we must not send any more bytes or a Finish toward it.
-        httpserverLinestateDestroy(ls);
         lineUnref(l);
         return;
     }
@@ -89,15 +81,11 @@ void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
             ls->h1_response_headers_sent = true;
         }
 
-        if (! ls->fin_sent)
+        if (! httpserverTransportSendHttp1FinalChunk(t, l))
         {
-            ls->fin_sent = true;
-            if (! httpserverTransportSendHttp1FinalChunk(t, l))
-            {
-                failAndCloseD(t, l, ls);
-                lineUnref(l);
-                return;
-            }
+            failAndCloseD(t, l, ls);
+            lineUnref(l);
+            return;
         }
     }
     else if (ls->runtime_proto == kHttpServerRuntimeHttp2)
@@ -124,7 +112,7 @@ void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         }
     }
 
-    if (ls->runtime_proto == kHttpServerRuntimeHttp2 && ls->session != NULL && ! ls->h2_end_stream_emitted)
+    if (ls->runtime_proto == kHttpServerRuntimeHttp2 && ! ls->h2_end_stream_emitted)
     {
         ls->finish_dispatching = false;
         if (! httpserverArmCloseDrain(ls))
@@ -142,16 +130,8 @@ void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
-    // A final-byte send above can re-enter through an upstream Finish from prev (a middle
-    // tunnel that keeps the line alive). In that case prev is already finished and must not
-    // receive a reflected Finish; we still own the single state destruction here.
-    bool prev_already_finished = ls->prev_finished;
-
-    ls->prev_finished = true;
+    /* A wire Finish during final output takes the failure path above. */
     httpserverLinestateDestroy(ls);
-    if (! prev_already_finished)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
+    tunnelPrevDownStreamFinish(t, l);
     lineUnref(l);
 }

@@ -4,7 +4,8 @@
 void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed || ls->kind == kTrojanClientLineKindUdpApplication))
+    assert(ls->phase != kTrojanClientPhaseClosed);
+    if (UNLIKELY(ls->kind == kTrojanClientLineKindUdpApplication))
     {
         lineReuseBuffer(l, buf);
         return;

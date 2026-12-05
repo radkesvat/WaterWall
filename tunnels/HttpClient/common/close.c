@@ -28,7 +28,7 @@ static void closeDrainTimeout(wtimer_t *timer)
     }
     else
         LOGW("HttpClient: HTTP/2 upload drain timed out");
-    httpclientCarrierClose(ls->tunnel, ls->line, false);
+    httpclientCarrierClose(ls->tunnel, ls->line);
 }
 
 void httpclientCancelCloseDrain(httpclient_lstate_t *ls)
@@ -56,7 +56,7 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
 
     if (atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(carrier))))
     {
-        httpclientCarrierClose(t, carrier, false);
+        httpclientCarrierClose(t, carrier);
         lineUnref(carrier);
         return;
     }
@@ -65,7 +65,7 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
     ls->close_drain_timer =
         wtimerAdd(getWorkerLoop(lineGetWID(carrier)), closeDrainTimeout, ts->close_drain_timeout_ms, 1);
     if (ls->close_drain_timer == NULL)
-        httpclientCarrierClose(t, carrier, false);
+        httpclientCarrierClose(t, carrier);
     else
     {
         weventSetUserData(ls->close_drain_timer, ls);
@@ -125,7 +125,7 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     }
 close:
     if (lineIsAlive(l))
-        httpclientCarrierClose(t, l, false);
+        httpclientCarrierClose(t, l);
     goto done;
 waiting:
     ls->close_driving = false;

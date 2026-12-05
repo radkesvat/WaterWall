@@ -53,17 +53,13 @@ static void closeDrainTimeout(wtimer_t *timer)
 bool httpserverArmCloseDrain(httpserver_lstate_t *ls)
 {
     assert(ls->close_drain_deadline_ms != 0);
+    assert(ls->close_drain_timer == NULL);
     const uint64_t now = getHRTimeUs() / 1000;
     if (now >= ls->close_drain_deadline_ms)
     {
         LOGW("HttpServer: HTTP/2 response drain timed out");
         return false;
     }
-    if (ls->close_drain_timer != NULL)
-    {
-        return true;
-    }
-
     wloop_t       *loop      = getWorkerLoop(lineGetWID(ls->line));
     const uint64_t remaining = ls->close_drain_deadline_ms - now;
     ls->close_drain_timer    = wtimerAdd(loop, closeDrainTimeout, (uint32_t) remaining, 1);

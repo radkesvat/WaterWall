@@ -108,19 +108,15 @@ void socks5serverCloseControlLine(tunnel_t *t, line_t *l, socks5server_close_ori
     socks5serverRequireCurrentLineWorker(l, "control close");
     socks5server_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->phase == kSocks5ServerPhaseClosing && origin == kSocks5ServerCloseInternal)
-    {
-        if (final_reply != NULL)
-            lineReuseBuffer(l, final_reply);
-        return;
-    }
+    assert(origin != kSocks5ServerCloseInternal || ls->phase != kSocks5ServerPhaseClosing);
 
-    bool has_peer         = socks5serverControlHasUpstreamPeer(ls);
+    bool has_peer = socks5serverControlHasUpstreamPeer(ls);
+    assert(origin != kSocks5ServerCloseFromNext || has_peer);
+
     bool connect_starting = ls->phase == kSocks5ServerPhaseConnectStarting;
     bool close_next       = origin != kSocks5ServerCloseFromNext && has_peer;
     bool close_prev       = origin != kSocks5ServerCloseFromPrev;
-    bool send_reply       = ls->phase != kSocks5ServerPhaseClosing && close_prev && reply_code >= 0 &&
-                      ! ls->connect_reply_sent && (connect_starting || ! has_peer);
+    bool send_reply = close_prev && reply_code >= 0 && ! ls->connect_reply_sent && (connect_starting || ! has_peer);
 
     socks5serverMarkControlFinishedSide(ls, origin);
 
@@ -186,11 +182,6 @@ void socks5serverCloseControlLineBidirectional(tunnel_t *t, line_t *l)
 static bool socks5serverDrainUdpClientRemoteLines(tunnel_t *t, line_t *client_l, socks5server_lstate_t *client_ls)
 {
     assert(client_l != NULL && client_ls != NULL);
-    if (UNLIKELY(! lineIsAlive(client_l)))
-    {
-        return false;
-    }
-
     lineRef(client_l);
 
     while (true)

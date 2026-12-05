@@ -286,16 +286,16 @@ bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t 
  * is reached through prev; this borrowed line is never destroyed here. */
 void domainresolverCloseLine(tunnel_t *t, line_t *l)
 {
-    domainresolver_lstate_t *ls       = lineGetState(l, t);
-    bool                     source_finished = ls->phase == kDomainResolverPhaseClosing;
-    bool                     was_open        = ls->phase == kDomainResolverPhaseOpen || source_finished;
+    domainresolver_lstate_t *ls = lineGetState(l, t);
+    assert(ls->phase != kDomainResolverPhaseClosing);
+    const bool was_open = ls->phase == kDomainResolverPhaseOpen;
     lineRef(l);
     domainresolverLinestateDestroy(t, l, ls);
     if (was_open && lineIsAlive(l))
     {
         tunnelNextUpStreamFinish(t, l);
     }
-    if (! source_finished && lineIsAlive(l))
+    if (lineIsAlive(l))
     {
         tunnelPrevDownStreamFinish(t, l);
     }

@@ -25,8 +25,8 @@ void vlessclientTryBypass(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 void vlessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        ls->carrier_paused || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused ||
+        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
         return;
     /* Encoding consumes no caller input and performs its sole callback last. */
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
@@ -96,7 +96,8 @@ void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *
 void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed || ls->kind == kVlessClientLineKindUdpApplication)
+    assert(ls->phase != kVlessClientPhaseClosed);
+    if (ls->kind == kVlessClientLineKindUdpApplication)
         return;
     if (ls->kind == kVlessClientLineKindDirect)
     {
