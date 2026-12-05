@@ -541,8 +541,9 @@ void udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
         }
     }
 
-    if (disposition == kUdpConnectorDetachFinish && ! ls->finishing)
+    if (disposition == kUdpConnectorDetachFinish)
     {
+        assert(! ls->finishing);
         /* A send may synchronously retire this shared socket. Its close callback
          * detaches this line's bindings but leaves this frame in charge of local
          * state, residual queues and the already-finished source direction. */

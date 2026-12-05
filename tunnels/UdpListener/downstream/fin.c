@@ -9,20 +9,13 @@ void udplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     if (lstate->source_kind == kUdpListenerSourceDynamic)
     {
-        udplistener_tstate_t *ts  = tunnelGetState(t);
-        wid_t                 wid = lineGetWID(l);
-
-        if (wid < ts->workers_count)
+        udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, lstate->dynamic_handle);
+        if (ep == NULL || ep->line != l)
         {
-            udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, lstate->dynamic_handle);
-            if (ep != NULL)
-            {
-                if (ep->line == l)
-                {
-                    ep->line = NULL;
-                }
-            }
+            LOGF("UdpListener: downstream Finish reached a line absent from the dynamic endpoint inventory");
+            abortProgramNow(1);
         }
+        ep->line = NULL;
 
         udplistenerLinestateDestroy(lstate);
         lineDestroy(l);

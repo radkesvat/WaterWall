@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 198
+EXPECTED_TOTAL_ABORTS = 199
 
 
 # ---------------------------------------------------------------------------
@@ -240,10 +240,11 @@ MANIFEST = [
      ("UdpConnector: worker packet line reached an L4-only node",
       "UdpConnector: internal DomainResolver prepare state is missing"),
      "runtime flow-callback invariants: UdpConnector rejects worker packet lines and requires its domain resolver"),
-    ("tunnels/UdpListener/downstream/fin.c", "udplistenerTunnelDownStreamFinish", 2,
-     ("UdpListener: downstream Finish reached a line absent from the idle inventory",
+    ("tunnels/UdpListener/downstream/fin.c", "udplistenerTunnelDownStreamFinish", 3,
+     ("UdpListener: downstream Finish reached a line absent from the dynamic endpoint inventory",
+      "UdpListener: downstream Finish reached a line absent from the idle inventory",
       "UdpListener: Failed to remove idle item for UDP listener on FD:%x"),
-     "runtime flow-callback invariant: UdpListener downstream fin idle-inventory membership and removal"),
+     "runtime flow-callback invariants: UdpListener downstream Finish requires dynamic endpoint ownership or idle inventory membership and removal"),
     ("tunnels/template/instance/chain.c", "templateTunnelOnChain", 1,
      ("This Function is disabled, using the default Tunnel instead",),
      "disabled lifecycle callback stub: template onChain"),

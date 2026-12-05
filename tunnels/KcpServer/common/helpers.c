@@ -108,10 +108,7 @@ void kcpserverFinishService(kcpserver_session_t *session)
 
 void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
 {
-    if (! carrier->active)
-    {
-        return;
-    }
+    assert(carrier->active);
     kcpserverCarrierRetain(carrier);
     carrier->active            = false;
     carrier->pending           = false;
@@ -505,11 +502,7 @@ static void processControl(kcpserver_carrier_t *carrier, const tou_wire_t *wire,
 
 void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
 {
-    if (! carrier->active)
-    {
-        bufferpoolReuseBuffer(carrier->pool, buf);
-        return;
-    }
+    assert(carrier->active);
     if (! bufferqueueTryPushBack(&carrier->input, &buf))
     {
         const buffer_budget_cost_t used   = bufferbudgetGetUsage(&carrier->input_budget);
