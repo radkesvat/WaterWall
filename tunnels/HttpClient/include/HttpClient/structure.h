@@ -250,7 +250,7 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls);
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts);
 void httpclientCarrierStart(tunnel_t *t, line_t *application);
 void httpclientStartTransport(tunnel_t *t, line_t *l);
-void httpclientCarrierClose(tunnel_t *t, line_t *carrier, bool notify_application);
+void httpclientCarrierClose(tunnel_t *t, line_t *carrier);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
 void httpclientCarrierUnlink(httpclient_lstate_t *ls);
 void httpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);

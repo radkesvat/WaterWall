@@ -32,8 +32,7 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
 void vlessclientCloseLine(tunnel_t *t, line_t *l, vlessclient_close_origin_t origin)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessClientPhaseClosed)
-        return;
+    assert(ls->phase != kVlessClientPhaseClosed);
     /* Both creation paths enter next-side Init before any callback can close the line. */
     if (ls->kind == kVlessClientLineKindDirect)
     {

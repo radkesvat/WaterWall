@@ -29,13 +29,11 @@ static bool trojanserverAddressFromContext(const address_context_t *ctx, socks_a
 void trojanserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     trojanserver_lstate_t *remote = lineGetState(remote_l, t);
-    if (remote->phase == kTrojanServerPhaseClosing)
-        return;
+    assert(remote->line_kind == kTrojanServerLineKindUdpRemote);
     lineRef(remote_l);
     line_t *client_l = remote->client_line; // Persistent association reference remains held through cleanup.
     trojanserver_lstate_t *client           = lineGetState(client_l, t);
     bool                   next_initialized = remote->next_initialized;
-    remote->phase                           = kTrojanServerPhaseClosing;
     trojanserver_remote_map_t_erase(&client->udp_remote_lines, remote->remote_key);
     if (remote->next_paused)
     {

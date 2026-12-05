@@ -33,7 +33,7 @@ void httpclientCarrierUnlink(httpclient_lstate_t *ls)
         ls->inventory_next->inventory_prev = ls->inventory_prev;
 }
 
-void httpclientCarrierClose(tunnel_t *t, line_t *carrier, bool notify_application)
+void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
 {
     httpclient_lstate_t *ls = lineGetState(carrier, t);
     assert(ls->line_role == kHttpClientLineCarrier);
@@ -55,7 +55,7 @@ void httpclientCarrierClose(tunnel_t *t, line_t *carrier, bool notify_applicatio
     lineDestroy(carrier);
     if (application != NULL)
     {
-        if (notify_application && lineIsAlive(application))
+        if (lineIsAlive(application))
             tunnelPrevDownStreamFinish(t, application);
         lineUnref(application);
     }
@@ -100,7 +100,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
         if (! httpclientTransportFlushPendingUp(t, carrier, ls))
         {
             if (lineIsAlive(carrier))
-                httpclientCarrierClose(t, carrier, true);
+                httpclientCarrierClose(t, carrier);
         }
         else
             httpclientProgressClose(t, carrier, ls);
@@ -121,5 +121,5 @@ void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     assert(currentThreadOwnsWorker(wid));
     httpclient_tstate_t *ts = tunnelGetState(t);
     while (ts->carrier_heads[wid] != NULL)
-        httpclientCarrierClose(t, ts->carrier_heads[wid]->line, true);
+        httpclientCarrierClose(t, ts->carrier_heads[wid]->line);
 }

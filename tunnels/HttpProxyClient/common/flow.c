@@ -30,7 +30,7 @@ static bool updatePressure(tunnel_t *t, line_t *l, bool repeat)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
-    if (ls->prev_finished || (! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l))
+    if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l))
         return true;
     bool local = ! ls->header_sent || (ts->connect && ! ls->accepted) || ls->up_busy ||
                  bufferqueueGetEntryCount(&ls->pending[0]) != 0;
@@ -55,7 +55,7 @@ void hpcSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 bool hpcSendHeader(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->init_busy || ls->up_busy || ls->header_sent || ls->prev_finished || ! hpcAllowed(t, l))
+    if (ls->init_busy || ls->up_busy || ls->header_sent || ! hpcAllowed(t, l))
         return true;
     sbuf_t *b = ls->request;
     assert(b != NULL);
@@ -73,7 +73,7 @@ bool hpcDrainUpload(tunnel_t *t, line_t *l)
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ls->up_busy || ls->init_busy ||
-        ! ls->header_sent || (ts->connect && ! ls->accepted) || ls->prev_finished || ! hpcAllowed(t, l))
+        ! ls->header_sent || (ts->connect && ! ls->accepted) || ! hpcAllowed(t, l))
         return true;
     /* Bound this independent dispatch. Later reentry stays in the same FIFO and
      * resumes on the existing owner-loop timer. */
@@ -92,7 +92,7 @@ bool hpcDrainUpload(tunnel_t *t, line_t *l)
 bool hpcDrainResponse(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->down_busy || ls->prev_finished || ! hpcAllowed(t, l))
+    if (ls->down_busy || ! hpcAllowed(t, l))
         return true;
     size_t count  = bufferqueueGetEntryCount(&ls->pending[1]);
     ls->down_busy = true;

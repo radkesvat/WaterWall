@@ -50,8 +50,8 @@ void httpproxyclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     hpc_lstate_t *ls = lineGetState(l, t);
     hpc_tstate_t *ts = tunnelGetState(t);
     size_t        n  = sbufGetLength(b);
-    if (ls->prev_finished || (! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l) ||
-        ! n)
+    assert(! ls->prev_finished);
+    if ((! ts->connect && ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l) || ! n)
     {
         lineReuseBuffer(l, b);
         return;

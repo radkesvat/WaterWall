@@ -4,7 +4,7 @@ void vmessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->phase == kVmessServerPhaseClosing || ls->next_finished))
+    if (UNLIKELY(ls->phase == kVmessServerPhaseClosing))
     {
         return;
     }

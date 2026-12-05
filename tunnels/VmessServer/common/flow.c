@@ -137,7 +137,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
 bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->closing_output || ls->next_finished || ! ls->crypto_ready)
+    if (ls->closing_output || ! ls->crypto_ready)
     {
         lineReuseBuffer(line, buf);
         return true;

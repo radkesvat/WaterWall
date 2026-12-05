@@ -34,8 +34,7 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
 void trojanclientCloseLine(tunnel_t *t, line_t *l, trojanclient_close_origin_t origin)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed)
-        return;
+    assert(ls->phase != kTrojanClientPhaseClosed);
     /* Both creation paths enter next-side Init before any callback can close the line. */
     if (ls->kind == kTrojanClientLineKindDirect)
     {

@@ -25,13 +25,6 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw)
     {
-        if (ls->prev_finished)
-        {
-            lineReuseBuffer(l, buf);
-            lineUnref(l);
-            return;
-        }
-
         httpserverTransportQueueUpgradePayload(t, l, buf, false);
         lineUnref(l);
         return;

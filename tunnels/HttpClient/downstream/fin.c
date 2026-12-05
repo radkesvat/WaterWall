@@ -10,7 +10,7 @@ void httpclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     if (ls->line_role == kHttpClientLineCarrier)
     {
         ls->next_finished = true;
-        httpclientCarrierClose(t, l, true);
+        httpclientCarrierClose(t, l);
         return;
     }
 

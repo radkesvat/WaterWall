@@ -4,7 +4,8 @@
 void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(ls->phase == kVlessClientPhaseClosed || ls->kind == kVlessClientLineKindUdpApplication))
+    assert(ls->phase != kVlessClientPhaseClosed);
+    if (UNLIKELY(ls->kind == kVlessClientLineKindUdpApplication))
     {
         lineReuseBuffer(l, buf);
         return;

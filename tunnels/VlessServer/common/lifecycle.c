@@ -33,13 +33,8 @@ static bool vlessserverHasTcpUpstreamPeer(const vlessserver_lstate_t *ls)
 static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     vlessserver_lstate_t *remote_ls = lineGetState(remote_l, t);
+    assert(remote_ls->line_kind == kVlessServerLineKindUdpRemote);
 
-    if (UNLIKELY(remote_ls->phase == kVlessServerPhaseClosing))
-    {
-        return;
-    }
-
-    remote_ls->phase = kVlessServerPhaseClosing;
     lineRef(remote_l);
     /* Detach releases the persistent association reference. Retain the client
      * independently until the old remote is dead and permission is reconciled. */

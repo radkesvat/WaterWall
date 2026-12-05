@@ -12,8 +12,6 @@ void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
     }
     if (ls->split_role == kHttpServerSplitRoleNone)
     {
-        if (ls->next_finished || ls->prev_finished)
-            return;
         ls->service_read_paused = false;
     }
     tunnelPrevDownStreamResume(t, l);

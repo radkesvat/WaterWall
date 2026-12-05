@@ -2,10 +2,9 @@
 
 void domainresolverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
-    domainresolver_lstate_t *ls       = lineGetState(l, t);
-    bool                     was_open = ls->phase == kDomainResolverPhaseOpen;
-    if (ls->phase == kDomainResolverPhaseClosing)
-        return;
+    domainresolver_lstate_t *ls = lineGetState(l, t);
+    assert(ls->phase != kDomainResolverPhaseClosing);
+    const bool was_open = ls->phase == kDomainResolverPhaseOpen;
 
     lineRef(l);
     if (was_open && ! ls->init_dispatching && ls->drain_on_finish)
@@ -16,6 +15,7 @@ void domainresolverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         while (bufferqueueGetEntryCount(&ls->pending) != 0)
         {
             tunnelNextUpStreamPayload(t, l, bufferqueuePopFront(&ls->pending));
+            /* The consumer can retire this slot while the borrowed line is still alive. */
             if (! lineIsAlive(l) || ls->phase != kDomainResolverPhaseClosing)
             {
                 lineUnref(l);
