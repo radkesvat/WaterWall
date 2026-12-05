@@ -69,6 +69,8 @@ typedef enum
 #define DEFAULT_LOG_REMAIN_DAYS  1
 #define DEFAULT_LOG_MAX_BUFSIZE  (1 << 14) // 16k
 #define DEFAULT_LOG_MAX_FILESIZE (1 << 24) // 16M
+// bytes a logger holds for its file writer thread; lines that do not fit are dropped and counted
+#define DEFAULT_LOG_FILE_QUEUE_SIZE (1 << 18) // 256K
 
 // logger: default fileLogger
 // network_logger() see event/nlog.h
@@ -84,6 +86,15 @@ typedef struct logger_s logger_t;
 
 /**
  * @brief Write an already-formatted log line via the logger backend.
+ *
+ * The line is queued for the logger's file writer thread, so the caller never
+ * waits on the disk. The first line starts that thread; if it cannot start,
+ * lines are written on the calling thread instead. Lines that arrive while
+ * the queue is full are dropped, and a count of them is written to the file
+ * once it accepts writes again; a line longer than the queue is always
+ * dropped. Queued lines are not in the file yet: a crash, or an exit without
+ * loggerSyncFile() or loggerDestroy(), loses them. A FATAL line is written on
+ * the calling thread, after the queued lines.
  *
  * @param logger Logger instance.
  * @param buf Log bytes to write.
@@ -120,7 +131,7 @@ WW_EXPORT void fileLogger(int loglevel, const char *buf, int len);
 /**
  * @brief Allocate and initialize a logger instance.
  *
- * @return New logger object.
+ * @return New logger object, or NULL on failure.
  */
 WW_EXPORT logger_t *loggerCreate(void);
 /**
@@ -271,7 +282,9 @@ WW_EXPORT void        loggerSetRemainDays(logger_t *logger, int days);
  */
 WW_EXPORT void        loggerEnableFileSync(logger_t *logger, int on);
 /**
- * @brief Flush current log file buffer.
+ * @brief Write every queued line to the log file and flush it.
+ *
+ * Blocks until the file accepts the queued lines.
  *
  * @param logger Logger instance.
  */

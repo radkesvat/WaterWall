@@ -237,6 +237,14 @@ Each logger object accepts:
 `log.path` is the base directory used to build log file paths. Waterwall creates
 this directory during startup if needed.
 
+Each logger writes its file from its own thread. The thread that logs a line only
+queues it (up to 256 KiB per logger), so a slow or stalled disk delays the file,
+not the workers. When the queue is full, lines are left out of the file and a
+`Logger: N log lines were dropped because the log file did not keep up` line marks
+the place. Console output is written right away and keeps every line. A `FATAL`
+line is in the file before the process exits; other lines still queued when the
+process crashes or is killed can be missing from the file.
+
 Defaults:
 
 | Option | Default |

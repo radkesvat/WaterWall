@@ -227,6 +227,20 @@
     "unit;logger;rate-limit"
   )
 
+  if(LINUX)
+    waterwall_add_native_executable(wlog_file_queue_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/wlog_file_queue_test.c)
+    target_link_libraries(wlog_file_queue_test PRIVATE ww_test_support)
+    target_link_options(wlog_file_queue_test PRIVATE "-Wl,--wrap=pthread_create")
+    target_link_libraries(wlog_file_queue_test PRIVATE ww)
+    add_dependencies(waterwall_unit_tests wlog_file_queue_test)
+
+    add_waterwall_unit_test(
+      waterwall.wlog_file_queue_unit
+      wlog_file_queue_test
+      "unit;logger;file;concurrency;tsan"
+    )
+  endif()
+
   waterwall_add_native_executable(raw_windows_send_policy_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/devices/raw_windows_send_policy_test.c)
   target_link_libraries(raw_windows_send_policy_test PRIVATE ww_test_support)
   target_include_directories(raw_windows_send_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/ww/devices/raw)
