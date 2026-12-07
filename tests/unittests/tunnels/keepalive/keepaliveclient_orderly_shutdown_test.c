@@ -1,8 +1,8 @@
 /*
  * Covers: KeepAliveClient worker/instance isolation and idle-table lifecycle.
  * Setup: Real runtime/component code with owner, worker, line and buffer fixtures.
- * Cases: embedded worker allocation, lazy table failure, worker/instance isolation,
- * reentrant close of a due sibling or the current line, and late Est after quiescence.
+ * Cases: embedded worker allocation, lazy table refusal, worker/instance isolation,
+ * reentrant close of a due sibling or the current line, and late Est during quiescence.
  * Checks: separate worker tables, suppressed closed items, retained current-line
  * references, and owner-worker table destruction after the last borrowed line.
  * Limits: Worker identities are simulated on one thread; no throughput measurements.
@@ -11,14 +11,22 @@
 #include "KeepAliveClient/structure.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "wloop_internal.h"
 
 static wloop_t *g_failing_loop;
+static wloop_t *g_quiescing_loop;
 
 wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
 
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat)
 {
+    if (loop == g_quiescing_loop)
+    {
+        g_quiescing_loop = NULL;
+        twfRequire(wloopCurrentThreadInNormalCallback(loop), "timer attempted outside the admitted callback");
+        discard wloopRequestQuiesce(loop);
+    }
     return loop == g_failing_loop ? NULL : __real_wtimerAdd(loop, cb, timeout_ms, repeat);
 }
 
@@ -34,12 +42,14 @@ static tos_worker_env_t g_env;
 typedef struct owner_state_s
 {
     line_t  *unretained_line;
+    uint32_t est_count;
     uint32_t finish_count;
 } owner_state_t;
 
 typedef struct next_state_s
 {
     line_t  *line_to_close;
+    uint32_t finish_count;
     uint32_t payload_count;
     uint32_t worker_payload_counts[kTestWorkerCount];
 } next_state_t;
@@ -58,6 +68,14 @@ static void noop(tunnel_t *t, line_t *l)
     discard l;
 }
 
+static void ownerEst(tunnel_t *t, line_t *l)
+{
+    owner_state_t                  *state = tunnelGetState(t);
+    const keepaliveclient_lstate_t *ls    = lineGetState(l, t->next);
+    twfRequire(ls->established, "Est reached the owner before KeepAlive recorded establishment");
+    ++state->est_count;
+}
+
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
     owner_state_t *state = tunnelGetState(t);
@@ -65,6 +83,13 @@ static void ownerFinish(tunnel_t *t, line_t *l)
         twfRequireEqualU32(twfLineRefCount(l), 1, "idle table retained an unvisited sibling line");
     ++state->finish_count;
     lineDestroy(l);
+}
+
+static void nextFinish(tunnel_t *t, line_t *l)
+{
+    discard       l;
+    next_state_t *state = tunnelGetState(t);
+    ++state->finish_count;
 }
 
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -101,8 +126,9 @@ static void bindFixture(tunnel_t *owner, tunnel_t *client, tunnel_t *next, tunne
     tunnelBind(client, next);
     client->chain                                                           = chain;
     owner->fnFinD                                                           = ownerFinish;
-    owner->fnEstD                                                           = noop;
+    owner->fnEstD                                                           = ownerEst;
     next->fnInitU                                                           = noop;
+    next->fnFinU                                                            = nextFinish;
     next->fnPayloadU                                                        = nextPayload;
     ((keepaliveclient_tstate_t *) tunnelGetState(client))->ping_interval_ms = kTestPingIntervalMs;
 }
@@ -191,6 +217,52 @@ static void caseIdleTableTimerFailure(void)
     tosResetProcessApi(true);
     /* The local-table API owns its existing fail-fast allocation contract. */
     tosRequireChildExit("idle table timer failure", timerFailureBody, NULL, kTosChildDirectAbort);
+}
+
+typedef struct est_context_s
+{
+    tunnel_t *next;
+    line_t   *line;
+} est_context_t;
+
+static void deliverEst(void *argument)
+{
+    const est_context_t *context = argument;
+    tunnelPrevDownStreamEst(context->next, context->line);
+}
+
+static void caseIdleTableAdmissionClosed(void)
+{
+    twfSetCase("keepaliveclient idle timer admission closes during Est");
+    fixture_t fixture;
+    fixtureSetup(&fixture);
+    line_t                   *l       = fixtureCreateLine(&fixture, false);
+    wloop_t                  *loop    = g_env.loops[0];
+    keepaliveclient_tstate_t *ts      = tunnelGetState(fixture.client);
+    keepaliveclient_lstate_t *ls      = lineGetState(l, fixture.client);
+    owner_state_t            *owner   = tunnelGetState(fixture.owner);
+    est_context_t             context = {.next = fixture.next, .line = l};
+
+    g_quiescing_loop = loop;
+    twfRequire(wloopInvokeNormalCallback(loop, deliverEst, &context), "normal Est callback was refused");
+    twfRequire(g_quiescing_loop == NULL && ! wloopNormalDispatchAllowed(loop),
+               "timer creation did not observe closed loop admission");
+    twfRequire(owner->est_count == 1 && lineIsAlive(l), "timer refusal did not preserve the admitted Est");
+    twfRequire(! ts->worker_states[0].quiesced && ts->worker_states[0].active_lines == 1 &&
+                   ts->worker_states[0].idle_table == NULL && ls->ping_item == NULL && ls->pong_deadline_item == NULL &&
+                   wloopNTimers(loop) == 0,
+               "Est retained timer work or retired the borrowed line before the quiesce hook");
+
+    lineRef(l);
+    keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+    tunnelNextUpStreamFinish(fixture.owner, l);
+    lineDestroy(l);
+    next_state_t *next = tunnelGetState(fixture.next);
+    twfRequire(next->finish_count == 1 && owner->finish_count == 0 && ts->worker_states[0].active_lines == 0,
+               "owner shutdown did not finish the borrowed line exactly once toward next");
+    twfRequireLineStateZeroed(l, fixture.client, "owner shutdown retained KeepAlive state");
+    lineUnref(l);
+    fixtureTeardown(&fixture);
 }
 
 static void caseReentrantClose(bool close_current)
@@ -381,6 +453,7 @@ int main(void)
 {
     caseEmbeddedWorkerStateAllocation();
     caseIdleTableTimerFailure();
+    caseIdleTableAdmissionClosed();
     caseWorkerAndInstanceIsolation();
     caseReentrantClose(false);
     caseReentrantClose(true);

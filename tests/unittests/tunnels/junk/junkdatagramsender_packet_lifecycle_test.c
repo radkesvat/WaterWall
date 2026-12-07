@@ -200,8 +200,7 @@ static void casePacketFinishSuppressesDelayedJunk(void)
 
     junkdatagramsenderTunnelDownStreamFinish(fixture.junk, fixture.line);
     junkdatagramsender_lstate_t *ls = lineGetState(fixture.line, fixture.junk);
-    twfRequire(! ls->upstream_publication_open && ! ls->downstream_publication_open,
-               "packet Finish did not terminalize both delayed publication directions");
+    twfRequire(! ls->publication_open, "packet Finish left delayed publication open");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "downstream packet Finish did not propagate toward prev");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "downstream packet Finish reflected toward next");
     twfRequire(lineIsAlive(fixture.line), "JunkDatagramSender destroyed the chain-owned packet line");

@@ -402,117 +402,226 @@ static void casePacketResponseScheduleRefusalKeepsStateForWorkerStop(void)
 
 typedef struct testerserver_borrowed_fixture_s
 {
-    twf_worker_env_t env;
+    tos_worker_env_t env;
     twf_line_pool_t  lines;
     twf_trace_t      trace;
-    tunnel_t        *prev;
+    node_t           node;
+    tunnel_t        *owner;
     tunnel_t        *tester;
-    tunnel_t        *next;
     line_t          *line;
 } testerserver_borrowed_fixture_t;
 
 static void testerserverOwnerFinish(tunnel_t *t, line_t *l)
 {
-    twf_trace_t *trace = *(twf_trace_t **) tunnelGetState(t);
-    ++trace->prev_finish;
-    twfRecord(trace, 'f');
+    twfPrevFinish(t, l);
     lineDestroy(l);
 }
 
-static void borrowedFixtureSetup(testerserver_borrowed_fixture_t *fixture)
+static void borrowedFixtureSetup(testerserver_borrowed_fixture_t *fixture, const char *settings)
 {
     memoryZero(fixture, sizeof(*fixture));
-    twfWorkerEnvSetupWithSmallBuffers(&fixture->env, kTestLargeBufferSize, kTestSmallBufferSize, 0);
-
-    fixture->prev   = twfCreatePrevTunnel(&fixture->trace);
-    fixture->tester = tunnelCreate(NULL, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t));
-    fixture->next   = twfCreateNextTunnel(&fixture->trace);
+    tosResetProcessApi(true);
+    tosWorkerEnvSetup(&fixture->env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
+    fixture->node.node_settings_json = cJSON_Parse(settings);
+    twfRequire(fixture->node.node_settings_json != NULL, "invalid borrowed TesterServer fixture settings");
+    fixture->owner  = twfCreatePrevTunnel(&fixture->trace);
+    fixture->tester = testerserverTunnelCreate(&fixture->node);
     twfRequire(fixture->tester != NULL, "failed to create the borrowed TesterServer fixture");
-    tunnelBind(fixture->prev, fixture->tester);
-    tunnelBind(fixture->tester, fixture->next);
-    fixture->prev->fnFinD = testerserverOwnerFinish;
-
-    testerserver_tstate_t *ts = tunnelGetState(fixture->tester);
-    ts->chunk_count           = kTestChunkCount;
-    ts->split_payload_burst   = 1;
+    fixture->owner->fnFinD = testerserverOwnerFinish;
+    tunnelBind(fixture->owner, fixture->tester);
 
     twfLinePoolSetup(&fixture->lines, fixture->tester->lstate_size, 4);
     fixture->line = twfLinePoolCreateLine(&fixture->lines);
-    testerserverLinestateInitialize(lineGetState(fixture->line, fixture->tester), lineGetBufferPool(fixture->line));
+    lineRef(fixture->line);
+    line_task_submissions         = 0;
+    delayed_line_task_submissions = 0;
 }
 
 static void borrowedFixtureTeardown(testerserver_borrowed_fixture_t *fixture)
 {
-    twfRequireEqualU32(
-        (uint32_t) masterpoolGetCheckedOut(fixture->lines.master), 0, "borrowed TesterServer fixture retained a line");
+    twfRequire(! lineIsAlive(fixture->line), "borrowed TesterServer line did not reach its owner");
+    twfRequireOwnedLineReclaimed(fixture->line, "borrowed TesterServer line");
     twfLinePoolTeardown(&fixture->lines);
-    tunnelDestroy(fixture->next);
-    tunnelDestroy(fixture->tester);
-    tunnelDestroy(fixture->prev);
-    twfWorkerEnvTeardown(&fixture->env);
+    testerserverTunnelDestroy(fixture->tester, wwLifecycleProcessShutdown());
+    tunnelDestroy(fixture->owner);
+    cJSON_Delete(fixture->node.node_settings_json);
+    twfRequireNoLeakedBuffers();
+    tosWorkerEnvTeardown(&fixture->env);
+}
+
+static void submitRequestChunk(tunnel_t *source, tunnel_t *tester, line_t *line, uint8_t index)
+{
+    sbuf_t *chunk = testerserverCreatePayload(
+        tester, line, index, 0, testerserverGetChunkSize(tester, index), kTesterServerDirectionRequest);
+    tunnelNextUpStreamPayload(source, line, chunk);
 }
 
 static void caseBorrowedResponseScheduleRefusalFinishesOwner(void)
 {
     twfSetCase("testerserver borrowed response schedule refusal finishes its owner");
-    tosResetProcessApi(true);
-
     testerserver_borrowed_fixture_t fixture;
-    borrowedFixtureSetup(&fixture);
-    testerserver_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
-    ls->response_ready        = true;
+    borrowedFixtureSetup(&fixture, "{\"chunk-count\":1}");
+    tunnelNextUpStreamInit(fixture.owner, fixture.line);
 
-    lineRef(fixture.line);
-    line_task_submissions         = 0;
-    delayed_line_task_submissions = 0;
-    refuse_next_line_task         = true;
-    testerserverScheduleResponseSend(fixture.tester, fixture.line, ls);
+    refuse_next_line_task = true;
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
 
     tosRequireAcceptedRequest(1);
-    twfRequire(! lineIsAlive(fixture.line), "response refusal left the borrowed normal line alive");
     twfRequireLineStateZeroed(fixture.line, fixture.tester, "response refusal retained TesterServer state");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "response refusal did not finish toward the real owner");
-    twfRequireEqualU32(fixture.trace.next_finish, 0, "response refusal reflected Finish away from the owner");
     twfRequireEqualU32(line_task_submissions, 1, "response refusal used the wrong number of task submissions");
     twfRequireEqualU32(delayed_line_task_submissions, 0, "response refusal armed later response work");
 
-    lineUnref(fixture.line);
-    twfRequireNoLeakedBuffers();
     borrowedFixtureTeardown(&fixture);
 }
 
 static void caseBorrowedDelayedSplitRefusalFinishesOwner(void)
 {
     twfSetCase("testerserver borrowed delayed split refusal finishes its owner");
-    tosResetProcessApi(true);
-
     testerserver_borrowed_fixture_t fixture;
-    borrowedFixtureSetup(&fixture);
-    testerserver_tstate_t *ts  = tunnelGetState(fixture.tester);
-    ts->max_payload_size       = 1;
-    ts->split_payload_delay_ms = 1;
+    borrowedFixtureSetup(&fixture, "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-delay-ms\":10000}");
+    tunnelNextUpStreamInit(fixture.owner, fixture.line);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 1);
 
-    testerserver_lstate_t *ls   = lineGetState(fixture.line, fixture.tester);
-    ls->response_ready          = true;
-    ls->response_send_scheduled = true;
-
-    lineRef(fixture.line);
-    line_task_submissions         = 0;
-    delayed_line_task_submissions = 0;
     refuse_next_delayed_line_task = true;
-    testerserverResponseSendTask(fixture.tester, fixture.line);
+    tosPumpWorker(&fixture.env, 0);
 
     tosRequireAcceptedRequest(1);
-    twfRequire(! lineIsAlive(fixture.line), "delayed split refusal left the borrowed normal line alive");
     twfRequireLineStateZeroed(fixture.line, fixture.tester, "delayed split refusal retained its latch or state");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "delayed split fixture did not send one partial response");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "delayed split refusal did not finish toward the real owner");
-    twfRequireEqualU32(fixture.trace.next_finish, 0, "delayed split refusal reflected Finish away from the owner");
-    twfRequireEqualU32(line_task_submissions, 0, "delayed split refusal armed immediate response work");
+    twfRequireEqualU32(line_task_submissions, 1, "delayed split refusal armed extra immediate response work");
     twfRequireEqualU32(delayed_line_task_submissions, 1, "delayed split refusal armed later response work");
 
-    lineUnref(fixture.line);
-    twfRequireNoLeakedBuffers();
+    borrowedFixtureTeardown(&fixture);
+}
+
+static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
+{
+    twfPrevPayload(owner, line, buf);
+    tunnelNextUpStreamFinish(owner, line);
+    lineDestroy(line);
+}
+
+static void caseBorrowedFinishOnFinalResponse(void)
+{
+    twfSetCase("testerserver owner finishes while accepting the final response byte");
+    testerserver_borrowed_fixture_t fixture;
+    borrowedFixtureSetup(&fixture, "{\"chunk-count\":1}");
+    fixture.owner->fnPayloadD = finishOnResponse;
+    tunnelNextUpStreamInit(fixture.owner, fixture.line);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
+    tosPumpWorker(&fixture.env, 0);
+    tosRequireNoProcessApiCall();
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 1, "owner did not receive the complete response");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "TesterServer reflected Finish to its owner");
+    twfRequireLineStateZeroed(fixture.line, fixture.tester, "completed response retained TesterServer state");
+    borrowedFixtureTeardown(&fixture);
+}
+
+static void resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, sbuf_t *buf)
+{
+    twfPrevPayload(owner, line, buf);
+    if (twfTrace(owner)->prev_payload == 1)
+    {
+        submitRequestChunk(owner, owner->next, line, 1);
+        tunnelNextUpStreamPause(owner, line);
+        tunnelNextUpStreamResume(owner, line);
+    }
+}
+
+static void fireSplitTimer(tos_worker_env_t *env)
+{
+    twfRequireEqualU32(wloopNTimers(env->loops[0]), 1, "split response needs exactly one continuation");
+    TIMER_ENTRY(env->loops[0]->timers.root)->next_timeout = 0;
+    tosPumpWorker(env, 0);
+}
+
+static void caseBorrowedSplitResumePreservesDelay(void)
+{
+    twfSetCase("testerserver reentrant request and Resume preserve the split timer");
+    testerserver_borrowed_fixture_t fixture;
+    borrowedFixtureSetup(&fixture,
+                         "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-burst\":1,"
+                         "\"split-payload-delay-ms\":10000,\"streaming-response\":true}");
+    fixture.owner->fnPayloadD = resumeAndSubmitNextRequest;
+    tunnelNextUpStreamInit(fixture.owner, fixture.line);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
+    tosPumpWorker(&fixture.env, 0);
+
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 1, "nested request or Resume bypassed the split delay");
+    twfRequireEqualU32(line_task_submissions, 1, "nested request or Resume scheduled a second response sender");
+    twfRequireEqualU32(delayed_line_task_submissions, 1, "first slice did not arm one continuation");
+
+    fireSplitTimer(&fixture.env);
+    twfRequireEqualU32(
+        fixture.trace.prev_payload_bytes, 2, "first timer lost the reentrant request or exceeded its burst");
+    fireSplitTimer(&fixture.env);
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 3, "second timer lost the last response byte");
+    twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 0, "completed response left a split timer");
+    tunnelNextUpStreamFinish(fixture.owner, fixture.line);
+    lineDestroy(fixture.line);
+    tosRequireNoProcessApiCall();
+    borrowedFixtureTeardown(&fixture);
+}
+
+typedef struct response_drain_s
+{
+    twf_trace_t trace;
+    sbuf_t     *pending;
+    bool        close_during_send;
+} response_drain_t;
+
+static void holdSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *buf)
+{
+    response_drain_t *drain = container_of(twfTrace(middle), response_drain_t, trace);
+    ++drain->trace.prev_payload;
+    if (drain->close_during_send && drain->trace.prev_payload == 1)
+    {
+        tunnelPrevDownStreamPayload(middle, line, buf);
+        return;
+    }
+    twfRequire(drain->pending == NULL, "TesterServer sent Payload after local Finish");
+    drain->pending = buf;
+    if (drain->close_during_send)
+        tunnelNextUpStreamFinish(middle, line);
+}
+
+static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send)
+{
+    twfSetCase("testerserver delayed response stops when Finish retires its live borrowed line state");
+    testerserver_borrowed_fixture_t fixture;
+    borrowedFixtureSetup(&fixture, "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-delay-ms\":10000}");
+    response_drain_t drain  = {.close_during_send = close_during_send};
+    tunnel_t        *middle = twfCreatePrevTunnel(&drain.trace);
+    middle->fnEstD          = tunnelDefaultDownStreamEst;
+    middle->fnPayloadD      = holdSplitResponse;
+    tunnelBind(fixture.owner, middle);
+    tunnelBind(middle, fixture.tester);
+
+    tunnelNextUpStreamInit(fixture.owner, fixture.line);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
+    submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 1);
+    tosPumpWorker(&fixture.env, 0);
+    if (! close_during_send)
+        tunnelNextUpStreamFinish(middle, fixture.line);
+    fireSplitTimer(&fixture.env);
+
+    tosRequireAcceptedRequest(1);
+    twfRequire(lineIsAlive(fixture.line), "borrower destroyed the line before the deferred owner Finish");
+    twfRequireEqualU32(drain.trace.prev_payload, close_during_send ? 2 : 1, "retired TesterServer sent a later slice");
+    twfRequireEqualU32(drain.trace.prev_finish, 0, "TesterServer reflected Finish to its sender");
+    twfRequireEqualU32(delayed_line_task_submissions, 1, "retired TesterServer state scheduled another response");
+    twfRequireEqualU32(wloopNTimers(fixture.env.loops[0]), 0, "TesterServer retained a timer after local Finish");
+    twfRequireLineStateZeroed(fixture.line, fixture.tester, "response task modified retired TesterServer state");
+
+    twfRequire(drain.pending != NULL && fixture.trace.prev_finish == 0, "owner Finish bypassed pending output");
+    tunnelPrevDownStreamPayload(middle, fixture.line, drain.pending);
+    tunnelPrevDownStreamFinish(middle, fixture.line);
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, close_during_send ? 2 : 1, "owner lost accepted output");
+    twfRequireEqualU32(fixture.trace.prev_finish, 1, "owner did not receive exactly one Finish");
+    tunnelDestroy(middle);
     borrowedFixtureTeardown(&fixture);
 }
 
@@ -1000,6 +1109,10 @@ int main(void)
     casePacketResponseScheduleRefusalKeepsStateForWorkerStop();
     caseBorrowedResponseScheduleRefusalFinishesOwner();
     caseBorrowedDelayedSplitRefusalFinishesOwner();
+    caseBorrowedFinishOnFinalResponse();
+    caseBorrowedSplitResumePreservesDelay();
+    caseBorrowedDelayedSplitStopsAfterLocalFinish(false);
+    caseBorrowedDelayedSplitStopsAfterLocalFinish(true);
     caseStreamRequestMismatch();
     caseRefusedHandoffAborts();
     casePayloadGeneratorInvariantAborts();

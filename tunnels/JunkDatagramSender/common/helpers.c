@@ -24,8 +24,7 @@ void junkdatagramsenderLinestateInitialize(junkdatagramsender_lstate_t *ls, cons
 {
     *ls = (junkdatagramsender_lstate_t) {
         .remaining_resend_again_times = ts->resend_again_times,
-        .upstream_publication_open    = true,
-        .downstream_publication_open  = true,
+        .publication_open             = true,
     };
 }
 
@@ -73,7 +72,7 @@ static junkdatagramsender_protocol_t junkdatagramsenderPickProtocol(uint64_t mas
 static void junkdatagramsenderDelayedUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
-    if (! junkdatagramsenderCanPublish(ls, kJunkDatagramSenderDirectionUpstream))
+    if (! ls->publication_open)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -84,7 +83,7 @@ static void junkdatagramsenderDelayedUpstreamPayload(tunnel_t *t, line_t *l, sbu
 static void junkdatagramsenderDelayedDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
-    if (! junkdatagramsenderCanPublish(ls, kJunkDatagramSenderDirectionDownstream))
+    if (! ls->publication_open)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -165,7 +164,8 @@ static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender
     {
         return false;
     }
-    return junkdatagramsenderCanPublish(lineGetState(l, t), direction);
+    const junkdatagramsender_lstate_t *ls = lineGetState(l, t);
+    return ls->publication_open;
 }
 
 bool junkdatagramsenderIsWorkerPacketLine(tunnel_t *t, line_t *l)
@@ -181,20 +181,16 @@ void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    /* A persistent packet line survives Finish, so keep its state present and
-     * explicitly close both publication directions. Same-direction delayed
-     * payload must not overtake the propagated Finish, and opposite-direction
-     * payload must not reflect toward its sender. */
+    /* A packet line survives Finish, so close publication before forwarding it. */
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
-    ls->upstream_publication_open   = false;
-    ls->downstream_publication_open = false;
+    ls->publication_open            = false;
 }
 
 /* The caller holds a reference to a live line and has admitted publication in
  * this direction. Success preserves both conditions, even for an empty batch. */
 bool junkdatagramsenderSendJunk(tunnel_t *t, line_t *l, junkdatagramsender_direction_t direction)
 {
-    assert(junkdatagramsenderCanPublish(lineGetState(l, t), direction));
+    assert(((const junkdatagramsender_lstate_t *) lineGetState(l, t))->publication_open);
 
     junkdatagramsender_tstate_t *ts = tunnelGetState(t);
 

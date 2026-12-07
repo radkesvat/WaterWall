@@ -21,8 +21,7 @@ typedef struct junkdatagramsender_tstate_s
 typedef struct junkdatagramsender_lstate_s
 {
     uint32_t remaining_resend_again_times;
-    bool     upstream_publication_open;
-    bool     downstream_publication_open;
+    bool     publication_open;
 } junkdatagramsender_lstate_t;
 
 enum
@@ -62,11 +61,4 @@ void junkdatagramsenderPacketLineFinish(tunnel_t *t, line_t *l);
 static inline bool junkdatagramsenderGenerationEnabled(const junkdatagramsender_tstate_t *ts)
 {
     return ts->resend_again_times != 0 && ts->packet_count_max != 0 && ts->selected_protocol_mask != 0;
-}
-
-static inline bool junkdatagramsenderCanPublish(const junkdatagramsender_lstate_t *ls,
-                                                junkdatagramsender_direction_t     direction)
-{
-    return direction == kJunkDatagramSenderDirectionUpstream ? ls->upstream_publication_open
-                                                             : ls->downstream_publication_open;
 }

@@ -823,27 +823,21 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
 {
     testerserver_tstate_t *ts = tunnelGetState(t);
 
-    if (ls->terminal_failure || ls->response_send_scheduled || ls->response_sent)
+    if (ls->terminal_failure || ls->response_send_scheduled || ls->response_sent || ls->response_paused)
     {
         return;
     }
 
     if (ts->packet_mode)
     {
-        if (ls->response_paused || bufferqueueGetEntryCount(&ls->response_queue) == 0)
+        if (bufferqueueGetEntryCount(&ls->response_queue) == 0)
         {
             return;
         }
     }
-    else
+    else if ((! ts->streaming_response && ! ls->response_ready) || ls->response_tx_index >= ls->request_rx_index)
     {
-        uint8_t response_limit =
-            ts->streaming_response ? ls->request_rx_index : (ls->response_ready ? testerserverGetChunkCount(t) : 0);
-
-        if (ls->response_paused || ls->response_tx_index >= response_limit)
-        {
-            return;
-        }
+        return;
     }
 
     ls->response_send_scheduled            = true;
@@ -862,14 +856,18 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
 
 void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 {
-    testerserver_lstate_t *ls   = lineGetState(l, t);
+    testerserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->read_stream.pool == NULL)
+    {
+        return;
+    }
+
     testerserver_tstate_t *ts   = tunnelGetState(t);
     buffer_pool_t         *pool = lineGetBufferPool(l);
 
-    ls->response_send_scheduled = false;
-
     if (ts->packet_mode)
     {
+        ls->response_send_scheduled = false;
         while (! ls->response_paused && bufferqueueGetEntryCount(&ls->response_queue) > 0)
         {
             LineTaskFnWithBuf send_response =
@@ -895,11 +893,12 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         return;
     }
 
-    const uint8_t chunk_count = testerserverGetChunkCount(t);
-    uint8_t  response_limit   = ts->streaming_response ? ls->request_rx_index : (ls->response_ready ? chunk_count : 0);
-    uint32_t split_payloads_sent = 0;
+    /* A nested request or Resume shares this sender and its split delay. */
+    assert(ls->response_send_scheduled);
+    const uint8_t chunk_count         = testerserverGetChunkCount(t);
+    uint32_t      split_payloads_sent = 0;
 
-    while (! ls->response_paused && ls->response_tx_index < response_limit)
+    while (! ls->response_paused && ls->response_tx_index < ls->request_rx_index)
     {
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
         uint32_t remaining  = chunk_size - ls->response_tx_offset;
@@ -927,56 +926,35 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         {
             ls->response_tx_index += 1;
             ls->response_tx_offset = 0;
+            /* A receiver accepting the last byte may immediately finish the stream. */
+            ls->response_sent = ls->response_tx_index == chunk_count;
         }
 
-        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf))
+        /* The previous tunnel can retire this endpoint before Finish reaches the line owner. */
+        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) || ls->read_stream.pool == NULL)
         {
             return;
         }
 
-        if (ts->max_payload_size > 0 && ! ls->response_paused && ls->response_tx_index < response_limit)
+        ++split_payloads_sent;
+        if (ts->max_payload_size > 0 && split_payloads_sent >= ts->split_payload_burst && ! ls->response_paused &&
+            ls->response_tx_index < ls->request_rx_index)
         {
-            split_payloads_sent += 1;
-
-            if (split_payloads_sent >= ts->split_payload_burst)
+            const uint32_t                  delay = ts->split_payload_delay_ms;
+            const line_task_submit_result_e result =
+                lineScheduleDelayedTask(l, testerserverResponseSendTask, delay, t, NULL);
+            if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
             {
-                ls->response_send_scheduled = true;
-                if (ts->split_payload_delay_ms == 0)
-                {
-                    const line_task_submit_result_e result = lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
-                    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-                    {
-                        ls->response_send_scheduled = false;
-                        LOGE("TesterServer: failed to schedule split response progress");
-                        testerserverFailResponseProgressAdmission(t, l, ls);
-                    }
-                    else
-                    {
-                        assert(result == kLineTaskSubmitAcceptedAsync);
-                    }
-                }
-                else
-                {
-                    const line_task_submit_result_e result =
-                        lineScheduleDelayedTask(l, testerserverResponseSendTask, ts->split_payload_delay_ms, t, NULL);
-                    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-                    {
-                        ls->response_send_scheduled = false;
-                        LOGE("TesterServer: failed to schedule delayed split response progress");
-                        testerserverFailResponseProgressAdmission(t, l, ls);
-                    }
-                    else
-                    {
-                        assert(result == kLineTaskSubmitTimerArmed);
-                    }
-                }
-                return;
+                ls->response_send_scheduled = false;
+                LOGE("TesterServer: failed to schedule split response progress");
+                testerserverFailResponseProgressAdmission(t, l, ls);
             }
+            else
+            {
+                assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
+            }
+            return;
         }
     }
-
-    if (ls->response_tx_index == chunk_count)
-    {
-        ls->response_sent = true;
-    }
+    ls->response_send_scheduled = false;
 }

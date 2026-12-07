@@ -127,9 +127,9 @@ The DNS module currently builds a real DNS query UDP payload with a question and
 
 ### Lifecycle Notes
 
-`JunkDatagramSender` stores a per-line remaining trigger count and directional publication permissions. Init opens both directions; zeroed state means publication is closed. For an immediate junk batch, it holds a temporary line reference with `lineRef()`, checks `lineIsAlive()` and then local publication permission after each re-entrant send, and releases that reference with `lineUnref()`. The reference preserves the allocation, not line contents or worker access. If a send handles Finish while the normal line remains alive, the batch stops and its still-owned application buffer is recycled.
+`JunkDatagramSender` stores a remaining trigger count and one publication flag per line. Init opens publication in both directions. For an immediate junk batch, the node holds a temporary line reference and checks line life and publication after each send. If a send handles Finish, the batch stops and the node recycles its still-owned application buffer.
 
-Delayed payloads are best effort and transfer their duplicate buffer to Waterwall's `lineScheduleDelayedTaskWithBuf()` on every submission result. The scheduler checks line life; the task also checks this node's publication permission. Either Finish closes both publication directions before propagation, by zeroing normal-line state or closing the persistent packet-line permissions. Finish invalidates pending output without immediately removing scheduler-owned tasks. A duplicate remains owned by the scheduler until execution or cancellation; if it runs on a live line whose local publication is closed, the task recycles it instead of publishing.
+Delayed payloads are best effort. `lineScheduleDelayedTaskWithBuf()` takes ownership of the duplicate on every submission result. Either Finish closes publication before propagation by zeroing normal-line state or clearing the flag on the persistent packet line. The scheduler checks line life. A task that runs on a live line with publication closed recycles its duplicate.
 
 This tunnel never destroys borrowed normal lines or chain-owned packet lines. Init initializes state without generating junk payloads.
 
