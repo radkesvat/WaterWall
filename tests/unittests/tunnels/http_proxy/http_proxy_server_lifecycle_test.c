@@ -1201,7 +1201,7 @@ static void localCloseOrder(tunnel_chain_t *chain, const char *get)
             sendBytes(child, true, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
         require(! lineIsAlive(client) && ! lineIsAlive(owned) && closes == 1 - child_eof,
                 "local close did not settle each open direction once");
-        require(strstr(received, "\r\n\r\nok"), "local close lost the accepted response");
+        require(strstr(received, "\r\n\r\nok") != NULL, "local close lost the accepted response");
         lineUnref(owned);
         lineUnref(client);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "local close leaked a line");
