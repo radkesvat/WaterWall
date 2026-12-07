@@ -75,6 +75,8 @@ static uint32_t g_prev_payload_count;
 static uint16_t g_last_prev_checksum;
 static bool     g_last_prev_checksum_requested;
 static uint16_t g_last_prev_header_residual;
+static bool     g_last_prev_was_pong;
+static bool     g_finish_during_pong;
 static uint32_t g_prev_finish_count;
 static line_t  *g_last_prev_finish_line;
 
@@ -92,13 +94,22 @@ static void recordNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
-    g_last_prev_line     = l;
-    g_last_prev_wid      = getWID();
+    const bool is_pong             = streamtopacketsFrameMatchesFillByte(buf, kSensitivePongByte);
+    g_last_prev_line               = l;
+    g_last_prev_wid                = getWID();
+    g_last_prev_was_pong           = is_pong;
     g_last_prev_checksum_requested = sbufGetRecalculateChecksum(buf);
     g_last_prev_header_residual    = sbufGetLength(buf) >= IP_HLEN ? inet_chksum(sbufGetRawPtr(buf), IP_HLEN) : 0;
     g_last_prev_checksum = sbufGetLength(buf) >= IP_HLEN ? GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 10) : 0;
     ++g_prev_payload_count;
     lineReuseBuffer(l, buf);
+    if (g_finish_during_pong && is_pong)
+    {
+        g_finish_during_pong = false;
+        tunnelNextUpStreamFinish(g_fixture.prev, l);
+        twfRequire(lineIsAlive(l), "StreamToPackets destroyed a borrowed line on upstream Finish");
+        twfRequireLineStateZeroed(l, g_fixture.s2p, "upstream Finish during Pong did not clear StreamToPackets state");
+    }
 }
 
 static void recordPrevFinish(tunnel_t *t, line_t *l)
@@ -126,6 +137,8 @@ static void resetObservations(void)
     g_prev_payload_count    = 0;
     g_last_prev_checksum    = 0;
     g_last_prev_checksum_requested = false;
+    g_last_prev_was_pong           = false;
+    g_finish_during_pong           = false;
     g_prev_finish_count     = 0;
     g_last_prev_finish_line = NULL;
 }
@@ -363,6 +376,18 @@ static void feedPacket(line_t *stream_line, uint32_t src, uint16_t src_port, uin
     streamtopacketsTunnelUpStreamPayload(g_fixture.s2p, stream_line, buf);
 }
 
+static void buildHeartbeat(uint8_t *raw, uint8_t fill_byte)
+{
+    memoryZero(raw, IP_HLEN);
+
+    struct ip_hdr *ip = (struct ip_hdr *) raw;
+    IPH_VHL_SET(ip, 4, IP_HLEN / 4);
+    IPH_LEN_SET(ip, lwip_htons((uint16_t) kHeartbeatPacketSize));
+    IPH_TTL_SET(ip, 64);
+    IPH_PROTO_SET(ip, kHeartbeatProtocol);
+    memorySet(raw + IP_HLEN, fill_byte, kSensitivePayloadSize);
+}
+
 /*
  * Builds a heartbeat-shaped frame with @p fill_byte as its payload. The ping
  * fill byte is protocol proof and must be able to establish or take over a
@@ -374,16 +399,7 @@ static void feedHeartbeat(line_t *stream_line, uint8_t fill_byte)
 
     twfRequire(sbufGetWritableCapacity(buf) >= kHeartbeatPacketSize, "the test buffer is too small");
     sbufSetLength(buf, kHeartbeatPacketSize);
-
-    uint8_t *raw = sbufGetMutablePtr(buf);
-    memoryZero(raw, IP_HLEN);
-
-    struct ip_hdr *ip = (struct ip_hdr *) raw;
-    IPH_VHL_SET(ip, 4, IP_HLEN / 4);
-    IPH_LEN_SET(ip, lwip_htons((uint16_t) kHeartbeatPacketSize));
-    IPH_TTL_SET(ip, 64);
-    IPH_PROTO_SET(ip, kHeartbeatProtocol);
-    memorySet(raw + IP_HLEN, fill_byte, kSensitivePayloadSize);
+    buildHeartbeat(sbufGetMutablePtr(buf), fill_byte);
 
     streamtopacketsTunnelUpStreamPayload(g_fixture.s2p, stream_line, buf);
 }
@@ -1463,6 +1479,56 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
     fixtureTeardown();
 }
 
+static void caseHeartbeatFinishDuringPongKeepsLineAndClearsParser(void)
+{
+    twfSetCase("upstream Finish during Pong keeps the borrowed line alive, clears parser, and drops trailing packet");
+    tosResetProcessApi(true);
+    fixtureSetup();
+
+    streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
+    ts->sensitive_mode           = true;
+
+    line_t *a1 = openStreamLine("10.0.0.1", 0);
+    lineRef(a1);
+
+    resetObservations();
+    g_finish_during_pong = true;
+
+    const wid_t  on_a1     = tosSetCurrentWorker(0);
+    sbuf_t      *buf       = bufferpoolGetSmallBuffer(lineGetBufferPool(a1));
+    const size_t total_len = (size_t) kHeartbeatPacketSize + (size_t) kTestPacketLength;
+    twfRequire(sbufGetWritableCapacity(buf) >= total_len, "the test buffer is too small");
+    sbufSetLength(buf, total_len);
+    uint8_t *raw = sbufGetMutablePtr(buf);
+    buildHeartbeat(raw, kSensitivePingByte);
+    buildIpv4(raw + kHeartbeatPacketSize, 0x0A000001U, 40000, 0xC0000201U, 443);
+
+    streamtopacketsTunnelUpStreamPayload(g_fixture.s2p, a1, buf);
+    discard tosSetCurrentWorker(on_a1);
+
+    twfRequire(! g_finish_during_pong, "Pong receiver did not trigger upstream Finish");
+    twfRequireEqualU32(g_prev_payload_count, 1, "expected exactly one Pong on prev");
+    twfRequire(g_last_prev_was_pong && g_last_prev_line == a1, "prev did not receive the expected Pong");
+    twfRequireEqualU32(g_next_payload_count, 0, "trailing packet was delivered after upstream Finish during Pong");
+    twfRequireEqualU32(g_prev_finish_count, 0, "upstream Finish reflected toward prev");
+    twfRequire(lineIsAlive(a1), "StreamToPackets destroyed the borrowed line during Pong Finish");
+    twfRequireLineStateZeroed(a1, g_fixture.s2p, "parser state was not kept cleared after Pong Finish");
+    twfRequireEqualU32(twfLineRefCount(a1), 2, "StreamToPackets leaked a line reference across Pong Finish");
+
+    pumpAllWorkers();
+    twfRequireEqualU32(g_next_payload_count, 0, "trailing packet was delivered asynchronously after Pong Finish");
+    twfRequireLineStateZeroed(a1, g_fixture.s2p, "parser state revived after Pong Finish");
+    twfRequireNoLeakedBuffers();
+
+    const wid_t on_owner = tosSetCurrentWorker(0);
+    lineDestroy(a1);
+    twfRequireOwnedLineReclaimed(a1, "borrowed stream after Finish during Pong");
+    discard tosSetCurrentWorker(on_owner);
+
+    tosRequireNoProcessApiCall();
+    fixtureTeardown();
+}
+
 // ---------------------------------------------------------------------------
 // anonymous peers
 // ---------------------------------------------------------------------------
@@ -1520,6 +1586,7 @@ int main(void)
     caseEvictionCloseFailureAbortsWhenShutdownIsRefused();
     caseStoppingRefusesPromotionButLetsOwnersDrain();
     caseHeartbeatsEstablishAndTakeOverOwnership();
+    caseHeartbeatFinishDuringPongKeepsLineAndClearsParser();
     caseFinalLineFinishClearsSelection();
     caseAnonymousLinesShareOneIdentity();
 

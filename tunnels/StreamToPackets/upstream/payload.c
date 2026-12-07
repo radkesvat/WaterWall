@@ -55,9 +55,8 @@ void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
             /*
              * A valid heartbeat is protocol proof, so it activates a candidate
-             * and may trigger a source takeover. Authorize before replying, and
-             * do not touch local state after the pong callback when it closes the
-             * line. A ping is control traffic and never reaches a packet worker.
+             * and may trigger a source takeover. Authorize before replying.
+             * A ping is control traffic and never reaches a packet worker.
              */
             if (streamtopacketsAuthorizeLine(t, l) == 0)
             {
@@ -70,7 +69,8 @@ void streamtopacketsTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 return;
             }
 
-            if (! streamtopacketsSendSensitivePong(t, l))
+            /* A reentrant Finish can retire the parser on this borrowed line. */
+            if (! streamtopacketsSendSensitivePong(t, l) || line_ls->read_stream.pool == NULL)
             {
                 lineUnref(l);
                 return;
