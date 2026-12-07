@@ -70,6 +70,8 @@ void gnsSessionInput(gns_session_t *session, sbuf_t *packet);
 /* The application finished: deliver what was accepted, then close. Ends with kGnsSessionClosed, or with
  * kGnsSessionDrainTimeout at the deadline. */
 void gnsSessionAppFinish(gns_session_t *session);
+/* Stops protocol work and delivers any already decoded bytes before the terminal callback. */
+void gnsSessionCarrierFinish(gns_session_t *session);
 /* Ends the session now and runs the terminal callback before returning. Nothing is emitted. */
 void gnsSessionAbort(gns_session_t *session, gns_session_result_t result);
 /* Worker quiescence after closing port admission: detaches the timer and stops every callback except terminal. */

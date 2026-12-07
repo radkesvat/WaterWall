@@ -286,22 +286,22 @@ static void destroyQuic(est_fixture_t *f)
 
 static void ownerFinish(est_fixture_t *f, line_t *l)
 {
-    discard l;
+    twfRequire(l == f->line && ! previous_finished, "fixture owner finished the wrong line or finished twice");
     previous_finished = true;
-    tunnelUpStreamFin(f->node, f->line);
+    tunnelNextUpStreamFinish(f->prev, l);
     /* Logical line life is independent of this borrowed node's attachment. */
-    twfRequire(lineIsAlive(f->line), "QUIC borrower destroyed its creator's line");
-    twfRequireLineStateZeroed(f->line, f->node, "QUIC Finish left borrowed application/carrier state attached");
-    lineDestroy(f->line);
+    twfRequire(lineIsAlive(l), "QUIC borrower destroyed its creator's line");
+    twfRequireLineStateZeroed(l, f->node, "QUIC Finish left borrowed application/carrier state attached");
+    lineDestroy(l);
 }
 
 static void nextFinish(est_fixture_t *f, line_t *l)
 {
-    discard l;
+    twfRequire(l == owned_line && ! next_finished, "fixture next finished the wrong line or finished twice");
     next_finished = true;
-    tunnelDownStreamFin(f->node, owned_line);
-    twfRequire(! lineIsAlive(owned_line), "QUIC owner returned from Finish with its exact line alive");
-    twfRequireLineStateZeroed(owned_line, f->node, "QUIC owned Finish did not clear line state");
+    tunnelPrevDownStreamFinish(f->next, l);
+    twfRequire(! lineIsAlive(l), "QUIC owner returned from Finish with its exact line alive");
+    twfRequireLineStateZeroed(l, f->node, "QUIC owned Finish did not clear line state");
 }
 
 static void abortCarrier(est_fixture_t *f)
@@ -353,13 +353,6 @@ static void testDirectConstructorStrings(void)
         destroyQuic(&f);
     }
 }
-
-#if QUIC_TEST_HAS_CLIENT
-static void backendFinish(est_fixture_t *f, line_t *l)
-{
-    nextFinish(f, l);
-}
-#endif
 
 static void eagerInit(est_fixture_t *f, line_t *l)
 {
@@ -514,42 +507,29 @@ static void testSplitLineContexts(void)
     }
 }
 
-#if QUIC_TEST_HAS_CLIENT
 static void emitEst(est_fixture_t *f, line_t *l)
 {
-    tunnelDownStreamEst(f->node, l);
+    twfRequire(l == owned_line && ! next_finished, "fixture next established the wrong line");
+    tunnelPrevDownStreamEst(f->next, l);
 }
 
-static void testReentrantFinish(void)
+#if QUIC_TEST_HAS_CLIENT
+static void testWireFinishReentry(void)
 {
-    for (unsigned cause = 0; cause < 4; ++cause)
+    for (unsigned previous = 0; previous < 2; ++previous)
     {
         est_fixture_t f;
         setupQuic(&f, true);
-        if (cause == 0)
-        {
-            f.on_init = ownerFinish;
-        }
-        else if (cause == 1)
-        {
-            f.on_init = backendFinish;
-        }
-        else if (cause == 2)
-        {
-            f.on_init = emitEst;
-            f.on_est  = ownerFinish;
-        }
-        else
-        {
-            f.on_up = ownerFinish;
-        }
+        /* The carrier receiver can close its line or relay readiness to the
+         * application owner, which can close its own line in response. */
+        f.on_up  = previous ? emitEst : nextFinish;
+        f.on_est = previous ? ownerFinish : NULL;
         tunnelUpStreamInit(f.node, f.line);
         twfRequire(! lineIsAlive(f.line), "QUIC reentrant Finish retained its owner's line");
-        twfRequire(cause == 1 ? f.down_finish_count == 1 && f.up_finish_count == 0
-                              : f.down_finish_count == 0 && f.up_finish_count == 0,
-                   "QUIC reflected reentrant Finish or forgot admitted next Init");
-        twfRequire(cause == 1 ? f.up_len == 0 : f.up_len >= 1200,
-                   "QUIC handshake did not respect independent carrier lifetime");
+        twfRequire(f.down_finish_count == (previous ? 0U : 1U) && f.up_finish_count == 0 && f.est_count == previous &&
+                       lineIsAlive(owned_line) == (previous != 0),
+                   "QUIC reflected wire-triggered Finish or mixed line lifetimes");
+        twfRequire(f.up_len >= 1200, "QUIC fixture did not close during the initial carrier write");
         abortCarrier(&f);
         destroyQuic(&f);
     }
@@ -588,8 +568,10 @@ static void testInitFinishReentryBothRoles(void)
         {
             est_fixture_t f;
             setupQuic(&f, client != 0);
-            f.on_init = previous ? ownerFinish : nextFinish;
+            f.on_init = previous ? emitEst : nextFinish;
+            f.on_est  = previous ? ownerFinish : NULL;
             tunnelUpStreamInit(f.node, f.line);
+            twfRequire(f.est_count == previous, "QUIC did not reach the closing endpoint from Init");
             bool application_finished = client == previous;
             if (application_finished)
             {
@@ -1078,6 +1060,21 @@ static void testReliableFinalReply(void)
     }
 }
 
+static const char kPeerTail[] = "last";
+
+static void finishAfterPeerTail(tunnel_t *t, line_t *l)
+{
+    est_fixture_t *f      = estContext(t);
+    const bool     client = fixtureIsClient(f);
+    const size_t   length = client ? f->down_len : f->up_len;
+    const uint8_t *bytes  = client ? f->down : f->up;
+    twfRequire(l == applicationLine(f) && length == sizeof(kPeerTail) - 1 &&
+                   memoryCompare(bytes, kPeerTail, length) == 0,
+               "peer FIN overtook its preceding application bytes");
+    twfRequire(lineIsAlive(carrierLine(f)), "peer FIN retired the carrier before notifying the application");
+    fixtureFinish(t, l);
+}
+
 static void testPeerFinish(void)
 {
     for (unsigned client = 0; client < 2; ++client)
@@ -1087,14 +1084,15 @@ static void testPeerFinish(void)
         est_fixture_t f;
         setupPeer(&f, client != 0);
         handshakePeer(&f);
-        twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "last", 4), "peer final write was refused");
+        if (client)
+            f.prev->fnFinD = finishAfterPeerTail;
+        else
+            f.next->fnFinU = finishAfterPeerTail;
+        twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) kPeerTail, sizeof(kPeerTail) - 1),
+                   "peer final write was refused");
         twfRequire(ww_quic_engine_finish(peer.engine), "peer FIN was refused");
         peer.fin_sent = true;
         waitForRetirement(&f);
-        size_t   length = client ? f.down_len : f.up_len;
-        uint8_t *bytes  = client ? f.down : f.up;
-        twfRequire(length == 4 && memoryCompare(bytes, "last", 4) == 0,
-                   "peer FIN overtook its preceding application bytes");
         twfRequire(f.up_finish_count == 1 && f.down_finish_count == 1,
                    "peer FIN did not retire application and carrier exactly once");
         twfRequire(peer.peer_fin, "peer-first close did not receive the node's reciprocal FIN");
@@ -1475,7 +1473,7 @@ int main(void)
     TEST_RUN_CASE(testInitAndSignals);
     TEST_RUN_CASE(testSplitLineContexts);
 #if QUIC_TEST_HAS_CLIENT
-    TEST_RUN_CASE(testReentrantFinish);
+    TEST_RUN_CASE(testWireFinishReentry);
     TEST_RUN_CASE(testPressureReentry);
 #endif
     TEST_RUN_CASE(testApplicationBudgets);

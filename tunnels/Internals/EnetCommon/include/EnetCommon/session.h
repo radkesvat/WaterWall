@@ -66,6 +66,8 @@ void enetSessionInput(enet_session_t *session, sbuf_t *packet);
 /* The application finished: deliver what was accepted, then close. Ends with kEnetSessionClosed, or with
  * kEnetSessionDrainTimeout at the deadline. */
 void enetSessionAppFinish(enet_session_t *session);
+/* Stops protocol work and delivers any already decoded bytes before the terminal callback. */
+void enetSessionCarrierFinish(enet_session_t *session);
 /* Ends the session now and runs the terminal callback before returning. Nothing is emitted. */
 void enetSessionAbort(enet_session_t *session, enet_session_result_t result);
 /* Runs protocol timers at the given time. The worker timer calls it; tests without a loop call it directly. */

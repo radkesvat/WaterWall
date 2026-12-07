@@ -38,12 +38,13 @@ typedef struct fixture_s
     line_t         *service_line; /* created by EnetServer; the fixture holds a reference only */
     packet_t        queue[kMaxPackets];
     size_t          count_packets;
-    size_t          sent[2], received[2]; /* 0 = toward the service, 1 = toward the application */
+    size_t sent[2], received[2], received_at_finish[2]; /* 0 = toward the service, 1 = toward the application */
     unsigned        app_finishes, app_ests, app_pauses, app_resumes;
     unsigned        service_inits, service_finishes, service_ests, service_pauses, service_resumes;
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
     bool            wire_read_paused[2];
+    bool            finish_on_wire_write[2], finished_during_write[2];
     bool            carrier_est_during_service_init;
     bool            hold_wire; /* datagrams wait in the queue */
     bool            drop_wire; /* datagrams are lost */
@@ -81,6 +82,9 @@ static void appFinish(tunnel_t *t, line_t *line)
 {
     enetRequire(t == active->source && line == active->app, "Finish reached a foreign application line");
     active->app_finishes += 1;
+    active->received_at_finish[1] = active->received[1];
+    if (active->finished_during_write[0])
+        enetRequire(! lineIsAlive(active->transport), "application Finish ran before owned carrier retirement");
     lineDestroy(line);
 }
 
@@ -192,16 +196,41 @@ static void wireInit(tunnel_t *t, line_t *line)
     }
 }
 
+static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned direction)
+{
+    enetRequire(t == active->wire && line == (direction ? active->carrier : active->transport),
+                "wire Payload used a foreign line");
+    if (! active->finish_on_wire_write[direction])
+    {
+        queuePacket(direction, packet);
+        return;
+    }
+
+    active->finish_on_wire_write[direction]  = false;
+    active->finished_during_write[direction] = true;
+    enetRequire(active->received[1U - direction] == 0, "the fixture reached the wire after delivering the tail");
+    lineReuseBuffer(line, packet);
+    if (direction == 0)
+    {
+        tunnelPrevDownStreamFinish(t, line);
+        enetRequire(! lineIsAlive(line), "client kept its owned carrier alive on return from Finish");
+    }
+    else
+    {
+        tunnelNextUpStreamFinish(t, line);
+        enetRequire(lineIsAlive(line), "server destroyed the fixture's borrowed carrier");
+        lineDestroy(line);
+    }
+}
+
 static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
 {
-    enetRequire(t == active->wire && line == active->transport, "the client sent on a foreign line");
-    queuePacket(0, packet);
+    wirePayload(t, line, packet, 0);
 }
 
 static void wireDown(tunnel_t *t, line_t *line, sbuf_t *packet)
 {
-    enetRequire(t == active->wire && line == active->carrier, "the server sent on a foreign line");
-    queuePacket(1, packet);
+    wirePayload(t, line, packet, 1);
 }
 
 static void transportFinish(tunnel_t *t, line_t *line)
@@ -277,6 +306,9 @@ static void serviceFinish(tunnel_t *t, line_t *line)
 {
     enetRequire(t == active->service && line == active->service_line, "Finish reached a foreign service line");
     active->service_finishes += 1;
+    active->received_at_finish[0] = active->received[0];
+    if (active->finished_during_write[1])
+        enetRequire(lineIsAlive(active->carrier), "service Finish destroyed the borrowed carrier");
 }
 
 static void servicePause(tunnel_t *t, line_t *line)
@@ -573,7 +605,8 @@ static void caseFinishWithReadHold(void)
         }
         enetRequire(fixture.wire_resumes[side] == 1, "application Finish stranded its carrier read hold");
         enetRequire(pumpUntil(500, allFinished), "the healthy peer did not complete the graceful close");
-        enetRequire(fixture.received[side] == fixture.sent[side], "a paused close lost accepted stream bytes");
+        enetRequire(fixture.received_at_finish[side] == fixture.sent[side],
+                    "a paused close lost accepted stream bytes or finished before delivery");
         teardown();
     }
 }
@@ -635,6 +668,45 @@ static void caseCarrierFinish(void)
     enetRequire(fixture.app_finishes == 1, "the application was not finished with its carrier");
     enetRequire(fixture.transport_finishes == 0, "Finish was reflected to the carrier's neighbour");
     teardown();
+}
+
+static void caseCarrierFinishDuringWrite(void)
+{
+    static fixture_t fixture;
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        openPair(&fixture, kDefaultSettings);
+        fixture.hold_wire = true;
+        sendBytes(direction, 31);
+        sendBytes(direction, 577);
+        enetRequire(fixture.count_packets == 2 && fixture.queue[0].direction == direction &&
+                        fixture.queue[1].direction == direction,
+                    "the fixture did not capture two reliable datagrams");
+
+        /* Admit the later datagram first. The missing reliable message makes both ready together. */
+        packet_t first        = fixture.queue[0];
+        fixture.queue[0]      = fixture.queue[1];
+        fixture.count_packets = 1;
+        fixture.hold_wire     = false;
+        flushWire();
+        enetRequire(fixture.received[direction] == 0, "the later message escaped the reliable receive queue");
+
+        /* Lose the receiver's carrier during its outgoing ACK, before staged stream callbacks run. */
+        fixture.finish_on_wire_write[1U - direction] = true;
+        fixture.queue[0]                             = first;
+        fixture.count_packets                        = 1;
+        flushWire();
+        enetRequire(fixture.finished_during_write[1U - direction], "the receiver did not write during input");
+        enetRequire(fixture.received_at_finish[direction] == fixture.sent[direction],
+                    "Finish overtook the already decoded reliable tail");
+        enetRequire(fixture.app_finishes == direction && fixture.service_finishes == 1U - direction,
+                    "carrier loss did not finish its connected stream exactly once");
+        enetRequire(! lineIsAlive(direction ? fixture.app : fixture.service_line),
+                    "the finished stream owner kept its exact line alive");
+        enetRequire(fixture.transport_finishes == 0 && fixture.carrier_finishes == 0,
+                    "carrier loss reflected Finish or closed the independent peer's carrier");
+        teardown();
+    }
 }
 
 static void casePressure(void)
@@ -821,6 +893,7 @@ int main(void)
         TEST_RUN_CASE(caseApplicationFinish);
         TEST_RUN_CASE(caseServiceFinish);
         TEST_RUN_CASE(caseCarrierFinish);
+        TEST_RUN_CASE(caseCarrierFinishDuringWrite);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
         TEST_RUN_CASE(caseWorkerStop);

@@ -112,7 +112,8 @@ static void clientTerminal(void *user, tou_result_t result)
     if (result != kTouConfirmed && result != kTouPeerDrained)
         LOGD("KcpClient: session aborted (reason %d)", (int) result);
 
-    lineRef(transport);
+    if (transport != NULL)
+        lineRef(transport);
     if (application != NULL)
         lineRef(application);
     /* Retire application admission and the authoritative inventory before callouts.
@@ -139,14 +140,16 @@ static void clientTerminal(void *user, tou_result_t result)
             tunnelPrevDownStreamFinish(t, application);
         lineUnref(application);
     }
-    if (lineIsAlive(transport))
+    if (transport != NULL)
     {
-        kcpclientLinestateDestroy(lineGetState(transport, t));
-        if (! session->transport_finished)
+        if (lineIsAlive(transport))
+        {
+            kcpclientLinestateDestroy(lineGetState(transport, t));
             tunnelNextUpStreamFinish(t, transport);
-        lineDestroy(transport);
+            lineDestroy(transport);
+        }
+        lineUnref(transport);
     }
-    lineUnref(transport);
     touSessionRelease(driver);
 }
 

@@ -39,6 +39,13 @@ typedef enum carrier_flow_on_service_init_e
     kCarrierResumeOnServiceInit,
 } carrier_flow_on_service_init_t;
 
+typedef enum carrier_finish_trigger_e
+{
+    kNoCarrierFinishTrigger,
+    kFinishCarrierOnDelivery,
+    kFinishCarrierOnPause,
+} carrier_finish_trigger_t;
+
 typedef struct packet_s
 {
     sbuf_t  *buffer;
@@ -57,12 +64,16 @@ typedef struct fixture_s
     packet_t        queue[kMaxPackets];
     size_t          count_packets;
     size_t          sent[2], received[2]; /* 0 = toward the service, 1 = toward the application */
+    size_t          received_at_finish[2];
     unsigned        app_finishes, app_ests, app_pauses, app_resumes;
     unsigned        service_inits, service_finishes, service_ests, service_pauses, service_resumes;
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
     bool            hold_wire;                       /* datagrams wait in the queue */
     bool            drop_wire;                       /* datagrams are lost */
+
+    carrier_finish_trigger_t carrier_finish_trigger;
+    unsigned                 receive_direction;
 
     carrier_est_stage_t            carrier_est_stage;
     carrier_flow_on_service_init_t carrier_flow_on_service_init;
@@ -78,6 +89,8 @@ static fixture_t *active;
 static unsigned   timers_at_start;
 
 static const char kWirePeerAddress[] = "127.0.0.3";
+
+static void pauseApplicationReads(unsigned direction);
 
 static void requireApplicationOpen(unsigned direction)
 {
@@ -103,6 +116,13 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
     }
     active->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
+    if (active->carrier_finish_trigger == kFinishCarrierOnDelivery && direction == active->receive_direction)
+    {
+        gnsRequire(active->received[direction] < active->sent[direction], "the first delivery exhausted the batch");
+        /* Model the consumer pausing its source. Its carrier can fail while applying that hold. */
+        active->carrier_finish_trigger = kFinishCarrierOnPause;
+        pauseApplicationReads(1U - direction);
+    }
 }
 
 /* Fixture source: the owner of the application line. */
@@ -112,6 +132,8 @@ static void appFinish(tunnel_t *t, line_t *line)
     requireApplicationOpen(0);
     gnsRequire(t == active->source && line == active->app, "Finish reached a foreign application line");
     gnsRequire(! lineShouldLingerOnClose(line), "ordinary application Finish requested TCP close linger");
+    active->application_finished[0] = true;
+    active->received_at_finish[1]   = active->received[1];
     active->app_finishes += 1;
     lineDestroy(line);
 }
@@ -160,6 +182,24 @@ static void queuePacket(unsigned direction, sbuf_t *packet)
     active->queue[active->count_packets++] = (packet_t) {.buffer = packet, .direction = direction};
 }
 
+static void deliverPacket(packet_t packet)
+{
+    if (packet.direction == 0 && ! active->wire_read_paused[1] && active->carrier != NULL &&
+        lineIsAlive(active->carrier))
+    {
+        tunnelNextUpStreamPayload(active->wire, active->carrier, packet.buffer);
+    }
+    else if (packet.direction == 1 && ! active->wire_read_paused[0] && active->transport != NULL &&
+             lineIsAlive(active->transport))
+    {
+        tunnelPrevDownStreamPayload(active->wire, active->transport, packet.buffer);
+    }
+    else
+    {
+        bufferpoolReuseBuffer(getWorkerBufferPool(0), packet.buffer);
+    }
+}
+
 static void flushWire(void)
 {
     while (active->count_packets > 0 && ! active->hold_wire)
@@ -170,20 +210,7 @@ static void flushWire(void)
         active->count_packets = 0;
         for (size_t i = 0; i < count; ++i)
         {
-            if (batch[i].direction == 0 && ! active->wire_read_paused[1] && active->carrier != NULL &&
-                lineIsAlive(active->carrier))
-            {
-                tunnelNextUpStreamPayload(active->wire, active->carrier, batch[i].buffer);
-            }
-            else if (batch[i].direction == 1 && ! active->wire_read_paused[0] && active->transport != NULL &&
-                     lineIsAlive(active->transport))
-            {
-                tunnelPrevDownStreamPayload(active->wire, active->transport, batch[i].buffer);
-            }
-            else
-            {
-                bufferpoolReuseBuffer(getWorkerBufferPool(0), batch[i].buffer);
-            }
+            deliverPacket(batch[i]);
         }
         memoryFree(batch);
     }
@@ -248,6 +275,21 @@ static void wireInit(tunnel_t *t, line_t *line)
     }
 }
 
+static void finishCarrier(tunnel_t *t, line_t *line, unsigned direction)
+{
+    if (direction)
+    {
+        tunnelNextUpStreamFinish(t, line);
+        gnsRequire(lineIsAlive(line), "the server destroyed its borrowed carrier");
+        lineDestroy(line);
+    }
+    else
+    {
+        tunnelPrevDownStreamFinish(t, line);
+        gnsRequire(! lineIsAlive(line), "the client kept its owned carrier alive after Finish");
+    }
+}
+
 static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
 {
     gnsRequire(t == active->wire && line == active->transport, "the client sent on a foreign line");
@@ -281,10 +323,14 @@ static void carrierEst(tunnel_t *t, line_t *line)
 
 static void wirePause(tunnel_t *t, line_t *line)
 {
-    discard        t;
     const unsigned direction            = line == active->carrier ? 1 : 0;
     active->wire_read_paused[direction] = true;
     active->wire_pauses[direction] += 1;
+    if (active->carrier_finish_trigger == kFinishCarrierOnPause && direction != active->receive_direction)
+    {
+        active->carrier_finish_trigger = kNoCarrierFinishTrigger;
+        finishCarrier(t, line, direction);
+    }
 }
 
 static void wireResume(tunnel_t *t, line_t *line)
@@ -295,17 +341,7 @@ static void wireResume(tunnel_t *t, line_t *line)
     if (active->finish_carrier_on_resume)
     {
         active->finish_carrier_on_resume = false;
-        if (direction)
-        {
-            tunnelNextUpStreamFinish(t, line);
-            gnsRequire(lineIsAlive(line), "the server destroyed its borrowed carrier during Resume");
-            lineDestroy(line);
-        }
-        else
-        {
-            tunnelPrevDownStreamFinish(t, line);
-            gnsRequire(! lineIsAlive(line), "the client kept its owned carrier alive after reentrant Finish");
-        }
+        finishCarrier(t, line, direction);
     }
 }
 
@@ -376,6 +412,8 @@ static void serviceFinish(tunnel_t *t, line_t *line)
     requireApplicationOpen(1);
     gnsRequire(t == active->service && line == active->service_line, "Finish reached a foreign service line");
     gnsRequire(! lineShouldLingerOnClose(line), "ordinary service Finish requested TCP close linger");
+    active->application_finished[1] = true;
+    active->received_at_finish[0]   = active->received[0];
     active->service_finishes += 1;
 }
 
@@ -886,6 +924,77 @@ static void caseCarrierFinish(void)
     teardown();
 }
 
+static packet_t takeDataPacket(unsigned direction, size_t message_size)
+{
+    /* Each test message fits in one packet. The size bands exclude the small priming traffic
+     * and prevent a packet containing both messages from standing in for the later one. */
+    enum
+    {
+        kMaxOverhead = 128
+    };
+    const uint64_t deadline = gnsTestNowMs() + kCloseWaitMs;
+    do
+    {
+        step();
+        for (size_t i = 0; i < active->count_packets; ++i)
+        {
+            packet_t     packet = active->queue[i];
+            const size_t size   = sbufGetLength(packet.buffer);
+            if (packet.direction == direction && size >= message_size && size <= message_size + kMaxOverhead)
+            {
+                --active->count_packets;
+                memoryMove(active->queue + i, active->queue + i + 1, (active->count_packets - i) * sizeof(packet));
+                return packet;
+            }
+        }
+        wwSleepMS(1);
+    } while (gnsTestNowMs() < deadline);
+    gnsRequire(false, "the fixture did not capture the expected data packet");
+    return (packet_t) {0};
+}
+
+static bool receivingCarrierFinished(void)
+{
+    return ! lineIsAlive(active->receive_direction ? active->transport : active->carrier);
+}
+
+static void caseCarrierFinishDuringDelivery(void)
+{
+    static fixture_t fixture;
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        openPair(&fixture, kDefaultSettings);
+        sendBytes(0, 37);
+        sendBytes(1, 41);
+        gnsRequire(pumpUntil(transferDone), "the fixture did not complete its initial exchange");
+
+        fixture.receive_direction = direction;
+        fixture.hold_wire         = true;
+        const size_t prefix       = fixture.received[direction];
+        sendBytes(direction, 251);
+        const packet_t first = takeDataPacket(direction, 251);
+        sendBytes(direction, 577);
+        const packet_t second = takeDataPacket(direction, 577);
+
+        deliverPacket(second);
+        gnsRequire(fixture.received[direction] == prefix, "a later message passed the gap in the reliable stream");
+        fixture.carrier_finish_trigger = kFinishCarrierOnDelivery;
+        deliverPacket(first);
+        gnsRequire(pumpUntilWithin(receivingCarrierFinished, kCloseWaitMs) &&
+                       fixture.carrier_finish_trigger == kNoCarrierFinishTrigger,
+                   "the receiving carrier did not close from its callback");
+        gnsRequire(fixture.received_at_finish[direction] == fixture.sent[direction],
+                   "Finish overtook received bytes after the reliable gap closed");
+        gnsRequire(fixture.app_finishes == direction && fixture.service_finishes == 1U - direction &&
+                       ! lineIsAlive(direction ? fixture.app : fixture.service_line),
+                   "carrier loss did not finish and retire the exact application line");
+        gnsRequire(fixture.transport_finishes == 0 && fixture.carrier_finishes == 0 &&
+                       lineIsAlive(direction ? fixture.carrier : fixture.transport),
+                   "carrier loss reflected Finish or closed the independent peer's carrier");
+        teardown();
+    }
+}
+
 static void casePressure(void)
 {
     static fixture_t fixture;
@@ -1063,6 +1172,7 @@ int main(void)
         TEST_RUN_CASE(caseServiceFinish);
         TEST_RUN_CASE(caseCarrierFinishDuringClose);
         TEST_RUN_CASE(caseCarrierFinish);
+        TEST_RUN_CASE(caseCarrierFinishDuringDelivery);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
         TEST_RUN_CASE(caseWorkerStop);

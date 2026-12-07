@@ -46,7 +46,6 @@ struct gns_association_s
     gns_association_t *prev;
     gns_association_t *next;
     wid_t              wid;
-    bool               carrier_finished; /* the carrier's neighbour sent Finish */
     bool               carrier_established;
     bool               application_established;
     bool               carrier_paused;
@@ -80,7 +79,7 @@ static void associationEmit(void *user, sbuf_t *packet)
 {
     gns_association_t *a       = user;
     line_t            *carrier = a->carrier;
-    assert(! a->carrier_finished); /* Carrier Finish aborts the session and stops its emit callbacks. */
+    assert(carrier != NULL); /* A finishing carrier drains only decoded input. */
     const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
     lineRef(carrier);
     ts->output->carrier_payload(a->tunnel, carrier, packet);
@@ -191,6 +190,32 @@ static void associationConnected(void *user)
     }
 }
 
+static void associationFinishCarrier(gns_association_t *a, bool notify_neighbor)
+{
+    line_t *carrier = a->carrier;
+    if (carrier == NULL)
+    {
+        return;
+    }
+    tunnel_t                    *t     = a->tunnel;
+    const gns_endpoint_tstate_t *ts    = tunnelGetState(t);
+    const bool                   owned = ts->role == kGnsClientEndpoint;
+    a->carrier                         = NULL;
+    endpointLinestateDestroy(lineGetState(carrier, t));
+    if (notify_neighbor)
+    {
+        ts->output->carrier_finish(t, carrier);
+    }
+    if (owned)
+    {
+        lineDestroy(carrier);
+    }
+    else
+    {
+        lineUnref(carrier); /* the physical reference taken at Init */
+    }
+}
+
 static void associationTerminal(void *user, gns_session_result_t result)
 {
     gns_association_t     *a           = user;
@@ -199,7 +224,6 @@ static void associationTerminal(void *user, gns_session_result_t result)
     const gns_output_t    *output      = ts->output;
     const bool             client      = ts->role == kGnsClientEndpoint;
     line_t                *application = a->application;
-    line_t                *carrier     = a->carrier;
     gns_session_t         *session     = a->session;
 
     if (result != kGnsSessionClosed && result != kGnsSessionPeerClosed && result != kGnsSessionAborted)
@@ -225,7 +249,6 @@ static void associationTerminal(void *user, gns_session_result_t result)
     a->session        = NULL;
     a->application    = NULL;
 
-    lineRef(carrier);
     if (application != NULL)
     {
         lineRef(application);
@@ -239,24 +262,7 @@ static void associationTerminal(void *user, gns_session_result_t result)
         lineUnref(application);
     }
 
-    /* Closing the application can synchronously finish this separate carrier line. */
-    if (lineIsAlive(carrier))
-    {
-        endpointLinestateDestroy(lineGetState(carrier, t));
-        if (! a->carrier_finished)
-        {
-            output->carrier_finish(t, carrier);
-        }
-        if (client)
-        {
-            lineDestroy(carrier);
-        }
-    }
-    if (! client)
-    {
-        lineUnref(carrier); /* the physical reference taken at Init */
-    }
-    lineUnref(carrier);
+    associationFinishCarrier(a, true);
     gnsSessionRelease(session);
 }
 
@@ -424,7 +430,7 @@ void gnsEndpointApplicationEst(tunnel_t *t, line_t *line)
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
     gns_association_t           *a  = ls->association;
     const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    if (ts->output->carrier_est != NULL && ! a->application_established)
+    if (ts->output->carrier_est != NULL && a->carrier != NULL && ! a->application_established)
     {
         a->application_established = true;
         endpointSignal(t, a->carrier, ts->output->carrier_est);
@@ -456,8 +462,11 @@ void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused)
     gns_association_t           *a  = ls->association;
     const gns_endpoint_tstate_t *ts = tunnelGetState(t);
     /* The stream's consumer is full or ready again: stop or restart datagram ingress at the UDP adapter. */
-    a->application_paused = paused;
-    endpointSignal(t, a->carrier, paused ? ts->output->carrier_pause : ts->output->carrier_resume);
+    if (a->carrier != NULL)
+    {
+        a->application_paused = paused;
+        endpointSignal(t, a->carrier, paused ? ts->output->carrier_pause : ts->output->carrier_resume);
+    }
 }
 
 void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused)
@@ -494,21 +503,18 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
         /* This node created the service line. It is dead before this handler returns. */
         lineDestroy(line);
     }
-    if (! endpointAdmissionOpen(ts, a->wid))
+    if (a->carrier == NULL || ! endpointAdmissionOpen(ts, a->wid))
     {
         gnsSessionAbort(session, kGnsSessionAborted);
     }
     else
     {
-        line_t *carrier = a->carrier;
-        lineRef(carrier);
         gnsSessionAppFinish(session);
-        /* Reopen carrier ingress for remaining ACKs. A borrowed carrier can stay live after session detachment. */
-        if (release_read_hold && lineIsAlive(carrier) && a->session == session && endpointAdmissionOpen(ts, a->wid))
+        /* A detached application cannot release its hold. Reopen carrier ingress for the remaining ACKs. */
+        if (release_read_hold && a->carrier != NULL && endpointAdmissionOpen(ts, a->wid))
         {
-            ts->output->carrier_resume(t, carrier);
+            endpointSignal(t, a->carrier, ts->output->carrier_resume);
         }
-        lineUnref(carrier);
     }
     gnsSessionRelease(session);
 }
@@ -519,21 +525,19 @@ void gnsEndpointCarrierFinish(tunnel_t *t, line_t *line)
     assert(ls->role == kGnsCarrierLine && ls->association != NULL);
     gns_association_t           *a  = ls->association;
     const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    /* Never reflect Finish toward the side that sent it. */
-    a->carrier_finished = true;
-    if (a->session == NULL)
+    /* Retire the exact carrier before handing any decoded data to its independent application. */
+    associationFinishCarrier(a, false);
+    if (a->session != NULL)
     {
-        /* A terminal callback is closing the application side. This carrier still settles before its Finish
-         * returns: an owned one dies here. */
-        endpointLinestateDestroy(ls);
-        if (ts->role == kGnsClientEndpoint)
+        if (endpointAdmissionOpen(ts, a->wid))
         {
-            lineDestroy(line);
+            gnsSessionCarrierFinish(a->session);
         }
-        return;
+        else
+        {
+            gnsSessionAbort(a->session, kGnsSessionAborted);
+        }
     }
-    /* Abort settles synchronously: the terminal callback retires both lines before it returns. */
-    gnsSessionAbort(a->session, kGnsSessionAborted);
 }
 
 static void endpointOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)

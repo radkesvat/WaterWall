@@ -69,6 +69,7 @@ struct gns_session_s
     bool                     driving : 1;
     bool                     dead : 1;
     bool                     quiesced : 1;
+    bool                     carrier_finishing : 1;
     bool                     closing : 1;    /* no more application bytes are accepted */
     bool                     close_sent : 1; /* this side closed the native connection */
     bool                     connected : 1;
@@ -103,6 +104,8 @@ static void sessionDiscardInbound(gns_session_t *s)
         bufferpoolReuseBuffer(s->config.pool, gns_staged_queue_t_pull_front(&s->inbound).buffer);
     }
 }
+
+static void sessionReceive(gns_session_t *s);
 
 void gnsSessionRetain(gns_session_t *s)
 {
@@ -169,6 +172,21 @@ void gnsSessionAbort(gns_session_t *s, gns_session_result_t result)
         sessionDeleteTimer(s);
         sessionTeardown(s);
         s->callbacks.terminal(s->user, result);
+    }
+    gnsSessionRelease(s);
+}
+
+void gnsSessionCarrierFinish(gns_session_t *s)
+{
+    gnsSessionRetain(s);
+    if (! s->dead && ! s->carrier_finishing)
+    {
+        /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
+        s->carrier_finishing = true;
+        sessionDeleteTimer(s);
+        if (! s->closing)
+            sessionReceive(s);
+        gnsSessionAbort(s, kGnsSessionAborted);
     }
     gnsSessionRelease(s);
 }
@@ -332,16 +350,34 @@ static bool sessionWrite(gns_session_t *s, const sbuf_t *payload)
     return true;
 }
 
+static void sessionFlushInbound(gns_session_t *s)
+{
+    while (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
+    {
+        sbuf_t *payload = gns_staged_queue_t_pull_front(&s->inbound).buffer;
+        if (s->closing)
+        {
+            bufferpoolReuseBuffer(s->config.pool, payload);
+        }
+        else
+        {
+            s->callbacks.payload(s->user, payload);
+        }
+    }
+}
+
 /* Takes complete messages from GNS and hands their bytes to the owner. The stream has no message boundaries, so a
  * large native message becomes several pool-sized buffers, each with the pool's left padding. */
 static void sessionReceive(gns_session_t *s)
 {
-    if (s->connection == 0 || s->close_sent)
+    const size_t   largest = bufferpoolGetLargeBufferSize(s->config.pool);
+    const uint16_t padding = bufferpoolGetLargeBufferPadding(s->config.pool);
+    /* A carrier can close during delivery of a previous batch. Hand off that batch before taking more. */
+    sessionFlushInbound(s);
+    if (s->connection == 0 || s->close_sent || s->quiesced || s->dead)
     {
         return;
     }
-    const size_t   largest = bufferpoolGetLargeBufferSize(s->config.pool);
-    const uint16_t padding = bufferpoolGetLargeBufferPadding(s->config.pool);
     for (;;)
     {
         gns_engine_message_t messages[kGnsSessionReceiveBatch];
@@ -362,10 +398,7 @@ static void sessionReceive(gns_session_t *s)
             }
         }
         gnsEngineMessagesRelease(messages, count);
-        while (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
-        {
-            s->callbacks.payload(s->user, gns_staged_queue_t_pull_front(&s->inbound).buffer);
-        }
+        sessionFlushInbound(s);
         if (s->dead || s->quiesced)
         {
             sessionDiscardInbound(s);
@@ -515,7 +548,7 @@ static bool sessionArmTimer(const gns_session_t *s, wtimer_t *timer)
  * that callbacks add meanwhile is taken by the same loop, in order. */
 static void sessionDrive(gns_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced || ! s->started)
+    if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
     {
         return;
     }
@@ -619,7 +652,7 @@ static void sessionDrive(gns_session_t *s)
 static void sessionSubmit(gns_session_t *s, sbuf_t *buffer, bool wire)
 {
     gnsSessionRetain(s);
-    if (s->dead || s->quiesced || (! wire && s->closing))
+    if (s->dead || s->quiesced || s->carrier_finishing || (! wire && s->closing))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }

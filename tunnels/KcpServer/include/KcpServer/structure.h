@@ -42,6 +42,7 @@ typedef enum kcpserver_line_kind_e
 {
     kKcpServerCarrier = 1, // Borrowed normal UDP-facing line.
     kKcpServerService = 2, // Owned normal application-facing line.
+    kKcpServerRetiringService, // Carrier is gone; only exact-line Finish remains.
 } kcpserver_line_kind_t;
 
 typedef struct kcpserver_lstate_s

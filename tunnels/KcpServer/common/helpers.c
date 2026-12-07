@@ -139,16 +139,42 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     bufferqueueDestroy(&carrier->input);
     bufferbudgetAssertEmpty(&carrier->input_budget);
     kcpserverLinestateDestroy(lineGetState(line, t));
-    /* Close source admission before service Finish can reenter with another datagram.
-     * This is a borrowed normal carrier; its UDP owner performs logical destruction.
-     * The carrier's physical reference and saved pool outlive all session cleanup. */
+    /* Abort every engine and detach every service before calling either neighbor.
+     * A service peer can still Finish a sibling while the notifications run. */
+    line_t *services[kTouMaximumSessions];
+    size_t  count = 0;
+    while (carrier->sessions != NULL)
+    {
+        kcpserver_session_t *session = carrier->sessions;
+        if (session->service != NULL && session->init_entered)
+        {
+            line_t *service  = session->service;
+            session->service = NULL;
+            lineRef(service);
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            *ls                    = (kcpserver_lstate_t) {.kind = kKcpServerRetiringService};
+            assert(count < ARRAY_SIZE(services));
+            services[count++] = service;
+        }
+        touSessionAbort(session->engine, kTouAborted);
+    }
+    /* The carrier's UDP owner closes its read admission before service Finish. */
     if (notify_owner && lineIsAlive(line))
     {
         tunnelPrevDownStreamFinish(t, line);
     }
-    while (carrier->sessions != NULL)
+    for (size_t i = 0; i < count; ++i)
     {
-        touSessionAbort(carrier->sessions->engine, kTouAborted);
+        line_t *service = services[i];
+        if (lineIsAlive(service))
+        {
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            assert(ls->kind == kKcpServerRetiringService);
+            kcpserverLinestateDestroy(ls);
+            tunnelNextUpStreamFinish(t, service);
+            lineDestroy(service);
+        }
+        lineUnref(service);
     }
     kcpserverCarrierRelease(carrier); // Published carrier/root ownership.
     kcpserverCarrierRelease(carrier); // Call-local guard.
@@ -576,6 +602,8 @@ void kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf)
 void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     if (! ls->session->service_est_delivered)
     {
@@ -587,6 +615,8 @@ void kcpserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 void kcpserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     setCarrierReadHold(ls->session, true);
     relayToCarrier(ls->carrier, tunnelPrevDownStreamPause);
@@ -595,6 +625,8 @@ void kcpserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 void kcpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->kind == kKcpServerRetiringService)
+        return;
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     setCarrierReadHold(ls->session, false);
     if (ls->carrier->carrier_read_holds == 0)

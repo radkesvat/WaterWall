@@ -50,13 +50,16 @@ static void destroyFixture(est_fixture_t *f, node_t *metadata)
 
 static void ownerFinish(est_fixture_t *f, line_t *line)
 {
-    tunnelUpStreamFin(f->node, line);
+    twfRequire(line == f->line, "owner attempted to finish a different RTMP line");
+    tunnelNextUpStreamFinish(f->prev, line);
+    twfRequire(lineIsAlive(line), "RTMP destroyed the borrowed line");
     lineDestroy(line);
 }
 
-static void carrierFinish(est_fixture_t *f, line_t *line)
+static void nextFinish(est_fixture_t *f, line_t *line)
 {
-    tunnelDownStreamFin(f->node, line);
+    twfRequire(line == f->line, "next attempted to finish a different RTMP line");
+    tunnelPrevDownStreamFinish(f->next, line);
 }
 
 static void countClientWire(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -171,7 +174,7 @@ static void testClientFinishFromCarrierPayload(void)
     node_t        metadata;
     setupFixture(&f, &metadata, false);
     f.next->fnPayloadU = countClientWire;
-    f.on_up            = carrierFinish;
+    f.on_up            = nextFinish;
     tunnelUpStreamInit(f.node, f.line);
     twfRequire(f.init_count == 1 && f.up_len == 1537 && ! lineIsAlive(f.line),
                "borrowed session survived close from a carrier callback");
@@ -244,22 +247,28 @@ static void pauseAfterDecodedPayload(est_fixture_t *f, line_t *l)
     tunnelUpStreamPause(f->node, l);
 }
 
-static void testClientApplicationPause(void)
+static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
 {
-    rtmp_peer_fixture_t fixture = {0};
-    est_fixture_t      *f       = &fixture.flow;
-    node_t              metadata;
-    setupFixture(f, &metadata, false);
-    fixture.peer = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 1024);
-    twfRequire(fixture.peer != NULL, "could not create server peer");
+    est_fixture_t *f = &fixture->flow;
+    setupFixture(f, metadata, false);
+    fixture->peer            = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 1024);
+    fixture->in_backend_init = false;
+    twfRequire(fixture->peer != NULL, "could not create server peer");
     f->next->fnPayloadU = capturePeerInput;
     f->next->fnResumeU  = countResume;
     resumes             = 0;
     tunnelUpStreamInit(f->node, f->line);
     tunnelDownStreamEst(f->node, f->line);
-    exchangeWithPeer(&fixture, tunnelDownStreamPayload);
-    twfRequire(rtmpSessionIsActive(fixture.peer) && ! wloopNTimers(f->env.loop), "client did not reach active state");
+    exchangeWithPeer(fixture, tunnelDownStreamPayload);
+    twfRequire(rtmpSessionIsActive(fixture->peer) && ! wloopNTimers(f->env.loop), "client did not reach active state");
+}
 
+static void testClientApplicationPause(void)
+{
+    rtmp_peer_fixture_t fixture;
+    est_fixture_t      *f = &fixture.flow;
+    node_t              metadata;
+    startClient(&fixture, &metadata);
     const uint8_t upload  = 0xfe;
     const uint8_t reply[] = {0x00, 0xff};
     tunnelUpStreamPause(f->node, f->line);
@@ -394,7 +403,7 @@ static void testServerFinishFromBackendInit(void)
     rtmp_peer_fixture_t fixture;
     node_t              metadata;
     est_fixture_t      *f = &fixture.flow;
-    initServer(&fixture, &metadata, carrierFinish);
+    initServer(&fixture, &metadata, nextFinish);
     exchangeWithPeer(&fixture, tunnelUpStreamPayload);
 
     bool progress;
@@ -506,22 +515,54 @@ typedef enum
     kPhysicalCarrierFinish,
 } receive_close_t;
 
-static void checkReceiveClose(receive_close_t close, bool finish_during_delivery)
+static const uint8_t decoded_tail[] = {0x80, 0x00, 0xff, 0x7f};
+
+static void finishAfterDecodedTail(tunnel_t *t, line_t *l)
+{
+    const est_fixture_t *f        = estContext(t);
+    const bool           upstream = t == f->next;
+    const size_t         length   = upstream ? f->up_len : f->down_len;
+    const uint8_t       *bytes    = upstream ? f->up : f->down;
+    twfRequire(l == f->line && lineIsAlive(l) && length == sizeof(decoded_tail) &&
+                   memcmp(bytes, decoded_tail, length) == 0,
+               "application received Finish before the ordered tail or on a different line");
+    twfRequireLineStateZeroed(l, f->node, "RTMP retained session state at application Finish");
+    estFinish(t, l);
+}
+
+static void checkReceiveClose(bool server, receive_close_t close, bool finish_during_delivery)
 {
     /* StreamEOF on the published message stream 1. */
     static const uint8_t eof[]  = {2, 0, 0, 0, 0, 0, 6, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1};
-    static const uint8_t tail[] = {0x80, 0x00, 0xff, 0x7f};
     rtmp_peer_fixture_t  startup;
     node_t               metadata;
-    startServer(&startup, &metadata);
-    est_fixture_t *f = &startup.flow;
+    if (server)
+        startServer(&startup, &metadata);
+    else
+        startClient(&startup, &metadata);
+    est_fixture_t           *f        = &startup.flow;
+    TunnelFlowRoutinePayload receive  = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    const size_t            *received = server ? &f->up_len : &f->down_len;
+    const uint8_t           *bytes    = server ? f->up : f->down;
+    if (server)
+    {
+        f->next->fnFinU = finishAfterDecodedTail;
+        if (finish_during_delivery)
+            f->on_up = nextFinish;
+    }
+    else
+    {
+        f->prev->fnFinD = finishAfterDecodedTail;
+        if (finish_during_delivery)
+            f->on_down = ownerFinish;
+    }
     uint8_t        wire[256];
     size_t         used = 0;
-    for (size_t i = 0; i < sizeof(tail); i += 2)
+    for (size_t i = 0; i < sizeof(decoded_tail); i += 2)
     {
         bool progress, data;
-        twfRequire(rtmpSessionQueuePlain(startup.peer, tail + i, 2) && rtmpSessionStep(startup.peer, 1, &progress) &&
-                       progress,
+        twfRequire(rtmpSessionQueuePlain(startup.peer, decoded_tail + i, 2) &&
+                       rtmpSessionStep(startup.peer, 1, &progress) && progress,
                    "could not encode the final application messages");
         const size_t n = rtmpSessionTakeWire(startup.peer, wire + used, sizeof(wire) - used, &data);
         twfRequire(n && data, "expected an application data chunk");
@@ -529,30 +570,38 @@ static void checkReceiveClose(receive_close_t close, bool finish_during_delivery
     }
 
     if (close != kEofInSeparateRead)
-        tunnelDownStreamPause(f->node, f->line);
-    if (finish_during_delivery)
-        f->on_up = carrierFinish; /* The backend finishes inside its first final Payload. */
+    {
+        if (server)
+            tunnelDownStreamPause(f->node, f->line);
+        else
+            tunnelUpStreamPause(f->node, f->line);
+    }
     if (close == kEofWithFinalData)
     {
         memcpy(wire + used, eof, sizeof(eof));
         used += sizeof(eof);
     }
-    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, wire, used));
+    receive(f->node, f->line, estBytes(f->line, wire, used));
     if (close == kPhysicalCarrierFinish)
     {
-        twfRequire(f->up_len == 0, "data escaped the paused backend before carrier Finish");
-        ownerFinish(f, f->line);
+        twfRequire(*received == 0, "data escaped the paused application before carrier Finish");
+        if (server)
+            ownerFinish(f, f->line);
+        else
+            nextFinish(f, f->line);
     }
     else if (close == kEofInSeparateRead)
     {
-        twfRequire(f->up_len == sizeof(tail), "application data was delayed until EOF");
-        tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, eof, sizeof(eof)));
+        twfRequire(*received == sizeof(decoded_tail), "application data was delayed until EOF");
+        receive(f->node, f->line, estBytes(f->line, eof, sizeof(eof)));
     }
-    const size_t expected = finish_during_delivery ? 2 : sizeof(tail);
-    twfRequire(f->up_len == expected && memcmp(f->up, tail, expected) == 0,
-               "decoded bytes lost, reordered, or delivered after the backend closed");
-    twfRequire(! lineIsAlive(f->line) && f->up_finish_count == (unsigned) ! finish_during_delivery &&
-                   f->down_finish_count == (unsigned) (close != kPhysicalCarrierFinish),
+    const size_t   expected           = finish_during_delivery ? 2 : sizeof(decoded_tail);
+    const unsigned application_finish = server ? f->up_finish_count : f->down_finish_count;
+    const unsigned carrier_finish     = server ? f->down_finish_count : f->up_finish_count;
+    twfRequire(*received == expected && memcmp(bytes, decoded_tail, expected) == 0,
+               "decoded bytes lost, reordered, or delivered after the application closed");
+    twfRequire(! lineIsAlive(f->line) && application_finish == (unsigned) ! finish_during_delivery &&
+                   carrier_finish == (unsigned) (close != kPhysicalCarrierFinish),
                "terminal delivery lost or reflected Finish");
     rtmpSessionDestroy(startup.peer);
     destroyFixture(f, &metadata);
@@ -560,11 +609,13 @@ static void checkReceiveClose(receive_close_t close, bool finish_during_delivery
 
 static void testDecodedTailBeforeClose(void)
 {
-    checkReceiveClose(kEofInSeparateRead, false);
-    checkReceiveClose(kEofWithFinalData, false);
-    checkReceiveClose(kEofWithFinalData, true);
-    checkReceiveClose(kPhysicalCarrierFinish, false);
-    checkReceiveClose(kPhysicalCarrierFinish, true);
+    checkReceiveClose(true, kEofInSeparateRead, false);
+    checkReceiveClose(true, kEofWithFinalData, false);
+    checkReceiveClose(true, kEofWithFinalData, true);
+    checkReceiveClose(true, kPhysicalCarrierFinish, false);
+    checkReceiveClose(true, kPhysicalCarrierFinish, true);
+    checkReceiveClose(false, kPhysicalCarrierFinish, false);
+    checkReceiveClose(false, kPhysicalCarrierFinish, true);
 }
 
 int main(void)

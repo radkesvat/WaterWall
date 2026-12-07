@@ -49,6 +49,7 @@ struct enet_session_s
     bool                     driving : 1;
     bool                     dead : 1;
     bool                     quiesced : 1;
+    bool                     carrier_finishing : 1;
     bool                     closing : 1;    /* no more application bytes are accepted */
     bool                     close_sent : 1; /* the driver was told to close or abort */
     bool                     connected : 1;
@@ -90,6 +91,22 @@ static void sessionDiscardStaged(enet_session_t *s, enet_staged_queue_t *queue)
     while (! enet_staged_queue_t_is_empty(queue))
     {
         bufferpoolReuseBuffer(s->config.pool, enet_staged_queue_t_pull_front(queue).buffer);
+    }
+}
+
+static void sessionFlushInbound(enet_session_t *s)
+{
+    while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
+    {
+        sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound).buffer;
+        if (s->closing || s->callbacks.payload == NULL)
+        {
+            bufferpoolReuseBuffer(s->config.pool, payload);
+        }
+        else
+        {
+            s->callbacks.payload(s->user, payload);
+        }
     }
 }
 
@@ -195,6 +212,20 @@ void enetSessionAbort(enet_session_t *s, enet_session_result_t result)
     enetSessionRelease(s);
 }
 
+void enetSessionCarrierFinish(enet_session_t *s)
+{
+    enetSessionRetain(s);
+    if (! s->dead && ! s->carrier_finishing)
+    {
+        /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
+        s->carrier_finishing = true;
+        sessionDeleteTimer(s);
+        sessionFlushInbound(s);
+        enetSessionAbort(s, kEnetSessionAborted);
+    }
+    enetSessionRelease(s);
+}
+
 /* Ends a session that this side decided to stop. One native DISCONNECT goes out first, so the peer stops now and
  * not at its own timeout. Only the driving call uses this; an owner's abort emits nothing. */
 static void sessionFail(enet_session_t *s, enet_session_result_t result)
@@ -272,18 +303,7 @@ static void sessionFlush(enet_session_t *s)
     {
         s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output).buffer);
     }
-    while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
-    {
-        sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound).buffer;
-        if (s->closing || s->callbacks.payload == NULL)
-        {
-            bufferpoolReuseBuffer(s->config.pool, payload); /* the application already finished */
-        }
-        else
-        {
-            s->callbacks.payload(s->user, payload);
-        }
-    }
+    sessionFlushInbound(s);
     if (s->dead || s->quiesced)
     {
         return;
@@ -327,7 +347,7 @@ static void sessionArmTimer(enet_session_t *s, uint64_t now)
  * Work that callbacks add meanwhile is taken by the same loop, in order. */
 static void sessionDrive(enet_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced || ! s->started)
+    if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
     {
         return;
     }
@@ -390,7 +410,8 @@ static void sessionSubmit(enet_session_t *s, sbuf_t *buffer, bool wire)
     enetSessionRetain(s);
     const size_t length = sbufGetLength(buffer);
     /* Ignored input does no protocol work and must leave the armed service deadline alone. */
-    if (s->dead || s->quiesced || (! wire && s->closing) || length == 0 || (wire && length > kEnetDriverHostMtuMax))
+    if (s->dead || s->quiesced || s->carrier_finishing || (! wire && s->closing) || length == 0 ||
+        (wire && length > kEnetDriverHostMtuMax))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }

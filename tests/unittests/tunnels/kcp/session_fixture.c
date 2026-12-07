@@ -35,8 +35,9 @@ typedef struct endpoint_s
     line_t        *app, *transport, *service;
     tou_session_t *client_session, *server_session;
     uint8_t        nonce[kTouNonceSize];
-    unsigned       app_finishes, service_finishes, establishments, service_establishments, pauses[2], resumes[2];
-    size_t         received[2], sent[2];
+    unsigned       app_finishes, service_finishes, transport_finishes;
+    unsigned       establishments, service_establishments, pauses[2], resumes[2];
+    size_t         received[2], received_at_finish[2], sent[2];
     bool           app_closed, paused[2], carrier_read_paused;
 } endpoint_t;
 typedef struct packet_s
@@ -85,7 +86,9 @@ typedef struct fixture_s
     unsigned        wire_pauses[2], wire_resumes[2], emitted[2];
     bool            resume_during_init, require_dead_carrier, close_on_resume, resume_during_pause;
     bool            pause_during_init;
-    bool     nested_transport_from_app_finish, require_dead_app, nested_transport_finished, transport_admission_checked;
+    bool            require_dead_transport, require_dead_app;
+    endpoint_t     *finish_sibling_service;
+
     unsigned expired_pushes, expired_acks;
     sbuf_t  *saved_close, *saved_hello, *saved_confirm, *saved_data, *saved_ack, *saved_parity;
     bool     enforce_read_pause, server_read_paused, finish_carrier_on_resume, check_configured_peer;
@@ -280,14 +283,9 @@ static void appFinish(tunnel_t *t, line_t *line)
     require(t == active->source, "unexpected application owner");
     endpoint_t *ep = byApp(line);
     require(++ep->app_finishes == 1 && ! ep->app_closed, "application was finished more than once");
-    if (active->nested_transport_from_app_finish)
-    {
-        active->nested_transport_from_app_finish = false;
-        tunnelPrevDownStreamFinish(active->wire, ep->transport);
-        require(! lineIsAlive(ep->transport),
-                "reentrant transport Finish did not destroy exact owned transport before return");
-        active->nested_transport_finished = true;
-    }
+    ep->received_at_finish[1] = ep->received[1];
+    if (active->require_dead_transport)
+        require(! lineIsAlive(ep->transport), "application Finish ran before owned transport retirement");
     lineDestroy(line);
 }
 static void appEst(tunnel_t *t, line_t *line)
@@ -331,12 +329,29 @@ static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
     require(t == active->service, "unexpected service target");
     checkPayload(byService(line), 0, line, payload);
 }
+static void sendBytes(endpoint_t *ep, unsigned direction, size_t size);
 static void serviceFinish(tunnel_t *t, line_t *line)
 {
     require(t == active->service, "unexpected service Finish target");
     if (active->require_dead_carrier)
         require(! lineIsAlive(active->carrier), "service Finish ran before borrowed carrier owner closed admission");
-    require(++byService(line)->service_finishes == 1, "service finished more than once");
+    endpoint_t *ep = byService(line);
+    require(++ep->service_finishes == 1, "service finished more than once");
+    ep->received_at_finish[0] = ep->received[0];
+    endpoint_t *sibling       = active->finish_sibling_service;
+    if (sibling != NULL)
+    {
+        active->finish_sibling_service = NULL;
+        require(sibling != ep && lineIsAlive(sibling->service), "expected a still-open sibling service");
+        require(! touSessionIsAlive(sibling->server_session),
+                "sibling driver survived the first carrier-close callout");
+        /* This service has not itself received or sent Finish yet. */
+        sendBytes(sibling, 1, 23);
+        tunnelPrevDownStreamEst(t, sibling->service);
+        tunnelPrevDownStreamPause(t, sibling->service);
+        tunnelPrevDownStreamResume(t, sibling->service);
+        closeService(sibling);
+    }
 }
 static void appPause(tunnel_t *t, line_t *line)
 {
@@ -363,7 +378,6 @@ enum
     kServicePressureFinishOnPause,
     kServicePressureFinishOnResume
 };
-static void sendBytes(endpoint_t *ep, unsigned direction, size_t size);
 static void servicePause(tunnel_t *t, line_t *line)
 {
     require(t == active->service && lineIsAlive(line), "Pause reached a retired or foreign service");
@@ -679,12 +693,9 @@ static void transportFinish(tunnel_t *t, line_t *line)
 {
     discard     t;
     endpoint_t *ep = byTransport(line);
+    ++ep->transport_finishes;
     if (active->require_dead_app)
-    {
-        require(! lineIsAlive(ep->app),
-                "transport Finish allowed reentrant input before application owner closed admission");
-        active->transport_admission_checked = true;
-    }
+        require(! lineIsAlive(ep->app), "transport Finish ran before the application owner destroyed its line");
 }
 
 #ifdef WATERWALL_KCP_TEST_UDP_CONNECTOR
@@ -1174,7 +1185,8 @@ static void caseCloseReleasesReadHold(bool server, bool peer_first)
         else
             closeApp(ep);
         pump(600);
-        require(ep->received[output] == kFlightBytes, "closing behind a read hold lost or stalled accepted bytes");
+        require(ep->received[output] == kFlightBytes && ep->received_at_finish[output] == kFlightBytes,
+                "closing behind a read hold lost accepted bytes or finished before delivery");
     }
     pump(100);
     require(fixture.wire_resumes[server] == 1 && fixture.drain_resume_endpoint == NULL &&
@@ -1224,6 +1236,7 @@ static void caseTransferClose(bool fec, unsigned direction, unsigned loss)
     require(ep->received[direction] == 512 * 1024, "close lost accepted application bytes");
     require((direction ? ep->app_finishes : ep->service_finishes) == 1,
             "peer did not finish exactly once after payload");
+    require(ep->received_at_finish[direction] == 512 * 1024, "peer Finish overtook accepted application bytes");
     tou_session_t *sender = direction ? ep->server_session : ep->client_session;
     require(touSessionCloseConfirmed(sender), "CLOSE was not confirmed by KCP acknowledgement");
     require(touSessionIsAlive(sender), "confirmed sender did not retain an ACK-capable session");
@@ -2041,24 +2054,19 @@ static void caseShutdownPhases(bool fec)
         teardown();
     }
 }
-static void caseClientTerminalReentry(void)
+static void caseClientLocalAbort(void)
 {
-    for (unsigned nested_finish = 0; nested_finish < 2; ++nested_finish)
-    {
-        testCaseSet("client local abort closes application admission and settles nested transport Finish");
-        fixture_t fixture;
-        setup(&fixture, false, 1000, 1000, 1500);
-        endpoint_t *ep = openApp();
-        established(ep);
-        fixture.nested_transport_from_app_finish = nested_finish != 0;
-        fixture.require_dead_app                 = nested_finish == 0;
-        touSessionAbort(ep->client_session, kTouProtocolFailure);
-        require(! lineIsAlive(ep->app) && ! lineIsAlive(ep->transport) && ep->app_finishes == 1,
-                "client local terminal failed exact application/transport settlement");
-        require(nested_finish ? fixture.nested_transport_finished : fixture.transport_admission_checked,
-                "client terminal fixture did not exercise requested cross-line reentry");
-        teardown();
-    }
+    testCaseSet("client local abort closes the application before finishing its transport");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    fixture.require_dead_app = true;
+    touSessionAbort(ep->client_session, kTouProtocolFailure);
+    require(! lineIsAlive(ep->app) && ! lineIsAlive(ep->transport),
+            "client abort left a live application or transport");
+    require(ep->app_finishes == 1 && ep->transport_finishes == 1, "client abort must finish each peer exactly once");
+    teardown();
 }
 static void caseCarrierStopReentry(void)
 {
@@ -2071,6 +2079,47 @@ static void caseCarrierStopReentry(void)
     fixture.server->onWorkerStop(fixture.server, 0, wwLifecycleStartupRollback());
     require(! lineIsAlive(fixture.carrier) && ! lineIsAlive(ep->service) && ep->service_finishes == 1,
             "local carrier Stop did not settle exact owned service after source admission closure");
+    teardown();
+}
+
+static void caseClientTransportFinish(void)
+{
+    testCaseSet("transport loss retires the owned transport before closing its application");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    fixture.require_dead_transport = true;
+    tunnelPrevDownStreamFinish(fixture.wire, ep->transport);
+    require(! lineIsAlive(ep->transport) && ! touSessionIsAlive(ep->client_session),
+            "transport Finish returned with a live transport or driver");
+    require(! lineIsAlive(ep->app) && ep->app_finishes == 1 && ep->transport_finishes == 0,
+            "transport loss failed to finish its independent application or reflected Finish");
+    teardown();
+}
+
+static void caseServerCarrierFinish(void)
+{
+    testCaseSet("borrowed carrier loss detaches both services before the first Finish");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t *first = openApp();
+    established(first);
+    endpoint_t *second = openApp();
+    established(second);
+    fixture.finish_sibling_service = first;
+    unsigned emitted               = fixture.emitted[1];
+    tunnelNextUpStreamFinish(fixture.wire, fixture.carrier);
+    require(lineIsAlive(fixture.carrier), "server destroyed its borrowed carrier");
+    lineDestroy(fixture.carrier);
+    require(fixture.carrier_finishes == 0 && fixture.finish_sibling_service == NULL && first->service_finishes == 0 &&
+                second->service_finishes == 1,
+            "carrier loss reflected Finish or repeated a sibling's independently initiated Finish");
+    require(! lineIsAlive(first->service) && ! lineIsAlive(second->service) &&
+                ! touSessionIsAlive(first->server_session) && ! touSessionIsAlive(second->server_session),
+            "carrier loss returned with a live service or driver");
+    require(fixture.emitted[1] == emitted && fixture.wire_pauses[1] == 0 && fixture.wire_resumes[1] == 0,
+            "retiring sibling service sent output or pressure toward the closed carrier");
     teardown();
 }
 static void caseAdvisorySignals(void)
@@ -2453,7 +2502,7 @@ int kcpSessionCases(const char *selection)
             caseReconnect(fec != 0);
             caseOuterRejection(fec != 0);
         }
-        caseClientTerminalReentry();
+        caseClientLocalAbort();
         caseConfiguredPeer();
         caseSharedCarrierReadHolds(false);
         caseSharedCarrierReadHolds(true);
@@ -2481,6 +2530,14 @@ int kcpSessionCases(const char *selection)
     else
     {
         bool server = ! strcmp(selection, "server");
+        if (server)
+            caseServerCarrierFinish();
+        else
+        {
+            caseClientTransportFinish();
+            caseClientReadHoldResumeFinish();
+        }
+        caseCloseReleasesReadHold(server, false);
         for (unsigned failure = 0; failure < 3; ++failure)
             caseFailure(failure, server);
         casePressure(server, false);

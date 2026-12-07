@@ -59,7 +59,6 @@ struct kcpclient_session_s
     kcpclient_session_t *prev;
     kcpclient_session_t *next;
     wid_t                wid;
-    bool                 transport_finished;
     bool                 carrier_paused;
     bool                 application_read_hold;
     bool                 application_est_delivered;
