@@ -34,12 +34,11 @@ static bool realityserverForwardCoverDownstream(tunnel_t *t, line_t *l, sbuf_t *
     }
 
     ++ls->destination_downstream_forward_depth;
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf))
+    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) || ! ls->destination_init_sent)
     {
         return false;
     }
 
-    ls = lineGetState(l, t);
     assert(ls->destination_downstream_forward_depth != 0);
     --ls->destination_downstream_forward_depth;
     return true;
@@ -89,14 +88,11 @@ static void realityserverHandlePendingDestinationPayload(tunnel_t *t, line_t *l,
             return;
         }
 
-        lineRef(l);
         if (! realityserverObserveDownstreamHandshake(t, l, data + offset, chunk_len))
         {
             bufferpoolReuseBuffer(pool, buf);
-            lineUnref(l);
             return;
         }
-        lineUnref(l);
 
         ls = lineGetState(l, t);
         if (ls->mode == kRealityServerModeVisitor)
@@ -190,7 +186,7 @@ void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->closing_destination_for_authorized || ls->terminal_closing)
+    if (ls->terminal_closing)
     {
         lineReuseBuffer(l, buf);
         return;

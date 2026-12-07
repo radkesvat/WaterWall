@@ -493,7 +493,8 @@ static bool realityserverDecryptFrame(realityserver_tstate_t *ts, realityserver_
 static bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_tstate_t *ts = tunnelGetState(t);
-    return lineCallWithRefWithBuf(l, tunnelUpStreamPayload, ts->destination_tunnel, buf);
+    realityserver_lstate_t *ls = lineGetState(l, t);
+    return lineCallWithRefWithBuf(l, tunnelUpStreamPayload, ts->destination_tunnel, buf) && ls->destination_init_sent;
 }
 
 static bool realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
@@ -546,46 +547,6 @@ bool realityserverFreezeTlsCamouflage(realityserver_tstate_t *ts, realityserver_
     return true;
 }
 
-static bool realityserverCloseDestinationForAuthorization(tunnel_t *t, line_t *l)
-{
-    realityserver_tstate_t *ts = tunnelGetState(t);
-    realityserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->destination_init_sent && ! ls->destination_up_finished)
-    {
-        ls->destination_up_finished            = true;
-        ls->closing_destination_for_authorized = true;
-
-        if (! lineCallWithRef(l, tunnelUpStreamFin, ts->destination_tunnel))
-        {
-            return false;
-        }
-
-        ls->closing_destination_for_authorized = false;
-    }
-
-    return true;
-}
-
-static bool realityserverInitializeProtectedNext(tunnel_t *t, line_t *l)
-{
-    realityserver_lstate_t *ls = lineGetState(l, t);
-
-    if (! ls->protected_init_sent)
-    {
-        /* The cover and protected branches share this line. */
-        l->fallback_mode = false;
-        lineClearCloseLinger(l, kLineCloseLingerPeerWriteShutdown);
-        ls->protected_init_sent = true;
-        if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
 static bool realityserverSwitchToAuthorized(tunnel_t *t, line_t *l)
 {
     realityserver_tstate_t *ts = tunnelGetState(t);
@@ -604,28 +565,23 @@ static bool realityserverSwitchToAuthorized(tunnel_t *t, line_t *l)
         {
             return false;
         }
-
-        if (! realityserverCloseDestinationForAuthorization(t, l))
-        {
-            return false;
-        }
-        ls       = lineGetState(l, t);
-        ls->mode = kRealityServerModeAuthorized;
-        return realityserverInitializeProtectedNext(t, l);
     }
-
-    if (ls->tls_capture.binding.tls_version != kRealityV2Tls12 || ! realityserverFreezeTlsCamouflage(ts, ls))
+    else if (ls->tls_capture.binding.tls_version != kRealityV2Tls12 || ! realityserverFreezeTlsCamouflage(ts, ls))
     {
         return false;
     }
 
-    /* Preserve the established TLS 1.2 takeover ordering. */
-    ls->mode = kRealityServerModeAuthorized;
-    if (! realityserverCloseDestinationForAuthorization(t, l))
+    /* Both branches borrow this line. Finish the visitor before initializing the protected branch. */
+    if (ls->destination_init_sent && ! ls->destination_up_finished)
     {
-        return false;
+        ls->destination_up_finished = true;
+        tunnelUpStreamFin(ts->destination_tunnel, l);
     }
-    return realityserverInitializeProtectedNext(t, l);
+    ls->mode         = kRealityServerModeAuthorized;
+    l->fallback_mode = false;
+    lineClearCloseLinger(l, kLineCloseLingerPeerWriteShutdown);
+    ls->protected_init_sent = true;
+    return lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->protected_init_sent;
 }
 
 bool realityserverEncryptAndSendDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -662,13 +618,8 @@ bool realityserverEncryptAndSendDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             src += chunk_len;
             remaining -= chunk_len;
 
-            if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame_buf))
-            {
-                bufferpoolReuseBuffer(pool, buf);
-                return false;
-            }
-            ls = lineGetState(l, t);
-            if (ls->terminal_closing)
+            if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame_buf) ||
+                ls->mode != kRealityServerModeAuthorized)
             {
                 bufferpoolReuseBuffer(pool, buf);
                 return false;
@@ -691,7 +642,8 @@ bool realityserverEncryptAndSendDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     bufferpoolReuseBuffer(pool, buf);
-    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame_buf);
+    return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame_buf) &&
+           ls->mode == kRealityServerModeAuthorized;
 }
 
 static bool realityserverForwardHandoffTail(tunnel_t *t, line_t *l, sbuf_t *record)
@@ -1029,12 +981,7 @@ bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
                 return false;
             }
 
-            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, candidate_buf))
-            {
-                return false;
-            }
-            ls = lineGetState(l, t);
-            if (ls->terminal_closing)
+            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, candidate_buf) || ! ls->protected_init_sent)
             {
                 return false;
             }
@@ -1146,16 +1093,34 @@ void realityserverCloseLineBidirectional(tunnel_t *t, line_t *l)
     realityserverTerminalClose(t, l, kRealityV2AlertInvalid, false, false);
 }
 
+static void realityserverFinishOpenSides(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
+{
+    realityserver_tstate_t *ts = tunnelGetState(t);
+    bool close_protected = ls->mode == kRealityServerModeAuthorized && ls->protected_init_sent && ! ls->next_finished;
+    bool close_destination =
+        ls->destination_init_sent && ! ls->destination_up_finished && ls->mode != kRealityServerModeAuthorized;
+    bool close_prev = ! ls->prev_finished;
+
+    realityserverLinestateDestroy(ls);
+    if (close_protected)
+    {
+        tunnelNextUpStreamFinish(t, l);
+    }
+    else if (close_destination)
+    {
+        tunnelUpStreamFin(ts->destination_tunnel, l);
+    }
+    if (close_prev)
+    {
+        tunnelPrevDownStreamFinish(t, l);
+    }
+}
+
 static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert, bool received_prev_finish,
                                        bool received_next_finish)
 {
+    assert(lineIsAlive(l));
     assert(alert == kRealityV2AlertInvalid || ! received_prev_finish);
-    if (! lineIsAlive(l))
-    {
-        return;
-    }
-
-    lineRef(l);
     realityserver_tstate_t *ts = tunnelGetState(t);
     realityserver_lstate_t *ls = lineGetState(l, t);
     if (received_prev_finish)
@@ -1172,38 +1137,23 @@ static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert, bo
     }
     if (ls->terminal_closing)
     {
-        lineUnref(l);
+        /* Finish during final Payload must settle the remaining branch before the owner can destroy the line. */
+        if (received_prev_finish || received_next_finish)
+        {
+            realityserverFinishOpenSides(t, l, ls);
+        }
         return;
     }
-
     ls->terminal_closing = true;
 
-    buffer_pool_t *pool            = lineGetBufferPool(l);
-    sbuf_t        *pending_visitor = NULL;
     if (received_prev_finish && ls->mode == kRealityServerModePending && ls->destination_init_sent &&
-        ! bufferstreamIsEmpty(&ls->read_stream))
+        ! ls->destination_up_finished)
     {
-        pending_visitor = bufferstreamFullRead(&ls->read_stream);
-    }
-
-    if (pending_visitor != NULL)
-    {
-        if (! ls->destination_up_finished)
+        sbuf_t *pending = bufferstreamFullRead(&ls->read_stream);
+        if (pending != NULL && (! lineCallWithRefWithBuf(l, tunnelUpStreamPayload, ts->destination_tunnel, pending) ||
+                                ! ls->terminal_closing))
         {
-            tunnelUpStreamPayload(ts->destination_tunnel, l, pending_visitor);
-            pending_visitor = NULL;
-            if (! lineIsAlive(l))
-            {
-                realityserverLinestateDestroy(lineGetState(l, t));
-                lineUnref(l);
-                return;
-            }
-            ls = lineGetState(l, t);
-        }
-        else
-        {
-            bufferpoolReuseBuffer(pool, pending_visitor);
-            pending_visitor = NULL;
+            return;
         }
     }
 
@@ -1216,46 +1166,13 @@ static void realityserverTerminalClose(tunnel_t *t, line_t *l, uint8_t alert, bo
             realityserverEncryptFrame(
                 ts, ls, lineGetBufferPool(l), kRealityV2RecordKindAlert, alert_bytes, sizeof(alert_bytes), &frame);
         memoryZero(alert_bytes, sizeof(alert_bytes));
-        if (built)
+        if (built && (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, frame) || ! ls->terminal_closing))
         {
-            tunnelPrevDownStreamPayload(t, l, frame);
-            if (! lineIsAlive(l))
-            {
-                /* This close frame owns cleanup; terminal re-entry deliberately defers to it. */
-                realityserverLinestateDestroy(lineGetState(l, t));
-                lineUnref(l);
-                return;
-            }
-            ls = lineGetState(l, t);
+            return;
         }
     }
 
-    bool close_protected = ls->mode == kRealityServerModeAuthorized && ls->protected_init_sent && ! ls->next_finished;
-    bool close_destination =
-        ls->destination_init_sent && ! ls->destination_up_finished && ls->mode != kRealityServerModeAuthorized;
-    bool close_prev = ! ls->prev_finished;
-
-    realityserverLinestateDestroy(ls);
-
-    if (close_protected)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-    else if (close_destination)
-    {
-        tunnelUpStreamFin(ts->destination_tunnel, l);
-    }
-
-    if ((close_protected || close_destination) && ! lineIsAlive(l))
-    {
-        lineUnref(l);
-        return;
-    }
-    if (close_prev)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
-    lineUnref(l);
+    realityserverFinishOpenSides(t, l, ls);
 }
 
 void realityserverFailAuthenticated(tunnel_t *t, line_t *l)

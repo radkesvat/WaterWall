@@ -7,6 +7,17 @@
  */
 #pragma once
 
+#include "wwapi.h"
+
+typedef struct reality_fixture_line_pool_s
+{
+    master_pool_t  *master;
+    generic_pool_t *pools[1];
+    uint32_t        available;
+} reality_fixture_line_pool_t;
+
+line_t *realityFixtureCreateLine(reality_fixture_line_pool_t *pool, uint32_t state_size);
+void    realityFixtureReleaseLine(reality_fixture_line_pool_t *pool, line_t *line);
 void realityTestClientCloseLifecycle(void);
 void realityTestServerCloseLifecycle(void);
 void realityTestClientRecordSizing(void);

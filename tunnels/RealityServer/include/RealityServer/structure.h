@@ -139,7 +139,6 @@ typedef struct realityserver_lstate_s
     bool                                        destination_up_finished;
     uint32_t                                    destination_downstream_forward_depth;
     bool                                        destination_downstream_cutoff;
-    bool                                        closing_destination_for_authorized;
     bool                                        handoff_request_authenticated;
     bool                                        handoff_ack_sent;
     bool                                        handoff_ack_dispatching;

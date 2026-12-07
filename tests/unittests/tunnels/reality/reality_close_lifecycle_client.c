@@ -130,7 +130,6 @@ typedef struct client_lifecycle_context_s
     char           events[16];
     size_t         events_len;
     bool           kill_on_payload;
-    bool           kill_on_next_finish;
     bool           reenter_peer_close;
     bool           send_data_after_close;
     bool           advance_kind_after_confirm;
@@ -175,6 +174,7 @@ typedef struct client_lifecycle_fixture_s
     tunnel_t                  *tls;
     tunnel_t                  *tls_wire;
     line_t                    *line;
+    reality_fixture_line_pool_t lines;
     void                      *tls_client_ctx;
     void                      *tls_server_ctx;
     void                      *tls_server_ssl;
@@ -200,8 +200,8 @@ static client_lifecycle_context_t *clientContext(tunnel_t *t)
 
 static void clientPrevFinish(tunnel_t *t, line_t *l)
 {
-    discard l;
     clientEvent(clientContext(t), 'D');
+    lineDestroy(l);
 }
 
 static void clientPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -231,7 +231,7 @@ static void clientPrevPause(tunnel_t *t, line_t *l)
     if (context->finish_on_source_pause)
     {
         realityclientTunnelUpStreamFinish(context->reality, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -247,7 +247,7 @@ static void clientPrevResume(tunnel_t *t, line_t *l)
     if (context->finish_on_source_resume)
     {
         realityclientTunnelUpStreamFinish(context->reality, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -258,7 +258,7 @@ static void clientPrevEst(tunnel_t *t, line_t *l)
     if (context->kill_on_est)
     {
         realityclientTunnelUpStreamFinish(context->reality, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -410,8 +410,7 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (context->kill_on_payload ||
         (expected_kind == kRealityV2RecordKindApplicationData && context->kill_on_application_payload))
     {
-        realityclientTunnelDownStreamFinish(context->reality, l);
-        l->alive = false;
+        tunnelPrevDownStreamFinish(t, l);
     }
 }
 
@@ -482,19 +481,14 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (context->kill_on_payload)
     {
-        realityclientTunnelDownStreamFinish(context->reality, l);
-        l->alive = false;
+        tunnelPrevDownStreamFinish(t, l);
     }
 }
 
 static void clientNextFinish(tunnel_t *t, line_t *l)
 {
-    client_lifecycle_context_t *context = clientContext(t);
-    clientEvent(context, 'U');
-    if (context->kill_on_next_finish)
-    {
-        l->alive = false;
-    }
+    requireClient(lineIsAlive(l), "borrower received Finish after owner destruction");
+    clientEvent(clientContext(t), 'U');
 }
 
 static void clientFixtureInitialize(client_lifecycle_fixture_t *fixture)
@@ -541,6 +535,7 @@ static void clientFixtureInitialize(client_lifecycle_fixture_t *fixture)
     memoryZero(tunnelGetState(fixture->tls), kClientTlsTunnelStateSize);
     tunnelBind(fixture->prev, fixture->reality);
     tunnelBind(fixture->reality, fixture->next);
+    fixture->reality->fnFinD = realityclientTunnelDownStreamFinish;
     tunnelBind(fixture->tls_owner, fixture->tls);
     tunnelBind(fixture->tls, fixture->tls_wire);
     fixture->tls->lstate_offset = fixture->reality->lstate_size;
@@ -566,13 +561,8 @@ static void clientFixtureInitialize(client_lifecycle_fixture_t *fixture)
     fixture->tls_wire->fnPayloadU                                       = clientTlsPayload;
     fixture->tls_wire->fnFinU                                           = clientTlsFinish;
 
-    uint32_t line_size = sizeof(line_t) + fixture->reality->lstate_size + fixture->tls->lstate_size;
-    fixture->line      = memoryAllocateCacheAlignedZero(line_size);
-    requireClient(fixture->line != NULL, "failed to allocate client lifecycle line");
-    atomic_init(&fixture->line->refc, 1);
-    memorySet(fixture->line->active_tunnels_mask, 0xFF, sizeof(fixture->line->active_tunnels_mask));
-    fixture->line->alive = true;
-    fixture->line->wid   = 0;
+    fixture->line =
+        realityFixtureCreateLine(&fixture->lines, fixture->reality->lstate_size + fixture->tls->lstate_size);
 
     realityclient_tstate_t *ts = tunnelGetState(fixture->reality);
     ts->algorithm              = kRealityClientAlgorithmChaCha20Poly1305;
@@ -596,13 +586,6 @@ static void clientFixtureInitialize(client_lifecycle_fixture_t *fixture)
     memorySet(ls->s2c_iv, 0x55, sizeof(ls->s2c_iv));
 }
 
-static void clientFixtureSetFailureMode(client_lifecycle_fixture_t *fixture, bool kill_on_payload,
-                                        bool kill_on_next_finish)
-{
-    fixture->context.kill_on_payload     = kill_on_payload;
-    fixture->context.kill_on_next_finish = kill_on_next_finish;
-}
-
 static void clientFixtureDestroy(client_lifecycle_fixture_t *fixture)
 {
     realityclient_lstate_t *ls    = lineGetState(fixture->line, fixture->reality);
@@ -623,11 +606,10 @@ static void clientFixtureDestroy(client_lifecycle_fixture_t *fixture)
         requireClient(tls_state[i] == 0, "client TLS handoff fixture did not zero retained state");
     }
 
-    requireClient(atomicLoadU32(&fixture->line->refc) == 1, "client lifecycle line reference leaked");
     WW_BSSL_SSL_free(fixture->tls_server_ssl);
     WW_BSSL_SSL_CTX_free(fixture->tls_server_ctx);
     WW_BSSL_SSL_CTX_free(fixture->tls_client_ctx);
-    memoryFreeAligned(fixture->line);
+    realityFixtureReleaseLine(&fixture->lines, fixture->line);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->reality);
     tunnelDestroy(fixture->next);
@@ -651,12 +633,11 @@ static void clientFixtureDestroy(client_lifecycle_fixture_t *fixture)
     masterpoolDestroy(fixture->splice_master);
 }
 
-static void runClientScenario(void (*action)(tunnel_t *, line_t *), const char *expected, bool kill_on_payload,
-                              bool kill_on_next_finish)
+static void runClientScenario(void (*action)(tunnel_t *, line_t *), const char *expected, bool kill_on_payload)
 {
     client_lifecycle_fixture_t fixture;
     clientFixtureInitialize(&fixture);
-    clientFixtureSetFailureMode(&fixture, kill_on_payload, kill_on_next_finish);
+    fixture.context.kill_on_payload = kill_on_payload;
     action(fixture.reality, fixture.line);
     requireClient(strcmp(fixture.context.events, expected) == 0, "client terminal callback ordering mismatch");
     requireClient(strchr(fixture.context.events, 'p') == NULL && strchr(fixture.context.events, 'r') == NULL,
@@ -1735,14 +1716,12 @@ static void testClientTls12CoalescedWireBeforeReentrantReply(void)
 void realityTestClientCloseLifecycle(void)
 {
     testClientTls12CoalescedWireBeforeReentrantReply();
-    runClientScenario(realityclientHandleUpstreamFinish, "U", false, false);
-    runClientScenario(clientPeerClose, "UD", false, false);
-    runClientScenario(clientPeerClose, "U", false, true);
-    runClientScenario(clientPeerFatal, "UD", false, false);
-    runClientScenario(realityclientHandleDownstreamFinish, "D", false, false);
-    runClientScenario(realityclientFailAuthenticated, "PUD", false, false);
-    runClientScenario(realityclientFailAuthenticated, "P", true, false);
-    runClientScenario(realityclientFailAuthenticated, "PU", false, true);
+    runClientScenario(realityclientHandleUpstreamFinish, "U", false);
+    runClientScenario(clientPeerClose, "UD", false);
+    runClientScenario(clientPeerFatal, "UD", false);
+    runClientScenario(realityclientHandleDownstreamFinish, "D", false);
+    runClientScenario(realityclientFailAuthenticated, "PUD", false);
+    runClientScenario(realityclientFailAuthenticated, "PD", true);
 
     const reality_v2_record_profile_t profiles[] = {
         {kRealityV2RecordProfileTls13Aead, 0, 0, 0},

@@ -20,9 +20,31 @@
  * CTest: waterwall.reality_close_lifecycle_unit
  */
 #include "reality_close_lifecycle_test.h"
-#include "wwapi.h"
+#include "test_assert.h"
 
 #include "wcrypto.h"
+
+line_t *realityFixtureCreateLine(reality_fixture_line_pool_t *pool, uint32_t state_size)
+{
+    pool->master = masterpoolCreateWithCapacity(8);
+    pool->pools[0] =
+        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(pool->master, sizeof(line_t) + state_size, 8);
+    line_t *line    = lineCreate(pool->pools, 0);
+    pool->available = pool->pools[0]->len + 1U;
+    lineRef(line); /* Observe state and pool reclamation after the owner's Finish. */
+    return line;
+}
+
+void realityFixtureReleaseLine(reality_fixture_line_pool_t *pool, line_t *line)
+{
+    if (lineIsAlive(line))
+        lineDestroy(line);
+    lineUnref(line);
+    TEST_REQUIRE(TEST_FAILURE_EXIT, pool->pools[0]->len == pool->available, "Reality fixture leaked a line reference");
+    genericpoolDestroy(pool->pools[0]);
+    masterpoolMakeEmpty(pool->master);
+    masterpoolDestroy(pool->master);
+}
 
 int main(void)
 {
