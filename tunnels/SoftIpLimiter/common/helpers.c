@@ -528,13 +528,8 @@ bool softiplimiterAdmitLine(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls, 
 bool softiplimiterTouchLine(tunnel_t *t, softiplimiter_lstate_t *ls, uint64_t now_ms,
                             softiplimiter_table_result_t *result)
 {
+    assert(ls->admitted && ls->ip_key_valid);
     softiplimiter_tstate_t *ts = tunnelGetState(t);
-
-    if (! ls->admitted || ! ls->ip_key_valid)
-    {
-        softiplimiterTableResultSet(result, kSoftIpLimiterTableMissingRow, 0, ts->simultaneous_user_limit, 0);
-        return false;
-    }
 
     // Fast path: shared read lock + atomic refresh for the common active case, so
     // concurrent workers do not serialize on the table lock for every payload.
