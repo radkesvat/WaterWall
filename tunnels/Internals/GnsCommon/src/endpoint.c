@@ -430,7 +430,8 @@ void gnsEndpointApplicationEst(tunnel_t *t, line_t *line)
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
     gns_association_t           *a  = ls->association;
     const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    if (ts->output->carrier_est != NULL && a->carrier != NULL && ! a->application_established)
+    assert(ts->role == kGnsServerEndpoint && ts->output->carrier_est != NULL);
+    if (a->carrier != NULL && ! a->application_established)
     {
         a->application_established = true;
         endpointSignal(t, a->carrier, ts->output->carrier_est);

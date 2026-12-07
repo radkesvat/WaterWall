@@ -10,6 +10,7 @@ dns_resolver_t             *domainresolverTransportResolver(domainresolver_trans
 void                        domainresolverTransportQuiesce(domainresolver_transport_t *transport);
 void                        domainresolverTransportDestroy(domainresolver_transport_t *transport);
 
+/* These callbacks require the line's published DNS transport slot on its owner worker. */
 void domainresolverTransportEst(tunnel_t *owner, line_t *line);
 void domainresolverTransportFinish(tunnel_t *owner, line_t *line);
 void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf);

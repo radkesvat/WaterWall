@@ -479,10 +479,7 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
     streamtopackets_line_entry_t *evicted = NULL;
     uint64_t                      generation;
 
-    if (! ls->tracked)
-    {
-        return 0;
-    }
+    assert(ls->tracked);
 
     /*
      * Steady state: an already-active line mutates nothing, so every worker can
@@ -642,10 +639,7 @@ void streamtopacketsSetLinePaused(tunnel_t *t, line_t *l, bool paused)
     streamtopackets_tstate_t *ts = tunnelGetState(t);
     streamtopackets_lstate_t *ls = lineGetState(l, t);
 
-    if (! ls->tracked)
-    {
-        return;
-    }
+    assert(ls->tracked);
 
     ls->write_paused = paused;
 

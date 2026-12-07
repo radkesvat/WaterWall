@@ -3,7 +3,8 @@
 void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVlessServerPhaseClosing || ls->line_kind == kVlessServerLineKindUdpRemote)
+    assert(ls->line_kind != kVlessServerLineKindUdpRemote);
+    if (ls->phase == kVlessServerPhaseClosing)
     {
         lineReuseBuffer(l, buf);
         return;

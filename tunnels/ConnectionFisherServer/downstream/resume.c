@@ -4,10 +4,6 @@
 
 void connectionfisherserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->phase == kConnectionFisherServerPhaseEstablished)
-    {
-        tunnelPrevDownStreamResume(t, l);
-    }
+    assert(((connectionfisherserver_lstate_t *) lineGetState(l, t))->phase == kConnectionFisherServerPhaseEstablished);
+    tunnelPrevDownStreamResume(t, l);
 }

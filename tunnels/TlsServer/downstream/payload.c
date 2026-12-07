@@ -6,7 +6,8 @@ void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->fallback_close_draining || ls->upstream_finished || ls->downstream_finishing)
+    assert(! ls->upstream_finished);
+    if (ls->fallback_close_draining)
     {
         lineReuseBuffer(l, buf);
         return;

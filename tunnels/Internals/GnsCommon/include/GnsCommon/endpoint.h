@@ -48,7 +48,7 @@ void gnsEndpointClientInit(tunnel_t *t, line_t *application);
 void gnsEndpointServerInit(tunnel_t *t, line_t *carrier);
 void gnsEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void gnsEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void gnsEndpointApplicationEst(tunnel_t *t, line_t *line);
+void gnsEndpointApplicationEst(tunnel_t *t, line_t *line); /* server's owned application line */
 void gnsEndpointCarrierEst(tunnel_t *t, line_t *line);
 void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused);
 void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused);

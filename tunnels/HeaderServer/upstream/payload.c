@@ -377,7 +377,8 @@ void headerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->phase == kHeaderServerPhaseEstablished)
     {
-        /* Established state exists only until the initial replay retires it. */
+        /* There are no callouts between opening the gate and bypassing the node. */
+        assert(ls->gate.phase == kNextInitGateStarting);
         next_init_gate_input_t result = nextinitgateSubmit(&ls->gate, &buf);
         if (UNLIKELY(result == kNextInitGateRejected))
         {
@@ -392,10 +393,6 @@ void headerserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  ls->gate.limits.charge);
             lineReuseBuffer(l, buf);
             headerserverCloseLineFromProtocolError(t, l);
-        }
-        else if (result == kNextInitGateForward)
-        {
-            tunnelNextUpStreamPayload(t, l, buf);
         }
         return;
     }

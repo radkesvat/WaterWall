@@ -9,20 +9,15 @@ void vlessserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->line_kind == kVlessServerLineKindUdpRemote)
-    {
-        return;
-    }
+    assert(ls->line_kind != kVlessServerLineKindUdpRemote);
 
     ls->response_paused = true;
 
     if (UNLIKELY(ls->phase == kVlessServerPhaseFallback))
     {
         tunnel_t *fallback = ((vlessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel;
-        if (LIKELY(fallback != NULL))
-        {
-            tunnelUpStreamPause(fallback, l);
-        }
+        assert(fallback != NULL);
+        tunnelUpStreamPause(fallback, l);
         return;
     }
 

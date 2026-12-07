@@ -77,8 +77,7 @@ void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->phase != kTrojanClientPhaseClosed);
-    if (ls->kind == kTrojanClientLineKindUdpApplication)
-        return;
+    assert(ls->kind != kTrojanClientLineKindUdpApplication);
     if (ls->kind == kTrojanClientLineKindDirect)
     {
         if (paused)

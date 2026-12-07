@@ -68,7 +68,6 @@ typedef struct tlsserver_lstate_s
     bool fallback_close_draining;
     bool prev_est_sent;
     bool upstream_finished;
-    bool downstream_finishing;
     bool downstream_finish_deferred;
     bool pending_branch_pause; /* Latest receiver Pause before selected branch Init. */
     bool prev_paused;

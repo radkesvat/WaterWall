@@ -8,10 +8,9 @@ void tlsserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     if (ls->verbose)
     {
-        LOGD("TlsServer: worker %u received upstream Finish (upstream_finished=%d, downstream_finishing=%d)",
+        LOGD("TlsServer: worker %u received upstream Finish (upstream_finished=%d)",
              (unsigned int) lineGetWID(l),
-             (int) ls->upstream_finished,
-             (int) ls->downstream_finishing);
+             (int) ls->upstream_finished);
     }
 
     if (ls->fallback_mode)
@@ -20,7 +19,7 @@ void tlsserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
-    bool forward_upstream = ls->protected_init_sent && ! ls->upstream_finished && ! ls->downstream_finishing;
+    bool forward_upstream = ls->protected_init_sent && ! ls->upstream_finished;
 
     if (ls->verbose)
     {

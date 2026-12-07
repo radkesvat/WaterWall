@@ -4,10 +4,6 @@
 
 void headerserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
-    headerserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->phase == kHeaderServerPhaseEstablished)
-    {
-        tunnelPrevDownStreamPause(t, l);
-    }
+    assert(((const headerserver_lstate_t *) lineGetState(l, t))->phase == kHeaderServerPhaseEstablished);
+    tunnelPrevDownStreamPause(t, l);
 }

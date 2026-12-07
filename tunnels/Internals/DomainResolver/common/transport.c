@@ -170,6 +170,7 @@ static domainresolver_socket_t *dnsTransportLine(tunnel_t *owner, line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     domainresolver_lstate_t *ls = lineGetState(line, owner);
+    assert(ls->dns_transport != NULL);
     return ls->dns_transport;
 }
 
@@ -582,7 +583,7 @@ void domainresolverTransportDestroy(domainresolver_transport_t *transport)
 void domainresolverTransportEst(tunnel_t *owner, line_t *line)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket == NULL || socket->line != line)
+    if (socket->line != line)
         return;
     socket->transport_established = true;
 }
@@ -590,7 +591,7 @@ void domainresolverTransportEst(tunnel_t *owner, line_t *line)
 void domainresolverTransportFinish(tunnel_t *owner, line_t *line)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket != NULL && socket->line == line)
+    if (socket->line == line)
     {
         socket->eof = socket->tcp && socket->transport_established;
         dnsTransportFail(socket, false);
@@ -600,7 +601,7 @@ void domainresolverTransportFinish(tunnel_t *owner, line_t *line)
 void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket == NULL || socket->line != line)
+    if (socket->line != line)
     {
         lineReuseBuffer(line, buf);
         return;
@@ -696,14 +697,14 @@ void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
 void domainresolverTransportPause(tunnel_t *owner, line_t *line)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket != NULL && socket->line == line)
+    if (socket->line == line)
         socket->send_paused = true;
 }
 
 void domainresolverTransportResume(tunnel_t *owner, line_t *line)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket != NULL && socket->line == line)
+    if (socket->line == line)
     {
         socket->send_paused = false;
         asyncdnsWakeTransport(&socket->transport->resolver);

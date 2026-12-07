@@ -7,7 +7,8 @@ void httpproxyserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;
     hps_tstate_t  *ts = tunnelGetState(t);
-    if (! s || ts->workers[lineGetWID(l)].quiescing)
+    assert(s && ! ls->child);
+    if (ts->workers[lineGetWID(l)].quiescing)
     {
         lineReuseBuffer(l, buf);
         return;

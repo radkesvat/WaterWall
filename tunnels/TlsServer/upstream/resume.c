@@ -5,7 +5,7 @@ void tlsserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     tlsserver_tstate_t *ts = tunnelGetState(t);
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->upstream_finished || ls->downstream_finishing)
+    if (ls->upstream_finished)
     {
         return;
     }

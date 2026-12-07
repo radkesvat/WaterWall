@@ -6,7 +6,8 @@ void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     vmessclient_tstate_t *ts     = tunnelGetState(t);
     vmessclient_lstate_t *ls     = lineGetState(l, t);
     size_t                length = sbufGetLength(buf);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->kind == kVmessClientLineKindUdpCarrier ||
+    assert(ls->kind != kVmessClientLineKindUdpCarrier);
+    if (ls->phase == kVmessClientPhaseClosed ||
         (! length && (! ts->packetaddr || ls->kind != kVmessClientLineKindUdpApplication)))
     {
         lineReuseBuffer(l, buf);

@@ -61,7 +61,7 @@ void enetEndpointStartServer(tunnel_t *t, line_t *carrier);
  * cleanup. */
 void enetEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void enetEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void enetEndpointApplicationEst(tunnel_t *t, line_t *line);
+void enetEndpointApplicationEst(tunnel_t *t, line_t *line); /* server's owned application line */
 void enetEndpointCarrierEst(tunnel_t *t, line_t *line);
 void enetEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused);
 void enetEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused);

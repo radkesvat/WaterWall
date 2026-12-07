@@ -16,8 +16,9 @@ void sniffrouterTunnelUpStreamPause(tunnel_t *t, line_t *l)
     {
         tunnelUpStreamPause(ls->target, l);
     }
-    else if (ls->decided == kSniffRouteDefault)
+    else
     {
+        assert(ls->decided == kSniffRouteDefault);
         tunnelNextUpStreamPause(t, l);
     }
 }

@@ -314,8 +314,7 @@ static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t
     }
 
     tlsserver_tstate_t *ts = tunnelGetState(t);
-    if (ls->resources_released || ls->upstream_finished || ls->downstream_finishing ||
-        ! ls->shaping_output.initialized ||
+    if (ls->resources_released || ls->upstream_finished || ! ls->shaping_output.initialized ||
         ! tlsrecordshapingScopeIsExhausted(&ts->record_shaping, &ls->shaping_state) ||
         ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
     {
@@ -369,7 +368,7 @@ static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver
         if (! ls->shaping_producer_paused)
         {
             ls->shaping_producer_paused = true;
-            if (! ls->upstream_finished && ! ls->downstream_finishing)
+            if (! ls->upstream_finished)
             {
                 if (! lineCallWithRef(l, tunnelNextUpStreamPause, t))
                 {
@@ -384,7 +383,7 @@ static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver
     if (! ls->shaping_producer_paused && queued >= kTlsRecordShapingQueueHighWatermark)
     {
         ls->shaping_producer_paused = true;
-        if (! ls->upstream_finished && ! ls->downstream_finishing)
+        if (! ls->upstream_finished)
         {
             if (! lineCallWithRef(l, tunnelNextUpStreamPause, t))
             {
@@ -398,7 +397,7 @@ static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver
     if (ls->shaping_producer_paused && queued <= kTlsRecordShapingQueueLowWatermark)
     {
         ls->shaping_producer_paused = false;
-        if (! ls->upstream_finished && ! ls->downstream_finishing && ! ls->prev_paused)
+        if (! ls->upstream_finished && ! ls->prev_paused)
         {
             if (! lineCallWithRef(l, tunnelNextUpStreamResume, t))
             {
@@ -690,7 +689,7 @@ bool tlsserverEncryptAndSendApplicationData(tunnel_t *t, line_t *l, tlsserver_ls
                 reuseBuffer(buf);
                 return false;
             }
-            if (ls->upstream_finished || ls->downstream_finishing)
+            if (ls->upstream_finished)
             {
                 break;
             }
@@ -739,7 +738,7 @@ bool tlsserverFlushPendingDownQueue(tunnel_t *t, line_t *l, tlsserver_lstate_t *
 
     while (bufferqueueGetEntryCount(&ls->pending_down) > 0)
     {
-        if (ls->upstream_finished || ls->downstream_finishing)
+        if (ls->upstream_finished)
         {
             break;
         }
@@ -767,7 +766,7 @@ bool tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
     }
     /* Init can cancel a pending Pause or close this borrowed line. */
     ls = lineGetState(l, t);
-    if (ls->tunnel == t && ls->pending_branch_pause && ! ls->upstream_finished && ! ls->downstream_finishing)
+    if (ls->tunnel == t && ls->pending_branch_pause && ! ls->upstream_finished)
     {
         ls->pending_branch_pause = false;
         if (! lineCallWithRef(l, tunnelNextUpStreamPause, t))
@@ -982,8 +981,7 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l)
              (int) ls->upstream_finished);
     }
 
-    ls->upstream_finished    = true;
-    ls->downstream_finishing = true;
+    ls->upstream_finished = true;
 
     bool notified = tlsserverSendCloseNotify(t, l, ls);
     if (! lineIsAlive(l))

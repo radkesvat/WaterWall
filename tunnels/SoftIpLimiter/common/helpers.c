@@ -626,7 +626,7 @@ void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lst
 void softiplimiterCloseLine(tunnel_t *t, line_t *l, softiplimiter_close_origin_t origin)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-    bool                    close_next = origin != kSoftIpLimiterCloseFromNext && ls->next_init_sent;
+    bool                    close_next = origin != kSoftIpLimiterCloseFromNext && softiplimiterPhaseForwards(ls->phase);
     bool                    close_prev = origin != kSoftIpLimiterCloseFromPrev;
     lineRef(l);
 
@@ -656,10 +656,9 @@ static bool softiplimiterStartupStillActive(tunnel_t *t, line_t *l)
 static void softiplimiterEnsureNextInitAndFlushAs(tunnel_t *t, line_t *l, softiplimiter_lstate_t *ls,
                                                   softiplimiter_phase_t phase)
 {
-    assert(! ls->next_init_sent);
-    sbuf_t *first      = bufferstreamFullRead(&ls->in_stream);
-    ls->phase          = phase;
-    ls->next_init_sent = true;
+    assert(ls->phase == kSoftIpLimiterPhaseWaitIdentity && softiplimiterPhaseForwards(phase));
+    sbuf_t *first = bufferstreamFullRead(&ls->in_stream);
+    ls->phase     = phase;
     nextinitgateOpen(&ls->gate, t, l, first, softiplimiterStartupStillActive);
 }
 

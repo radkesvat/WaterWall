@@ -6,6 +6,7 @@ void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
 
+    assert(ls->kind != kSocks5ClientLineKindUdpApplication);
     if (ls->phase == kSocks5ClientPhaseClosing)
     {
         lineReuseBuffer(l, buf);
@@ -15,12 +16,6 @@ void socks5clientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->kind == kSocks5ClientLineKindUdpRelay)
     {
         discard socks5clientHandleUdpRelayPayload(t, l, ls, buf);
-        return;
-    }
-
-    if (ls->kind == kSocks5ClientLineKindUdpApplication)
-    {
-        lineReuseBuffer(l, buf);
         return;
     }
 

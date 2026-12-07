@@ -193,7 +193,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
 {
     while (true)
     {
-        if (ls->upstream_finished || ls->downstream_finishing)
+        if (ls->upstream_finished)
         {
             return true;
         }
@@ -217,7 +217,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             }
 
             ls = lineGetState(l, t);
-            if (ls->upstream_finished || ls->downstream_finishing)
+            if (ls->upstream_finished)
             {
                 lineReuseBuffer(l, data_buf);
                 return true;
@@ -249,7 +249,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
         }
 
         /* A successful flush preserves the TLS association. Reentry can still begin closure. */
-        if (ls->upstream_finished || ls->downstream_finishing)
+        if (ls->upstream_finished)
         {
             return true;
         }
@@ -266,8 +266,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             }
             /* A TLS alert arrives as Payload, not the frontend's Finish. The
              * branch retired here cannot later finish the frontend for us. */
-            ls->upstream_finished    = true;
-            ls->downstream_finishing = true;
+            ls->upstream_finished = true;
             if (ls->protected_init_sent && ! lineCallWithRef(l, tunnelNextUpStreamFinish, t))
             {
                 return true;
@@ -291,7 +290,7 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     tlsserver_tstate_t *ts = tunnelGetState(t);
     tlsserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->upstream_finished || ls->downstream_finishing)
+    if (ls->upstream_finished)
     {
         lineReuseBuffer(l, buf);
         return;

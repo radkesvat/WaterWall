@@ -345,11 +345,7 @@ void httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         return;
     }
 
-    if (ls->split_role != kHttpClientSplitRoleDownload || ls->split_main_line == NULL)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(ls->split_role == kHttpClientSplitRoleDownload && ls->split_main_line != NULL);
 
     line_t *main_line = ls->split_main_line;
     lineRef(l);

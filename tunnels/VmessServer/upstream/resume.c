@@ -9,20 +9,15 @@ void vmessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->line_kind == kVmessServerLineKindUdpRemote)
-    {
-        return;
-    }
+    assert(ls->line_kind != kVmessServerLineKindUdpRemote);
 
     ls->response_paused = false;
 
     if (UNLIKELY(ls->phase == kVmessServerPhaseFallback))
     {
         tunnel_t *fallback = ((vmessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel;
-        if (LIKELY(fallback != NULL))
-        {
-            tunnelUpStreamResume(fallback, l);
-        }
+        assert(fallback != NULL);
+        tunnelUpStreamResume(fallback, l);
         return;
     }
 

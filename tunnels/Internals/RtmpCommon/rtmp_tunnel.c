@@ -399,11 +399,11 @@ void rtmpStartCarrier(tunnel_t *t, line_t *l)
 void rtmpNextEstablished(tunnel_t *t, line_t *l)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (ls->session == NULL || ls->draining_from != kRtmpOpen)
+    assert(ls->session != NULL && ls->next_admitted);
+    if (ls->draining_from != kRtmpOpen)
     {
         return;
     }
-    assert(ls->next_admitted);
 
     tunnelPrevDownStreamEst(t, l);
 }

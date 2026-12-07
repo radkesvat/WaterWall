@@ -112,7 +112,6 @@ typedef struct softiplimiter_lstate_s
     softiplimiter_ip_key_t ip_key;
     softiplimiter_phase_t  phase;
     bool                   admitted;
-    bool                   next_init_sent;
     bool                   ip_key_valid;
     next_init_gate_t       gate;
     bool           transport_est_sent;

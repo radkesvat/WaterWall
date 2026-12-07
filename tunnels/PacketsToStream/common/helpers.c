@@ -306,7 +306,9 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
                                        line_t *stream_line)
 {
-    if (stream_line != NULL && ls->line == stream_line && ! ls->paused)
+    assert(stream_line != NULL && ls->line == stream_line);
+    discard stream_line;
+    if (! ls->paused)
     {
         // A former stream may have paused this persistent packet producer. Est
         // does not release that hold; repeatable Resume needs no extra latch.

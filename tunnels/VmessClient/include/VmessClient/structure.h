@@ -88,10 +88,10 @@ typedef struct vmessclient_lstate_s
     address_context_t       target_addr;
     first_payload_window_t  first_payload;
     bool                    request_sent, carrier_paused;
-    bool                    response_complete, transmitting, receiving, closing;
+    bool                    response_complete, transmitting, receiving;
     /* Storage belongs to the outer synchronous close frame. */
     struct vmessclient_close_context_s *close_context;
-    bool                                prev_finished, next_finished, stats_counted, reason_recorded;
+    bool                                stats_counted, reason_recorded;
     vmess_packet_addr_t                 packet_target;
     vmess_body_ctx_t                    output_crypto, input_crypto;
     uint8_t                             response_key[16], response_iv[16], response_marker;

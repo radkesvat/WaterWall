@@ -5,11 +5,7 @@ void vlessclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->phase != kVlessClientPhaseClosed);
-    if (UNLIKELY(ls->kind == kVlessClientLineKindUdpApplication))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect && ls->response_complete && ! ls->receiving)
     {
         tunnelPrevDownStreamPayload(t, l, buf);

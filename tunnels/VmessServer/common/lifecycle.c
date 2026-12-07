@@ -166,7 +166,8 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
     bool      use_target = ls->phase == kVmessServerPhaseFallback;
     tunnel_t *target     = use_target ? ((vmessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
 
-    if (origin == kVmessServerCloseFromPrev && use_target && target != NULL)
+    assert(! use_target || target != NULL);
+    if (origin == kVmessServerCloseFromPrev && use_target)
     {
         vmessserverCloseFallbackFromUpstream(t, l, ls, target);
         return;

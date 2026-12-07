@@ -10,12 +10,7 @@ void softiplimiterTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (UNLIKELY(ls->phase != kSoftIpLimiterPhaseEstablished))
-    {
-        lineReuseBuffer(l, buf);
-        softiplimiterCloseLine(t, l, kSoftIpLimiterCloseFromNext);
-        return;
-    }
+    assert(ls->phase == kSoftIpLimiterPhaseEstablished);
 
     softiplimiter_table_result_t result = {0};
     if (UNLIKELY(! softiplimiterTouchLine(t, ls, softiplimiterNowMs(), &result)))

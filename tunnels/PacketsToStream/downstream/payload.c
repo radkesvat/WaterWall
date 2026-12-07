@@ -8,11 +8,7 @@ void packetstostreamTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
 
-    if (ls->line != l || ls->read_stream.pool == NULL)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(ls->line == l && ls->read_stream.pool != NULL);
 
     const ipv4stream_input_result_t admission = ipv4streamInputAdmit(&ls->read_input, &ls->read_stream, buf);
     if (admission == kIpv4StreamInputRejected)

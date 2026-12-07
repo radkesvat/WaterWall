@@ -29,11 +29,7 @@ void httpclientTunnelUpStreamPause(tunnel_t *t, line_t *l)
         return;
     }
 
-    // The created upload/download legs have no real prev tunnel to pause.
-    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
-    {
-        return;
-    }
+    assert(ls->split_role != kHttpClientSplitRoleUpload && ls->split_role != kHttpClientSplitRoleDownload);
 
     tunnelNextUpStreamPause(t, l);
 }

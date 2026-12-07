@@ -29,10 +29,7 @@ void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->split_role == kHttpClientSplitRoleUpload || ls->split_role == kHttpClientSplitRoleDownload)
-    {
-        return;
-    }
+    assert(ls->split_role != kHttpClientSplitRoleUpload && ls->split_role != kHttpClientSplitRoleDownload);
 
     tunnelNextUpStreamResume(t, l);
 }

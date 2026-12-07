@@ -98,7 +98,8 @@ static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origi
     bool      use_target = ls->phase == kVlessServerPhaseFallback;
     tunnel_t *target     = use_target ? ((vlessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
 
-    if (origin == kVlessServerCloseFromPrev && use_target && target != NULL)
+    assert(! use_target || target != NULL);
+    if (origin == kVlessServerCloseFromPrev && use_target)
     {
         vlessserverCloseFallbackFromUpstream(t, l, ls, target);
         return;

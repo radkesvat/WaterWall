@@ -11,9 +11,7 @@ void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
             tunnelPrevDownStreamResume(t, ls->split_upload_line);
         return;
     }
-    if (ls->split_role == kHttpServerSplitRoleNone)
-    {
-        ls->service_read_paused = false;
-    }
+    assert(ls->split_role == kHttpServerSplitRoleNone);
+    ls->service_read_paused = false;
     tunnelPrevDownStreamResume(t, l);
 }

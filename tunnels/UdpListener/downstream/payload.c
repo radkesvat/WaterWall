@@ -22,15 +22,6 @@ void udplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->source_kind == kUdpListenerSourceDynamic)
     {
-        udplistener_tstate_t *ts  = tunnelGetState(t);
-        wid_t                 wid = lineGetWID(l);
-
-        if (wid >= ts->workers_count)
-        {
-            lineReuseBuffer(l, buf);
-            return;
-        }
-
         udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, ls->dynamic_handle);
         if (ep != NULL && ep->line == l && ep->state == kDynamicEndpointActive && ep->wio != NULL &&
             ! wioIsClosed(ep->wio) && ls->bound_local_port != 0 && ep->bound_local_port == ls->bound_local_port &&

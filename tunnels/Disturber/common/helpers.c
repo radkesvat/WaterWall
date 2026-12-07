@@ -153,19 +153,25 @@ static void disturberCloseNormalLine(tunnel_t *t, line_t *l)
 
 void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_payload_direction_e direction)
 {
-    disturber_tstate_t           *ts       = tunnelGetState(t);
-    disturber_lstate_t           *ls       = lineGetState(l, t);
-    disturber_direction_lstate_t *dir_ls   = disturberGetDirectionState(ls, direction);
-    LineTaskFnWithBuf             forward  = disturberGetForwardPayloadFn(direction);
-    const char                   *dir_name = disturberDirectionName(direction);
+    disturber_tstate_t           *ts     = tunnelGetState(t);
+    disturber_lstate_t           *ls     = lineGetState(l, t);
+    disturber_direction_lstate_t *dir_ls = disturberGetDirectionState(ls, direction);
+    LineTaskFnWithBuf             forward =
+        direction == kDisturberPayloadDirectionUpstream ? tunnelNextUpStreamPayload : tunnelPrevDownStreamPayload;
+    const char *dir_name = disturberDirectionName(direction);
 
+    if (! dir_ls->publication_open)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     if (! disturberDirectionIsEnabled(ts, direction))
     {
         forward(t, l, buf);
         return;
     }
 
-    if (! dir_ls->publication_open || dir_ls->is_deadhang)
+    if (dir_ls->is_deadhang)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -253,8 +259,9 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
              (unsigned int) delay_ms,
              ts->chance_payload_delay);
         /* Fault-injection delay traffic is intentionally lossy on refusal. */
-        const line_task_submit_result_e result = lineScheduleDelayedTaskWithBuf(l, forward, delay_ms, t, buf, NULL);
-        discard                         result;
+        const line_task_submit_result_e result =
+            lineScheduleDelayedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
+        discard result;
         if (dup_buf != NULL)
         {
             disturberScheduleForwardPayload(t, l, dup_buf, direction);

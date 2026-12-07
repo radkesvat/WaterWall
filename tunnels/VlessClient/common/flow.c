@@ -97,8 +97,7 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     assert(ls->phase != kVlessClientPhaseClosed);
-    if (ls->kind == kVlessClientLineKindUdpApplication)
-        return;
+    assert(ls->kind != kVlessClientLineKindUdpApplication);
     if (ls->kind == kVlessClientLineKindDirect)
     {
         if (paused)

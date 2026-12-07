@@ -13,8 +13,7 @@ bool vmessclientAssociationAlive(tunnel_t *t, line_t *next_line, line_t *prev_li
 void vmessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->request_sent ||
-        ! firstPayloadWindowIsDue(&ls->first_payload) ||
+    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
         (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused) ||
         ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
         return;
@@ -78,7 +77,8 @@ void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *
 void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->kind == kVmessClientLineKindUdpApplication)
+    assert(ls->kind != kVmessClientLineKindUdpApplication);
+    if (ls->phase == kVmessClientPhaseClosed)
         return;
     if (ls->kind == kVmessClientLineKindDirect)
     {
@@ -111,7 +111,7 @@ void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 void vmessclientTransmit(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->transmitting)
+    if (ls->phase == kVmessClientPhaseClosed || ls->transmitting)
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
     lineRef(l);

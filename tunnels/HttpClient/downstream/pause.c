@@ -20,8 +20,9 @@ void httpclientTunnelDownStreamPause(tunnel_t *t, line_t *l)
 
     // A pause arriving on the upload transport means its next (the server's upload connection)
     // cannot accept the request body fast enough, so we must slow the body source: main's prev.
-    if (ls->split_role == kHttpClientSplitRoleUpload && ls->split_main_line != NULL)
+    if (ls->split_role == kHttpClientSplitRoleUpload)
     {
+        assert(ls->split_main_line != NULL);
         tunnelPrevDownStreamPause(t, ls->split_main_line);
         return;
     }

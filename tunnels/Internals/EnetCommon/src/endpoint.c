@@ -374,7 +374,8 @@ void enetEndpointApplicationEst(tunnel_t *t, line_t *line)
     assert(ls->role == kEnetApplicationLine && ls->association != NULL);
     enet_association_t           *a  = ls->association;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    if (ts->output->carrier_est != NULL && a->carrier != NULL && ! a->application_established)
+    assert(ts->role == kEnetServerEndpoint && ts->output->carrier_est != NULL);
+    if (a->carrier != NULL && ! a->application_established)
     {
         a->application_established = true;
         endpointSignal(t, a->carrier, ts->output->carrier_est);

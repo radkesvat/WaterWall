@@ -4,12 +4,6 @@
 
 void connectionfisherserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->phase != kConnectionFisherServerPhaseEstablished)
-    {
-        return;
-    }
-
+    assert(((connectionfisherserver_lstate_t *) lineGetState(l, t))->phase == kConnectionFisherServerPhaseEstablished);
     tunnelPrevDownStreamEst(t, l);
 }

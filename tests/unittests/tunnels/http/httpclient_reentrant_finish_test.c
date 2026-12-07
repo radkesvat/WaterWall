@@ -6,6 +6,7 @@
  * Cases: caseFinishDuringFirstFinalChunkStopsRemainingOutput,
  * caseSplitFinishAbsorbsCompanionBackpressure, caseSplitFailureClosesSiblingDuringFinish,
  * caseSplitFinishClosesSiblingDuringFinalPayload, caseSplitUploadFinishKeepsTheResponse,
+ * caseSplitPayloadDistinguishesUploadAndDownloadRoles, caseSplitRetiringDownloadRecyclesLateInput,
  * caseSplitUploadFinishDuringDownloadInit
  * Checks: Assertion labels include: HttpClient sent payload after the next direction finished; split upload
  * transport received Finish twice; split download transport received Finish twice; unexpected line
@@ -649,6 +650,95 @@ static void caseSplitUploadFinishDuringDownloadInit(void)
     twfWorkerEnvTeardown(&fixture.env);
 }
 
+static line_t *g_split_prev_payload_line;
+
+static void recordSplitPrevPayloadLine(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    g_split_prev_payload_line = line;
+    twfPrevPayload(prev, line, buf);
+}
+
+static void caseSplitPayloadDistinguishesUploadAndDownloadRoles(void)
+{
+    httpclient_split_fixture_t fixture;
+    splitFixtureSetup(&fixture);
+
+    g_split_prev_payload_line      = NULL;
+    fixture.prev->fnPayloadD       = recordSplitPrevPayloadLine;
+    uint8_t response_capture[16]   = {0};
+    fixture.trace.capture          = response_capture;
+    fixture.trace.capture_capacity = sizeof(response_capture);
+    const char *response           = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    const uint32_t recycles_before = twfRecycleCount();
+    sbuf_t        *upload_resp     = splitBytes(&fixture, response);
+    httpclientTunnelDownStreamPayload(fixture.http, fixture.upload_line, upload_resp);
+
+    twfRequire(g_split_prev_payload_line == NULL, "upload-line response targeted an application line");
+    twfRequireEqualU32(fixture.trace.prev_payload, 0, "upload-line response reached the application");
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 0, "upload-line response forwarded payload bytes");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "upload-line response closed main");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "upload-line response closed a transport");
+    twfRequire(twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, upload_resp),
+               "upload-line response was not recycled");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "upload-line response was not recycled once");
+    httpclient_lstate_t *upload_ls = lineGetState(fixture.upload_line, fixture.http);
+    twfRequire(! upload_ls->h1_headers_parsed && bufferstreamIsEmpty(&upload_ls->in_stream),
+               "upload-line response entered HTTP parser");
+    twfRequire(lineIsAlive(fixture.main_line) && lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line),
+               "upload-line response closed a split line");
+
+    httpclientTunnelDownStreamPayload(fixture.http, fixture.download_line, splitBytes(&fixture, response));
+
+    twfRequireEqualU32(fixture.trace.prev_payload, 1, "download-line response did not arrive exactly once");
+    twfRequire(g_split_prev_payload_line == fixture.main_line,
+               "download-line response did not arrive on the exact borrowed main line");
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 5, "download-line response delivered the wrong length");
+    twfRequire(fixture.trace.capture_len == 5 && memoryEqual(response_capture, "hello", 5),
+               "download-line response body was corrupted");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "valid download response closed main");
+    twfRequire(lineIsAlive(fixture.main_line) && lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line),
+               "valid download response closed a split line");
+
+    fixture.trace.capture          = fixture.final_chunk;
+    fixture.trace.capture_len      = 0;
+    fixture.trace.capture_capacity = kHttp1FinalChunkSize;
+    finishSplitMainFromOwner(fixture.prev, fixture.main_line);
+    splitFixtureDispatchCloses(&fixture);
+    g_split_prev_payload_line = NULL;
+    splitFixtureTeardown(&fixture);
+}
+
+static void caseSplitRetiringDownloadRecyclesLateInput(void)
+{
+    httpclient_split_fixture_t fixture;
+    splitFixtureSetup(&fixture);
+
+    finishSplitMainFromOwner(fixture.prev, fixture.main_line);
+    twfRequire(! lineIsAlive(fixture.main_line), "main line remained alive after owner Finish");
+    twfRequire(lineIsAlive(fixture.download_line), "download line died before deferred close");
+    twfRequire(fixture.worker.split_close_timer != NULL && ! list_empty(&fixture.worker.split_closes),
+               "split transports were not queued for deferred close");
+    twfRequireEqualU32(fixture.trace.len, 0, "main Finish emitted callbacks before deferred close");
+
+    const uint32_t recycles_before = twfRecycleCount();
+    sbuf_t        *late            = splitBytes(&fixture, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    httpclientTunnelDownStreamPayload(fixture.http, fixture.download_line, late);
+
+    twfRequire(twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, late),
+               "late download input on retiring transport was not recycled");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "late download input was not recycled once");
+    twfRequireEqualU32(fixture.trace.len, 0, "late download input produced an unexpected callback");
+    twfRequireEqualU32(fixture.trace.prev_payload, 0, "late download input produced an application payload");
+    twfRequireEqualU32(fixture.trace.prev_est, 0, "late download input produced an application Est");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "late download input produced an application Finish");
+    twfRequire(lineIsAlive(fixture.download_line), "late download input destroyed the awaiting transport early");
+
+    splitFixtureDispatchCloses(&fixture);
+    twfRequireEqualText(fixture.trace.seq, "PPPFF", "deferred close did not settle normal upload/download teardown");
+    splitFixtureTeardown(&fixture);
+}
+
 int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "fixture random initialization failed");
@@ -665,5 +755,7 @@ int main(void)
     caseSplitShutdownSettlesDeferredClose(true);
     caseSplitShutdownClosesActiveTrio();
     TEST_RUN_CASE(caseSplitUploadFinishDuringDownloadInit);
+    TEST_RUN_CASE(caseSplitPayloadDistinguishesUploadAndDownloadRoles);
+    TEST_RUN_CASE(caseSplitRetiringDownloadRecyclesLateInput);
     return 0;
 }

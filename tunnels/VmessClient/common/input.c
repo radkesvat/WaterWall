@@ -158,7 +158,7 @@ malformed:
 void vmessclientReceive(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || ls->closing || ls->receiving)
+    if (ls->phase == kVmessClientPhaseClosed || ls->receiving)
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
     lineRef(l);

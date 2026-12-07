@@ -7,6 +7,7 @@ void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     socks5serverRequireCurrentLineWorker(l, "upstream Payload");
     socks5server_lstate_t *ls = lineGetState(l, t);
 
+    assert(ls->kind != kSocks5ServerLineKindUdpRemote);
     switch (ls->kind)
     {
     case kSocks5ServerLineKindControlTcp:
@@ -44,11 +45,6 @@ void socks5serverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     case kSocks5ServerLineKindUdpClient:
         socks5serverHandleUdpClientPayload(t, l, ls, buf);
-        return;
-
-    case kSocks5ServerLineKindUdpRemote:
-        LOGE("Socks5Server: kSocks5ServerLineKindUdpRemote is not expected to receive upstream payload; dropping");
-        lineReuseBuffer(l, buf);
         return;
 
     case kSocks5ServerLineKindRejected:

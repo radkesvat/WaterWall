@@ -2,9 +2,8 @@
 
 void softiplimiterTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
-    softiplimiter_lstate_t *ls = lineGetState(l, t);
-    if (softiplimiterPhaseForwards(ls->phase))
-    {
-        tunnelPrevDownStreamPause(t, l);
-    }
+    const softiplimiter_lstate_t *ls = lineGetState(l, t);
+    assert(softiplimiterPhaseForwards(ls->phase));
+    discard ls;
+    tunnelPrevDownStreamPause(t, l);
 }

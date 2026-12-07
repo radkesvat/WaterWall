@@ -42,11 +42,7 @@ void wireguardserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *pac
 {
     server_t      *state = tunnelGetState(t);
     server_line_t *ls    = lineGetState(line, t);
-    if (UNLIKELY(ls->ingress == NULL))
-    {
-        lineReuseBuffer(line, packet);
-        return;
-    }
+    assert(ls->ingress != NULL);
     if (UNLIKELY(atomicLoad(&ls->ingress->closing)))
     {
         lineReuseBuffer(line, packet);

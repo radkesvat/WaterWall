@@ -4,11 +4,7 @@
 void connectionfisherserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(ls->phase == kConnectionFisherServerPhaseClosing))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(ls->phase != kConnectionFisherServerPhaseClosing);
     if (UNLIKELY(sbufGetLength(buf) == 0))
     {
         lineReuseBuffer(l, buf);

@@ -18,8 +18,9 @@ void httpclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->split_role == kHttpClientSplitRoleDownload && ls->split_main_line != NULL)
+    if (ls->split_role == kHttpClientSplitRoleDownload)
     {
+        assert(ls->split_main_line != NULL);
         tunnelPrevDownStreamEst(t, ls->split_main_line);
         return;
     }

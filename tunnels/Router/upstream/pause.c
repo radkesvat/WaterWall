@@ -16,8 +16,9 @@ void routerTunnelUpStreamPause(tunnel_t *t, line_t *l)
     {
         tunnelUpStreamPause(ls->target, l);
     }
-    else if (ls->route == kRouterRouteDefault)
+    else
     {
+        assert(ls->route == kRouterRouteDefault);
         tunnelNextUpStreamPause(t, l);
     }
 }

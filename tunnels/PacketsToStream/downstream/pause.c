@@ -7,7 +7,8 @@ void packetstostreamTunnelDownStreamPause(tunnel_t *t, line_t *l)
     line_t                 *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     packetstostream_lstate_t *ls        = lineGetState(packet_line, t);
 
-    if (ls->line == l && ! ls->paused)
+    assert(ls->line == l);
+    if (! ls->paused)
     {
         ls->paused = true;
         tunnelPrevDownStreamPause(t, packet_line);

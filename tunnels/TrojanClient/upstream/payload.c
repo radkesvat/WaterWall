@@ -6,7 +6,8 @@ void trojanclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls     = lineGetState(l, t);
     uint32_t               length = sbufGetLength(buf);
-    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed || ls->kind == kTrojanClientLineKindUdpCarrier ||
+    assert(ls->kind != kTrojanClientLineKindUdpCarrier);
+    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed ||
                  (ls->kind == kTrojanClientLineKindUdpApplication && (length > kTrojanClientUdpMaxPacket)) ||
                  (ls->kind == kTrojanClientLineKindDirect && length == 0)))
     {

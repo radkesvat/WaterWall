@@ -745,7 +745,7 @@ static void testServerDeferredFinishSuppressesIncomingPayload(void)
 
     tlsserverTunnelDownStreamFinish(fixture.tls, fixture.line);
     ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(ls->downstream_finishing && ls->downstream_finish_deferred &&
+    requireServer(ls->upstream_finished && ls->downstream_finish_deferred &&
                       tlsrecordshapingOutputQueueCount(&ls->shaping_output) >= 2,
                   "server Finish was not deferred behind application data and close_notify");
 
@@ -792,29 +792,30 @@ static void testServerPeerFinishSuppressesBackpressureCallbacks(void)
     server_delay_fixture_t fixture;
     serverFixtureSetup(&fixture);
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    ls->upstream_finished  = true;
+    while (tlsrecordshapingOutputQueueBytes(&ls->shaping_output) < kTlsRecordShapingQueueHighWatermark)
+    {
+        serverQueueRecord(&fixture, 18000);
+    }
+    tlsserverTunnelDownStreamFinish(fixture.tls, fixture.line);
+    requireServer(ls->upstream_finished && ls->downstream_finish_deferred && ls->shaping_producer_paused &&
+                      fixture.context.next_pause == 0,
+                  "server sent shaping Pause toward the peer-finished side");
 
     tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, incoming, sizeof(incoming)));
     requireServer(fixture.context.next_payload == 0,
                   "server forwarded Payload toward the peer-finished cleartext side");
 
-    while (tlsrecordshapingOutputQueueBytes(&ls->shaping_output) < kTlsRecordShapingQueueHighWatermark)
-    {
-        serverQueueRecord(&fixture, 18000);
-    }
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false) && ls->shaping_producer_paused &&
-                      fixture.context.next_pause == 0,
-                  "server sent shaping Pause toward the peer-finished side");
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true) && ! ls->shaping_producer_paused &&
-                      fixture.context.next_resume == 0,
-                  "server sent shaping Resume toward the peer-finished side");
-
     tlsserverTunnelUpStreamPause(fixture.tls, fixture.line);
     tlsserverTunnelUpStreamResume(fixture.tls, fixture.line);
     requireServer(fixture.context.next_pause == 0 && fixture.context.next_resume == 0,
-                  "server forwarded wire Resume toward the peer-finished side");
+                  "server forwarded wire pressure toward the peer-finished side");
 
-    tlsserverLinestateDestroy(ls);
+    tlsserverCancelShapedOutputTimer(ls);
+    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true) && ! ls->shaping_producer_paused &&
+                      fixture.context.next_resume == 0,
+                  "server sent shaping Resume toward the peer-finished side");
+    requireServer(! tlsserverTryCompleteDeferredFinish(fixture.tls, fixture.line, ls),
+                  "server deferred Finish did not complete when its queue emptied");
     serverFixtureTeardown(&fixture);
 }
 
@@ -859,14 +860,15 @@ static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay
     if (delay_ms != 0)
     {
         ls = lineGetState(fixture.line, fixture.tls);
-        requireServer(ls->downstream_finishing && ls->downstream_finish_deferred && ls->shaping_output_timer != NULL &&
+        requireServer(ls->upstream_finished && ls->downstream_finish_deferred && ls->shaping_output_timer != NULL &&
                           fixture.context.prev_payload == 0 && fixture.context.prev_finish == 0,
                       "peer close_notify did not preserve delayed ciphertext before frontend Finish");
-        static const uint8_t late_plaintext[] = "discard-after-peer-close-notify";
-        tlsserverTunnelDownStreamPayload(
-            fixture.tls, fixture.line, serverMakeBytes(&fixture, late_plaintext, sizeof(late_plaintext)));
-        requireServer(ls->downstream_finish_deferred && fixture.context.prev_finish == 0,
-                      "late plaintext interrupted the already accepted peer-close drain");
+        static const uint8_t incoming[] = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
+        tlsserverTunnelUpStreamPayload(
+            fixture.tls, fixture.line, serverMakeBytes(&fixture, incoming, sizeof(incoming)));
+        requireServer(ls->downstream_finish_deferred && fixture.context.prev_finish == 0 &&
+                          fixture.context.next_payload == 0,
+                      "late wire data interrupted the already accepted peer-close drain");
         requireServer(tlsserverFlushPendingDownQueue(fixture.tls, fixture.line, ls) &&
                           bufferqueueGetEntryCount(&ls->pending_down) == 2,
                       "peer-close drain started encrypting retained pre-handshake plaintext");

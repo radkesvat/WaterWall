@@ -11,10 +11,5 @@ void vmessclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->kind == kVmessClientLineKindUdpApplication)
-    {
-        return;
-    }
-
     vmessclientOnNextEstablished(t, l, ls);
 }
