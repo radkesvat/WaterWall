@@ -4,9 +4,7 @@ static void destroyChild(node_t *node, tunnel_t *child)
 {
     if (child != NULL)
         tunnelOwnedChildDestroy(child);
-    memoryFree(node->name);
-    memoryFree(node->type);
-    memoryFree(node->next);
+    nodeClearChild(node);
 }
 
 void wireguardserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)

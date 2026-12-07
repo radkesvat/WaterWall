@@ -2166,13 +2166,19 @@ static void testUdpSpliceCapabilities(void)
         require(nodes[i].layer_group == (i == 0 || i == 2 ? kNodeLayerAnything : kNodeLayer4),
                 "UDP capability changed layer");
     }
+    cJSON *settings = cJSON_Parse("{\"enabled\":true}");
+    require(settings != NULL, "failed to create child settings fixture");
+    nodes[3].name      = nodes[3].type;
+    nodes[3].hash_name = nodes[3].hash_type;
     node_t children[4];
     require(
-        nodeConfigureChild(&children[0], nodeTcpListenerGet(), &nodes[3], ".tcp", kNodeChildLinkOwnerSelf, NULL) &&
+        nodeConfigureChild(&children[0], nodeTcpListenerGet(), &nodes[3], ".tcp", kNodeChildLinkOwnerSelf, settings) &&
             nodeConfigureChild(&children[1], nodeUdpListenerGet(), &nodes[3], ".udp", kNodeChildLinkOwnerSelf, NULL) &&
             nodeConfigureChild(&children[2], nodeTcpConnectorGet(), &nodes[4], ".tcp", kNodeChildLinkNone, NULL) &&
             nodeConfigureChild(&children[3], nodeUdpConnectorGet(), &nodes[4], ".udp", kNodeChildLinkNone, NULL),
         "combined wrapper child configuration");
+    require(children[0].next != NULL && children[0].node_settings_json == settings,
+            "child configuration did not set a private link and borrow settings");
     for (unsigned blocked = 0; blocked < 2; ++blocked)
         for (unsigned packet = 0; packet < 2; ++packet)
         {
@@ -2196,10 +2202,20 @@ static void testUdpSpliceCapabilities(void)
         }
     for (unsigned i = 0; i < 4; ++i)
     {
-        memoryFree(children[i].name);
-        memoryFree(children[i].next);
-        memoryFree(children[i].type);
+        nodeClearChild(&children[i]);
+        require(children[i].name == NULL && children[i].next == NULL && children[i].type == NULL &&
+                    children[i].hash_name == 0 && children[i].hash_next == 0 && children[i].node_settings_json == NULL,
+                "child cleanup did not clear owned identity and borrowed settings references");
     }
+    require(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(settings, "enabled")),
+            "child cleanup changed borrowed settings");
+    cJSON_Delete(settings);
+
+    node_t partial = {.type = stringDuplicate("partial")};
+    nodeClearChild(&partial);
+    require(partial.type == NULL, "partial child cleanup did not clear its type");
+    nodeClearChild(&partial);
+
     for (unsigned i = 0; i < 5; ++i)
         memoryFree(nodes[i].type);
 }

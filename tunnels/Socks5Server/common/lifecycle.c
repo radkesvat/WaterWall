@@ -23,14 +23,6 @@ static void socks5serverDestroyInternalUserController(socks5server_tstate_t *ts)
     ts->user_controller_node.instance = NULL;
 }
 
-static void socks5serverClearInternalNode(node_t *node)
-{
-    memoryFree(node->name);
-    memoryFree(node->type);
-    memoryFree(node->next);
-    memoryZero(node, sizeof(*node));
-}
-
 void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
 {
     line_t *client_line = remote_ls->client_line;
@@ -59,7 +51,7 @@ void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
 {
     socks5serverDestroyInternalUserController(ts);
-    socks5serverClearInternalNode(&ts->user_controller_node);
+    nodeClearChild(&ts->user_controller_node);
 
     if (ts->worker_associations != NULL)
     {

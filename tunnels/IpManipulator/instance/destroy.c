@@ -15,18 +15,13 @@ static void destroyInternalTlsClient(ipmanipulator_tstate_t *state)
         tunnelOwnedChildDestroy(state->internal_tls_client_tunnel);
         state->internal_tls_client_tunnel = NULL;
     }
-    state->internal_tls_client_node.instance = NULL;
-
     if (state->internal_tls_client_settings != NULL)
     {
         cJSON_Delete(state->internal_tls_client_settings);
         state->internal_tls_client_settings = NULL;
     }
 
-    memoryFree(state->internal_tls_client_node.name);
-    memoryFree(state->internal_tls_client_node.type);
-    memoryFree(state->internal_tls_client_node.next);
-    memoryZero(&state->internal_tls_client_node, sizeof(state->internal_tls_client_node));
+    nodeClearChild(&state->internal_tls_client_node);
 
     state->trick_real_sni_tls_client_tunnel    = NULL;
     state->trick_overlap_sni_tls_client_tunnel = NULL;

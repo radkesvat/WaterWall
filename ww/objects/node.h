@@ -329,6 +329,8 @@ static inline char *nodeMakeChildName(const node_t *node, const char *suffix)
     return stringConcat(base, suffix);
 }
 
+/* Adopt the template's owned type and create the child's name and optional next link.
+ * JSON, settings, and configuration references are borrowed. */
 static inline bool nodeConfigureChild(node_t *child, node_t template_node, const node_t *owner, const char *suffix,
                                       node_child_link_mode_t link_mode, struct cJSON *settings)
 {
@@ -376,4 +378,16 @@ static inline bool nodeConfigureChild(node_t *child, node_t template_node, const
     child->node_manager_config = owner->node_manager_config;
     child->instance            = NULL;
     return true;
+}
+
+/* Release a private child's owned metadata and reset the descriptor after its
+ * tunnel has been destroyed. This also handles zeroed or partially set up children.
+ * The owner manages the lifetime of the JSON, settings, and configuration. */
+static inline void nodeClearChild(node_t *child)
+{
+    assert(child != NULL);
+    memoryFree(child->name);
+    memoryFree(child->type);
+    memoryFree(child->next);
+    memoryZero(child, sizeof(*child));
 }

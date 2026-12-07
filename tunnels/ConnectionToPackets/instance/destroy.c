@@ -2,14 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void ctpClearInternalNode(node_t *node)
-{
-    memoryFree(node->name);
-    memoryFree(node->type);
-    memoryFree(node->next);
-    memoryZero(node, sizeof(*node));
-}
-
 static void ctpDestroyInternalDomainResolver(ctp_tstate_t *ts)
 {
     if (ts->domain_resolver_tunnel != NULL)
@@ -25,7 +17,7 @@ static void ctpDestroyInternalDomainResolver(ctp_tstate_t *ts)
     }
 
     dnsPolicyDestroy(&ts->dns_policy);
-    ctpClearInternalNode(&ts->domain_resolver_node);
+    nodeClearChild(&ts->domain_resolver_node);
 }
 
 void ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)

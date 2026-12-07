@@ -86,11 +86,7 @@ void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts)
         ts->user_controller_tunnel = NULL;
     }
 
-    ts->user_controller_node.instance = NULL;
-    memoryFree(ts->user_controller_node.name);
-    memoryFree(ts->user_controller_node.type);
-    memoryFree(ts->user_controller_node.next);
-    memoryZero(&ts->user_controller_node, sizeof(ts->user_controller_node));
+    nodeClearChild(&ts->user_controller_node);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

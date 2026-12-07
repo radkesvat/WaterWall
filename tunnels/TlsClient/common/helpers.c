@@ -998,10 +998,7 @@ void tlsclientTunnelstateDestroy(tlsclient_tstate_t *ts)
     }
     cJSON_Delete(ts->fragment_settings);
     ts->fragment_settings = NULL;
-    memoryFree(ts->fragment_node.name);
-    memoryFree(ts->fragment_node.type);
-    memoryFree(ts->fragment_node.next);
-    memoryZero(&ts->fragment_node, sizeof(ts->fragment_node));
+    nodeClearChild(&ts->fragment_node);
 
     tlsclientFreeSslContextPool(&ts->threadlocal_ssl_contexts);
     tlsclientFreeSslContextPool(&ts->threadlocal_ech_grease_inner_ssl_contexts);

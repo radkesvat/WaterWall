@@ -6,9 +6,7 @@ void httpproxyserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *con
     hps_tstate_t *ts = tunnelGetState(t);
     if (ts->controller)
         tunnelOwnedChildDestroy(ts->controller);
-    memoryFree(ts->controller_node.name);
-    memoryFree(ts->controller_node.type);
-    memoryFree(ts->controller_node.next);
+    nodeClearChild(&ts->controller_node);
     if (ts->users)
     {
         memoryZero(ts->users, ts->user_count * sizeof(*ts->users));

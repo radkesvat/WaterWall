@@ -1,13 +1,5 @@
 #include "structure.h"
 
-static void routerClearInternalNode(node_t *node)
-{
-    memoryFree(node->name);
-    memoryFree(node->type);
-    memoryFree(node->next);
-    memoryZero(node, sizeof(*node));
-}
-
 static void routerDestroyInternalDomainResolver(router_tstate_t *ts)
 {
     if (ts->domain_resolver_tunnel != NULL)
@@ -18,7 +10,7 @@ static void routerDestroyInternalDomainResolver(router_tstate_t *ts)
 
     cJSON_Delete(ts->domain_resolver_settings);
     dnsPolicyDestroy(&ts->dns_policy);
-    routerClearInternalNode(&ts->domain_resolver_node);
+    nodeClearChild(&ts->domain_resolver_node);
 }
 
 void routerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)

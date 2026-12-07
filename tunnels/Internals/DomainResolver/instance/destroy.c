@@ -1,12 +1,5 @@
 #include "structure.h"
 
-static void domainresolverClearChildNode(node_t *node)
-{
-    memoryFree(node->name);
-    memoryFree(node->type);
-    memoryFree(node->next);
-}
-
 void domainresolverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                  context;
@@ -17,8 +10,8 @@ void domainresolverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *cont
         tunnelOwnedChildDestroy(ts->dns_connector);
     if (ts->dns_head != NULL)
         tunnelOwnedChildDestroy(ts->dns_head);
-    domainresolverClearChildNode(&ts->dns_connector_node);
-    domainresolverClearChildNode(&ts->dns_head_node);
+    nodeClearChild(&ts->dns_connector_node);
+    nodeClearChild(&ts->dns_head_node);
     cJSON_Delete(ts->dns_connector_settings);
     memoryFree(ts->dns_servers);
     memoryFree(ts->dns_next);

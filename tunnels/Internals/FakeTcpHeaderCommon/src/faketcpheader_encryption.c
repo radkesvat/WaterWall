@@ -56,8 +56,7 @@ void faketcpheaderEncryptionDestroy(faketcpheader_encryption_t *child)
         }
         cJSON_Delete(child->settings);
     }
-    memoryFree(child->node.name);
-    memoryFree(child->node.type);
-    memoryFree(child->node.next);
-    memoryZero(child, sizeof(*child));
+    nodeClearChild(&child->node);
+    child->tunnel   = NULL;
+    child->settings = NULL;
 }
