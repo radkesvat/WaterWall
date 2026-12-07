@@ -354,27 +354,9 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), packet_wid);
     assert(packet_line != NULL && lineIsOnCurrentWorker(packet_line));
     buffer_pool_t *pool   = lineGetBufferPool(packet_line);
-    sbuf_t        *buf    = bufferpoolGetBestFit(pool, p->tot_len, bufferpoolGetLargeBufferPadding(pool));
-    const uint32_t length = p->tot_len;
-    uint32_t       copied = 0;
-    /* Stop at this packet, even if next points into a pbuf packet queue. Empty
-     * spans are legal. No lwIP storage escapes to the device writer. */
-    for (const struct pbuf *span = p; span != NULL && copied < length; span = span->next)
-    {
-        const uint32_t count = min((uint32_t) span->len, length - copied);
-        if (count != 0)
-        {
-            uint8_t *destination = sbufGetMutablePtr(buf) + copied;
-            if (count < 64)
-                memoryCopy(destination, span->payload, count);
-            else
-                memoryCopyLarge(destination, span->payload, count);
-            copied += count;
-        }
-        if (span->tot_len == span->len)
-            break;
-    }
-    if (UNLIKELY(copied != length))
+    const uint16_t length = p->tot_len;
+    sbuf_t        *buf    = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    if (UNLIKELY(pbufLargeCopyToPtr(p, sbufGetMutablePtr(buf)) != length))
     {
         lineReuseBuffer(packet_line, buf);
         quiescenceGateLeave(&state->output_gate);

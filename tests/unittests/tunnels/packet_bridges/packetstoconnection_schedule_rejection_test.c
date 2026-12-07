@@ -5,7 +5,7 @@
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseOwnerRetryRefusalPublishesAndDrainsOwnedLine, caseErrorClearsRouteBeforeTerminalClose,
  * caseCreditedDeliveryRefusalRollsBackCreditAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
- * caseResumeWaitsForDeliveryHeadroom, caseScaledSendCapacity, casePacketOutput
+ * caseResumeWaitsForDeliveryHeadroom, caseScaledSendCapacity, casePacketOutput including short pbuf refusal
  * Checks: Assertion labels include: test engine entry refused; PacketsToConnection read PCB statistics
  * without the owner engine; lwIP did not publish TCP PCB pool statistics; PacketsToConnection submitted
  * an unexpected no-buffer task
@@ -720,16 +720,35 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained)
     struct netif              netif = {.state = &route};
     for (unsigned i = 0; i < sizeof(output_bytes); ++i)
         output_bytes[i] = (uint8_t) i;
-    struct pbuf following = {.payload = (void *) 1, .len = 100, .tot_len = 100};
-    struct pbuf tail      = {.payload = output_bytes + 17, .len = 240, .tot_len = 240, .next = &following};
-    struct pbuf empty     = {.payload = NULL, .len = 0, .tot_len = 240, .next = &tail};
-    struct pbuf head      = {
-             .payload = output_bytes, .len = chained ? 17 : 257, .tot_len = 257, .next = chained ? &empty : &following};
+    uint8_t     following_byte = 0xff;
+    struct pbuf following      = {.payload = &following_byte, .len = 1, .tot_len = 1};
+    struct pbuf tail           = {.payload = output_bytes + 17, .len = 240, .tot_len = 240, .next = &following};
+    struct pbuf empty          = {.payload = NULL, .len = 0, .tot_len = 240, .next = &tail};
+
+    struct pbuf head = {
+        .payload = output_bytes,
+        .len     = chained ? 17 : 257,
+        .tot_len = 257,
+        .next    = chained ? &empty : &following,
+    };
     output_messages = output_deliveries = output_allocations = 0;
     output_inline                                            = certified;
     output_refuse                                            = settlement == 1;
     output_probe                                             = true;
     enterEngine();
+    if (chained && ! certified && settlement == 0)
+    {
+        struct pbuf short_packet = head;
+        ++short_packet.tot_len;
+        twfRequire(ptcNetifOutput(&netif, &short_packet, NULL) == ERR_BUF,
+                   "short pbuf packet consumed a byte from the following packet");
+        twfRequire(output_messages == 0 && output_deliveries == 0, "short pbuf packet was published");
+        twfRequire(g_twf_buffers.total_acquired == 1 && g_twf_buffers.total_recycled == 1,
+                   "short pbuf packet did not recycle its destination exactly once");
+        twfRequireNoLeakedBuffers();
+        twfBufferLedgerReset();
+        output_allocations = 0;
+    }
     err_t result = ptcNetifOutput(&netif, &head, NULL);
     leaveEngine();
     output_probe = false;
