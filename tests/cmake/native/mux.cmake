@@ -220,6 +220,7 @@ if(TARGET StreamToPackets)
   target_link_options(streamtopackets_ownership_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
+    "-Wl,--wrap=sendWorkerMessageForceQueueRetainOnRefusal"
   )
   target_link_libraries(streamtopackets_ownership_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests streamtopackets_ownership_test)

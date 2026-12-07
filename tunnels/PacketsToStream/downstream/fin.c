@@ -13,7 +13,11 @@ void packetstostreamTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
     // Local close detaches the carrier before notifying next, which cannot reflect Finish.
-    assert(ls->line == l);
+    if (UNLIKELY(ls->line != l))
+    {
+        LOGF("PacketsToStream: downstream Finish did not target the attached output stream");
+        abortProgramNow(1);
+    }
 
     LOGD("PacketsToStream: got fin, recreating line");
     packetstostreamResetOutputLineState(t, packet_line, ls);

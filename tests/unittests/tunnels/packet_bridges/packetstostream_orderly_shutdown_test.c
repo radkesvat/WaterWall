@@ -130,25 +130,26 @@ typedef struct packetstostream_fixture_s
     twf_line_pool_t  stream_line_pool;
 } packetstostream_fixture_t;
 
-static void fixtureSetup(packetstostream_fixture_t *fixture)
+static void fixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode)
 {
     memoryZero(fixture, sizeof(*fixture));
     tosWorkerEnvSetup(&fixture->env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
 
     fixture->p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
     twfRequire(fixture->p2s != NULL, "failed to create the PacketsToStream tunnel");
-    fixture->next = twfCreateNextTunnel(&fixture->trace);
-    fixture->prev = twfCreatePrevTunnel(&fixture->trace);
+    fixture->p2s->fnFinD     = packetstostreamTunnelDownStreamFinish;
+    fixture->p2s->fnPauseD   = packetstostreamTunnelDownStreamPause;
+    fixture->p2s->fnPayloadU = packetstostreamTunnelUpStreamPayload;
+    fixture->next            = twfCreateNextTunnel(&fixture->trace);
+    fixture->prev            = twfCreatePrevTunnel(&fixture->trace);
     tunnelBind(fixture->prev, fixture->p2s);
     tunnelBind(fixture->p2s, fixture->next);
 
     packetstostream_tstate_t *ts = tunnelGetState(fixture->p2s);
     ts->transport_offer          = kAddressContextTransportBoth;
-    ts->sensitive_mode           = true;
+    ts->sensitive_mode           = sensitive_mode;
     ts->interval_ms              = kTestIntervalMs;
     ts->tolerance_ms             = kTestToleranceMs;
-    ts->worker_timers            = fixture->worker_timer_slot;
-    ts->worker_timeout_timers    = fixture->timeout_timer_slot;
 
     // A one-worker chain that only has to answer tunnelchainGetWorkerPacketLine().
     fixture->chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
@@ -172,20 +173,27 @@ static void fixtureSetup(packetstostream_fixture_t *fixture)
     packetstostreamLinestateInitialize(ls, lineGetBufferPool(fixture->packet_line));
     ls->line = fixture->stream_line;
 
-    // A real timer, so the production callback finds its tunnel through the
-    // event user data exactly as the runtime does.
-    fixture->heartbeat_timer =
-        __real_wtimerAdd(getWorkerLoop(0), packetstostreamHeartbeatTimerCallback, kTestIntervalMs, INFINITE);
-    twfRequire(fixture->heartbeat_timer != NULL, "failed to create the test heartbeat timer");
-    weventSetUserData(fixture->heartbeat_timer, fixture->p2s);
-    fixture->worker_timer_slot[0] = fixture->heartbeat_timer;
+    if (sensitive_mode)
+    {
+        ts->worker_timers         = fixture->worker_timer_slot;
+        ts->worker_timeout_timers = fixture->timeout_timer_slot;
+        fixture->heartbeat_timer =
+            __real_wtimerAdd(getWorkerLoop(0), packetstostreamHeartbeatTimerCallback, kTestIntervalMs, INFINITE);
+        twfRequire(fixture->heartbeat_timer != NULL, "failed to create the test heartbeat timer");
+        weventSetUserData(fixture->heartbeat_timer, fixture->p2s);
+        fixture->worker_timer_slot[0] = fixture->heartbeat_timer;
+    }
+    g_recreate_refusals = 0;
 }
 
 static void fixtureTeardown(packetstostream_fixture_t *fixture)
 {
-    weventSetUserData(fixture->heartbeat_timer, NULL);
-    wtimerDelete(fixture->heartbeat_timer);
-    fixture->worker_timer_slot[0] = NULL;
+    if (fixture->worker_timer_slot[0] != NULL)
+    {
+        weventSetUserData(fixture->heartbeat_timer, NULL);
+        wtimerDelete(fixture->heartbeat_timer);
+        fixture->worker_timer_slot[0] = NULL;
+    }
 
     if (fixture->timeout_timer_slot[0] != NULL)
     {
@@ -215,7 +223,7 @@ static void fixtureTeardown(packetstostream_fixture_t *fixture)
 static void heartbeatFixtureSetup(packetstostream_fixture_t *fixture)
 {
     g_now_us = 1000000;
-    fixtureSetup(fixture);
+    fixtureSetup(fixture, true);
     // The test decides when to send PINGs while the reply timer runs on the real loop.
     twfRequire(__real_wtimerReset(fixture->heartbeat_timer, 10 * kTestToleranceMs), "failed to defer heartbeat tick");
 }
@@ -265,7 +273,7 @@ static void closeFlowOutput(void)
     lineRef(stream_line);
     // Exercise the lazy retry paths as well as the queued recreation entry point.
     g_recreate_refusals = 1;
-    packetstostreamTunnelDownStreamFinish(g_flow_fixture->p2s, stream_line);
+    tunnelPrevDownStreamFinish(g_flow_fixture->next, stream_line);
     twfRequire(! lineIsAlive(stream_line), "Finish must destroy the owned normal stream");
     lineUnref(stream_line);
     g_flow_fixture->stream_line = NULL;
@@ -333,9 +341,9 @@ static void flowPrevResume(tunnel_t *t, line_t *l)
     }
 }
 
-static void flowFixtureSetup(packetstostream_fixture_t *fixture)
+static void flowFixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode)
 {
-    fixtureSetup(fixture);
+    fixtureSetup(fixture, sensitive_mode);
     g_flow_fixture            = fixture;
     g_packet_source_paused    = false;
     g_pause_during_init       = false;
@@ -359,7 +367,7 @@ static void caseDroppedPacketConsumesChecksumRequest(void)
                                : "packetstostream failed Init consumes checksum request");
         tosResetProcessApi(true);
         packetstostream_fixture_t fixture;
-        flowFixtureSetup(&fixture);
+        flowFixtureSetup(&fixture, true);
         uint8_t captured[IP_HLEN + 1];
         fixture.trace.capture          = captured;
         fixture.trace.capture_capacity = sizeof(captured);
@@ -405,7 +413,7 @@ static void caseInitReentryKeepsChecksumRequestOnItsPacket(void)
     twfSetCase("packetstostream Init reentry cannot steal the current packet's checksum request");
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
-    flowFixtureSetup(&fixture);
+    flowFixtureSetup(&fixture, true);
     uint8_t captured[2 * (IP_HLEN + 1)];
     fixture.trace.capture          = captured;
     fixture.trace.capture_capacity = sizeof(captured);
@@ -431,9 +439,10 @@ static void caseReplacementReleasesPacketSource(void)
     for (unsigned int paused_init = 0; paused_init < 2; ++paused_init)
     {
         twfSetCase("packetstostream replacement retains only its own Pause");
+        g_now_us = 1000000;
         tosResetProcessApi(true);
         packetstostream_fixture_t fixture;
-        flowFixtureSetup(&fixture);
+        flowFixtureSetup(&fixture, true);
         packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
 
         packetstostreamTunnelDownStreamPause(fixture.p2s, fixture.stream_line);
@@ -445,8 +454,8 @@ static void caseReplacementReleasesPacketSource(void)
         twfRequire(g_packet_source_paused, "reset must not resume a source without a replacement");
 
         g_pause_during_init    = paused_init != 0;
-        ls->recreate_scheduled = true;
-        packetstostreamRecreateOutputLineTask(fixture.p2s, fixture.packet_line);
+        g_now_us += 1000;
+        tosPumpWorker(&fixture.env, 0);
         twfRequire(ls->line == fixture.stream_line && fixture.stream_line != NULL,
                    "recreation must attach the newly initialized stream");
         twfRequire(g_packet_source_paused == (paused_init != 0),
@@ -468,8 +477,9 @@ static void caseLazyReplacementPreservesOutputOrder(void)
     {
         twfSetCase("packetstostream settles current output before Resume releases newer packets");
         tosResetProcessApi(true);
+        g_now_us = 1000000;
         packetstostream_fixture_t fixture;
-        flowFixtureSetup(&fixture);
+        flowFixtureSetup(&fixture, true);
         packetstostream_tstate_t *ts = tunnelGetState(fixture.p2s);
         ts->transport_offer          = heartbeat ? kAddressContextTransportUdp : kAddressContextTransportTcp;
         uint8_t captured[128];
@@ -498,6 +508,19 @@ static void caseLazyReplacementPreservesOutputOrder(void)
                    "Resume must not reorder the active output and queued packet");
         twfRequire(! g_packet_source_paused, "lazy replacement must release the old stream's Pause");
 
+        if (! heartbeat)
+        {
+            /* The lazy replacement may itself finish before the first retry runs. */
+            const unsigned int submissions = g_recreate_submissions;
+            tunnelPrevDownStreamPause(fixture.next, fixture.stream_line);
+            closeFlowOutput();
+            twfRequire(g_recreate_submissions == submissions, "the armed retry should cover the second closure");
+        }
+        g_now_us += 1000;
+        tosPumpWorker(&fixture.env, 0);
+        twfRequire(strcmp(fixture.trace.seq, heartbeat ? "uIPrP" : "uIPrPuIr") == 0,
+                   "the pending retry must recreate exactly once if the replacement has also closed");
+
         fixtureTeardown(&fixture);
         tosRequireNoProcessApiCall();
     }
@@ -508,7 +531,7 @@ static void caseReplacementCallbacksMayClose(void)
     twfSetCase("packetstostream replacement callbacks may synchronously close their owned stream");
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
-    flowFixtureSetup(&fixture);
+    flowFixtureSetup(&fixture, true);
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     packetstostreamTunnelDownStreamPause(fixture.p2s, fixture.stream_line);
     closeFlowOutput();
@@ -540,7 +563,7 @@ static void caseHealthyPingArmsTheTimer(void)
     tosResetProcessApi(true);
 
     packetstostream_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetup(&fixture, true);
 
     packetstostreamTunnelDownStreamPause(fixture.p2s, fixture.stream_line);
     packetstostreamTunnelDownStreamPause(fixture.p2s, fixture.stream_line);
@@ -707,7 +730,7 @@ static void caseHeartbeatHandoffMayReenter(void)
 
     g_now_us = 1000000;
     packetstostream_fixture_t fixture;
-    flowFixtureSetup(&fixture);
+    flowFixtureSetup(&fixture, true);
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     fixture.next->fnPayloadU     = replyDuringPing;
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
@@ -735,7 +758,7 @@ static void caseTimeoutTimerFailure(void)
     tosResetProcessApi(true);
 
     packetstostream_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetup(&fixture, true);
 
     const uint32_t recycles_before = twfRecycleCount();
 
@@ -757,7 +780,8 @@ static void caseTimeoutTimerFailure(void)
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     twfRequire(! ls->awaiting_pong, "a failed arm must not publish awaiting_pong");
     twfRequire(ls->ping_sent_at_us == 0 && ls->pong_deadline_us == 0, "a failed arm must not publish timestamps");
-    twfRequire(! ls->recreate_scheduled, "a timer failure must not schedule an output-line recreation");
+    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle,
+               "a timer failure must not schedule an output-line recreation");
     twfRequire(fixture.timeout_timer_slot[0] == NULL, "the timeout timer slot must stay NULL");
     twfRequire(ls->line == fixture.stream_line, "a timer failure must not drop the output line");
 
@@ -829,39 +853,50 @@ static void caseDueTimeoutTimerRearmRefusalClearsSlot(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseRecreateRefusalRemainsRetryableUntilWorkerStop(void)
+static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
 {
-    twfSetCase("packetstostream recreate refusal remains retryable until worker Stop");
+    twfSetCase(stop_before_retry ? "worker shutdown settles a refused-post recreation timer"
+                                 : "a paused packet source resumes after a refused recreation post");
     tosResetProcessApi(true);
 
+    g_now_us = 1000000;
     packetstostream_fixture_t fixture;
-    fixtureSetup(&fixture);
+    flowFixtureSetup(&fixture, false);
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
 
-    g_recreate_refusals    = 2;
-    g_recreate_submissions = 0;
-    packetstostreamScheduleRecreateOutputLine(fixture.p2s, fixture.packet_line, ls);
+    tunnelPrevDownStreamPause(fixture.next, fixture.stream_line);
+    const unsigned int submissions = g_recreate_submissions;
+    closeFlowOutput();
+    twfRequireEqualU32(g_recreate_submissions - submissions, 1, "Finish must submit one recreation attempt");
+    twfRequire(g_recreate_refusals == 0 && g_packet_source_paused && ls->line == NULL,
+               "the refused post must leave the paused producer waiting for a later turn");
+    twfRequire(ls->recreation == kPacketsToStreamRecreationRetryArmed, "no retry armed on the live worker");
 
-    twfRequire(! ls->recreate_scheduled, "first recreate refusal left the retry latch set");
-    twfRequire(lineIsAlive(fixture.packet_line), "first recreate refusal destroyed the persistent packet line");
-    twfRequireEqualU32(g_recreate_submissions, 1, "first recreate attempt submitted the wrong number of tasks");
+    if (stop_before_retry)
+    {
+        workerMessagesCloseAdmission(getWorker(0));
+        twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to close worker admission");
+        workerMessagesCleanupPending(getWorker(0));
+        packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
+    }
 
-    /* A later packet or heartbeat reaches the same helper. The cleared latch
-     * must permit exactly one new attempt instead of permanently blackholing
-     * this worker. */
-    packetstostreamScheduleRecreateOutputLine(fixture.p2s, fixture.packet_line, ls);
-    twfRequire(! ls->recreate_scheduled, "retry refusal left the recreate latch set");
-    twfRequireEqualU32(g_recreate_submissions, 2, "later activity did not retry recreate exactly once");
-    twfRequireEqualU32(g_recreate_refusals, 0, "recreate retry did not consume both settled refusals");
+    g_now_us += 1000;
+    tosPumpWorker(&fixture.env, 0);
+    if (stop_before_retry)
+    {
+        twfRequire(strcmp(fixture.trace.seq, "u") == 0, "worker shutdown admitted a replacement or resumed the source");
+        twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "worker Stop retained recreation state");
+    }
+    else
+    {
+        twfRequire(ls->line != NULL && ls->line == fixture.stream_line && ! g_packet_source_paused,
+                   "the retry failed to attach a replacement and resume the producer");
+        twfRequire(strcmp(fixture.trace.seq, "uIr") == 0, "expected exactly one replacement Init followed by Resume");
+    }
+    twfRequire(twfLineRefCount(fixture.packet_line) == 1, "recreation retained its packet-line reference");
 
-    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
-    twfRequire(lineIsAlive(fixture.packet_line), "worker Stop destroyed the chain-owned packet line");
-    twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "worker Stop retained recreate or parser state");
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "worker Stop did not close the owned output line once");
-    fixture.stream_line = NULL;
-
-    tosRequireNoProcessApiCall();
     fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
 }
 
 // ---------------------------------------------------------------------------
@@ -874,7 +909,7 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
     tosResetProcessApi(true);
 
     packetstostream_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetup(&fixture, true);
 
     packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
 
@@ -883,12 +918,70 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
 
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     twfRequire(ls->line == NULL, "worker stop retained the owned output line in packet-line state");
-    twfRequire(! ls->recreate_scheduled, "worker stop left output-line recreation scheduled");
+    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle, "worker stop left output-line recreation scheduled");
     twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "worker stop retained packet-line parser state");
 
     /* onWorkerStop performed the owner's logical and physical release. */
     fixture.stream_line = NULL;
     fixtureTeardown(&fixture);
+}
+
+static void caseShutdownRefusesReplacement(void)
+{
+    twfSetCase("packetstostream drops final packet output when shutdown has no live stream");
+    tosResetProcessApi(true);
+
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, true);
+    workerMessagesCloseAdmission(getWorker(0));
+    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to close worker admission");
+
+    tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
+    twfRequireEqualU32(fixture.trace.next_payload, 1, "drain must still allow final bytes on the attached stream");
+
+    line_t *closed = fixture.stream_line;
+    lineRef(closed);
+    tunnelPrevDownStreamFinish(fixture.next, closed);
+    twfRequire(! lineIsAlive(closed), "the output owner must settle Finish before returning");
+    lineUnref(closed);
+    fixture.stream_line = NULL;
+
+    packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
+    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle,
+               "worker refusal must settle the queued recreation attempt");
+    tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('B'));
+    twfRequire(ls->line == NULL, "final packet must not open a replacement during drain");
+
+    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
+    tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('C'));
+    twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "late packet recreated stopped parser state");
+    twfRequire(lineIsAlive(fixture.packet_line), "normal stream Finish and Stop must preserve the packet line");
+    twfRequire(strcmp(fixture.trace.seq, "P") == 0, "shutdown emitted callbacks after the old stream finished");
+
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
+static void wrongLineFinishBody(void *argument)
+{
+    packetstostream_fixture_t fixture;
+    fixtureSetup(&fixture, true);
+    line_t *wrong_line = argument == NULL ? fixture.packet_line : twfLinePoolCreateLine(&fixture.stream_line_pool);
+
+    /* A deliberately invalid successor notification must fail before destroying
+     * the chain's packet line or an unrelated normal line. */
+    lineRef(wrong_line);
+    tunnelPrevDownStreamFinish(fixture.next, wrong_line);
+}
+
+static void caseDownstreamFinishRejectsWrongLine(void)
+{
+    twfSetCase("packetstostream downstream Finish requires the attached output stream");
+    tosResetProcessApi(true);
+    bool unrelated_normal = true;
+    tosRequireChildExit("Finish on the packet line", wrongLineFinishBody, NULL, kTosChildDirectAbort);
+    tosRequireChildExit("Finish on another normal line", wrongLineFinishBody, &unrelated_normal, kTosChildDirectAbort);
+    tosResetProcessApi(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,7 +1214,7 @@ static void refusedHandoffBody(void *argument)
     discard argument;
 
     packetstostream_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetup(&fixture, true);
 
     g_timer_fails = true;
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
@@ -1199,8 +1292,11 @@ int main(void)
     caseTimeoutTimerFailure();
     caseTimeoutTimerReuseFailure();
     caseDueTimeoutTimerRearmRefusalClearsSlot();
-    caseRecreateRefusalRemainsRetryableUntilWorkerStop();
+    casePausedRecreationAfterRefusedPost(false);
+    casePausedRecreationAfterRefusedPost(true);
     caseWorkerStopClosesOwnedOutputLine();
+    caseShutdownRefusesReplacement();
+    caseDownstreamFinishRejectsWrongLine();
     casePacketWorkerStopSettlesOwnerState();
     caseDestroyRejectsUndrainedFinalizedPacketState();
     caseDestroyRejectsFinalizedChainWithoutPacketLines();

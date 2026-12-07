@@ -54,7 +54,7 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
 {
     line_t *stream_line = ls->line;
 
-    ls->recreate_scheduled = false;
+    ls->recreation = kPacketsToStreamRecreationIdle;
     packetstostreamResetOutputLineState(t, packet_line, ls);
 
     if (stream_line == NULL || ! lineIsAlive(stream_line))

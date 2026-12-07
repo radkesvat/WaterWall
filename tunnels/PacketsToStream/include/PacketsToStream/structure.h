@@ -10,6 +10,13 @@ typedef enum packetstostream_packet_validation_level_e
     kPacketsToStreamPacketValidationHard
 } packetstostream_packet_validation_level_t;
 
+typedef enum packetstostream_recreation_e
+{
+    kPacketsToStreamRecreationIdle,
+    kPacketsToStreamRecreationQueued,
+    kPacketsToStreamRecreationRetryArmed
+} packetstostream_recreation_t;
+
 typedef struct packetstostream_tstate_s
 {
     wtimer_t                                **worker_timers;
@@ -30,7 +37,7 @@ typedef struct packetstostream_lstate_s
     uint64_t           pong_deadline_us; // On packet lines: monotonic pong deadline
     bool            paused;           // Indicates if the line is paused, dropping packets
     bool            awaiting_pong;    // On packet lines: whether a ping is in flight
-    bool            recreate_scheduled;
+    packetstostream_recreation_t recreation;
 
 } packetstostream_lstate_t;
 

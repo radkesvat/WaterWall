@@ -56,7 +56,6 @@ typedef struct ownership_fixture_s
     tunnel_t        *prev;
     tunnel_t        *next;
     tunnel_chain_t  *chain;
-    line_t          *packet_lines[kTestWorkers];
 } ownership_fixture_t;
 
 static ownership_fixture_t g_fixture;
@@ -107,6 +106,7 @@ static void recordPrevFinish(tunnel_t *t, line_t *l)
     discard t;
     g_last_prev_finish_line = l;
     ++g_prev_finish_count;
+    lineDestroy(l);
 }
 
 static void recordPrevEst(tunnel_t *t, line_t *l)
@@ -142,6 +142,15 @@ static bool     g_force_queue_fails;
 static uint32_t g_force_queue_failures;
 static int32_t  g_force_queue_fail_at = -1;
 static uint32_t g_force_queue_attempts;
+static line_t  *g_finish_before_next_post;
+
+static void closeStreamLine(line_t *line)
+{
+    const wid_t previous = tosSetCurrentWorker(lineGetWID(line));
+    tunnelNextUpStreamFinish(g_fixture.prev, line);
+    lineDestroy(line);
+    discard tosSetCurrentWorker(previous);
+}
 
 worker_message_submit_result_e __real_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback cb,
                                                                              WorkerMessageCleanupCallback cleanup,
@@ -155,31 +164,48 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
                                                                              void *arg1, void *arg2, void *arg3)
 {
     const uint32_t attempt = g_force_queue_attempts++;
-    if (LIKELY(! g_force_queue_fails && (g_force_queue_fail_at < 0 || attempt != (uint32_t) g_force_queue_fail_at)))
+    if (g_force_queue_fail_at >= 0 && attempt == (uint32_t) g_force_queue_fail_at)
     {
-        return __real_sendWorkerMessageForceQueueWithCleanup(wid, cb, cleanup, arg1, arg2, arg3);
+        if (cleanup != NULL)
+            cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
+        return kWorkerMessageSubmitRejectedCleanupRan;
     }
-
-    // The real entry point runs the cleanup callback on the calling thread before
-    // it reports a rejection, and every caller depends on that.
-    ++g_force_queue_failures;
-    if (cleanup != NULL)
-    {
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
-    }
-    return false;
+    return __real_sendWorkerMessageForceQueueWithCleanup(wid, cb, cleanup, arg1, arg2, arg3);
 }
 
-static line_t *lineCreateOnWorker(uint32_t lstate_size, wid_t wid)
-{
-    line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + lstate_size);
+worker_message_submit_result_e __real_sendWorkerMessageForceQueueRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
+                                                                                 WorkerMessageCleanupCallback cleanup,
+                                                                                 void *arg1, void *arg2, void *arg3);
+worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
+                                                                                 WorkerMessageCleanupCallback cleanup,
+                                                                                 void *arg1, void *arg2, void *arg3);
 
-    twfRequire(l != NULL, "failed to allocate a test line");
-    atomic_init(&l->refc, 1);
-    memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive = true;
-    l->wid   = wid;
-    return l;
+worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueRetainOnRefusal(wid_t wid, WorkerMessageCallback cb,
+                                                                                 WorkerMessageCleanupCallback cleanup,
+                                                                                 void *arg1, void *arg2, void *arg3)
+{
+    if (g_finish_before_next_post != NULL)
+    {
+        /* Model the owner worker finishing a detached sibling before the
+         * takeover worker's next eviction submission. */
+        line_t *line              = g_finish_before_next_post;
+        g_finish_before_next_post = NULL;
+        closeStreamLine(line);
+    }
+    if (g_force_queue_fails)
+    {
+        ++g_force_queue_failures;
+        return kWorkerMessageSubmitRejectedCallerRetains;
+    }
+    return __real_sendWorkerMessageForceQueueRetainOnRefusal(wid, cb, cleanup, arg1, arg2, arg3);
+}
+
+static line_t *lineCreateOnWorker(wid_t wid)
+{
+    const wid_t previous = tosSetCurrentWorker(wid);
+    line_t     *line     = lineCreate(g_fixture.chain->line_pools, wid);
+    discard     tosSetCurrentWorker(previous);
+    return line;
 }
 
 static void lineSetSourceIpv4(line_t *l, const char *ip)
@@ -193,6 +219,7 @@ static void fixtureSetup(void)
     resetObservations();
     g_force_queue_fail_at  = -1;
     g_force_queue_attempts = 0;
+    g_finish_before_next_post = NULL;
 
     tosWorkerEnvSetup(&g_fixture.env, kTestWorkers, kTestLargeBufferSize, kTestSmallBufferSize);
 
@@ -204,6 +231,7 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.prev, g_fixture.s2p);
     tunnelBind(g_fixture.s2p, g_fixture.next);
 
+    g_fixture.s2p->fnFinU      = streamtopacketsTunnelUpStreamFinish;
     g_fixture.next->fnPayloadU = recordNextPayload;
     g_fixture.prev->fnPayloadD = recordPrevPayload;
     g_fixture.prev->fnFinD     = recordPrevFinish;
@@ -217,12 +245,18 @@ static void fixtureSetup(void)
     g_fixture.chain = memoryAllocateZero(sizeof(tunnel_chain_t) + (sizeof(generic_pool_t *) * kTestWorkers));
     twfRequire(g_fixture.chain != NULL, "failed to allocate the test chain");
     g_fixture.chain->workers_count = kTestWorkers;
-    g_fixture.chain->packet_lines  = g_fixture.packet_lines;
+    g_fixture.chain->packet_lines         = memoryAllocateZero(sizeof(line_t *) * kTestWorkers);
     g_fixture.s2p->chain           = g_fixture.chain;
+    g_fixture.chain->masterpool_line_pool = masterpoolCreateWithCapacity(16);
+    twfRequire(g_fixture.chain->masterpool_line_pool != NULL, "failed to create line master pool");
 
     for (wid_t wi = 0; wi < kTestWorkers; ++wi)
     {
-        g_fixture.packet_lines[wi] = lineCreateOnWorker(g_fixture.s2p->lstate_size, wi);
+        g_fixture.chain->line_pools[wi] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
+            g_fixture.chain->masterpool_line_pool, sizeof(line_t) + g_fixture.s2p->lstate_size, 8);
+        twfRequire(g_fixture.chain->line_pools[wi] != NULL, "failed to create worker line pool");
+        g_fixture.chain->packet_lines[wi]                 = lineCreateOnWorker(wi);
+        g_fixture.chain->packet_lines[wi]->is_packet_line = true;
     }
 }
 
@@ -282,12 +316,7 @@ static void fixtureTeardown(void)
         g_fixture.s2p = NULL;
     }
 
-    for (wid_t wi = 0; wi < kTestWorkers; ++wi)
-    {
-        twfLineDestroy(g_fixture.packet_lines[wi]);
-    }
-
-    memoryFree(g_fixture.chain);
+    tunnelchainDestroy(g_fixture.chain);
     tunnelDestroy(g_fixture.next);
     tunnelDestroy(g_fixture.prev);
     tosWorkerEnvTeardown(&g_fixture.env);
@@ -379,7 +408,7 @@ static void feedReturnPacket(uint32_t src, uint16_t src_port, uint32_t dst, uint
     buildIpv4(packet, src, src_port, dst, dst_port);
     twfRequire(deviceFlowWorkerHash(packet, sizeof(packet), &worker_hash), "return packet was not worker-hashable");
     const wid_t    wid         = (wid_t) (worker_hash % kTestWorkers);
-    line_t        *packet_line = g_fixture.packet_lines[wid];
+    line_t        *packet_line = g_fixture.chain->packet_lines[wid];
     const wid_t    previous    = tosSetCurrentWorker(wid);
     sbuf_t        *buf         = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_line));
 
@@ -401,29 +430,13 @@ static void pumpAllWorkers(void)
 
 static line_t *openStreamLine(const char *source_ip, wid_t wid)
 {
-    line_t     *l        = lineCreateOnWorker(g_fixture.s2p->lstate_size, wid);
+    line_t     *l        = lineCreateOnWorker(wid);
     const wid_t previous = tosSetCurrentWorker(wid);
 
     lineSetSourceIpv4(l, source_ip);
     streamtopacketsTunnelUpStreamInit(g_fixture.s2p, l);
     discard tosSetCurrentWorker(previous);
     return l;
-}
-
-// The natural upstream Finish, on the line's own worker. The allocation is kept
-// so a test can still hold a reference the way a queued write does.
-static void finishStreamLine(line_t *l)
-{
-    const wid_t previous = tosSetCurrentWorker(lineGetWID(l));
-
-    streamtopacketsTunnelUpStreamFinish(g_fixture.s2p, l);
-    discard tosSetCurrentWorker(previous);
-}
-
-static void closeStreamLine(line_t *l)
-{
-    finishStreamLine(l);
-    twfLineDestroy(l);
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +454,8 @@ static void caseDestroyAcceptsAnEmptyRegistry(void)
 
     for (wid_t wid = 0; wid < kTestWorkers; ++wid)
     {
-        twfRequire(lineIsAlive(g_fixture.packet_lines[wid]), "Destroy must not release a chain-owned packet line");
+        twfRequire(lineIsAlive(g_fixture.chain->packet_lines[wid]),
+                   "Destroy must not release a chain-owned packet line");
     }
 
     fixtureTeardown();
@@ -542,7 +556,7 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     line_t        *stream_line = openStreamLine("10.0.0.1", 0);
     validateLine(stream_line, port);
     resetObservations();
-    line_t *packet_line = g_fixture.packet_lines[0];
+    line_t *packet_line = g_fixture.chain->packet_lines[0];
 
     sbuf_t *oversized = bufferpoolGetLargeBuffer(lineGetBufferPool(packet_line));
     sbufSetLength(oversized, kMaxAllowedPacketLength + 1);
@@ -622,7 +636,7 @@ static void caseFirstValidLineEstablishesTheSource(void)
 
     // The decoded tuple hashes to worker 2, but only the eventual packet
     // consumer may choose a flow owner. This bridge keeps stream worker 0.
-    twfRequire(g_last_next_line == g_fixture.packet_lines[0],
+    twfRequire(g_last_next_line == g_fixture.chain->packet_lines[0],
                "the decoded packet did not use its stream owner's packet line");
     twfRequireEqualU32(g_last_next_wid, 0, "the decoder changed the packet's worker");
 
@@ -936,6 +950,9 @@ static void caseValidatedSecondSourceTakesOver(void)
     line_t *a_idle = openStreamLine("10.0.0.1", 3);
     line_t *b1     = openStreamLine("10.0.0.9", 1);
 
+    lineRef(a1);
+    lineRef(a2);
+    lineRef(a_idle);
     validateLine(a1, 40000);
     validateLine(a2, 40001);
 
@@ -965,8 +982,8 @@ static void caseValidatedSecondSourceTakesOver(void)
     // Every old-source line, including the idle candidate, is closed through the
     // previous side on its own worker.
     twfRequireEqualU32(g_prev_finish_count, 3, "every old-source line and candidate must be closed exactly once");
-    twfRequire(! lineIsTracked(a1) && ! lineIsTracked(a2) && ! lineIsTracked(a_idle),
-               "an evicted line stayed tracked after its close task ran");
+    twfRequire(! lineIsAlive(a1) && ! lineIsAlive(a2) && ! lineIsAlive(a_idle),
+               "an evicted line stayed alive after its close task ran");
 
     resetObservations();
     feedReturnPacket(0xC0000202U, 443, 0x0A00000AU, 41000);
@@ -976,9 +993,73 @@ static void caseValidatedSecondSourceTakesOver(void)
     twfRequireNoLeakedBuffers();
 
     closeStreamLine(b1);
-    twfLineDestroy(a1);
-    twfLineDestroy(a2);
-    twfLineDestroy(a_idle);
+    twfRequireOwnedLineReclaimed(a1, "evicted stream");
+    twfRequireOwnedLineReclaimed(a2, "evicted stream");
+    twfRequireOwnedLineReclaimed(a_idle, "evicted candidate");
+    fixtureTeardown();
+}
+
+static void caseNaturalFinishBetweenEvictionPosts(void)
+{
+    twfSetCase("natural Finish after detachment settles independently of eviction and same-address replacement");
+    tosResetProcessApi(true);
+    fixtureSetup();
+    line_t        *sibling  = openStreamLine("10.0.0.1", 0);
+    line_t        *old      = openStreamLine("10.0.0.1", 0);
+    line_t        *takeover = openStreamLine("10.0.0.9", 1);
+    const uint16_t port     = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 2);
+    validateLine(sibling, 40000);
+    validateLine(old, port);
+    const uint64_t old_generation = lineGeneration(old);
+    lineRef(sibling);
+    lineRef(old);
+
+    /* Only the sibling can receive the queued return. Its write runs before
+     * its eviction on the owner worker, so it must check the generation. */
+    const wid_t on_zero = tosSetCurrentWorker(0);
+    streamtopacketsTunnelUpStreamPause(g_fixture.s2p, old);
+    discard tosSetCurrentWorker(on_zero);
+    resetObservations();
+    feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
+    twfRequireEqualU32(g_prev_payload_count, 0, "the cross-worker return write did not remain queued");
+    twfRequireEqualU32(twfLineRefCount(sibling), 3, "the queued return write did not retain the live sibling");
+
+    /* The older registration is posted first. While that post is in flight,
+     * worker 0 naturally finishes the second line before its post. */
+    g_finish_before_next_post = old;
+    const wid_t on_takeover   = tosSetCurrentWorker(1);
+    feedPacket(takeover, 0x0A000009U, 41000, 0xC0000202U, 443);
+    discard tosSetCurrentWorker(on_takeover);
+    twfRequire(g_finish_before_next_post == NULL && ! lineIsAlive(old), "the old owner did not finish during posting");
+    twfRequireEqualU32(g_prev_finish_count, 0, "an eviction callback ran before the takeover returned");
+    closeStreamLine(takeover);
+
+    line_t     *replacement    = openStreamLine("10.0.0.1", 0);
+    const wid_t on_replacement = tosSetCurrentWorker(0);
+    feedPacket(replacement, 0x0A000001U, port, 0xC0000201U, 443);
+    discard tosSetCurrentWorker(on_replacement);
+    twfRequire(lineGeneration(replacement) > old_generation, "the replacement reused the retired generation");
+
+    pumpAllWorkers();
+    twfRequireEqualU32(g_prev_finish_count, 1, "eviction did not notify exactly the still-open sibling");
+    twfRequire(g_last_prev_finish_line == sibling && ! lineIsAlive(sibling), "eviction did not settle the sibling");
+    twfRequireEqualU32(g_prev_payload_count, 0, "an old return write reached the replacement generation");
+    twfRequire(lineIsAlive(replacement) && lineIsActive(replacement), "old work retired the replacement stream");
+    twfRequireOwnedLineReclaimed(old, "natural Finish");
+    twfRequireOwnedLineReclaimed(sibling, "eviction Finish");
+
+    feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
+    pumpAllWorkers();
+    twfRequireEqualU32(g_prev_payload_count, 1, "a fresh return write did not reach the replacement");
+    twfRequire(g_last_prev_line == replacement, "a fresh return write selected the wrong stream");
+    closeStreamLine(replacement);
+    for (wid_t wid = 0; wid < kTestWorkers; ++wid)
+    {
+        twfRequire(lineIsAlive(g_fixture.chain->packet_lines[wid]), "stream retirement destroyed a packet line");
+    }
+
+    twfRequireNoLeakedBuffers();
+    tosRequireNoProcessApiCall();
     fixtureTeardown();
 }
 
@@ -1014,7 +1095,9 @@ static void caseFinalLineFinishClearsSelection(void)
     twfRequire(streamtopacketsSelectReturnLine(g_fixture.s2p, flow, &selected), "selection failed on a live pool");
     twfRequire(selected.line == a2, "selection did not pick the only remaining line");
 
-    finishStreamLine(a2);
+    lineRef(a2);
+    closeStreamLine(a2);
+    twfRequire(! lineIsAlive(a2), "natural Finish left the selected stream alive");
 
     resetObservations();
     sbuf_t *stale = bufferpoolGetSmallBuffer(getWorkerBufferPool(0));
@@ -1045,10 +1128,7 @@ static void caseFinalLineFinishClearsSelection(void)
     twfRequireEqualU32(g_prev_payload_count, 0, "an ownerless tunnel must drop return traffic");
     twfRequireNoLeakedBuffers();
 
-    // The rejected write released the selection's reference, so nothing points at
-    // this line any more.
-    twfRequireEqualU32(twfLineRefCount(a2), 1, "the rejected write did not release its line reference");
-    twfLineDestroy(a2);
+    twfRequireOwnedLineReclaimed(a2, "stale write after natural Finish");
     fixtureTeardown();
 }
 
@@ -1090,7 +1170,6 @@ static void caseAuthorizedPacketFromAnEvictedSourceIsDropped(void)
     twfRequireNoLeakedBuffers();
 
     closeStreamLine(b1);
-    twfLineDestroy(a1);
     fixtureTeardown();
 }
 
@@ -1107,6 +1186,7 @@ static void caseEvictionCloseFailureIsRecoveredOnItsOwnWorker(void)
 
     // Both on worker 0, which is where the takeover runs.
     line_t *a1 = openStreamLine("10.0.0.1", 0);
+    lineRef(a1);
     line_t *b1 = openStreamLine("10.0.0.9", 0);
 
     validateLine(a1, 40000);
@@ -1128,7 +1208,7 @@ static void caseEvictionCloseFailureIsRecoveredOnItsOwnWorker(void)
     // Closed exactly once, through the previous side, without touching the
     // process: a locally recoverable failure is not a reason to shut anything
     // down.
-    twfRequire(! lineIsTracked(a1), "an evicted line on the takeover's own worker was not closed");
+    twfRequire(! lineIsAlive(a1), "an evicted line on the takeover's own worker was not closed");
     twfRequireEqualU32(g_prev_finish_count, 1, "the recoverable line must have been closed exactly once");
     twfRequire(g_last_prev_finish_line == a1, "the wrong line was closed on the caller");
     tosRequireNoProcessApiCall();
@@ -1140,7 +1220,7 @@ static void caseEvictionCloseFailureIsRecoveredOnItsOwnWorker(void)
     twfRequire(g_last_prev_line == b1, "return traffic reached a line that no longer owns the source");
 
     closeStreamLine(b1);
-    twfLineDestroy(a1);
+    twfRequireOwnedLineReclaimed(a1, "evicted stream");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -1269,16 +1349,17 @@ static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
 
     // A line arriving after onStop is refused outright and closed.
     resetObservations();
-    line_t     *late    = lineCreateOnWorker(g_fixture.s2p->lstate_size, 3);
+    line_t     *late    = lineCreateOnWorker(3);
     const wid_t on_late = tosSetCurrentWorker(3);
+    lineRef(late);
     lineSetSourceIpv4(late, "10.0.0.1");
     streamtopacketsTunnelUpStreamInit(g_fixture.s2p, late);
     discard tosSetCurrentWorker(on_late);
 
-    twfRequire(! lineIsTracked(late), "a line registered after onStop must not be tracked");
+    twfRequire(! lineIsAlive(late), "a line refused after onStop must be dead");
     twfRequireEqualU32(g_prev_finish_count, 1, "a refused registration must close its line");
     twfRequire(g_last_prev_finish_line == late, "the wrong line was closed after a refused registration");
-    twfLineDestroy(late);
+    twfRequireOwnedLineReclaimed(late, "refused Init");
 
     twfRequireNoLeakedBuffers();
 
@@ -1307,6 +1388,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
     ts->sensitive_mode           = true;
 
     line_t *a1 = openStreamLine("10.0.0.1", 0);
+    lineRef(a1);
     line_t *b1 = openStreamLine("10.0.0.9", 1);
 
     // Establishment: the ping activates the candidate and is answered with a pong
@@ -1369,7 +1451,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
 
     twfRequire(lineIsActive(b1), "a valid heartbeat from a new source did not take over");
     twfRequireEqualU32((uint32_t) lineGeneration(b1), 2, "a heartbeat takeover must publish a new generation");
-    twfRequire(! lineIsTracked(a1), "the old owner was not closed by a heartbeat takeover");
+    twfRequire(! lineIsAlive(a1), "the old owner was not closed by a heartbeat takeover");
     twfRequireEqualU32(g_prev_finish_count, 1, "the old owner must be closed exactly once");
     twfRequireEqualU32(g_prev_payload_count, 1, "the new owner's heartbeat was not answered");
     twfRequire(g_last_prev_line == b1, "the pong went to the evicted line");
@@ -1377,7 +1459,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
     twfRequireNoLeakedBuffers();
 
     closeStreamLine(b1);
-    twfLineDestroy(a1);
+    twfRequireOwnedLineReclaimed(a1, "evicted stream");
     fixtureTeardown();
 }
 
@@ -1392,8 +1474,8 @@ static void caseAnonymousLinesShareOneIdentity(void)
     fixtureSetup();
 
     // A directly composed in-process bridge has no peer address on either line.
-    line_t *first  = lineCreateOnWorker(g_fixture.s2p->lstate_size, 0);
-    line_t *second = lineCreateOnWorker(g_fixture.s2p->lstate_size, 1);
+    line_t *first  = lineCreateOnWorker(0);
+    line_t *second = lineCreateOnWorker(1);
 
     const wid_t on_zero = tosSetCurrentWorker(0);
     streamtopacketsTunnelUpStreamInit(g_fixture.s2p, first);
@@ -1431,6 +1513,7 @@ int main(void)
     caseRendezvousScoreIgnoresOrderAndPointers();
     caseInvalidSecondSourceCannotTakeOver();
     caseValidatedSecondSourceTakesOver();
+    caseNaturalFinishBetweenEvictionPosts();
     caseAuthorizedPacketFromAnEvictedSourceIsDropped();
     caseEvictionCloseFailureIsRecoveredOnItsOwnWorker();
     caseEvictionCloseFailureOnAnotherWorkerFailsClosed();

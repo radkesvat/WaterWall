@@ -510,14 +510,19 @@ int main(void)
                    carrier_sends == 1,
                "late or repeated Est admitted writes on a paused carrier");
     tunnelPrevDownStreamResume(sink, first);
+    twfRequire(lineScheduleTaskWithBuf(
+                   first, tunnelPrevDownStreamPayload, sink, bufferpoolGetSmallBuffer(environment.pools[0]), NULL) ==
+                   kLineTaskSubmitAcceptedAsync,
+               "old carrier reply was refused while its line was live");
     replace_on_send = true;
     twfRequire(state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 2 && state->carrier != NULL && state->carrier != first,
                "old carrier completion cleared its reentrant replacement");
     twfRequire(state->carrier_id != first_carrier_id && state->carrier_id != 0,
                "replacement carrier reused a cookie identity");
-    tunnelDownStreamPayload(client, first, bufferpoolGetSmallBuffer(environment.pools[0]));
-    twfRequire(carrier_receives == 1, "stale carrier delivered a datagram to the current protocol engine");
+    twfRequire(! lineIsAlive(first), "old carrier Finish returned with a live normal line");
+    tosPumpWorker(&environment, 0);
+    twfRequire(carrier_receives == 1, "queued old carrier reply reached the current protocol engine");
     lineUnref(first);
     line_t *replacement = state->carrier;
     tunnelDownStreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));

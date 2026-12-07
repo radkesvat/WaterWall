@@ -277,9 +277,8 @@ bool streamtopacketsRegisterCandidateLine(tunnel_t *t, line_t *l)
 
 /*
  * Collects every tracked line whose source differs from @p source, detaching its
- * registry node and taking one temporary reference per line. The caller queues a
- * close task per node after releasing the registry lock, and that task (or its
- * cleanup) releases the reference.
+ * registry node and retaining its line for the eviction.
+ * The caller queues a close task per node after releasing the registry lock.
  */
 static streamtopackets_line_entry_t *streamtopacketsDetachForeignSourceLocked(
     streamtopackets_tstate_t *ts, const streamtopackets_source_key_t *source)
@@ -296,9 +295,8 @@ static streamtopackets_line_entry_t *streamtopacketsDetachForeignSourceLocked(
             streamtopacketsUnlinkEntryLocked(ts, entry);
 
             /*
-             * The line is still alive here: a line only leaves the registry
-             * through its own worker's Finish handler, and that handler takes
-             * this same write lock before its owner may destroy the line.
+             * Natural Finish takes this lock before the owner can destroy the
+             * line. Retain the allocation here while its logical life is known.
              */
             lineRef(entry->line);
 
@@ -365,9 +363,8 @@ static void streamtopacketsCleanupEvictedLine(void *arg1, void *arg2, void *arg3
 
 /*
  * "Every old-source line is closed" is an invariant, so a rejected close is not
- * something to discard silently. The caller keeps its own reference across the
- * post so the line is still safe to touch after the message's own reference has
- * been released by the cleanup callback.
+ * something to discard silently. On refusal the caller still owns the
+ * reference acquired under the registry lock.
  */
 static void streamtopacketsRecoverFailedEvictionClose(tunnel_t *t, line_t *l, wid_t wid)
 {
@@ -428,22 +425,17 @@ static void streamtopacketsQueueEvictedCloses(tunnel_t *t, streamtopackets_line_
 
         LOGD("StreamToPackets: closing evicted stream line %p on worker %u", (void *) l, (unsigned int) wid);
 
-        // Held across the post so the recovery below still has a live line after
-        // a rejected message has already run its cleanup.
-        lineRef(l);
-
-        if (UNLIKELY(
-                sendWorkerMessageForceQueueWithCleanup(wid,
-                                                       (WorkerMessageCallback) streamtopacketsCloseEvictedLineOnWorker,
-                                                       streamtopacketsCleanupEvictedLine,
-                                                       t,
-                                                       l,
-                                                       NULL) != kWorkerMessageSubmitAccepted))
+        if (UNLIKELY(sendWorkerMessageForceQueueRetainOnRefusal(
+                         wid,
+                         (WorkerMessageCallback) streamtopacketsCloseEvictedLineOnWorker,
+                         streamtopacketsCleanupEvictedLine,
+                         t,
+                         l,
+                         NULL) != kWorkerMessageSubmitAccepted))
         {
             streamtopacketsRecoverFailedEvictionClose(t, l, wid);
+            lineUnref(l);
         }
-
-        lineUnref(l);
     }
 }
 

@@ -183,19 +183,25 @@ void packetstostreamForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
 
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
-    if (ls->recreate_scheduled)
+    if (ls->recreation != kPacketsToStreamRecreationIdle)
     {
         return;
     }
 
-    ls->recreate_scheduled = true;
+    assert(lineIsOnCurrentWorker(packet_line));
+    ls->recreation = kPacketsToStreamRecreationQueued;
     const line_task_submit_result_e result =
         lineScheduleTask(packet_line, packetstostreamRecreateOutputLineTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
-        /* Leave the packet worker retryable; the next packet/heartbeat may
-         * schedule another attempt instead of permanently latching blackhole. */
-        ls->recreate_scheduled = false;
+        /* A paused producer cannot supply another packet. A positive delay arms
+         * directly on this worker even if its message post just failed. An
+         * intervening packet or heartbeat can still create the replacement. */
+        const line_task_submit_result_e retry =
+            lineScheduleDelayedTask(packet_line, packetstostreamRecreateOutputLineTask, 1, t, NULL);
+        assert(retry == kLineTaskSubmitTimerArmed || retry == kLineTaskSubmitRejectedSettled);
+        ls->recreation =
+            retry == kLineTaskSubmitTimerArmed ? kPacketsToStreamRecreationRetryArmed : kPacketsToStreamRecreationIdle;
     }
     else
     {
@@ -247,12 +253,12 @@ void packetstostreamRecreateOutputLineTask(tunnel_t *t, line_t *packet_line)
 {
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
 
-    if (! ls->recreate_scheduled)
+    if (ls->recreation == kPacketsToStreamRecreationIdle)
     {
         return;
     }
 
-    ls->recreate_scheduled = false;
+    ls->recreation = kPacketsToStreamRecreationIdle;
     bool    created;
     line_t *stream_line = packetstostreamEnsureOutputLine(t, packet_line, ls, &created);
     if (created)
@@ -265,19 +271,22 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 {
     *created = false;
 
-    if (ls->read_stream.pool == NULL)
-    {
-        packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_line));
-    }
-
     if (ls->line != NULL && lineIsAlive(ls->line))
     {
         return ls->line;
     }
 
-    if (ls->recreate_scheduled)
+    /* A packet source can still deliver final bytes during drain. It may use
+     * the existing stream, but must not recreate one after normal admission closes. */
+    if (ls->recreation == kPacketsToStreamRecreationQueued ||
+        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(packet_line))))
     {
         return NULL;
+    }
+
+    if (ls->read_stream.pool == NULL)
+    {
+        packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_line));
     }
 
     ls->line   = NULL;
