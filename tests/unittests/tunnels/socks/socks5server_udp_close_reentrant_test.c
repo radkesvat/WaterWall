@@ -4,7 +4,8 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseClientPayloadCloseDrainsCurrentRemoteSafely, caseRemoteInitCanCloseProviderClientSafely,
- * caseMultiRemoteDrainStopsAfterProviderClose, caseInactiveAssociationReplyClosesOnlyItsRemote,
+ * caseProviderCloseAllowsIndependentRemoteFinish, caseMalformedUdpFinishesClientBeforeRemote,
+ * caseInactiveAssociationReplyClosesOnlyItsRemote,
  * caseOwnerCloseRejectsNextLineDestruction
  * Checks: Assertion labels include: Socks5Server finished the wrong UDP remote line; Socks5Server delivered
  * the remote response on the wrong client line; Socks5Server destroyed its borrowed UDP client line;
@@ -55,6 +56,7 @@ typedef struct socks5server_close_fixture_s
     uint32_t         remote_init_calls;
     uint32_t         provider_close_calls;
     uint32_t         remote_registry_count_on_finish;
+    uint32_t         client_finish_calls;
     bool             provider_closed;
     bool             assoc_initialized;
 } socks5server_close_fixture_t;
@@ -101,8 +103,18 @@ static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     /* This is a legal local close by the client's previous-side owner. Its
      * upstream Finish re-enters Socks5Server, whose client teardown owns and
      * destroys every UDP remote before this callback returns. */
-    socks5serverTunnelUpStreamFinish(fixture->server, l);
+    tunnelNextUpStreamFinish(t, l);
     twfRequire(lineIsAlive(l), "Socks5Server destroyed its borrowed UDP client line");
+    lineDestroy(l);
+}
+
+static void finishClientFromLocalClose(tunnel_t *t, line_t *l)
+{
+    socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
+    twfRequire(l == fixture->client && ++fixture->client_finish_calls == 1,
+               "local client teardown notified the wrong owner or notified it twice");
+    twfRequireEqualU32(fixture->upstream_finish_calls, 0, "remote Finish preceded the exact client Finish");
+    twfRequireLineStateZeroed(l, fixture->server, "local client teardown notified its owner before detaching");
     lineDestroy(l);
 }
 
@@ -154,7 +166,7 @@ static void providerCloseDynamicClient(tunnel_t *t, udplistener_dynamic_endpoint
     /* This mirrors UdpListener's provider-owned line close: Socks5Server only
      * borrows the client line, then the provider makes it logically dead. */
     lineRef(fixture->client);
-    socks5serverTunnelUpStreamFinish(fixture->server, fixture->client);
+    tunnelNextUpStreamFinish(fixture->prev, fixture->client);
     twfRequire(lineIsAlive(fixture->client), "Socks5Server destroyed the provider-owned UDP client line");
     lineDestroy(fixture->client);
     lineUnref(fixture->client);
@@ -167,21 +179,35 @@ static void closeControlDuringRemoteInit(tunnel_t *t, line_t *l)
     twfRequire(l != fixture->client, "remote Init received the UDP client line");
     fixture->remote = l;
     ++fixture->remote_init_calls;
-    socks5serverCloseControlLineFromUpstream(fixture->server, fixture->control);
+    line_t *control = fixture->control;
+    lineRef(control);
+    tunnelNextUpStreamFinish(fixture->prev, control);
+    twfRequire(lineIsAlive(control), "Socks5Server destroyed the borrowed control line");
+    fixture->control = NULL;
+    lineDestroy(control);
+    lineUnref(control);
 }
 
-static void closeProviderDuringRemoteFinish(tunnel_t *t, line_t *l)
+static void finishSiblingDuringRemoteFinish(tunnel_t *t, line_t *l)
 {
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
-
     twfRequire(l == fixture->remote || l == fixture->remote_second,
                "client drain finished an unregistered UDP remote line");
-    ++fixture->upstream_finish_calls;
-    if (! fixture->provider_closed)
-    {
-        providerCloseDynamicClient(fixture->provider,
-                                   (udplistener_dynamic_endpoint_handle_t) {.owner_wid = 0, .generation = 1});
-    }
+    twfRequire(fixture->provider_closed, "remote notification preceded provider admission close");
+    twfRequireLineStateZeroed(fixture->client, fixture->server, "remote observed published client state during close");
+    twfRequire(++fixture->upstream_finish_calls == 1, "remote independently finished by next was notified again");
+
+    line_t                *sibling    = l == fixture->remote ? fixture->remote_second : fixture->remote;
+    socks5server_lstate_t *sibling_ls = lineGetState(sibling, fixture->server);
+    twfRequire(sibling_ls->client_line == NULL && ! sibling_ls->client_line_ref_held,
+               "second UDP remote retained the closing client association");
+
+    /* The peer may independently close a different remote whose next side
+     * remains open. Socks5Server owns it and must kill it before returning. */
+    lineRef(sibling);
+    tunnelPrevDownStreamFinish(t, sibling);
+    twfRequire(! lineIsAlive(sibling), "downstream Finish left the owned sibling remote alive");
+    lineUnref(sibling);
 }
 
 static void fixtureAttachSingleWorkerChain(socks5server_close_fixture_t *fixture)
@@ -253,6 +279,8 @@ static void fixtureSetup(socks5server_close_fixture_t *fixture)
     fixture->prev->fnPayloadD                                        = closeClientFromPrevPayload;
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->next) = fixture;
     fixture->next->fnFinU                                            = countNextFinish;
+    fixture->server->fnFinU                                          = socks5serverTunnelUpStreamFinish;
+    fixture->server->fnFinD                                          = socks5serverTunnelDownStreamFinish;
     tunnelBind(fixture->prev, fixture->server);
     tunnelBind(fixture->server, fixture->next);
 
@@ -293,6 +321,7 @@ static void fixtureSetupRemoteInitClose(socks5server_close_fixture_t *fixture)
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->provider) = fixture;
     fixture->next->fnInitU                                               = closeControlDuringRemoteInit;
     fixture->next->fnFinU                                                = countNextFinish;
+    fixture->server->fnFinU                                              = socks5serverTunnelUpStreamFinish;
     tunnelBind(fixture->prev, fixture->server);
     tunnelBind(fixture->server, fixture->next);
 
@@ -463,8 +492,7 @@ static void caseRemoteInitCanCloseProviderClientSafely(void)
      * provider-owned client and Socks5Server-owned remote are fully reclaimed. */
     fixture.client = NULL;
     fixture.remote = NULL;
-    lineDestroy(fixture.control);
-    fixture.control = NULL;
+    twfRequire(fixture.control == NULL, "the control owner did not close its line during remote Init");
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.lines.master),
                        0,
                        "remote Init close retained a client, remote, or control line reference");
@@ -473,9 +501,9 @@ static void caseRemoteInitCanCloseProviderClientSafely(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseMultiRemoteDrainStopsAfterProviderClose(void)
+static void caseProviderCloseAllowsIndependentRemoteFinish(void)
 {
-    twfSetCase("socks5server multi-remote client drain stops after provider close re-entry");
+    twfSetCase("socks5server provider close allows an independent sibling Finish");
     tosResetProcessApi(true);
 
     socks5server_close_fixture_t fixture;
@@ -490,20 +518,46 @@ static void caseMultiRemoteDrainStopsAfterProviderClose(void)
              .instance = fixture.provider,
              .close    = providerCloseDynamicClient,
     };
-    fixture.next->fnFinU = closeProviderDuringRemoteFinish;
+    fixture.next->fnFinU = finishSiblingDuringRemoteFinish;
 
-    socks5serverCloseUdpClientLineFromUpstream(fixture.server, fixture.client);
+    providerCloseDynamicClient(fixture.provider,
+                               (udplistener_dynamic_endpoint_handle_t) {.owner_wid = 0, .generation = 1});
 
-    twfRequireEqualU32(fixture.provider_close_calls, 1, "nested provider close did not run exactly once");
-    twfRequireEqualU32(fixture.upstream_finish_calls,
-                       2,
-                       "multi-remote drain did not finish each remote exactly once before observing client death");
+    twfRequireEqualU32(fixture.provider_close_calls, 1, "provider endpoint did not finish its client exactly once");
+    twfRequireEqualU32(
+        fixture.upstream_finish_calls, 1, "the peer should receive only the remote Finish it did not initiate");
     fixture.client        = NULL;
     fixture.remote        = NULL;
     fixture.remote_second = NULL;
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.lines.master),
                        0,
                        "multi-remote provider close retained a client or remote line");
+    twfRequireNoLeakedBuffers();
+    tosRequireNoProcessApiCall();
+    fixtureTeardown(&fixture);
+}
+
+static void caseMalformedUdpFinishesClientBeforeRemote(void)
+{
+    twfSetCase("socks5server local UDP failure finishes the exact client first");
+    tosResetProcessApi(true);
+
+    socks5server_close_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixture.prev->fnFinD                   = finishClientFromLocalClose;
+    fixture.server->fnPayloadU             = socks5serverTunnelUpStreamPayload;
+    socks5server_lstate_t *client_ls       = lineGetState(fixture.client, fixture.server);
+    client_ls->udp_first_payload_validated = true;
+
+    sbuf_t *payload = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture.client));
+    sbufSetLength(payload, 1);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.client, payload);
+
+    twfRequireEqualU32(fixture.client_finish_calls, 1, "local client teardown failed to notify its owner");
+    twfRequireEqualU32(fixture.upstream_finish_calls, 1, "local client teardown failed to finish its remote");
+    twfRequireEqualU32(masterpoolGetCheckedOut(fixture.lines.master), 0, "local client teardown retained a line");
+    fixture.client = NULL;
+    fixture.remote = NULL;
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
     fixtureTeardown(&fixture);
@@ -607,7 +661,8 @@ int main(void)
 {
     caseClientPayloadCloseDrainsCurrentRemoteSafely();
     caseRemoteInitCanCloseProviderClientSafely();
-    caseMultiRemoteDrainStopsAfterProviderClose();
+    caseProviderCloseAllowsIndependentRemoteFinish();
+    caseMalformedUdpFinishesClientBeforeRemote();
     caseInactiveAssociationReplyClosesOnlyItsRemote();
     caseOwnerCloseRejectsNextLineDestruction();
 

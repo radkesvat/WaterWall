@@ -25,8 +25,15 @@ void socks5clientLinestateDestroy(socks5client_lstate_t *ls);
 static inline bool socks5clientHasLineState(tunnel_t *t, line_t *l)
 {
     const socks5client_lstate_t *ls = lineGetState(l, t);
-    return ls->tunnel == t && ls->line == l;
+    return ls->tunnel == t && ls->line == l && ls->phase != kSocks5ClientPhaseClosing;
 }
+
+typedef enum socks5client_close_origin_e
+{
+    kSocks5ClientCloseInternal,
+    kSocks5ClientCloseFromPrev,
+    kSocks5ClientCloseFromNext
+} socks5client_close_origin_t;
 
 void socks5clientTunnelstateDestroy(socks5client_tstate_t *ts);
 bool socks5clientApplyTargetContext(tunnel_t *t, line_t *l);
@@ -38,7 +45,7 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
 bool socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf);
 bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf);
 void socks5clientOnUdpRelayEstablished(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
-void socks5clientCloseOwnedLine(tunnel_t *t, line_t *owned_l);
+void socks5clientCloseLine(tunnel_t *t, line_t *l, socks5client_close_origin_t origin);
 void socks5clientCloseLineBidirectional(tunnel_t *t, line_t *l);
 
 bool socks5clientDrainPending(tunnel_t *t, line_t *l);

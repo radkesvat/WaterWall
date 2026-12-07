@@ -221,11 +221,11 @@ bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handl
     return true;
 }
 
-void socks5serverUnregisterUdpAssociation(tunnel_t *t, socks5server_lstate_t *ls)
+udplistener_dynamic_endpoint_handle_t socks5serverDetachUdpAssociation(tunnel_t *t, socks5server_lstate_t *ls)
 {
     if (ls->dynamic_handle.generation == 0)
     {
-        return;
+        return ls->dynamic_handle;
     }
 
     socks5server_tstate_t                *ts     = tunnelGetState(t);
@@ -247,8 +247,5 @@ void socks5serverUnregisterUdpAssociation(tunnel_t *t, socks5server_lstate_t *ls
         socks5server_assoc_map_t_erase_at(map, it);
     }
 
-    if (ts->dynamic_provider.close != NULL)
-    {
-        ts->dynamic_provider.close(ts->dynamic_provider.instance, handle);
-    }
+    return handle;
 }

@@ -44,7 +44,6 @@ typedef struct server_delay_context_s
     size_t    captured_length;
     bool      captured_close_notify;
     bool      finish_on_prev_payload;
-    bool      finish_on_next_finish;
     bool      kill_on_close_callback;
     bool      kill_on_prev_finish;
     bool      pause_on_prev_payload;
@@ -213,14 +212,10 @@ static void serverNextResume(tunnel_t *t, line_t *l)
 
 static void serverNextFinish(tunnel_t *t, line_t *l)
 {
+    discard                 l;
     server_delay_context_t *context = serverContext(t);
     ++context->next_finish;
     requireServer(context->next_finish == 1, "server finished the backend more than once");
-    if (context->finish_on_next_finish)
-    {
-        context->finish_on_next_finish = false;
-        serverCloseFromOwner(context, l);
-    }
 }
 
 static tlsrecordshaping_config_t serverDelayConfig(void)
@@ -906,17 +901,16 @@ static void testServerPeerCloseNotifyWithoutProtectedBranch(void)
     serverFixtureTeardown(&fixture);
 }
 
-static void testServerPeerCloseNotifySurvivesOwnerClose(bool close_from_next_finish, bool kill_owner)
+static void testServerPeerCloseNotifySurvivesFrontendClose(bool kill_owner)
 {
     server_delay_fixture_t fixture;
     serverFixtureSetupWithShaping(&fixture, false);
-    fixture.context.finish_on_next_finish  = close_from_next_finish;
-    fixture.context.finish_on_prev_payload = ! close_from_next_finish;
+    fixture.context.finish_on_prev_payload = true;
     fixture.context.kill_on_close_callback = kill_owner;
     tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 1 && fixture.context.prev_finish == 0 &&
-                      fixture.context.prev_payload == (close_from_next_finish ? 0U : 1U) &&
-                      serverStateIsZero(&fixture) && lineIsAlive(fixture.line) != kill_owner,
+                      fixture.context.prev_payload == 1 && serverStateIsZero(&fixture) &&
+                      lineIsAlive(fixture.line) != kill_owner,
                   "peer close_notify continued through reentrant source Finish or reflected closure");
     serverFixtureTeardown(&fixture);
 }
@@ -1030,10 +1024,8 @@ int main(void)
     testServerPeerCloseNotifyFinishes(true, 0, true, false);
     testServerPeerCloseNotifyFinishes(true, 1000, true, false);
     testServerPeerCloseNotifyWithoutProtectedBranch();
-    testServerPeerCloseNotifySurvivesOwnerClose(true, false);
-    testServerPeerCloseNotifySurvivesOwnerClose(true, true);
-    testServerPeerCloseNotifySurvivesOwnerClose(false, false);
-    testServerPeerCloseNotifySurvivesOwnerClose(false, true);
+    testServerPeerCloseNotifySurvivesFrontendClose(false);
+    testServerPeerCloseNotifySurvivesFrontendClose(true);
     testServerPeerCloseNotifyFatalWhileDeferred();
     testServerReentrantCloseNotifySuppressesDecryptedPayload();
     testServerKeyUpdateFlushSurvivesReentrantCloseNotify();

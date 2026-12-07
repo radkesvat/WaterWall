@@ -190,21 +190,25 @@ void vmessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
 
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
 {
-    line_t *client = l;
+    line_t               *client    = l;
+    vmessserver_lstate_t *client_ls = ls;
     if (ls->line_kind == kVmessServerLineKindUdpRemote)
     {
-        ls->phase = kVmessServerPhaseUdpEstablished;
-        client    = ls->client_line;
+        client = ls->client_line;
         if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
         {
             vmessserverCloseLineBidirectional(t, l);
             return;
         }
+        client_ls = lineGetState(client, t);
+        /* A sibling can first report Est while the carrier drains its backends. */
+        if (client_ls->phase == kVmessServerPhaseClosing)
+            return;
+        ls->phase = kVmessServerPhaseUdpEstablished;
     }
     lineRef(l);
     lineRef(client);
-    vmessserver_lstate_t *client_ls = lineGetState(client, t);
-    client_ls->phase                = client == l ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
+    client_ls->phase = client == l ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
     if (client == l || ! client_ls->transport_est_sent)
     {
         bool was_dispatching            = client_ls->response_dispatching;

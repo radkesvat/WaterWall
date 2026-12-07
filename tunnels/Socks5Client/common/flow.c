@@ -105,6 +105,8 @@ bool socks5clientDrainPending(tunnel_t *t, line_t *l)
 void socks5clientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
+    if (ls->phase == kSocks5ClientPhaseClosing)
+        return;
     if (ls->kind == kSocks5ClientLineKindDirect)
     {
         ls->next_paused = paused;

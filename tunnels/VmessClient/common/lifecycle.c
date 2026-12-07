@@ -65,6 +65,8 @@ static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
 void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t origin)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
+    assert(ls->kind != kVmessClientLineKindUdpCarrier || origin != kVmessClientCloseFromPrev);
+    assert(ls->kind != kVmessClientLineKindUdpApplication || origin != kVmessClientCloseFromNext);
     if (ls->phase == kVmessClientPhaseClosed)
     {
         /* Record Finish during final output without reflecting it to its sender.
@@ -92,8 +94,8 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     vmessclient_lstate_t *carrier_ls     = lineGetState(carrier, t);
     application_ls->closing              = true;
     carrier_ls->closing                  = true;
-    application_ls->prev_finished        = origin == kVmessClientCloseFromPrev && (direct || from_application);
-    carrier_ls->next_finished            = origin == kVmessClientCloseFromNext && ! from_application;
+    application_ls->prev_finished        = origin == kVmessClientCloseFromPrev;
+    carrier_ls->next_finished            = origin == kVmessClientCloseFromNext;
     vmessclientSetReason(carrier_ls, kVmessClientReasonNormalClose);
     sbuf_t                     *final   = termination(carrier, carrier_ls);
     vmessclient_close_context_t context = {

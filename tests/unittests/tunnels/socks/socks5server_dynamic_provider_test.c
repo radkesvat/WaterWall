@@ -129,7 +129,11 @@ static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
         memoryCopy(sbufGetMutablePtr(nested), request, sizeof(request));
         socks5serverTunnelUpStreamPayload(test->server, l, nested);
         if (action == 2)
-            socks5serverUnregisterUdpAssociation(test->server, ls);
+        {
+            socks5server_tstate_t                *ts     = tunnelGetState(test->server);
+            udplistener_dynamic_endpoint_handle_t handle = socks5serverDetachUdpAssociation(test->server, ls);
+            ts->dynamic_provider.close(ts->dynamic_provider.instance, handle);
+        }
         if (action == 3)
         {
             socks5serverTunnelUpStreamFinish(test->server, l);

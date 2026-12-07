@@ -6,6 +6,7 @@ void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Finish");
     socks5server_lstate_t *ls = lineGetState(l, t);
+    assert(ls->kind != kSocks5ServerLineKindUdpRemote);
 
     switch (ls->kind)
     {

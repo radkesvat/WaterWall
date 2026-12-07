@@ -16,7 +16,8 @@ typedef enum socks5client_phase_e
     kSocks5ClientPhaseWaitMethod,
     kSocks5ClientPhaseWaitAuth,
     kSocks5ClientPhaseWaitCommand,
-    kSocks5ClientPhaseEstablished
+    kSocks5ClientPhaseEstablished,
+    kSocks5ClientPhaseClosing
 } socks5client_phase_t;
 
 typedef enum socks5client_line_kind_e

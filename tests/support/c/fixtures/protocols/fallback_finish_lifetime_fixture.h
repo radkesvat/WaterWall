@@ -69,6 +69,20 @@ static fallback_finish_fixture_t *fallbackFinishFixture(tunnel_t *t)
     return *(fallback_finish_fixture_t **) tunnelGetState(t);
 }
 
+static inline void fallbackFinishBranchEst(fallback_finish_fixture_t *fixture, line_t *line)
+{
+    tunnelPrevDownStreamEst(fixture->fallback, line);
+}
+
+static inline void fallbackFinishOwnerClosesOnEst(tunnel_t *owner, line_t *line)
+{
+    twfPrevEst(owner, line);
+    tunnelNextUpStreamFinish(owner, line);
+    twfRequire(lineIsAlive(line), "fallback server destroyed the source-owned line");
+    twfRequireLineStateZeroed(line, owner->next, "source Finish returned before fallback state retirement");
+    lineDestroy(line);
+}
+
 static void fallbackFinishFallbackInit(tunnel_t *t, line_t *line)
 {
     fallback_finish_fixture_t *fixture = fallbackFinishFixture(t);
@@ -136,13 +150,12 @@ static void fallbackFinishFallbackPayload(tunnel_t *t, line_t *line, sbuf_t *buf
 
     fallbackFinishCapturePayload(fixture, buf);
     ++fixture->payload_calls;
+    lineReuseBuffer(line, buf);
 
     if (fixture->inject_during_payload != NULL)
     {
         fixture->inject_during_payload(fixture, line);
     }
-
-    lineReuseBuffer(line, buf);
 }
 
 static void fallbackFinishFallbackFinish(tunnel_t *t, line_t *line)

@@ -5,6 +5,8 @@
 void socks5clientTunnelUpStreamPause(tunnel_t *t, line_t *l)
 {
     socks5client_lstate_t *ls = lineGetState(l, t);
+    if (ls->phase == kSocks5ClientPhaseClosing)
+        return;
 
     if (ls->kind == kSocks5ClientLineKindUdpApplication)
     {

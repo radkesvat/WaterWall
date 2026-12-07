@@ -23,6 +23,8 @@ enum
 };
 enum
 {
+    kCloseApplication   = 3,
+    kCloseTransport     = 4,
     kInitEstWithPayload = 13,
     kInitQuiesce
 };
@@ -39,7 +41,7 @@ typedef struct client_fixture_s
     tunnel_t              *client, *prev, *next;
     line_t                *application, *carrier;
     uint8_t                up[kCaptureSize], down[kCaptureSize];
-    size_t                 up_size, down_size, request_size;
+    size_t                 up_size, down_size, request_size, up_size_at_finish;
     unsigned               init_count, est_count, up_calls, down_calls, finishes, transport_finishes, pauses, resumes;
     uint32_t               datagram_sizes[16];
     unsigned               action, boundary;
@@ -66,11 +68,25 @@ static sbuf_t *bytes(line_t *l, const void *data, size_t length)
 }
 static void sendApplication(const void *data, size_t length)
 {
-    tunnelUpStreamPayload(f.client, f.application, bytes(f.application, data, length));
+    tunnelNextUpStreamPayload(f.prev, f.application, bytes(f.application, data, length));
 }
 static void sendWire(const void *data, size_t length)
 {
-    tunnelDownStreamPayload(f.client, f.carrier, bytes(f.carrier, data, length));
+    tunnelPrevDownStreamPayload(f.next, f.carrier, bytes(f.carrier, data, length));
+}
+static void finishApplication(void)
+{
+    tunnelNextUpStreamFinish(f.prev, f.application);
+    twfRequire(lineIsAlive(f.application), "client destroyed borrowed application");
+    if (f.udp)
+        twfRequire(! lineIsAlive(f.carrier), "application Finish left owned carrier alive");
+    lineDestroy(f.application);
+}
+static void finishTransport(void)
+{
+    tunnelPrevDownStreamFinish(f.next, f.carrier);
+    if (f.udp)
+        twfRequire(! lineIsAlive(f.carrier), "owner Finish returned with carrier alive");
 }
 static void readRequest(void)
 {
@@ -142,17 +158,29 @@ static void act(unsigned boundary)
         sendApplication("nested", 6);
     if (action == 2)
         reply("early");
-    if (action == 3)
+    if (action == kCloseApplication)
     {
-        tunnelUpStreamFin(f.client, f.application);
-        twfRequire(lineIsAlive(f.application), "client destroyed borrowed application");
-        lineDestroy(f.application);
+        if (boundary == 1 || boundary == 3)
+        {
+            /* The transport sends Est, and the application owner closes from its Est callback. */
+            f.boundary = 2;
+            f.action   = action;
+            tunnelPrevDownStreamEst(f.next, f.carrier);
+        }
+        else
+            finishApplication();
     }
-    if (action == 4)
+    if (action == kCloseTransport)
     {
-        tunnelDownStreamFin(f.client, f.carrier);
-        if (f.udp)
-            twfRequire(! lineIsAlive(f.carrier), "owner Finish returned with carrier alive");
+        if (boundary == 2 || boundary == 4)
+        {
+            /* The application sends data, and the transport closes from its Payload callback. */
+            f.boundary = 3;
+            f.action   = action;
+            sendApplication("nested", 6);
+        }
+        else
+            finishTransport();
     }
     if (action == 5)
         reply("nested");
@@ -237,6 +265,8 @@ static void ownerFinish(tunnel_t *t, line_t *l)
 {
     discard t;
     twfRequire(l == f.application, "Finish used carrier at application owner");
+    if (f.udp && f.carrier != NULL)
+        twfRequire(! lineIsAlive(f.carrier), "application Finish preceded carrier destruction");
     ++f.finishes;
     lineDestroy(l);
 }
@@ -245,6 +275,7 @@ static void nextFinish(tunnel_t *t, line_t *l)
     discard t;
     twfRequire(l == f.carrier, "transport Finish used application line");
     ++f.transport_finishes;
+    f.up_size_at_finish = f.up_size;
 }
 static void nextInit(tunnel_t *t, line_t *l)
 {
@@ -390,9 +421,7 @@ static void end(void)
     if (lineIsAlive(f.application))
     {
         twfRequire(tunnelIsActiveForLine(f.client, f.application), "VMess bypassed persistent codec");
-        tunnelUpStreamFin(f.client, f.application);
-        twfRequire(lineIsAlive(f.application), "client destroyed borrowed application");
-        lineDestroy(f.application);
+        finishApplication();
     }
     twfRequireLineStateZeroed(f.application, f.client, "application retains state");
     twfRequire(twfLineRefCount(f.application) == 1, "application reference imbalance");
@@ -669,7 +698,7 @@ static void closeAndMalformed(void)
 {
     for (unsigned udp = 0; udp < 2; ++udp)
         for (unsigned boundary = 1; boundary <= 4; ++boundary)
-            for (unsigned action = 3; action <= 4; ++action)
+            for (unsigned action = kCloseApplication; action <= kCloseTransport; ++action)
             {
                 initial_action = boundary == 1 ? action : 0;
                 begin(configuration("aes-128-gcm", udp), udp);
@@ -679,7 +708,7 @@ static void closeAndMalformed(void)
                     f.boundary = boundary;
                     f.action   = action;
                     if (boundary == 2)
-                        tunnelDownStreamEst(f.client, f.carrier);
+                        tunnelPrevDownStreamEst(f.next, f.carrier);
                     else
                     {
                         sendApplication("A", 1);
@@ -690,6 +719,9 @@ static void closeAndMalformed(void)
                 twfRequire(! lineIsAlive(f.application), "nested closure failed to reach source owner");
                 if (udp)
                     twfRequire(! lineIsAlive(f.carrier), "nested Finish left owned carrier alive");
+                twfRequire(f.finishes == (unsigned) (action == kCloseTransport) &&
+                               f.transport_finishes == (unsigned) (action == kCloseApplication),
+                           "nested Finish notified the wrong side");
                 end();
             }
     for (unsigned corruption = 0; corruption < 3; ++corruption)
@@ -719,8 +751,8 @@ static void closeAndMalformed(void)
                "authenticated EOF became datagram or failed owner teardown");
     end();
     begin(configuration("aes-128-gcm", false), false);
-    tunnelUpStreamFin(f.client, f.application);
-    twfRequire(f.up_size == 0 && lineIsAlive(f.application), "Finish created request or destroyed borrowed line");
+    finishApplication();
+    twfRequire(f.up_size == 0, "Finish created request");
     end();
 }
 
@@ -916,12 +948,12 @@ static void terminalReentry(void)
         begin(configuration("aes-128-gcm", udp), udp);
         sendApplication("A", 1);
         f.boundary = 3;
-        f.action   = 4;
-        tunnelUpStreamFin(f.client, f.application);
-        twfRequire(lineIsAlive(f.application) && f.finishes == 0 && f.transport_finishes == 0,
+        f.action   = kCloseTransport;
+        finishApplication();
+        twfRequire(f.up_calls == 2, "terminal callback did not receive the final record");
+        twfRequire(f.finishes == 0 && f.transport_finishes == 0,
                    "terminal reentry reflected Finish toward a closed side");
-        if (udp)
-            twfRequire(! lineIsAlive(f.carrier), "nested terminal Finish left owned carrier alive");
+        expectTx("A", 1);
         end();
     }
 }
@@ -1069,7 +1101,7 @@ static void terminationPolicy(void)
             cJSON *settings = configuration("aes-128-gcm", udp);
             cJSON_AddBoolToObject(settings, "send-termination", enabled != 0);
             begin(settings, udp);
-            tunnelUpStreamFin(f.client, f.application);
+            finishApplication();
             twfRequire(f.up_size == 0, "idle termination emitted a request");
             end();
             settings = configuration("aes-128-gcm", udp);
@@ -1077,9 +1109,11 @@ static void terminationPolicy(void)
             begin(settings, udp);
             sendApplication("A", 1);
             size_t before = f.up_size;
-            tunnelUpStreamFin(f.client, f.application);
+            finishApplication();
             twfRequire((f.up_size > before) == (enabled != 0) && f.transport_finishes == 1,
                        "termination setting did not control final record");
+            twfRequire(f.up_size_at_finish == f.up_size, "transport Finish preceded authenticated termination");
+            expectTx("A", 1);
             twfRequire(atomicLoadU64Relaxed(&((vmessclient_tstate_t *) tunnelGetState(f.client))
                                                  ->stats.reasons[kVmessClientReasonNormalClose]) == 1,
                        "paired close was counted more than once");
@@ -1197,7 +1231,7 @@ static void packetAddressReentry(void)
 {
     const uint8_t envelope[] = {1, 127, 0, 0, 1, 1, 187, 'R'};
     for (unsigned boundary = 1; boundary <= 4; ++boundary)
-        for (unsigned action = 3; action <= 4; ++action)
+        for (unsigned action = kCloseApplication; action <= kCloseTransport; ++action)
         {
             cJSON *settings = configuration("aes-128-gcm", true);
             cJSON_AddStringToObject(settings, "packet-encoding", "packetaddr");
@@ -1209,7 +1243,7 @@ static void packetAddressReentry(void)
                 f.boundary = boundary;
                 f.action   = action;
                 if (boundary == 2)
-                    tunnelDownStreamEst(f.client, f.carrier);
+                    tunnelPrevDownStreamEst(f.next, f.carrier);
                 else
                 {
                     sendApplication("A", 1);

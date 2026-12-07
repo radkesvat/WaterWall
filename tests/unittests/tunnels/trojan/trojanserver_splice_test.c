@@ -1273,36 +1273,35 @@ static void testBackendReentrancy(void)
     twfSetCase("UDP callback death, permission fan-out and backend-local recovery");
     for (unsigned boundary = 1; boundary <= 6; ++boundary)
     {
-        for (unsigned action = 7; action <= 8; ++action)
+        begin(false, true, 128);
+        startUdp();
+        f.boundary = boundary;
+        /* Est and reply Payload reach the carrier's source. Init, request
+         * Payload and read pressure reach the UDP backend's next peer. */
+        f.action = boundary == 2 || boundary == 4 ? 7 : 8;
+        datagram(1001, "A", 1, true);
+        if (boundary == 4)
+            tunnelDownStreamPayload(f.t, f.remotes[0], bytes("reply", 5, true, 320));
+        if (boundary >= 5)
         {
-            begin(false, true, 128);
-            startUdp();
-            f.boundary = boundary;
-            f.action   = action;
-            datagram(1001, "A", 1, true);
-            if (boundary == 4)
-                tunnelDownStreamPayload(f.t, f.remotes[0], bytes("reply", 5, true, 320));
-            if (boundary >= 5)
+            f.down_paused = true;
+            tunnelUpStreamPause(f.t, f.line);
+            if (boundary == 6)
             {
-                f.down_paused = true;
-                tunnelUpStreamPause(f.t, f.line);
-                if (boundary == 6)
-                {
-                    f.down_paused = false;
-                    tunnelUpStreamResume(f.t, f.line);
-                }
+                f.down_paused = false;
+                tunnelUpStreamResume(f.t, f.line);
             }
-            if (action == 7 || boundary <= 4)
-                twfRequire(! lineIsAlive(f.line), "association callback death did not settle client");
-            else
-            {
-                twfRequire(lineIsAlive(f.line) && ! lineIsAlive(f.remotes[0]),
-                           "backend failure killed association or leaked backend");
-                datagram(1002, "B", 1, true);
-                twfRequire(f.ports[f.calls_up - 1] == 1002, "backend removal stranded remaining input");
-            }
-            end();
         }
+        if (boundary <= 4)
+            twfRequire(! lineIsAlive(f.line), "association callback death did not settle client");
+        else
+        {
+            twfRequire(lineIsAlive(f.line) && ! lineIsAlive(f.remotes[0]),
+                       "backend failure killed association or leaked backend");
+            datagram(1002, "B", 1, true);
+            twfRequire(f.ports[f.calls_up - 1] == 1002, "backend removal stranded remaining input");
+        }
+        end();
     }
     begin(false, false, 128);
     startUdp();

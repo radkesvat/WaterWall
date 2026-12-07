@@ -29,6 +29,12 @@ void socks5serverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (ls->kind == kSocks5ServerLineKindUdpRemote)
     {
+        if (ls->phase == kSocks5ServerPhaseClosing)
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
+
         line_t *client_l = ls->client_line;
         bool    client_alive;
 

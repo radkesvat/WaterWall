@@ -55,7 +55,10 @@ static void injectTlsNonterminal(fallback_finish_fixture_t *fallback, line_t *li
 
 static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tlsserverTunnelDownStreamFinish(fallback->node, line);
+    const tlsserver_lstate_t *ls = lineGetState(line, fallback->node);
+    twfRequire(g_fallback_finish_task.line == line && ls->fallback_close_draining,
+               "fallback did not receive the closing owner's exact line");
+    tunnelPrevDownStreamFinish(fallback->fallback, line);
 }
 
 static void injectTlsPause(fallback_finish_fixture_t *fallback, line_t *line)
@@ -104,10 +107,13 @@ static void fixtureSetupWithDelay(tlsserver_fallback_fixture_t *fixture, uint32_
     twfRequire(fixture->node != NULL, "failed to create the TlsServer tunnel");
     tunnelBind(fixture->prev, fixture->node);
     tunnelBind(fixture->node, fixture->protected_next);
+    fixture->node->fnFinU = tlsserverTunnelUpStreamFinish;
+    fixture->node->fnFinD = tlsserverTunnelDownStreamFinish;
 
     fixture->fallback.node                    = fixture->node;
     fixture->fallback.require_node_state_zero = requireTlsStateZero;
     fallbackFinishCreateBranch(&fixture->fallback);
+    tunnelBindDown(fixture->node, fixture->fallback.fallback);
     tlsserver_tstate_t *ts     = tunnelGetState(fixture->node);
     ts->fallback_tunnel        = fixture->fallback.fallback;
     ts->fallback_replay_config = (fallback_replay_config_t) {
@@ -154,7 +160,7 @@ static void fixtureDestroyClosedLine(tlsserver_fallback_fixture_t *fixture)
 static void closeFromPreviousOwner(tlsserver_fallback_fixture_t *fixture)
 {
     lineRef(fixture->line);
-    tlsserverTunnelUpStreamFinish(fixture->node, fixture->line);
+    tunnelNextUpStreamFinish(fixture->prev, fixture->line);
     lineDestroy(fixture->line);
 }
 
@@ -259,6 +265,8 @@ static void caseReentrantBranchFinishIsAbsorbed(void)
     closeFromPreviousOwner(&fixture);
 
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "final fallback payload was not delivered");
+    twfRequireEqualText(
+        (const char *) fixture.fallback.received, "final", "final fallback bytes changed before Finish");
     twfRequireEqualU32(fixture.fallback.finish_calls, 0, "fallback received a reflected second Finish");
     twfRequireEqualText(fixture.trace.seq, "", "re-entrant fallback Finish reached the finished previous side");
     twfRequireEqualText(fixture.protected_trace.seq, "", "re-entrant fallback Finish touched protected next");

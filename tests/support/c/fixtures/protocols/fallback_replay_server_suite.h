@@ -33,22 +33,21 @@ static void requireServerStateZero(fallback_finish_fixture_t *fallback, line_t *
 
 static void injectServerNonterminal(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnel_t *node = fallback->node;
-
-    fallbackServerTunnelDownStreamPayload(node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
-    fallbackServerTunnelDownStreamEst(node, line);
-    fallbackServerTunnelDownStreamPause(node, line);
-    fallbackServerTunnelDownStreamResume(node, line);
+    tunnel_t *branch = fallback->fallback;
+    tunnelPrevDownStreamPayload(branch, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
+    tunnelPrevDownStreamEst(branch, line);
+    tunnelPrevDownStreamPause(branch, line);
+    tunnelPrevDownStreamResume(branch, line);
 }
 
 static void injectServerBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    fallbackServerTunnelDownStreamFinish(fallback->node, line);
+    tunnelPrevDownStreamFinish(fallback->fallback, line);
 }
 
 static void injectServerPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    fallbackServerTunnelDownStreamPause(fallback->node, line);
+    tunnelPrevDownStreamPause(fallback->fallback, line);
 }
 
 /* The fixture creates this owned normal line; both protocol nodes borrow it. */
@@ -68,10 +67,18 @@ static void fixtureSetupUnselected(fallback_server_fixture_t *fixture, uint32_t 
     fixture->node         = tunnelCreate(NULL, sizeof(fallback_server_tstate_t), sizeof(fallback_server_lstate_t));
     twfRequire(fixture->node != NULL, "failed to create the fallback server tunnel");
     tunnelBind(fixture->prev, fixture->node);
+    fixture->node->fnFinU     = fallbackServerTunnelUpStreamFinish;
+    fixture->node->fnPayloadU = fallbackServerTunnelUpStreamPayload;
+    fixture->node->fnPayloadD = fallbackServerTunnelDownStreamPayload;
+    fixture->node->fnEstD     = fallbackServerTunnelDownStreamEst;
+    fixture->node->fnPauseD   = fallbackServerTunnelDownStreamPause;
+    fixture->node->fnResumeD  = fallbackServerTunnelDownStreamResume;
+    fixture->node->fnFinD     = fallbackServerTunnelDownStreamFinish;
 
     fixture->fallback.node                    = fixture->node;
     fixture->fallback.require_node_state_zero = requireServerStateZero;
     fallbackFinishCreateBranch(&fixture->fallback);
+    tunnelBindDown(fixture->node, fixture->fallback.fallback);
 
     fallback_server_tstate_t *ts = tunnelGetState(fixture->node);
     ts->fallback_tunnel          = fixture->fallback.fallback;
@@ -111,7 +118,7 @@ static void fixtureDestroyClosedLine(fallback_server_fixture_t *fixture)
 static void closeFromPreviousOwner(fallback_server_fixture_t *fixture)
 {
     lineRef(fixture->line);
-    fallbackServerTunnelUpStreamFinish(fixture->node, fixture->line);
+    tunnelNextUpStreamFinish(fixture->prev, fixture->line);
     lineDestroy(fixture->line);
 }
 
@@ -370,18 +377,6 @@ static void injectInputDuringInit(fallback_finish_fixture_t *fallback, line_t *l
     twfRequire(! g_fallback_finish_task.pending, "unfinished branch Init scheduled replay");
 }
 
-static void injectSourceFinish(fallback_finish_fixture_t *fallback, line_t *line)
-{
-    fallbackServerTunnelUpStreamFinish(fallback->node, line);
-    twfRequireLineStateZeroed(line, fallback->node, "source Finish returned before node state retirement");
-}
-
-static void injectSourceClose(fallback_finish_fixture_t *fallback, line_t *line)
-{
-    injectSourceFinish(fallback, line);
-    lineDestroy(line);
-}
-
 static void caseInitialTranscriptWithNestedInitAndPayload(void)
 {
     twfSetCase("fallback initial transcript precedes nested Init and Payload input");
@@ -415,7 +410,8 @@ static void caseCloseDuringUnfinishedInitDiscardsTranscript(void)
     fallback_server_fixture_t fixture;
     fixtureSetupUnselected(&fixture, 0);
     retainInitialTranscript(&fixture);
-    fixture.fallback.inject_during_init = injectSourceClose;
+    fixture.prev->fnEstD                = fallbackFinishOwnerClosesOnEst;
+    fixture.fallback.inject_during_init = fallbackFinishBranchEst;
 
     lineRef(fixture.line);
     twfRequire(! fallbackServerStartFallback(fixture.node, fixture.line), "closed branch Init reported success");
@@ -423,7 +419,7 @@ static void caseCloseDuringUnfinishedInitDiscardsTranscript(void)
     twfRequireLineStateZeroed(fixture.line, fixture.node, "source close during Init retained node state");
     twfRequireEqualU32(fixture.fallback.payload_calls, 0, "unfinished branch Init received transcript bytes");
     twfRequireEqualU32(fixture.fallback.finish_calls, 1, "unfinished branch did not receive exactly one Finish");
-    twfRequireEqualText(fixture.trace.seq, "", "Init close reflected toward its finished source");
+    twfRequireEqualText(fixture.trace.seq, "e", "Init close returned another event to the source after Est");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -435,8 +431,9 @@ static void caseCloseDuringPauseAfterInitFlushesTranscript(void)
     fixtureSetupUnselected(&fixture, 7);
     retainInitialTranscript(&fixture);
     ((fallback_server_lstate_t *) lineGetState(fixture.line, fixture.node))->response_paused = true;
-    fixture.fallback.inject_during_pause                                                     = injectSourceClose;
-    fixture.fallback.inject_during_payload                                                   = injectServerNonterminal;
+    fixture.prev->fnEstD                   = fallbackFinishOwnerClosesOnEst;
+    fixture.fallback.inject_during_pause   = fallbackFinishBranchEst;
+    fixture.fallback.inject_during_payload = injectServerNonterminal;
 
     lineRef(fixture.line);
     twfRequire(! fallbackServerStartFallback(fixture.node, fixture.line), "closed Pause replay reported success");
@@ -447,7 +444,7 @@ static void caseCloseDuringPauseAfterInitFlushesTranscript(void)
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "completed branch Init did not permit final replay");
     twfRequireEqualText((const char *) fixture.fallback.received, "prefix-tail", "Pause close lost initial bytes");
     twfRequireEqualU32(fixture.fallback.finish_calls, 1, "Pause close did not finish the branch once");
-    twfRequireEqualText(fixture.trace.seq, "", "Pause close reached its finished source");
+    twfRequireEqualText(fixture.trace.seq, "e", "Pause close returned another event to the source after Est");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -496,23 +493,26 @@ static void caseScheduleRefusalClosesAndReleasesTranscript(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseStateRetiredDuringInlinePayload(void)
+static void caseSourceCloseDuringPayload(uint32_t delay_ms)
 {
-    twfSetCase("fallback inline Payload stops when node state retires before its borrowed line");
+    twfSetCase("fallback replay stops when the source closes its line during Payload");
     fallback_server_fixture_t fixture;
-    fixtureSetupWithDelay(&fixture, 0);
-    fixture.fallback.inject_during_payload = injectSourceFinish;
-    twfRequire(! fallbackServerSendFallbackPayload(fixture.node,
-                                                   fixture.line,
-                                                   lineGetState(fixture.line, fixture.node),
-                                                   fallbackFinishMakePayload(fixture.env.pool, "final")),
-               "retired node state reported successful replay");
-    twfRequire(lineIsAlive(fixture.line), "borrower destroyed its source's normal line");
-    twfRequireLineStateZeroed(fixture.line, fixture.node, "inline source Finish retained node state");
-    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "inline source Finish did not finish the branch");
-    twfRequire(! g_fallback_finish_task.pending, "retired state scheduled more replay");
+    fixtureSetupWithDelay(&fixture, delay_ms);
+    fixture.prev->fnEstD                   = fallbackFinishOwnerClosesOnEst;
+    fixture.fallback.inject_during_payload = fallbackFinishBranchEst;
     lineRef(fixture.line);
-    lineDestroy(fixture.line);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
+    if (delay_ms != 0)
+    {
+        twfRequire(lineIsAlive(fixture.line) && g_fallback_finish_task.pending, "delayed replay ran inline");
+        fallbackFinishDriveDelayedTask();
+    }
+    twfRequire(! lineIsAlive(fixture.line), "source close during Payload left its line alive");
+    twfRequireLineStateZeroed(fixture.line, fixture.node, "source close during Payload retained node state");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "source close replayed the final Payload twice");
+    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "source close did not finish the branch exactly once");
+    twfRequireEqualText(fixture.trace.seq, "e", "Payload close returned another event to the source after Est");
+    twfRequire(! g_fallback_finish_task.pending, "retired state scheduled more replay");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -552,6 +552,7 @@ static void fallbackReplayRunServerSuite(void)
     caseCloseDuringPauseAfterInitFlushesTranscript();
     caseDelayedPayloadReentrySchedulesAnotherTurn();
     caseScheduleRefusalClosesAndReleasesTranscript();
-    caseStateRetiredDuringInlinePayload();
+    caseSourceCloseDuringPayload(0);
+    caseSourceCloseDuringPayload(7);
     caseBranchFinishDuringInlinePayload();
 }

@@ -73,10 +73,6 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
 
     if (! lineCallWithRef(udp_l, tunnelNextUpStreamInit, t))
     {
-        if (lineIsAlive(application_l))
-        {
-            application_ls->udp_line = NULL;
-        }
         *control_alive_out = lineIsAlive(control_l);
         lineUnref(application_l);
         lineUnref(control_l);
@@ -93,12 +89,8 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
         return false;
     }
 
-    bool application_alive = lineIsAlive(application_l);
+    bool application_alive = lineIsAlive(application_l) && socks5clientHasLineState(t, application_l);
     *control_alive_out     = lineIsAlive(control_l);
-    if (! application_alive || ! *control_alive_out)
-    {
-        socks5clientCloseOwnedLine(t, udp_l);
-    }
     lineUnref(application_l);
     lineUnref(control_l);
 
@@ -118,25 +110,10 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
 
     ls->control_line = control_l;
 
-    if (! lineCallWithRef(control_l, tunnelNextUpStreamInit, t))
-    {
-        if (lineIsAlive(l) && socks5clientHasLineState(t, l))
-        {
-            socks5clientLinestateDestroy(ls);
-            tunnelPrevDownStreamFinish(t, l);
-        }
-        lineUnref(l);
-        return;
-    }
-
-    if (lineIsAlive(l) && socks5clientHasLineState(t, l))
+    if (lineCallWithRef(control_l, tunnelNextUpStreamInit, t) && lineIsAlive(l) && socks5clientHasLineState(t, l))
     {
         control_ls->greeting_due = true;
         discard socks5clientMaybeSendGreeting(t, control_l);
-    }
-    else
-    {
-        socks5clientCloseOwnedLine(t, control_l);
     }
     lineUnref(l);
 }

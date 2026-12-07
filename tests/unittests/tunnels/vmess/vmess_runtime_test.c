@@ -1099,9 +1099,6 @@ static void packetaddrPermissionReentry(void)
     }
 }
 
-static uint8_t closing_input[128];
-static size_t  closing_input_length;
-
 static void siblingFinishDuringDrain(tunnel_t *t, line_t *backend)
 {
     est_fixture_t *f = estContext(t);
@@ -1109,66 +1106,74 @@ static void siblingFinishDuringDrain(tunnel_t *t, line_t *backend)
     ++nested_calls;
     twfRequire(nested_calls == 1 && backend == observed_backends[0], "owner drain revisited retired backend");
     twfRequireLineStateZeroed(backend, f->node, "backend state survived outward Finish");
-    tunnelDownStreamFin(f->node, observed_backends[1]);
-    sendBytes(f, closing_input, closing_input_length);
-    tunnelUpStreamFin(f->node, f->line);
-    lineDestroy(f->line);
+    line_t *sibling = observed_backends[1];
+    twfRequire(lineIsAlive(sibling), "sibling was dead before its backend flushed an admitted reply");
+    tunnelPrevDownStreamEst(t, sibling);
+    tunnelPrevDownStreamPayload(t, sibling, estBytes(sibling, "tail", 4));
+    tunnelPrevDownStreamFinish(t, sibling);
+    twfRequire(! lineIsAlive(sibling), "backend Finish returned before exact-line owner cleanup");
 }
 
 static void packetaddrDrainReentry(void)
 {
-    est_fixture_t    f;
-    vmess_body_ctx_t tx = {0};
-    packetSetup(&f, &tx, 2);
-    uint8_t envelope[] = {1, 127, 0, 0, 3, 0x10, 0x94, 'X'};
-    twfRequire(
-        vmessBodySeal(
-            &tx, envelope, sizeof(envelope), false, closing_input, sizeof(closing_input), &closing_input_length) ==
-            kWCryptoOk,
-        "closing input seal failed");
-    nested_calls   = 0;
-    f.next->fnFinU = siblingFinishDuringDrain;
-    tunnelUpStreamFin(f.node, f.line);
-    twfRequire(! lineIsAlive(f.line) && nested_calls == 1 && f.init_count == 2 && f.up_len == 2 &&
-                   ((vmessserver_tstate_t *) tunnelGetState(f.node))->owned_backends[0] == NULL,
-               "reentrant owner drain admitted another backend or leaked ownership");
-    releaseObservedBackend(&f, 0);
-    releaseObservedBackend(&f, 1);
-    vmessBodyDestroy(&tx);
-    closeFixture(&f);
+    for (unsigned protocol_close = 0; protocol_close < 2; ++protocol_close)
+    {
+        est_fixture_t    f;
+        vmess_body_ctx_t tx = {0};
+        packetSetup(&f, &tx, 2);
+        /* The second backend reports its first Est, then flushes its last
+         * reply while the carrier is still closing the first backend. */
+        nested_calls   = 0;
+        f.next->fnFinU = siblingFinishDuringDrain;
+        if (protocol_close)
+        {
+            uint8_t eof[128];
+            size_t  length;
+            twfRequire(vmessBodySeal(&tx, NULL, 0, true, eof, sizeof(eof), &length) == kWCryptoOk,
+                       "could not seal authenticated EOF");
+            sendBytes(&f, eof, length);
+        }
+        else
+        {
+            tunnelNextUpStreamFinish(f.prev, f.line);
+            twfRequire(lineIsAlive(f.line), "server destroyed its borrowed client line");
+            lineDestroy(f.line);
+        }
+        twfRequireEqualU32(f.est_count, 1, "late backend Est reached the closing carrier");
+        twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == protocol_close &&
+                       f.down_len == 0 && nested_calls == 1 && f.init_count == 2 && f.up_len == 2 &&
+                       ((vmessserver_tstate_t *) tunnelGetState(f.node))->owned_backends[0] == NULL,
+                   "reentrant owner drain leaked a reply or retained ownership");
+        releaseObservedBackend(&f, 0);
+        releaseObservedBackend(&f, 1);
+        vmessBodyDestroy(&tx);
+        closeFixture(&f);
+    }
 }
 
-static void destroyParentBeforeSiblingFinish(tunnel_t *t, line_t *backend)
+static void checkBackendFinishDuringDrain(tunnel_t *t, line_t *backend)
 {
     est_fixture_t *f = estContext(t);
     ++f->up_finish_count;
     twfRequire(nested_calls < 2 && backend == observed_backends[nested_calls],
-               "owner drain revisited a retired backend after parent death");
+               "owner drain revisited a retired backend");
     ++nested_calls;
     twfRequireLineStateZeroed(backend, f->node, "backend retains resources during outward Finish");
-    if (nested_calls == 1)
-    {
-        twfRequire(lineIsAlive(observed_backends[1]), "sibling retired before parent-death trigger");
-        tunnelUpStreamFin(f->node, f->line);
-        lineDestroy(f->line);
-        twfRequire(! lineIsAlive(f->line) && lineIsAlive(observed_backends[1]),
-                   "parent was not destroyed before remaining backend retirement");
-    }
-    else
-        twfRequire(! lineIsAlive(f->line), "remaining backend drained before parent logical death");
+    twfRequire(lineIsAlive(f->line), "server destroyed its borrowed client while draining backends");
 }
 
-static void packetaddrParentDiesDuringDrain(void)
+static void packetaddrSourceDrainsBackends(void)
 {
     est_fixture_t    f;
     vmess_body_ctx_t tx = {0};
     packetSetup(&f, &tx, 2);
     nested_calls   = 0;
-    f.next->fnFinU = destroyParentBeforeSiblingFinish;
-    tunnelUpStreamFin(f.node, f.line);
-    twfRequire(! lineIsAlive(f.line) && nested_calls == 2 && f.init_count == 2 &&
+    f.next->fnFinU = checkBackendFinishDuringDrain;
+    tunnelNextUpStreamFinish(f.prev, f.line);
+    twfRequire(lineIsAlive(f.line) && nested_calls == 2 && f.init_count == 2 && f.up_len == 2 &&
                    ((vmessserver_tstate_t *) tunnelGetState(f.node))->owned_backends[0] == NULL,
-               "parent logical death interrupted complete owned-backend drain");
+               "source Finish did not complete owned-backend drain inline");
+    lineDestroy(f.line);
     releaseObservedBackend(&f, 0);
     releaseObservedBackend(&f, 1);
     vmessBodyDestroy(&tx);
@@ -1531,7 +1536,7 @@ int main(void)
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto initialization failed");
     TEST_RUN_CASE(packetaddrDeniedBeforeTable);
     TEST_RUN_CASE(packetaddrReplayBeforeTable);
-    TEST_RUN_CASE(packetaddrParentDiesDuringDrain);
+    TEST_RUN_CASE(packetaddrSourceDrainsBackends);
     TEST_RUN_CASE(serverConfiguration);
     TEST_RUN_CASE(serverStats);
     TEST_RUN_CASE(serverConcurrentStats);

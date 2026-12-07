@@ -52,10 +52,7 @@ static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l,
         tunnelNextUpStreamFinish(t, remote_l);
     }
 
-    if (LIKELY(lineIsAlive(remote_l)))
-    {
-        lineDestroy(remote_l);
-    }
+    lineDestroy(remote_l);
 
     if (client_l != NULL)
     {
@@ -66,7 +63,7 @@ static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l,
     lineUnref(remote_l);
 }
 
-static void vlessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vlessserver_lstate_t *client_ls, bool close_next)
+static void vlessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vlessserver_lstate_t *client_ls)
 {
     line_t *remote_l = client_ls->udp_remote_line;
 
@@ -75,16 +72,17 @@ static void vlessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vlessserver_lstate_t
         return;
     }
 
-    vlessserverCloseUdpRemoteLineInternal(t, remote_l, close_next);
+    vlessserverCloseUdpRemoteLineInternal(t, remote_l, true);
 }
 
 static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origin_t origin)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->line_kind == kVlessServerLineKindUdpRemote))
+    if (ls->line_kind == kVlessServerLineKindUdpRemote)
     {
-        vlessserverCloseUdpRemoteLineInternal(t, l, origin != kVlessServerCloseFromNext);
+        assert(origin != kVlessServerCloseFromPrev);
+        vlessserverCloseUdpRemoteLineInternal(t, l, origin == kVlessServerCloseInternal);
         return;
     }
 
@@ -93,7 +91,9 @@ static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origi
         return;
     }
 
-    bool      close_next = origin != kVlessServerCloseFromNext && vlessserverHasTcpUpstreamPeer(ls);
+    const bool has_peer = vlessserverHasTcpUpstreamPeer(ls);
+    assert(origin != kVlessServerCloseFromNext || has_peer);
+    bool      close_next = origin != kVlessServerCloseFromNext && has_peer;
     bool      close_prev = origin != kVlessServerCloseFromPrev;
     bool      use_target = ls->phase == kVlessServerPhaseFallback;
     tunnel_t *target     = use_target ? ((vlessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
@@ -107,7 +107,7 @@ static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origi
     ls->phase = kVlessServerPhaseClosing;
     lineRef(l);
 
-    vlessserverCloseOwnedUdpRemoteLine(t, ls, origin != kVlessServerCloseFromNext);
+    vlessserverCloseOwnedUdpRemoteLine(t, ls);
     vlessserverLinestateDestroy(ls);
 
     if (close_next)

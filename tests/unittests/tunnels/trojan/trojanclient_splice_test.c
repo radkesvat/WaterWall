@@ -174,6 +174,21 @@ static void requireUdpRetention(void)
                "UDP retained input beyond storage compaction thresholds");
 }
 
+enum
+{
+    kActionApplicationFinish = 7,
+    kActionTransportFinish,
+};
+
+static void finishFromApplication(void)
+{
+    tunnelNextUpStreamFinish(f.prev, f.application);
+    twfRequire(lineIsAlive(f.application), "TrojanClient destroyed a borrowed line");
+    if (f.udp)
+        twfRequire(! lineIsAlive(f.carrier), "application Finish left the owned carrier alive on return");
+    lineDestroy(f.application);
+}
+
 static void performAction(unsigned boundary)
 {
     if (f.boundary != boundary)
@@ -204,14 +219,14 @@ static void performAction(unsigned boundary)
         tunnelUpStreamPayload(f.t, f.application, bytes("C", 1, false, 320));
     if (action == 6)
         tunnelDownStreamPayload(f.t, f.carrier, bytes("Z", 1, false, 320));
-    if (action == 7)
+    if (action == kActionApplicationFinish)
+        finishFromApplication();
+    if (action == kActionTransportFinish)
     {
-        tunnelUpStreamFin(f.t, f.application);
-        twfRequire(lineIsAlive(f.application), "TrojanClient destroyed a borrowed line");
-        lineDestroy(f.application);
+        tunnelPrevDownStreamFinish(f.next, f.carrier);
+        if (f.udp)
+            twfRequire(! lineIsAlive(f.carrier), "transport Finish left the owned carrier alive on return");
     }
-    if (action == 8)
-        tunnelDownStreamFin(f.t, f.carrier);
     if (action == 9)
         tunnelDownStreamEst(f.t, f.carrier);
     if (action == 10)
@@ -235,6 +250,8 @@ static void ownerFinish(tunnel_t *t, line_t *l)
     discard t;
     ++f.finishes;
     twfRequire(l == f.application, "Finish reached owner on carrier line");
+    if (f.carrier != NULL && f.carrier != l)
+        twfRequire(! lineIsAlive(f.carrier), "application owner notified before dependent carrier died");
     if (f.expect_init_refusal)
     {
         twfRequire(lineIsAlive(l), "Init refusal destroyed the borrowed line before notifying its owner");
@@ -260,7 +277,6 @@ enum
 static const uint64_t first_payload_cached_us = UINT64_C(5000000000789);
 static void nextInit(tunnel_t *t, line_t *l)
 {
-    discard t;
     ++f.inits;
     f.carrier = l;
     if (l != f.application)
@@ -268,6 +284,10 @@ static void nextInit(tunnel_t *t, line_t *l)
     twfRequire(lineGetDestinationAddressContext(l)->proto_tcp, "carrier is not TCP");
     switch (f.action)
     {
+    case kActionApplicationFinish:
+        f.boundary = 3;
+        tunnelPrevDownStreamEst(t, l);
+        break;
     case kInitSetCachedClock:
         twfRequire(wloopNTimers(f.env.loop) == 0, "first-payload timer armed inside next Init");
         f.env.loop->cur_hrtime = first_payload_cached_us;
@@ -726,7 +746,7 @@ static void testUdpPause(void)
         for (unsigned i = 0; i < 1500; ++i)
             length += frame(wire + length, 0, "x", 0);
         f.boundary = 5;
-        f.action   = close ? 8 : 3;
+        f.action   = close ? kActionApplicationFinish : 3;
         tunnelDownStreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
         twfRequire(f.deliveries_down == (close ? 1U : 1500U), "batch paused early or continued after Finish");
         if (! close)
@@ -884,17 +904,21 @@ static void testFailuresAndClose(void)
             twfRequire(! lineIsAlive(f.application), "parser queue refusal left flow alive");
             end();
         }
-        for (unsigned action = 7; action <= 8; ++action)
+        for (unsigned action = kActionApplicationFinish; action <= kActionTransportFinish; ++action)
             for (unsigned boundary = 1; boundary <= 7; ++boundary)
             {
+                const bool next_callback = boundary == 2 || boundary == 4;
+                const bool from_next     = action == kActionTransportFinish;
+                /* Init can also reenter the application through Est. Other
+                 * boundaries close from the peer receiving the callback. */
+                if (boundary != 1 && next_callback != from_next)
+                    continue;
                 /* The later callback boundaries are exercised after request commitment. */
                 beginWithTimeout(udp, "127.0.0.1", 128, boundary == 1 ? action : 0, false, boundary >= 4 ? 0 : 400);
                 if (boundary != 1)
                 {
                     if (boundary >= 4)
                         establish();
-                    if (boundary == 5 && ! true)
-                        tunnelDownStreamPayload(f.t, f.carrier, bytes("\0\0", 2, false, 320));
                     f.boundary = boundary;
                     f.action   = action;
                     if (boundary == 3)
@@ -912,7 +936,8 @@ static void testFailuresAndClose(void)
                     }
                 }
                 twfRequire(! lineIsAlive(f.application), "Finish callback did not close application");
-                twfRequire(f.transport_finishes == (action == 7 ? 1U : 0U), "Finish reflected toward sender");
+                twfRequire(f.transport_finishes == (from_next ? 0U : 1U) && f.finishes == (from_next ? 1U : 0U),
+                           "Finish was reflected or missed the opposite peer");
                 end();
             }
     }
@@ -1278,7 +1303,7 @@ static void testTimers(void)
                 if (mode == 4)
                 {
                     f.boundary = 2;
-                    f.action   = 8;
+                    f.action   = kActionTransportFinish;
                 }
                 discard wloopProcessEvents(f.env.loop, 0);
                 if (mode == 4)

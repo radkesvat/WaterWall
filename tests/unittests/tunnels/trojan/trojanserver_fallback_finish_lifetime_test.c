@@ -43,25 +43,22 @@ static void requireTrojanStateZero(fallback_finish_fixture_t *fallback, line_t *
 
 static void injectTrojanNonterminal(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnel_t *node = fallback->node;
+    tunnel_t *branch = fallback->fallback;
 
-    trojanserverTunnelDownStreamPayload(node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
-    trojanserverTunnelDownStreamEst(node, line);
-    trojanserverTunnelDownStreamPause(node, line);
-    trojanserverTunnelDownStreamResume(node, line);
-    trojanserverTunnelUpStreamInit(node, line);
-    trojanserverTunnelUpStreamPause(node, line);
-    trojanserverTunnelUpStreamResume(node, line);
+    tunnelPrevDownStreamPayload(branch, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
+    tunnelPrevDownStreamEst(branch, line);
+    tunnelPrevDownStreamPause(branch, line);
+    tunnelPrevDownStreamResume(branch, line);
 }
 
 static void injectTrojanBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    trojanserverTunnelDownStreamFinish(fallback->node, line);
+    tunnelPrevDownStreamFinish(fallback->fallback, line);
 }
 
 static void injectTrojanPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    trojanserverTunnelDownStreamPause(fallback->node, line);
+    tunnelPrevDownStreamPause(fallback->fallback, line);
 }
 
 static void fixtureSetupUnselected(trojanserver_fallback_fixture_t *fixture)
@@ -73,11 +70,19 @@ static void fixtureSetupUnselected(trojanserver_fallback_fixture_t *fixture)
     fixture->node = tunnelCreate(NULL, sizeof(trojanserver_tstate_t), sizeof(trojanserver_lstate_t));
     twfRequire(fixture->node != NULL, "failed to create the TrojanServer tunnel");
     tunnelBind(fixture->prev, fixture->node);
-    fixture->node->fnPauseU = trojanserverTunnelUpStreamPause;
+    fixture->node->fnFinU     = trojanserverTunnelUpStreamFinish;
+    fixture->node->fnPauseU   = trojanserverTunnelUpStreamPause;
+    fixture->node->fnPayloadU = trojanserverTunnelUpStreamPayload;
+    fixture->node->fnPayloadD = trojanserverTunnelDownStreamPayload;
+    fixture->node->fnEstD     = trojanserverTunnelDownStreamEst;
+    fixture->node->fnPauseD   = trojanserverTunnelDownStreamPause;
+    fixture->node->fnResumeD  = trojanserverTunnelDownStreamResume;
+    fixture->node->fnFinD     = trojanserverTunnelDownStreamFinish;
 
     fixture->fallback.node                    = fixture->node;
     fixture->fallback.require_node_state_zero = requireTrojanStateZero;
     fallbackFinishCreateBranch(&fixture->fallback);
+    tunnelBindDown(fixture->node, fixture->fallback.fallback);
 
     trojanserver_tstate_t *ts                  = tunnelGetState(fixture->node);
     ts->fallback_tunnel                        = fixture->fallback.fallback;
@@ -115,7 +120,7 @@ static void fixtureDestroyClosedLine(trojanserver_fallback_fixture_t *fixture)
 static void closeFromPreviousOwner(trojanserver_fallback_fixture_t *fixture)
 {
     lineRef(fixture->line);
-    trojanserverTunnelUpStreamFinish(fixture->node, fixture->line);
+    tunnelNextUpStreamFinish(fixture->prev, fixture->line);
     lineDestroy(fixture->line);
 }
 
@@ -170,7 +175,11 @@ static void casePendingFifoFlushAndDeadTask(void)
     twfRequireEqualU32(fixture.fallback.finish_calls, 1, "fallback Finish was not settled exactly once");
     twfRequireEqualText(fixture.trace.seq, "", "fallback close reflected an event toward its sender");
 
+    twfRequire(! lineIsAlive(fixture.line) && g_fallback_finish_task.pending,
+               "owner Finish must retire the line before the pending task settles");
     fallbackFinishDriveDelayedTask();
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "settling the dead line's task repeated final replay");
+    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "settling the dead line's task repeated Finish");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -386,11 +395,6 @@ static void caseInitialZeroDelayBatchIncludesStartupInput(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void injectTrojanSourceFinish(fallback_finish_fixture_t *fallback, line_t *line)
-{
-    trojanserverTunnelUpStreamFinish(fallback->node, line);
-}
-
 static void caseSourceCloseDuringStartup(void)
 {
     for (unsigned during_pause = 0; during_pause < 2; ++during_pause)
@@ -399,19 +403,18 @@ static void caseSourceCloseDuringStartup(void)
                                 : "TrojanServer source close during Init discards unfinished transcript");
         trojanserver_fallback_fixture_t fixture;
         fixtureSetupUnselected(&fixture);
+        fixture.prev->fnEstD = fallbackFinishOwnerClosesOnEst;
         if (during_pause)
         {
-            trojanserverTunnelUpStreamPause(fixture.node, fixture.line);
-            fixture.fallback.inject_during_pause = injectTrojanSourceFinish;
+            tunnelNextUpStreamPause(fixture.prev, fixture.line);
+            fixture.fallback.inject_during_pause = fallbackFinishBranchEst;
         }
         else
-            fixture.fallback.inject_during_init = injectTrojanSourceFinish;
+            fixture.fallback.inject_during_init = fallbackFinishBranchEst;
 
-        /* Leave the borrowed allocation alive until the initiating dispatch
-         * returns: a surviving line must not let the pump revive wiped state. */
-        trojanserverTunnelUpStreamPayload(
-            fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "probe"));
-        twfRequire(lineIsAlive(fixture.line), "borrower destroyed the source-owned line");
+        lineRef(fixture.line);
+        tunnelNextUpStreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "probe"));
+        twfRequire(! lineIsAlive(fixture.line), "source close during startup left its line alive");
         twfRequireEqualU32(fixture.fallback.init_calls, 1, "fallback Init count changed");
         twfRequireEqualU32(fixture.fallback.payload_calls, during_pause, "startup close used the wrong Init barrier");
         if (during_pause)
@@ -419,34 +422,35 @@ static void caseSourceCloseDuringStartup(void)
         twfRequireEqualU32(fixture.fallback.finish_calls, 1, "startup close did not finish exactly once");
         twfRequireLineStateZeroed(fixture.line, fixture.node, "outer pump revived closed fallback state");
         twfRequire(! g_fallback_finish_task.pending, "closed startup admitted a delayed task");
-        twfRequireEqualText(fixture.trace.seq, "", "source startup close reflected a callback");
-        lineRef(fixture.line);
-        lineDestroy(fixture.line);
+        twfRequireEqualText(fixture.trace.seq, "e", "startup close returned another event to the source after Est");
         releaseOwnerReference(&fixture);
         fixtureDestroyClosedLine(&fixture);
     }
 }
 
-static void caseSourceCloseDuringPayloadLeavesStateRetired(void)
+static void caseSourceCloseDuringPayload(void)
 {
     for (unsigned delayed = 0; delayed < 2; ++delayed)
     {
-        twfSetCase("TrojanServer fallback dispatch stops after nested source close while borrowed line survives");
+        twfSetCase("TrojanServer fallback dispatch stops after the source closes during Payload");
         trojanserver_fallback_fixture_t fixture;
         fixtureSetup(&fixture);
         ((trojanserver_tstate_t *) tunnelGetState(fixture.node))->fallback_replay_config.delay_ms = delayed ? 7 : 0;
-        fixture.fallback.inject_during_payload = injectTrojanSourceFinish;
-        trojanserverTunnelUpStreamPayload(
-            fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
+        fixture.prev->fnEstD                   = fallbackFinishOwnerClosesOnEst;
+        fixture.fallback.inject_during_payload = fallbackFinishBranchEst;
+        lineRef(fixture.line);
+        tunnelNextUpStreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
         if (delayed)
+        {
+            twfRequire(lineIsAlive(fixture.line) && g_fallback_finish_task.pending, "delayed replay ran inline");
             fallbackFinishDriveDelayedTask();
-        twfRequire(lineIsAlive(fixture.line), "borrower destroyed the source-owned line during Payload");
+        }
+        twfRequire(! lineIsAlive(fixture.line), "source close during Payload left its line alive");
+        twfRequireEqualText(fixture.trace.seq, "e", "Payload close returned another event to the source after Est");
         twfRequireEqualU32(fixture.fallback.payload_calls, 1, "nested close replayed a transferred buffer");
         twfRequireEqualU32(fixture.fallback.finish_calls, 1, "nested close did not settle branch Finish");
         twfRequireLineStateZeroed(fixture.line, fixture.node, "dispatch resumed a destroyed fallback state");
         twfRequire(! g_fallback_finish_task.pending, "closed dispatch left a pending task");
-        lineRef(fixture.line);
-        lineDestroy(fixture.line);
         releaseOwnerReference(&fixture);
         fixtureDestroyClosedLine(&fixture);
     }
@@ -528,30 +532,6 @@ static void caseMixedSpliceFinalBatch(void)
 }
 #endif
 
-static void driveTrojanTaskDuringFinalReplay(fallback_finish_fixture_t *fallback, line_t *line)
-{
-    discard fallback;
-    discard line;
-    fallbackFinishDriveDelayedTask();
-}
-
-static void casePendingTaskDuringFinalReplayIsHarmless(void)
-{
-    twfSetCase("TrojanServer old timer reentry during final replay does not restart the fallback pump");
-    trojanserver_fallback_fixture_t fixture;
-    fixtureSetup(&fixture);
-    fixture.fallback.inject_during_payload = driveTrojanTaskDuringFinalReplay;
-    trojanserverTunnelUpStreamPayload(fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
-    twfRequire(g_fallback_finish_task.pending, "final replay did not begin with a pending timer");
-    closeFromPreviousOwner(&fixture);
-    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "old timer duplicated final replay");
-    twfRequireEqualU32(fixture.fallback.finish_calls, 1, "old timer disrupted final Finish");
-    twfRequireEqualText(fixture.trace.seq, "", "old timer reflected a callback toward source");
-    twfRequire(! g_fallback_finish_task.pending, "final replay timer reentry rescheduled work");
-    releaseOwnerReference(&fixture);
-    fixtureDestroyClosedLine(&fixture);
-}
-
 static void caseCanceledTaskLeavesCleanupWithOwner(void)
 {
     twfSetCase("TrojanServer quiesced fallback task leaves its represented FIFO for owner cleanup");
@@ -585,10 +565,9 @@ int main(void)
     caseNestedZeroDelayInputDrainsSynchronously();
     caseSourceCloseDuringStartup();
     caseInitialZeroDelayBatchIncludesStartupInput();
-    caseSourceCloseDuringPayloadLeavesStateRetired();
+    caseSourceCloseDuringPayload();
     caseAlreadyPausedCloseFlushesLocalBatch();
     caseCanceledTaskLeavesCleanupWithOwner();
-    casePendingTaskDuringFinalReplayIsHarmless();
 #if WW_HAVE_SPLICE
     caseMixedSpliceFinalBatch();
 #endif

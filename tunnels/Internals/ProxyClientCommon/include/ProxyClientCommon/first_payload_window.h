@@ -32,16 +32,16 @@ typedef struct first_payload_window_s
     bool                       due : 1;
 } first_payload_window_t;
 
-/* Call once on a zeroed window before forwarding the first transport Est, if
- * the request has not been sent. Records the cached owner-loop deadline only;
- * zero timeout becomes due when Arm runs after Est. Never invokes a callback. */
+/* Call once on a zeroed window after next Init returns, if the line and
+ * association are still active and the request is unsent. Records the cached
+ * owner-loop deadline. Never invokes a callback. */
 void firstPayloadWindowStart(first_payload_window_t *window, wloop_t *loop, uint32_t timeout_ms);
 
-/* Call once after Est returns, on the same loop, only after revalidating the
- * association and unsent request. Never invokes notify inline: ArmDue latches
- * due, ArmFailed leaves no timer, and Armed retains notify/owner until expiry or
- * cancellation. Initial arm and asynchronous rearm refusal are node-owned close
- * decisions. Notify may receive a nullable owner if the caller needs no context. */
+/* Call once after Start on the same loop. Arm never invokes notify inline.
+ * ArmDue latches due, ArmFailed leaves no timer, and Armed retains notify/owner
+ * until expiry or cancellation. Initial arm and asynchronous rearm refusal are
+ * node-owned close decisions. Notify may receive a nullable owner if the caller
+ * needs no context. */
 WW_MUST_USE first_payload_window_arm_result_t firstPayloadWindowArm(first_payload_window_t *window, wloop_t *loop,
                                                                     FirstPayloadWindowNotifyFn notify, void *owner);
 

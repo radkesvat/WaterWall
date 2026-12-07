@@ -12,7 +12,8 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
 
     if (ls->line_kind == kTrojanServerLineKindUdpRemote)
     {
-        trojanserverCloseUdpRemoteLineInternal(t, l, origin != kTrojanServerCloseFromNext);
+        assert(origin != kTrojanServerCloseFromPrev);
+        trojanserverCloseUdpRemoteLineInternal(t, l, origin == kTrojanServerCloseInternal);
         return;
     }
 
@@ -26,6 +27,7 @@ static void trojanserverCloseLine(tunnel_t *t, line_t *l, trojanserver_close_ori
     bool      close_prev = origin != kTrojanServerCloseFromPrev;
     bool      use_target = ls->branch == kTrojanServerBranchFallback;
     tunnel_t *target     = use_target ? trojanserverSelectedUpstream(t, ls) : NULL;
+    assert(origin != kTrojanServerCloseFromNext || has_peer);
     assert(! use_target || target != NULL);
 
     if (origin == kTrojanServerCloseFromPrev && use_target)

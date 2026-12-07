@@ -47,9 +47,10 @@ void trojanclientCloseLine(tunnel_t *t, line_t *l, trojanclient_close_origin_t o
         lineUnref(l);
         return;
     }
-    bool    from_application = ls->kind == kTrojanClientLineKindUdpApplication;
-    line_t *application      = from_application ? l : ls->application_line;
-    line_t *carrier          = from_application ? ls->carrier_line : l;
+    const bool from_application = ls->kind == kTrojanClientLineKindUdpApplication;
+    assert(origin != (from_application ? kTrojanClientCloseFromNext : kTrojanClientCloseFromPrev));
+    line_t *application = from_application ? l : ls->application_line;
+    line_t *carrier     = from_application ? ls->carrier_line : l;
     lineRef(application);
     lineRef(carrier);
     trojanclient_lstate_t *application_ls = lineGetState(application, t);
@@ -58,10 +59,10 @@ void trojanclientCloseLine(tunnel_t *t, line_t *l, trojanclient_close_origin_t o
     carrier_ls->application_line          = NULL;
     trojanclientLinestateDestroy(application_ls);
     trojanclientLinestateDestroy(carrier_ls);
-    if (from_application || origin != kTrojanClientCloseFromNext)
+    if (origin != kTrojanClientCloseFromNext)
         tunnelNextUpStreamFinish(t, carrier);
     lineDestroy(carrier);
-    if (lineIsAlive(application) && (! from_application || origin != kTrojanClientCloseFromPrev))
+    if (lineIsAlive(application) && origin != kTrojanClientCloseFromPrev)
         tunnelPrevDownStreamFinish(t, application);
     lineUnref(carrier);
     lineUnref(application);

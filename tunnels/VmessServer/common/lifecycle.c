@@ -75,10 +75,7 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
         tunnelNextUpStreamFinish(t, remote_l);
     }
 
-    if (LIKELY(lineIsAlive(remote_l)))
-    {
-        lineDestroy(remote_l);
-    }
+    lineDestroy(remote_l);
 
     if (client_l != NULL)
     {
@@ -89,7 +86,7 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
     lineUnref(remote_l);
 }
 
-static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t *client_ls, bool close_next)
+static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t *client_ls)
 {
     if (client_ls->packetaddr)
     {
@@ -124,16 +121,17 @@ static void vmessserverCloseOwnedUdpRemoteLine(tunnel_t *t, vmessserver_lstate_t
         return;
     }
 
-    vmessserverCloseUdpRemoteLineInternal(t, remote_l, close_next);
+    vmessserverCloseUdpRemoteLineInternal(t, remote_l, true);
 }
 
 static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origin_t origin)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ls->line_kind == kVmessServerLineKindUdpRemote))
+    if (ls->line_kind == kVmessServerLineKindUdpRemote)
     {
-        vmessserverCloseUdpRemoteLineInternal(t, l, origin != kVmessServerCloseFromNext);
+        assert(origin != kVmessServerCloseFromPrev);
+        vmessserverCloseUdpRemoteLineInternal(t, l, origin == kVmessServerCloseInternal);
         return;
     }
 
@@ -142,6 +140,7 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
         return;
     }
 
+    assert(origin != kVmessServerCloseFromNext || vmessserverHasTcpUpstreamPeer(ls));
     ls->prev_finished |= origin == kVmessServerCloseFromPrev;
     ls->next_finished |= origin == kVmessServerCloseFromNext;
     if (origin == kVmessServerCloseFromNext && ls->crypto_ready)
@@ -177,7 +176,7 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
     vmessserverReason(ls, kVmessServerReasonNormal);
     lineRef(l);
 
-    vmessserverCloseOwnedUdpRemoteLine(t, ls, origin != kVmessServerCloseFromNext);
+    vmessserverCloseOwnedUdpRemoteLine(t, ls);
     vmessserverLinestateDestroy(ls);
 
     if (close_next && LIKELY(lineIsAlive(l)))

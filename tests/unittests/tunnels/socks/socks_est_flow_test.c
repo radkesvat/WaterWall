@@ -46,11 +46,13 @@ static char      upstream[32], downstream[32];
 static size_t    up_len, down_len;
 static unsigned  est_count, greeting_count, command_count, reply_count, read_pause_count, read_resume_count;
 static unsigned  source_pauses, source_resumes;
-static unsigned  next_finishes;
+static unsigned  next_finishes, source_finishes;
 static bool      close_in_est, pause_in_est, reenter_data, udp_case;
 #ifndef SOCKS_EST_SERVER
-static bool close_in_relay_pause, close_in_source_pause, reenter_source_pause, complete_in_source_pause;
-static bool transport_pause_first, transport_resume_first;
+static bool    close_in_relay_pause, close_in_source_pause, reenter_source_pause, complete_in_source_pause;
+static bool    transport_pause_first, transport_resume_first;
+static line_t *closing_control;
+static bool    close_udp_from_application, close_udp_from_control;
 #endif
 
 static void repeatedSignals(void);
@@ -95,6 +97,7 @@ static void noop(tunnel_t *t, line_t *l)
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
     discard t;
+    ++source_finishes;
     lineDestroy(l);
 }
 static void nextFinish(tunnel_t *t, line_t *l)
@@ -104,6 +107,23 @@ static void nextFinish(tunnel_t *t, line_t *l)
     if (! tunnelIsActiveForLine(node, l))
         twfRequireLineStateZeroed(l, node, "Finish revived retired SOCKS state");
 }
+#ifndef SOCKS_EST_SERVER
+static void finishUdpSibling(tunnel_t *t, line_t *l)
+{
+    nextFinish(t, l);
+    twfRequire(l == transport, "closing UDP association notified the wrong transport");
+    if (close_udp_from_control)
+    {
+        twfRequire(! lineIsAlive(closing_control), "UDP relay Finish preceded logical death of the exact control line");
+    }
+    else
+    {
+        tunnelPrevDownStreamFinish(t, closing_control);
+        twfRequire(! lineIsAlive(closing_control), "SOCKS returned with its independently finished control alive");
+        twfRequire(lineIsAlive(application), "independent control Finish reflected back toward the closing owner");
+    }
+}
+#endif
 static void readPause(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -326,7 +346,7 @@ static void run(bool close_now, bool udp)
     prev->fnPayloadD = downstreamData;
     prev->fnPauseD  = sourcePause;
     prev->fnResumeD = sourceResume;
-    source_pauses = source_resumes = next_finishes = 0;
+    source_pauses = source_resumes = next_finishes = source_finishes = 0;
     next->fnInitU = initializeNext;
     next->fnFinU                                   = nextFinish;
     next->fnResumeU                                = readResume;
@@ -460,6 +480,31 @@ static void run(bool close_now, bool udp)
     }
 client_done:
     addresscontextReset(&ts->target_addr);
+    if (close_udp_from_application || close_udp_from_control)
+    {
+        twfRequire(udp && lineIsAlive(application), "UDP regression requires an established association");
+        closing_control = control;
+        next->fnFinU    = finishUdpSibling;
+        lineRef(transport);
+        lineRef(closing_control);
+        if (close_udp_from_control)
+        {
+            tunnelPrevDownStreamFinish(next, closing_control);
+            twfRequire(! lineIsAlive(application) && source_finishes == 1,
+                       "control Finish did not notify the application owner exactly once");
+        }
+        else
+        {
+            tunnelNextUpStreamFinish(prev, application);
+            twfRequire(source_finishes == 0, "UDP association reflected Finish to its source");
+            lineDestroy(application);
+        }
+        twfRequire(! lineIsAlive(transport) && ! lineIsAlive(closing_control) && next_finishes == 1,
+                   "UDP association leaked or notified an owned transport more than once");
+        lineUnref(closing_control);
+        lineUnref(transport);
+        closing_control = NULL;
+    }
 #endif
     if (lineIsAlive(application))
     {
@@ -746,6 +791,12 @@ int main(void)
 #ifndef SOCKS_EST_SERVER
     run(false, true);
     run(true, true);
+    close_udp_from_application = true;
+    run(false, true);
+    close_udp_from_application = false;
+    close_udp_from_control     = true;
+    run(false, true);
+    close_udp_from_control = false;
     transport_pause_first = true;
     run(false, false);
     transport_pause_first  = false;
