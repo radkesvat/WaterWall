@@ -65,6 +65,10 @@ typedef struct domainresolver_tstate_s
     bool                                  allow_missing_destination;
 } domainresolver_tstate_t;
 
+#define i_type domainresolver_route_queue_t
+#define i_key  domainresolver_datagram_route_t
+#include "stc/deque.h"
+
 typedef struct domainresolver_lstate_s
 {
     // Only resolver-created DNS normal lines carry a transport association.
@@ -72,6 +76,9 @@ typedef struct domainresolver_lstate_s
     // DNS completion/Init reentry owns this FIFO until independent release finishes.
     buffer_budget_t        pending_budget;
     buffer_queue_t         pending;
+    domainresolver_route_queue_t           routes;
+    const domainresolver_datagram_route_t *current_route;
+    address_context_t                     *initial_datagram_destination;
     bool                   init_dispatching;
     bool                   draining;
     bool                   drain_on_finish; // Framing on the application side, captured after destination preparation.
@@ -111,6 +118,7 @@ void  domainresolverLinestateDestroy(tunnel_t *t, line_t *l, domainresolver_lsta
 void *domainresolverGetUserLineState(domainresolver_tstate_t *ts, domainresolver_lstate_t *ls);
 
 bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, bool *started_out);
+void domainresolverDestroyPendingRoutes(domainresolver_lstate_t *ls);
 bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf);
 void domainresolverCloseLine(tunnel_t *t, line_t *l);
 

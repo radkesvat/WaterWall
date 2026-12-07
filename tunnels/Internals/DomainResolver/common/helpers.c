@@ -28,6 +28,74 @@ bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
     return lineCallWithRef(l, paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume, t);
 }
 
+void domainresolverCaptureDatagramRoutes(tunnel_t *resolver, line_t *line, address_context_t *initial_destination)
+{
+    domainresolver_lstate_t *ls      = lineGetState(line, resolver);
+    ls->initial_datagram_destination = initial_destination;
+}
+
+const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line)
+{
+    const domainresolver_lstate_t *ls = lineGetState(line, resolver);
+    return ls->current_route;
+}
+
+static size_t ownedDomainBytes(const address_context_t *address)
+{
+    /* addresscontextCopy retains the numeric endpoint alone for an IP-typed context. */
+    return ! addresscontextIsIpType(address) && address->domain != NULL && ! address->domain_constant
+               ? (size_t) address->domain_len + 1U
+               : 0;
+}
+
+static size_t datagramRouteCharge(const address_context_t *source, const address_context_t *destination)
+{
+    return sizeof(domainresolver_datagram_route_t) + ownedDomainBytes(source) + ownedDomainBytes(destination);
+}
+
+static domainresolver_datagram_route_t popDatagramRoute(domainresolver_lstate_t *ls)
+{
+    domainresolver_datagram_route_t route = domainresolver_route_queue_t_pull_front(&ls->routes);
+    bufferbudgetRelease(&ls->pending_budget,
+                        (buffer_budget_cost_t) {.charge = datagramRouteCharge(&route.source, &route.destination)});
+    return route;
+}
+
+static void destroyDatagramRoute(domainresolver_datagram_route_t *route)
+{
+    addresscontextReset(&route->source);
+    addresscontextReset(&route->destination);
+}
+
+void domainresolverDestroyPendingRoutes(domainresolver_lstate_t *ls)
+{
+    while (! domainresolver_route_queue_t_is_empty(&ls->routes))
+    {
+        domainresolver_datagram_route_t route = popDatagramRoute(ls);
+        destroyDatagramRoute(&route);
+    }
+    domainresolver_route_queue_t_drop(&ls->routes);
+}
+
+static void deliverPending(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
+{
+    sbuf_t *buf = bufferqueuePopFront(&ls->pending);
+    if (ls->initial_datagram_destination == NULL)
+    {
+        tunnelNextUpStreamPayload(t, l, buf);
+        return;
+    }
+
+    /* Detach the snapshot before calling out. A nested input queues its own
+     * live context, and a nested Finish can discard the rest of the FIFO. */
+    domainresolver_datagram_route_t route = popDatagramRoute(ls);
+    ls->current_route                     = &route;
+    tunnelNextUpStreamPayload(t, l, buf);
+    if (lineIsAlive(l) && ls->phase == kDomainResolverPhaseOpen)
+        ls->current_route = NULL;
+    destroyDatagramRoute(&route);
+}
+
 bool domainresolverDrainPending(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
@@ -39,8 +107,7 @@ bool domainresolverDrainPending(tunnel_t *t, line_t *l)
     while (lineIsAlive(l) && ls->phase == kDomainResolverPhaseOpen && ! ls->next_paused &&
            bufferqueueGetEntryCount(&ls->pending) != 0)
     {
-        sbuf_t *buf = bufferqueuePopFront(&ls->pending);
-        tunnelNextUpStreamPayload(t, l, buf);
+        deliverPending(t, l, ls);
     }
     bool alive = lineIsAlive(l);
     if (alive && ls->phase == kDomainResolverPhaseOpen)
@@ -118,7 +185,9 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     }
 
     domainresolver_tstate_t *ts       = tunnelGetState(t);
-    address_context_t       *dest_ctx = lineGetDestinationAddressContext(l);
+    address_context_t       *live_destination = lineGetDestinationAddressContext(l);
+    address_context_t       *dest_ctx =
+        ls->initial_datagram_destination != NULL ? ls->initial_datagram_destination : live_destination;
     char                     domain_buf[256];
     const char              *domain = domainresolverCopyDomainForLog(dest_ctx, domain_buf);
 
@@ -145,6 +214,17 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
         return;
     }
 
+    if (ls->initial_datagram_destination != NULL)
+    {
+        /* Keep the verified name as well as its IP for the connector's initial
+         * binding and cache. The application may already be addressing another peer. */
+        dest_ctx->type_ip = kCCTypeDomain;
+        if (addresscontextIsDomain(live_destination) && ! live_destination->domain_resolved &&
+            live_destination->port == dest_ctx->port &&
+            live_destination->domain_strategy == dest_ctx->domain_strategy &&
+            stringAsciiCaseEquals(live_destination->domain, dest_ctx->domain))
+            discard dnsstrategyApplyResolvedAddress(live_destination, selected);
+    }
     domainresolverLogResolved(domain, dest_ctx);
     domainresolverOpenPath(t, l);
 }
@@ -176,6 +256,8 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
     }
 
     addresscontextSetDomainStrategy(dest_ctx, domainresolverStrategyForLine(ts, dest_ctx));
+    if (ls->initial_datagram_destination != NULL)
+        addresscontextCopy(ls->initial_datagram_destination, dest_ctx);
 
     const char   *domain   = dest_ctx->domain;
     const uint8_t offer    = addresscontextGetTransportOffer(dest_ctx);
@@ -207,7 +289,8 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
     return true;
 }
 
-static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, const sbuf_t *buf)
+static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, const sbuf_t *buf,
+                                            size_t route_charge)
 {
     assert(lineIsOnCurrentWorker(l));
     domainresolver_tstate_t *ts  = tunnelGetState(t);
@@ -217,7 +300,9 @@ static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolv
     const buffer_budget_cost_t limits       = bufferbudgetGetLimits(&ls->pending_budget);
     const size_t               length       = sbufGetLength(buf);
     size_t                     charge       = 0;
-    const bool                 charge_valid = sbufTryGetQueueCharge(buf, &charge);
+    const bool                 charge_valid = sbufTryGetQueueCharge(buf, &charge) && charge <= SIZE_MAX - route_charge;
+    if (charge_valid)
+        charge += route_charge;
     unsigned                   reason       = kDomainResolverLogPendingAdmission;
     const char                *name         = "application-queue-admission";
     size_t                     current = used.bytes, incoming = length, limit = limits.bytes;
@@ -271,12 +356,28 @@ static void domainresolverLogPendingRefusal(tunnel_t *t, line_t *l, domainresolv
 
 bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, sbuf_t *buf)
 {
-    if (LIKELY(bufferqueueTryPushBack(&ls->pending, &buf)))
+    const address_context_t   *source      = lineGetSourceAddressContext(l);
+    const address_context_t   *destination = lineGetDestinationAddressContext(l);
+    const buffer_budget_cost_t route_cost  = {
+         .charge = ls->initial_datagram_destination != NULL ? datagramRouteCharge(source, destination) : 0,
+    };
+    bool route_admitted =
+        ls->initial_datagram_destination == NULL || bufferbudgetTryAcquire(&ls->pending_budget, route_cost);
+    if (route_admitted && bufferqueueTryPushBack(&ls->pending, &buf))
     {
+        if (ls->initial_datagram_destination != NULL)
+        {
+            domainresolver_datagram_route_t route = {0};
+            addresscontextCopy(&route.source, source);
+            addresscontextCopy(&route.destination, destination);
+            domainresolver_route_queue_t_push_back(&ls->routes, route);
+        }
         ls->pending_source_hold = true;
         return domainresolverUpdateSourcePressure(t, l);
     }
-    domainresolverLogPendingRefusal(t, l, ls, buf);
+    if (route_admitted && ls->initial_datagram_destination != NULL)
+        bufferbudgetRelease(&ls->pending_budget, route_cost);
+    domainresolverLogPendingRefusal(t, l, ls, buf, route_cost.charge);
     lineReuseBuffer(l, buf);
     domainresolverCloseLine(t, l);
     return false;

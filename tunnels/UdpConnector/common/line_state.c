@@ -13,21 +13,17 @@ bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, lin
         .peer_bindings                    = udpconnector_peer_binding_map_init(),
         .bindings_head                    = NULL,
         .bindings_count                   = 0,
-        .last_send_binding                = NULL,
         .packet_dns_requests              = NULL,
         .packet_destinations              = NULL,
         .packet_destinations_count        = 0,
         .packet_initial_destination_index = 0,
-        .pause_queue                      = bufferqueueCreate(kUdpPauseQueueCapacity),
         .established                      = false,
         .read_paused                      = false,
-        .write_paused                     = false,
         .queue_pause_sent                 = false,
         .route_destination_pinned         = false,
     };
 
     bufferbudgetInit(&ls->write_budget, (buffer_budget_cost_t) {kUdpMaxPauseQueueSize, kUdpMaxPauseQueueSize});
-    bufferqueueAttachBudget(&ls->pause_queue, &ls->write_budget);
     udpconnector_tstate_t *ts = tunnelGetState(t);
     if (ts->balance_mode == kUdpConnectorBalanceModePacket)
     {
@@ -88,9 +84,8 @@ static void udpconnectorPacketDestinationCachesDestroy(udpconnector_lstate_t *ls
 
 void udpconnectorLinestateDestroy(udpconnector_lstate_t *ls)
 {
-    if (UNLIKELY(ls->idle_handle != NULL || ls->fixed_binding != NULL || ls->last_send_binding != NULL ||
-                 ls->bindings_head != NULL || ls->bindings_count != 0 ||
-                 udpconnector_peer_binding_map_size(&ls->peer_bindings) != 0))
+    if (UNLIKELY(ls->idle_handle != NULL || ls->fixed_binding != NULL || ls->bindings_head != NULL ||
+                 ls->bindings_count != 0 || udpconnector_peer_binding_map_size(&ls->peer_bindings) != 0))
     {
         LOGF("UdpConnector: line state still owns an idle item or peer binding during destruction");
         abortProgramNow(1);
@@ -98,7 +93,6 @@ void udpconnectorLinestateDestroy(udpconnector_lstate_t *ls)
 
     udpconnectorCancelPacketDnsRequests(ls);
     udpconnectorPacketDestinationCachesDestroy(ls);
-    bufferqueueDestroy(&ls->pause_queue);
     bufferbudgetAssertEmpty(&ls->write_budget);
     udpconnector_peer_binding_map_drop(&ls->peer_bindings);
     memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(udpconnector_lstate_t)));

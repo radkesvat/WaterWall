@@ -8,6 +8,12 @@ void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
     assert(ls != NULL && ls->tunnel != NULL);
     idle_udp->userdata = NULL;
     ls->idle_handle    = NULL;
+    /* A natural expiry still owns its lookup key. Worker drain already removed it. */
+    if (idle_udp->table != NULL && ! localidletableRemoveIdleItem(idle_udp->table, idle_udp))
+    {
+        LOGF("UdpListener: failed to detach an expired peer from its idle inventory");
+        abortProgramNow(1);
+    }
 
     LOGD("UdpListener: expired 1 udp connection FD:%x ", ls->listener_fd);
     tunnel_t *self = ls->tunnel;

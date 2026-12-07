@@ -9,6 +9,20 @@ typedef bool (*domainresolver_prepare_fn)(tunnel_t *resolver, tunnel_t *owner, l
 typedef void (*domainresolver_user_lstate_destroy_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line,
                                                       void *user_lstate);
 
+/* A packet-balanced consumer can inherit either address when selecting a peer.
+ * During replay these are the inputs captured with that queued datagram. */
+typedef struct domainresolver_datagram_route_s
+{
+    address_context_t source;
+    address_context_t destination;
+} domainresolver_datagram_route_t;
+
+/* Called by the consumer's Prepare. Its empty initial_destination belongs to
+ * the prepare state and receives the verified result of any initial lookup. */
+WW_EXPORT void                                   domainresolverCaptureDatagramRoutes(tunnel_t *resolver, line_t *line,
+                                                                                     address_context_t *initial_destination);
+WW_EXPORT const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line);
+
 WW_EXPORT node_t nodeDomainResolverGet(void);
 WW_EXPORT void   domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled);
 WW_EXPORT void   domainresolverTunnelAllowMissingDestination(tunnel_t *t, bool enabled);

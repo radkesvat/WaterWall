@@ -258,7 +258,7 @@ See [DomainResolver](../../WaterWall-Docs/docs/02-noderefs/DomainResolver.mdx) f
 
 ### Notes And Caveats
 
-- Domain resolution in this path is asynchronous and keeps pre-resolution datagrams queued up to the connector queue limit.
+- Domain resolution in this path is asynchronous and keeps pre-resolution datagrams queued in the embedded resolver’s bounded queue.
 - `fwmark` and device binding are platform-dependent. `fwmark` is not available on Windows.
 - Connection-init DNS resolution is handled by an internal `DomainResolver`; `UdpConnector` uses the shared `dns-behaviour` policy.
 - Paused reads drop inbound datagrams instead of buffering them.
@@ -275,9 +275,9 @@ the producer, preserving FIFO under reentrant callbacks. Retention has separate
 16 MiB ceilings for logical bytes and buffer-capacity charge (including sbuf,
 padding and alignment); equality is accepted. Pressure starts when either measure
 reaches 1 KiB. Empty queued buffers consume capacity charge.
-Initialization and per-destination DNS queues share one incremental budget per
-line. Overflow finishes only that association; other associations sharing its
-socket remain usable. Datagram socket writes retain the existing send/drop policy
+All packet-destination DNS queues on a line share this budget. The embedded
+resolver owns application payload queued during initialization. Overflow finishes
+only that association; other associations sharing its socket remain usable. Datagram socket writes retain the existing send/drop policy
 without a retry queue.
 
 ## Implementation details
@@ -421,4 +421,4 @@ Pressure before assembly retains the existing drop policy, without a UDP retry q
 
 The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the final expanded/merged chain. No end-to-end zero-copy or measured performance gain is promised.
 
-This covers connection and packet balancing on normal lines, paused/DNS queues and close-time flushing. Socket retirement removes peer bindings before callbacks and stops a drain if its source owner closes the line. A received Finish is never reflected back during close-time flushing.
+Socket retirement removes all affected peer bindings and pending DNS sends before notifying the first owner. If another owner finishes its line during those notifications, the connector skips its pending Finish.

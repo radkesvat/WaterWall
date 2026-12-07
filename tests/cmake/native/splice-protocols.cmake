@@ -217,6 +217,17 @@ if(LINUX AND TARGET DomainResolver)
   add_waterwall_unit_test(waterwall.domainresolver_configuration_unit domainresolver_configuration_test "unit;tunnels;dns;configuration")
 endif()
 
+if(LINUX AND TARGET TcpUdpConnector AND TARGET UdpConnector)
+  waterwall_add_native_executable(domainresolver_udp_routes_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/domainresolver/domainresolver_udp_routes_test.c
+            ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/domainresolver/domainresolver_udp_lookup_fixture.c
+    LIBRARIES TcpUdpConnector UdpConnector ww)
+  target_link_options(domainresolver_udp_routes_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+    "-Wl,--wrap=wioWriteDatagram" "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=workerResolveDomainServiceAsync")
+  add_dependencies(waterwall_unit_tests domainresolver_udp_routes_test)
+  add_waterwall_unit_test(waterwall.domainresolver_udp_routes_unit domainresolver_udp_routes_test "unit;tunnels;dns;udp;flow;lifetime")
+endif()
+
 if(LINUX AND TARGET ConnectionFisherServer)
   waterwall_add_native_executable(connectionfisherserver_est_reentry_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/connectionfisher/connectionfisherserver_est_reentry_test.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(connectionfisherserver_est_reentry_test ConnectionFisherServer)

@@ -28,7 +28,7 @@ uint32_t udpconnectorSelectWeightedDestinationIndex(const udpconnector_tstate_t 
 
 void udpconnectorSetupDestinationAddress(const dynamic_value_t   *dest_addr_selected,
                                          const address_context_t *constant_dest_addr, address_context_t *dest_ctx,
-                                         const address_context_t *original_dest_ctx, address_context_t *src_ctx)
+                                         const address_context_t *original_dest_ctx, const address_context_t *src_ctx)
 {
     switch (dest_addr_selected->status)
     {
@@ -49,22 +49,22 @@ void udpconnectorSetupDestinationAddress(const dynamic_value_t   *dest_addr_sele
 void udpconnectorSetupDestinationPort(const dynamic_value_t   *dest_port_selected,
                                       const address_context_t *constant_dest_addr, uint16_t random_dest_port_x,
                                       uint16_t random_dest_port_y, address_context_t *dest_ctx,
-                                      const address_context_t *original_dest_ctx, address_context_t *src_ctx)
+                                      const address_context_t *original_dest_ctx, const address_context_t *src_ctx)
 {
     switch (dest_port_selected->status)
     {
     case kDvsFromSource:
-        addresscontextCopyPort(dest_ctx, src_ctx);
+        addresscontextSetPort(dest_ctx, src_ctx->port);
         break;
     case kDvsConstant:
-        addresscontextCopyPort(dest_ctx, (address_context_t *) constant_dest_addr);
+        addresscontextSetPort(dest_ctx, constant_dest_addr->port);
         break;
     case kDvsRandom:
         addresscontextSetPort(dest_ctx,
                               (fastRand() % (random_dest_port_y - random_dest_port_x + 1)) + random_dest_port_x);
         break;
     case kDvsFromDest:
-        addresscontextCopyPort(dest_ctx, (address_context_t *) original_dest_ctx);
+        addresscontextSetPort(dest_ctx, original_dest_ctx->port);
         break;
     default:
         break;
@@ -100,8 +100,6 @@ static void udpconnectorSeedPacketDestinationCache(udpconnector_tstate_t *ts, ud
 
 bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate)
 {
-    discard resolver;
-
     udpconnector_tstate_t                 *ts                         = tunnelGetState(connector);
     udpconnector_domain_resolver_lstate_t *ls                         = user_lstate;
     address_context_t                     *dest_ctx                   = lineGetDestinationAddressContext(l);
@@ -134,7 +132,8 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
         return true;
     }
 
-
+    if (ts->mutable_packet_routes)
+        domainresolverCaptureDatagramRoutes(resolver, l, &ls->initial_datagram_destination);
     if (ts->balance_mode == kUdpConnectorBalanceModePacket)
     {
         addresscontextCopy(&ls->packet_base_dest_ctx, dest_ctx);
@@ -182,6 +181,7 @@ void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *co
     discard l;
 
     udpconnector_domain_resolver_lstate_t *ls = user_lstate;
+    addresscontextReset(&ls->initial_datagram_destination);
     addresscontextReset(&ls->packet_base_dest_ctx);
 }
 
@@ -197,12 +197,11 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     udpconnector_lstate_t                 *ls = lineGetState(l, t);
     udpconnector_domain_resolver_lstate_t *resolver_ls =
         domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
-    address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
 
     if (UNLIKELY(! udpconnectorLinestateInitialize(ls, t, l)))
     {
         LOGE("UdpConnector: failed to initialize per-line packet destination state");
-        udpconnectorLineDetach(t, l, ls, kUdpConnectorDetachInitRollback);
+        udpconnectorLineDetach(t, l, ls, true);
         return;
     }
     if (UNLIKELY(resolver_ls == NULL))
@@ -211,7 +210,10 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    ls->route_destination_pinned = resolver_ls->route_destination_pinned;
+    const address_context_t *dest_ctx = addresscontextIsDomainResolved(&resolver_ls->initial_datagram_destination)
+                                            ? &resolver_ls->initial_datagram_destination
+                                            : lineGetDestinationAddressContext(l);
+    ls->route_destination_pinned      = resolver_ls->route_destination_pinned;
 
     if (! ls->route_destination_pinned && ts->balance_mode == kUdpConnectorBalanceModePacket)
     {
@@ -251,46 +253,17 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (UNLIKELY(binding == NULL))
     {
         LOGE("UdpConnector: failed to acquire UDP socket binding");
-        udpconnectorLineDetach(t, l, ls, kUdpConnectorDetachInitRollback);
+        udpconnectorLineDetach(t, l, ls, true);
         return;
     }
 
-    ls->last_send_binding = binding;
     udpconnectorSeedPacketDestinationCache(ts, ls, dest_ctx);
 
-    const bool replay_packet_queue =
-        ! ls->route_destination_pinned && ts->balance_mode == kUdpConnectorBalanceModePacket;
-    ls->write_paused = true;
-
-    lineRef(l);
-    // Binding setup only arms socket events; this is the first neighbor callback.
-    assert(! ls->established);
+    /* The embedded resolver holds application input until this Init returns. */
     ls->established = true;
     tunnelPrevDownStreamEst(t, l);
-    bool alive = lineIsAlive(l);
-
-    if (alive)
-    {
-        ls->write_paused = false;
-        if (replay_packet_queue)
-        {
-            alive = udpconnectorReplayWriteQueue(ls);
-        }
-        else
-        {
-            alive = udpconnectorFlushWriteQueue(ls);
-        }
-    }
-
-    if (alive && ls->queue_pause_sent && bufferbudgetGetUsage(&ls->write_budget).charge == 0)
-    {
-        ls->queue_pause_sent = false;
-        tunnelPrevDownStreamResume(t, l);
-    }
-    lineUnref(l);
-
     return;
 
 fail:
-    udpconnectorLineDetach(t, l, ls, kUdpConnectorDetachInitRollback);
+    udpconnectorLineDetach(t, l, ls, true);
 }

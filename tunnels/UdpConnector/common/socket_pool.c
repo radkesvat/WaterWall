@@ -2,6 +2,12 @@
 
 #include "loggers/network_logger.h"
 
+struct udpconnector_retired_line_s
+{
+    line_t                      *line;
+    udpconnector_retired_line_t *next;
+};
+
 #if defined(UDPCONNECTOR_POOL_TEST_HOOKS)
 bool g_udpconnector_pool_test_force_hash_zero        = false;
 bool g_udpconnector_pool_test_fail_socket_map_insert = false;
@@ -326,8 +332,6 @@ static void udpconnectorBindingMapErase(udpconnector_peer_binding_map_t *map, ud
 bool udpconnectorBindingCanSend(const udpconnector_binding_t *binding)
 {
     assert(binding != NULL && binding->active && binding->socket != NULL);
-    /* Close publishes this gate before notifying any owner. Still-live siblings
-     * can reenter here while their bindings await the close handler's drain. */
     if (binding->socket->state == kUdpConnectorPoolSocketClosing)
     {
         return false;
@@ -343,6 +347,11 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
 {
     assert(peer_addr != NULL);
     assert(peer_addr->sa.sa_family == AF_INET || peer_addr->sa.sa_family == AF_INET6);
+    if (ls->retirement != NULL)
+    {
+        return NULL;
+    }
+
     udpconnector_tstate_t  *ts  = tunnelGetState(t);
     udpconnector_peer_key_t key = udpconnectorPeerKeyFromSockAddr(peer_addr);
 
@@ -449,9 +458,8 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
     return binding;
 }
 
-void udpconnectorBindingDetach(udpconnector_binding_t *binding, udpconnector_detach_disposition_t disposition)
+static void udpconnectorBindingDetach(udpconnector_binding_t *binding)
 {
-    discard disposition;
     assert(binding->active && binding->socket_linked && binding->line_linked);
     assert(binding->socket != NULL && binding->ls != NULL && binding->line != NULL);
     assert(currentThreadOwnsWorker(binding->socket->wid));
@@ -459,11 +467,6 @@ void udpconnectorBindingDetach(udpconnector_binding_t *binding, udpconnector_det
     udpconnector_pool_socket_t *sock = binding->socket;
     udpconnector_lstate_t      *ls   = binding->ls;
     udpconnector_worker_pool_t *pool = sock->worker_pool;
-
-    if (ls->last_send_binding == binding)
-    {
-        ls->last_send_binding = NULL;
-    }
 
     if (sock->state == kUdpConnectorPoolSocketAccepting)
     {
@@ -518,69 +521,44 @@ void udpconnectorBindingDetach(udpconnector_binding_t *binding, udpconnector_det
     }
 }
 
-void udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
-                            udpconnector_detach_disposition_t disposition)
+static void udpconnectorRemoveLineIdle(udpconnector_lstate_t *ls)
 {
-    assert(lineIsOnCurrentWorker(l));
-    lineRef(l);
-
-    // 1. Settle idle handle
-    if (disposition == kUdpConnectorDetachIdleExpire || disposition == kUdpConnectorDetachWorkerDrain)
-    {
-        ls->idle_handle = NULL;
-    }
-    else if (ls->idle_handle != NULL)
+    if (ls->idle_handle != NULL)
     {
         local_idle_item_t *item = ls->idle_handle;
         ls->idle_handle         = NULL;
-        bool removed            = localidletableRemoveIdleItem(udpconnectorGetWorkerIdleTable(tunnelGetState(t)), item);
-        if (! removed)
+        if (! localidletableRemoveIdleItem(item->table, item))
         {
             LOGF("UdpConnector: failed to remove idle item for line");
             abortProgramNow(1);
         }
     }
+}
 
-    if (disposition == kUdpConnectorDetachFinish)
-    {
-        assert(! ls->finishing);
-        /* A send may synchronously retire this shared socket. Its close callback
-         * detaches this line's bindings but leaves this frame in charge of local
-         * state, residual queues and the already-finished source direction. */
-        ls->finishing = true;
-        while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
-        {
-            sbuf_t                 *buf     = udpconnectorPopWrite(ls, &ls->pause_queue);
-            udpconnector_binding_t *binding = ls->last_send_binding;
-            if (binding != NULL && udpconnectorBindingCanSend(binding))
-            {
-                wioWriteDatagram(binding->socket->io, buf, &binding->peer_addr);
-                if (! lineIsAlive(l))
-                {
-                    lineUnref(l);
-                    return;
-                }
-            }
-            else
-                lineReuseBuffer(l, buf);
-        }
-    }
-
+static void udpconnectorReleaseLine(udpconnector_lstate_t *ls)
+{
     while (ls->bindings_head != NULL)
     {
-        udpconnectorBindingDetach(ls->bindings_head, disposition);
+        udpconnectorBindingDetach(ls->bindings_head);
     }
-
-    assert(ls->fixed_binding == NULL && ls->last_send_binding == NULL);
-    assert(ls->bindings_count == 0 && udpconnector_peer_binding_map_size(&ls->peer_bindings) == 0);
 
     udpconnectorLinestateDestroy(ls);
+}
 
-    if (disposition != kUdpConnectorDetachFinish)
+void udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, bool notify_source)
+{
+    assert(lineIsOnCurrentWorker(l));
+    if (ls->retirement != NULL)
     {
-        tunnelPrevDownStreamFinish(t, l);
+        assert(! notify_source);
+        ls->retirement = NULL;
+        return;
     }
-    lineUnref(l);
+
+    udpconnectorRemoveLineIdle(ls);
+    udpconnectorReleaseLine(ls);
+    if (notify_source)
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
@@ -631,7 +609,7 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
         ls->established = true;
         tunnelPrevDownStreamEst(t, l);
         // Est may close the line or pause delivery of this already-read datagram.
-        if (! lineIsAlive(l) || ls->read_paused)
+        if (! lineIsAlive(l) || ls->line != l || ls->read_paused)
         {
             bufferpoolReuseBuffer(pool, buf);
             lineUnref(l);
@@ -641,6 +619,27 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
 
     tunnelPrevDownStreamPayload(t, l, buf);
     lineUnref(l);
+}
+
+static void udpconnectorNotifyRetiredLines(tunnel_t *t, udpconnector_retired_line_t *retired)
+{
+    while (retired != NULL)
+    {
+        udpconnector_retired_line_t *next = retired->next;
+        line_t                      *line = retired->line;
+        if (lineIsAlive(line))
+        {
+            udpconnector_lstate_t *ls = lineGetState(line, t);
+            if (ls->retirement == retired)
+            {
+                ls->retirement = NULL;
+                tunnelPrevDownStreamFinish(t, line);
+            }
+        }
+        lineUnref(line);
+        memoryFree(retired);
+        retired = next;
+    }
 }
 
 void udpconnectorOnSocketClose(wio_t *io)
@@ -663,6 +662,9 @@ void udpconnectorOnSocketClose(wio_t *io)
     wioSetCallBackRead(io, NULL);
     sock->io = NULL;
 
+    /* Detach the complete group before any owner can send on or finish a sibling. */
+    udpconnector_retired_line_t *retired_head = NULL;
+
     while (sock->active_bindings_count > 0)
     {
         udpconnector_binding_t *binding = NULL;
@@ -678,16 +680,15 @@ void udpconnectorOnSocketClose(wio_t *io)
             abortProgramNow(1);
         }
 
-        line_t                *l  = binding->line;
-        udpconnector_lstate_t *ls = binding->ls;
-        if (ls->finishing)
-        {
-            udpconnectorBindingDetach(binding, kUdpConnectorDetachSocketFailure);
-            continue;
-        }
+        line_t                      *l       = binding->line;
+        udpconnector_lstate_t       *ls      = binding->ls;
+        udpconnector_retired_line_t *retired = memoryAllocate(sizeof(*retired));
+        *retired                             = (udpconnector_retired_line_t) {.line = l, .next = retired_head};
         lineRef(l);
-        udpconnectorLineDetach(t, l, ls, kUdpConnectorDetachSocketFailure);
-        lineUnref(l);
+        udpconnectorRemoveLineIdle(ls);
+        udpconnectorReleaseLine(ls);
+        ls->retirement = retired;
+        retired_head   = retired;
     }
 
     if (UNLIKELY(udpconnector_peer_binding_map_size(&sock->peer_map) != 0))
@@ -698,6 +699,8 @@ void udpconnectorOnSocketClose(wio_t *io)
 
     udpconnector_peer_binding_map_drop(&sock->peer_map);
     memoryFree(sock);
+
+    udpconnectorNotifyRetiredLines(t, retired_head);
 }
 
 #if defined(UDPCONNECTOR_POOL_TEST_HOOKS)

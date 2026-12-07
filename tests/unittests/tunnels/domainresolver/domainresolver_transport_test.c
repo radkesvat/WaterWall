@@ -3,7 +3,7 @@
  * synchronous fake egress. Checks TCP writes before Est, copied/short writes,
  * independent receive/send pressure, input bounds, stale handles, Finish,
  * default UDP/TCP connection reuse, explicit idle retirement, and synchronous
- * DNS responses deferred until the enclosing c-ares call returns.
+ * DNS responses deferred until the enclosing c-ares call or transport Finish returns.
  * CTest: waterwall.domainresolver_transport_unit
  */
 #include "DomainResolver/structure.h"
@@ -227,6 +227,68 @@ static void releaseObserved(void)
     twfRequire(twfLineRefCount(observed_line) == 1, "DNS close leaked a line reference");
     lineUnref(observed_line);
     observed_line = NULL;
+}
+
+static void resolveWaiter(tunnel_t *owner, line_t *line, void *userdata, int status, const char *error,
+                          const dns_resolved_addr_t *addrs, size_t count)
+{
+    twfRequire(owner == resolver && line == userdata && lineIsAlive(line) && line != observed_line,
+               "DNS completion reached the wrong application line");
+    resolved(NULL, status, error, addrs, count);
+}
+
+static void testTransportFinishWithWaiters(tunnel_t *next, const asyncdns_options_t *options)
+{
+    twfSetCase("DNS transport Finish unwinds before shared waiter completion");
+    domainresolver_transport_t *transport = domainresolverTransportCreate(resolver, next, 0, options);
+    twfRequire(transport != NULL, "failed to create shared waiter channel");
+    line_t *retired  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
+    line_t *survivor = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
+    lineRef(retired);
+    const unsigned before_results  = results;
+    const unsigned before_finishes = finishes;
+    twfRequire(lineResolveDomainOnResolverFamilyAsync(retired,
+                                                      &transport->resolver,
+                                                      "retired-waiter.test",
+                                                      NULL,
+                                                      SOCK_STREAM,
+                                                      AF_INET,
+                                                      resolveWaiter,
+                                                      resolver,
+                                                      retired) == ARES_SUCCESS &&
+                   lineResolveDomainOnResolverFamilyAsync(survivor,
+                                                          &transport->resolver,
+                                                          "live-waiter.test",
+                                                          NULL,
+                                                          SOCK_STREAM,
+                                                          AF_INET,
+                                                          resolveWaiter,
+                                                          resolver,
+                                                          survivor) == ARES_SUCCESS,
+               "failed to submit application waiters on one channel");
+    twfRequire(observed_line != NULL && transport->socket_count == 1 &&
+                   ares_queue_active_queries(transport->resolver.channel) == 2 &&
+                   bufferqueueGetEntryCount(&transport->sockets->input) == 2 && results == before_results,
+               "fixture did not leave two live queries with admitted answers on one DNS line");
+
+    /* The source owns the first application line. Its request reference must
+     * settle independently of both the owned DNS line and the live waiter. */
+    lineDestroy(retired);
+    tunnelDownStreamFin(resolver, observed_line);
+    twfRequire(! lineIsAlive(observed_line) && lineIsAlive(survivor) && results == before_results &&
+                   finishes == before_finishes && twfLineRefCount(retired) == 2,
+               "DNS Finish reflected, deferred owner death or dispatched a waiter inline");
+    wloop_t *loop = getWorkerLoop(0);
+    for (unsigned i = 0; i < 8 && results == before_results; ++i)
+        twfRequire(wloopProcessEvents(loop, 5) >= 0, "DNS waiter event-loop dispatch failed");
+    twfRequire(results == before_results + 1 && twfLineRefCount(retired) == 1 && twfLineRefCount(survivor) == 1,
+               "later DNS processing lost the live waiter or retained request references");
+
+    lineUnref(retired);
+    lineDestroy(survivor);
+    domainresolverTransportDestroy(transport);
+    releaseObserved();
+    twfRequire(finishes == before_finishes, "DNS channel stop repeated Finish after transport detachment");
 }
 
 static void testUdpResume(tunnel_t *next, const asyncdns_options_t *options)
@@ -850,6 +912,8 @@ int main(int argc, char **argv)
     domainresolverTransportQuiesce(transport);
     releaseObserved();
     domainresolverTransportDestroy(transport);
+    if (selected == NULL)
+        testTransportFinishWithWaiters(next, &options);
     if (selected == NULL || strcmp(selected, "udp-resume") == 0)
         testUdpResume(next, &options);
     if (selected == NULL || strcmp(selected, "early-tcp") == 0)

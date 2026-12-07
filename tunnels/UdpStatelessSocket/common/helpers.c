@@ -112,6 +112,12 @@ static void udpstatelesssocketOnIdleConnectionExpire(local_idle_item_t *idle_udp
     line_t   *line = ls->line;
 
     ls->idle_handle = NULL;
+    /* A natural expiry still owns its lookup key. Worker drain already removed it. */
+    if (idle_udp->table != NULL && ! localidletableRemoveIdleItem(idle_udp->table, idle_udp))
+    {
+        LOGF("UdpStatelessSocket: failed to detach an expired peer from its idle inventory");
+        abortProgramNow(1);
+    }
     udpstatelesssocketLinestateDestroy(ls);
     tunnelNextUpStreamFinish(t, line);
     lineDestroy(line);

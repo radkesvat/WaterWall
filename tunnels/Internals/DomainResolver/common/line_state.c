@@ -39,6 +39,7 @@ void domainresolverLinestateDestroy(tunnel_t *t, line_t *l, domainresolver_lstat
     }
 
     bufferqueueDestroy(&ls->pending);
+    domainresolverDestroyPendingRoutes(ls);
     bufferbudgetAssertEmpty(&ls->pending_budget);
     memoryZeroAligned32(ls, t->lstate_size);
 }

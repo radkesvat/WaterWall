@@ -945,6 +945,15 @@ static void retireStaticFixtureSocket(wio_t *io)
     wioSetCallBackClose(io, NULL);
     udpsockRetire(socket);
 }
+
+static local_idle_table_t *static_expiry_table;
+
+static void observeStaticPeerExpiryFinish(tunnel_t *t, line_t *l)
+{
+    twfRequire(localidletableGetItemCount(static_expiry_table) == 0, "static peer was still indexed during Finish");
+    twfNextFinish(t, l);
+}
+
 static void testStaticSpliceRetirement(void)
 {
     for (unsigned canceled = 0; canceled < 2; ++canceled)
@@ -1000,8 +1009,11 @@ static void testStaticSpliceRetirement(void)
             twfRequire(localidletableTestGetDeadline(
                            ((udplistener_lstate_t *) lineGetState(lines[1], source))->idle_handle) == deadline,
                        "retired send extended peer lifetime");
+            static_expiry_table = tables[1];
+            next->fnFinU        = observeStaticPeerExpiryFinish;
             localidletableTestSetNowMS(tables[1], deadline + 1);
             localidletableTestRunExpiry(tables[1]);
+            static_expiry_table = NULL;
             socketmanagerDrainUdpSocketForWorker(&socket, 1);
         }
         else

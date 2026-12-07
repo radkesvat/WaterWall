@@ -18,6 +18,21 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->onDestroy       = &udpconnectorTunnelDestroy;
 }
 
+static bool usesMutablePacketRoutes(const udpconnector_tstate_t *ts)
+{
+    if (ts->balance_mode != kUdpConnectorBalanceModePacket)
+        return false;
+    if (ts->destinations_count == 0)
+        return udpconnectorDestinationUsesLineContext(&ts->dest_addr_selected, &ts->dest_port_selected);
+    for (uint32_t i = 0; i < ts->destinations_count; ++i)
+    {
+        const udpconnector_destination_t *destination = &ts->destinations[i];
+        if (udpconnectorDestinationUsesLineContext(&destination->dest_addr_selected, &destination->dest_port_selected))
+            return true;
+    }
+    return false;
+}
+
 static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     udpconnector_tstate_t *ts = tunnelGetState(t);
@@ -513,6 +528,7 @@ tunnel_t *udpconnectorTunnelCreate(node_t *node)
         }
     }
 
+    state->mutable_packet_routes = usesMutablePacketRoutes(state);
     if (! udpconnectorCreateInternalDomainResolver(t, node))
     {
         udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());

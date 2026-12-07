@@ -18,6 +18,7 @@ typedef enum udpconnector_balance_mode_e
 
 typedef struct udpconnector_domain_resolver_lstate_s
 {
+    address_context_t initial_datagram_destination;
     address_context_t packet_base_dest_ctx;
     uint32_t          packet_initial_destination_index;
     bool              route_destination_pinned;
@@ -134,6 +135,7 @@ typedef enum udpconnector_pool_socket_state_e
 typedef struct udpconnector_worker_pool_s udpconnector_worker_pool_t;
 typedef struct udpconnector_pool_socket_s udpconnector_pool_socket_t;
 typedef struct udpconnector_lstate_s      udpconnector_lstate_t;
+typedef struct udpconnector_retired_line_s udpconnector_retired_line_t;
 
 struct udpconnector_pool_socket_s
 {
@@ -179,16 +181,6 @@ struct udpconnector_worker_pool_s
     uint64_t                    active_bindings_count;
 };
 
-typedef enum udpconnector_detach_disposition_e
-{
-    kUdpConnectorDetachFinish = 0,
-    kUdpConnectorDetachIdleExpire,
-    kUdpConnectorDetachSocketFailure,
-    kUdpConnectorDetachQueueOverflow,
-    kUdpConnectorDetachInitRollback,
-    kUdpConnectorDetachWorkerDrain
-} udpconnector_detach_disposition_t;
-
 typedef struct udpconnector_tstate_s
 {
     udpconnector_worker_pool_t *worker_pools; // worker-local pools for pooling UDP sockets
@@ -209,6 +201,7 @@ typedef struct udpconnector_tstate_s
     char             *source_ip;          // optional local source IP for outbound sockets
 
     udpconnector_balance_mode_e balance_mode;
+    bool                        mutable_packet_routes;
 
     uint16_t random_dest_port_x; // lower bound of random port range (used when dest_port_selected.status == kDvsRandom)
     uint16_t random_dest_port_y; // upper bound of random port range (used when dest_port_selected.status == kDvsRandom)
@@ -260,22 +253,19 @@ struct udpconnector_lstate_s
     udpconnector_peer_binding_map_t    peer_bindings; // map for packet mode
     udpconnector_binding_t            *bindings_head; // doubly linked list of all bindings on this line
     uint32_t                           bindings_count;
-    udpconnector_binding_t            *last_send_binding; // non-owning pointer to last send binding
     udpconnector_packet_dns_request_t *packet_dns_requests;
     udpconnector_packet_destination_t *packet_destinations;
     uint32_t                           packet_destinations_count;
     uint32_t                           packet_initial_destination_index;
     address_context_t                  packet_base_dest_ctx;
     sockaddr_u                         peer_addr; // initial/selected remote peer for this line
-    buffer_queue_t                     pause_queue;
-    // Aggregate DNS/initialization retention; socket datagram writes do not retain buffers.
+    udpconnector_retired_line_t       *retirement; // detached line awaiting downstream Finish
+    // Aggregate retention across all packet-destination DNS queues.
     buffer_budget_t write_budget;
     bool   read_paused : 1;      // whether the read is paused
     bool   established : 1;      // whether downstream est was sent
-    bool   write_paused : 1;     // whether upstream writes are queued
     bool   queue_pause_sent : 1; // whether downstream pause was sent for the queue
     bool   route_destination_pinned : 1;
-    bool   finishing : 1; // Close-time flush owns cleanup; never reflect Finish.
 };
 
 enum
@@ -328,9 +318,6 @@ void    udpconnectorLinestateDestroy(udpconnector_lstate_t *ls);
 void    udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls);
 bool    udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf);
 sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue);
-size_t  udpconnectorQueuedWriteBytes(udpconnector_lstate_t *ls);
-bool    udpconnectorFlushWriteQueue(udpconnector_lstate_t *ls);
-bool    udpconnectorReplayWriteQueue(udpconnector_lstate_t *ls);
 
 local_idle_table_t         *udpconnectorGetWorkerIdleTable(udpconnector_tstate_t *ts);
 local_idle_table_t         *udpconnectorGetLineIdleTable(udpconnector_tstate_t *ts, line_t *l);
@@ -343,9 +330,7 @@ void                        udpconnectorPoolSocketRetire(udpconnector_pool_socke
 bool                    udpconnectorBindingCanSend(const udpconnector_binding_t *binding);
 udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
                                                    const sockaddr_u *peer_addr);
-void udpconnectorBindingDetach(udpconnector_binding_t *binding, udpconnector_detach_disposition_t disposition);
-void udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
-                            udpconnector_detach_disposition_t disposition);
+void                    udpconnectorLineDetach(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, bool notify_source);
 
 void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf);
 void udpconnectorOnSocketClose(wio_t *io);
@@ -355,11 +340,11 @@ void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp);
 uint32_t                          udpconnectorSelectWeightedDestinationIndex(const udpconnector_tstate_t *ts);
 void                              udpconnectorSetupDestinationAddress(const dynamic_value_t   *dest_addr_selected,
                                                                       const address_context_t *constant_dest_addr, address_context_t *dest_ctx,
-                                                                      const address_context_t *original_dest_ctx, address_context_t *src_ctx);
+                                                                      const address_context_t *original_dest_ctx, const address_context_t *src_ctx);
 void                              udpconnectorSetupDestinationPort(const dynamic_value_t   *dest_port_selected,
                                                                    const address_context_t *constant_dest_addr, uint16_t random_dest_port_x,
                                                                    uint16_t random_dest_port_y, address_context_t *dest_ctx,
-                                                                   const address_context_t *original_dest_ctx, address_context_t *src_ctx);
+                                                                   const address_context_t *original_dest_ctx, const address_context_t *src_ctx);
 const dns_resolved_addr_t        *udpconnectorSelectResolvedAddress(const dns_resolved_addr_t *addrs, size_t naddrs,
                                                                     int strategy);
 bool udpconnectorApplyResolvedAddress(address_context_t *dest_ctx, const dns_resolved_addr_t *resolved);

@@ -329,7 +329,7 @@ MANIFEST = [
      ("TesterServer: packet line died during packet-mode response send",
       "TesterServer: large buffer pool reports zero writable payload capacity"),
      "helper/line-state invariant: TesterServer helpers packet line died and zero writable capacity"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorLineDetach", 1,
+    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorRemoveLineIdle", 1,
      ("UdpConnector: failed to remove idle item for line",),
      "helper/line-state invariant: UdpConnector socket pool remove idle table"),
     ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorBindingMapErase", 1,

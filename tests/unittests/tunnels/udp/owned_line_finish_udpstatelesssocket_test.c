@@ -286,6 +286,14 @@ static void observeOwnerClose(wio_t *io)
     ++owner_close_calls;
     udpstatelesssocketOnSocketClose(io);
 }
+
+static void observeExpiredPeerFinish(tunnel_t *t, line_t *l)
+{
+    udpstatelesssocket_tstate_t *state = tunnelGetState(t->prev);
+    local_idle_table_t          *table = state->socket.idle_tables[lineGetWID(l)];
+    twfRequire(localidletableGetItemCount(table) == 0, "stateless peer was still indexed during Finish");
+    twfNextFinish(t, l);
+}
 static void recordSplicePeer(tunnel_t *t, line_t *line)
 {
     discard t;
@@ -361,6 +369,7 @@ static void caseSpliceOwnerDispatch(bool cancel_drain)
         udpstatelesssocketTunnelWritePayload(t, splice_peer_line, udpTestSplicePayload(env.pools[0]));
         twfRequire(localidletableTestGetDeadline(ls->idle_handle) == deadline,
                    "retired stateless traffic refreshed idle deadline");
+        next->fnFinU = observeExpiredPeerFinish;
         localidletableTestSetNowMS(ts->socket.idle_tables[0], deadline + 1);
         localidletableTestRunExpiry(ts->socket.idle_tables[0]);
         socketmanagerDrainUdpSocketForWorker(&ts->socket, 0);
