@@ -20,19 +20,14 @@ void udplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->source_kind == kUdpListenerSourceDynamic)
+    assert(ls->source_kind == kUdpListenerSourceDynamic);
+    udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, ls->dynamic_handle);
+    if (ep != NULL && ep->line == l && ep->state == kDynamicEndpointActive && ! wioIsClosed(ep->wio) &&
+        ls->bound_local_port != 0 && ep->bound_local_port == ls->bound_local_port &&
+        sockaddrPort(&ep->pinned_peer_addr) != 0)
     {
-        udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(t, ls->dynamic_handle);
-        if (ep != NULL && ep->line == l && ep->state == kDynamicEndpointActive && ep->wio != NULL &&
-            ! wioIsClosed(ep->wio) && ls->bound_local_port != 0 && ep->bound_local_port == ls->bound_local_port &&
-            sockaddrPort(&ep->pinned_peer_addr) != 0)
-        {
-            // wioWriteDatagram consumes/reuses buf on all execution paths.
-            wioWriteDatagram(ep->wio, buf, &ep->pinned_peer_addr);
-            return;
-        }
-
-        lineReuseBuffer(l, buf);
+        // wioWriteDatagram consumes/reuses buf on all execution paths.
+        wioWriteDatagram(ep->wio, buf, &ep->pinned_peer_addr);
         return;
     }
 
