@@ -6,7 +6,6 @@ void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Finish");
     socks5server_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind != kSocks5ServerLineKindUdpRemote);
 
     switch (ls->kind)
     {
@@ -19,8 +18,8 @@ void socks5serverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         return;
 
     case kSocks5ServerLineKindUdpRemote:
-        socks5serverCloseUdpRemoteLine(t, l);
-        return;
+        LOGF("Socks5Server: upstream Finish reached an owned UDP remote whose prev side was never initialized");
+        abortProgramNow(1);
 
     case kSocks5ServerLineKindRejected:
         socks5serverLinestateDestroy(ls);
