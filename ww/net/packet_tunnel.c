@@ -225,13 +225,7 @@ bool packettunnelTakeChecksumRequest(sbuf_t *buf)
 
 bool packettunnelFinalizeChecksumRequest(bool requested, uint8_t *packet_bytes, uint32_t length)
 {
-    if (UNLIKELY(packet_bytes == NULL))
-    {
-        return false;
-    }
-
-    ipv4_packet_view_t packet = {0};
-    if (UNLIKELY(! ipv4packetviewParse(packet_bytes, length, &packet) || packet.ip_total_length != length))
+    if (UNLIKELY(! ipv4packetviewParseExact(packet_bytes, length, NULL)))
     {
         return false;
     }

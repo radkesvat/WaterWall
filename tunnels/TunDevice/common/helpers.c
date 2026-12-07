@@ -11,14 +11,6 @@ enum
 static atomic_log_rate_limiter_t tundevice_checksum_failure_log;
 static atomic_log_rate_limiter_t tundevice_invalid_packet_log;
 
-static bool tundevicePacketIsExactIpv4(const sbuf_t *buf)
-{
-    ipv4_packet_view_t packet = {0};
-    const uint32_t     length = sbufGetLength(buf);
-
-    return ipv4packetviewParse(sbufGetRawPtr(buf), length, &packet) && packet.ip_total_length == length;
-}
-
 static void logPacket(sbuf_t *buf)
 {
     discard buf;
@@ -75,7 +67,7 @@ void tundeviceOnIPPacketReceived(tun_device_t *tdev, void *userdata, sbuf_t *buf
     }
 
     /* Validate before logging or any typed header access. */
-    if (UNLIKELY(! tundevicePacketIsExactIpv4(buf)))
+    if (UNLIKELY(! ipv4packetviewParseExact(sbufGetRawPtr(buf), sbufGetLength(buf), NULL)))
     {
         if (atomicLogRateLimiterShouldLog(&tundevice_invalid_packet_log, kTunDeviceChecksumLogIntervalMs))
         {

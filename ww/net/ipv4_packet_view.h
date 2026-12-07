@@ -36,8 +36,12 @@ typedef struct ipv4_packet_view_s
     bool    fragmented;
 } ipv4_packet_view_t;
 
-/** Parse and validate a complete IPv4 packet. Transport fields remain zero. */
+/** Parse a complete IPv4 packet at the start of the supplied span. Transport fields remain zero. */
 bool ipv4packetviewParse(const uint8_t *packet, size_t available_length, ipv4_packet_view_t *view);
+
+/** Require the IPv4 total length to match the supplied span. Pass NULL for
+ * validation only. A supplied view is populated only on success. */
+bool ipv4packetviewParseExact(const uint8_t *packet, size_t length, ipv4_packet_view_t *view);
 
 /**
  * Parse an IPv4 TCP packet whose transport header is present. A first fragment

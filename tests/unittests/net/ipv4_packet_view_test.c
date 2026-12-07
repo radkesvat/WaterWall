@@ -3,7 +3,7 @@
  * Setup: The included implementation/API and the deterministic inputs shown below; no integration
  * topology is implied.
  * Checks: Assertion labels include: valid TCP packet was rejected; TCP offsets are incorrect; TCP transport
- * fields are incorrect; non-fragment IPv4 flags were not preserved
+ * fields are incorrect; non-fragment IPv4 flags were not preserved; exact parse accepted trailing bytes
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.ipv4_packet_view_unit
@@ -64,9 +64,40 @@ static uint16_t makeUdpPacket(uint8_t *packet, uint16_t available_payload, uint1
     return total_length;
 }
 
+static void testExactPacket(void)
+{
+    uint8_t            packet[kPacketCapacity];
+    uint16_t           length = makeTcpPacket(packet, TCP_ACK, 3, IP_DF);
+    ipv4_packet_view_t view   = {0};
+    IPH_CHKSUM_SET((struct ip_hdr *) packet, inet_chksum(packet, 24));
+
+    require(ipv4packetviewParseExact(packet, length, &view) && view.ip_total_length == length &&
+                view.ip_header_length == 24 && view.protocol == IPPROTO_TCP && ! view.fragmented,
+            "exact parse rejected a complete IPv4 packet or lost its fields");
+    require(ipv4packetviewParseExact(packet, length, NULL), "exact validation required an output view");
+    require(! ipv4packetviewParse(packet, length, NULL), "general parse accepted a missing output view");
+    packet[length] = 0xa5;
+    require(ipv4packetviewParse(packet, length + 1U, &view) && view.ip_total_length == length,
+            "general parse rejected a packet in a larger buffer");
+    memoryZero(&view, sizeof(view));
+    uint8_t view_before_failure[sizeof(view)];
+    memoryCopy(view_before_failure, &view, sizeof(view));
+    require(! ipv4packetviewParseExact(packet, length + 1U, &view), "exact parse accepted trailing bytes");
+    require(memoryCompare(view_before_failure, &view, sizeof(view)) == 0, "exact parse modified a refused output view");
+    require(! ipv4packetviewParseExact(packet, length + 1U, NULL), "exact validation accepted trailing bytes");
+    require(! ipv4packetviewParseExact(packet, length - 1U, &view), "exact parse accepted a truncated payload");
+
+    length = makeUdpPacket(packet, 8, 64, IP_MF | 1);
+    require(inet_chksum(packet, IP_HLEN) != 0, "fragment fixture must have an invalid IPv4 checksum");
+    require(ipv4packetviewParseExact(packet, length, &view) && view.fragmented && view.more_fragments &&
+                view.fragment_offset == 1,
+            "exact parse enforced fragment or checksum policy");
+}
+
 int main(void)
 {
     testCaseSet("ipv4_packet_view_test");
+    testExactPacket();
     uint8_t packet[kPacketCapacity];
 
     uint16_t           length = makeTcpPacket(packet, TCP_SYN | TCP_ECE | TCP_CWR, 0, IP_RF | IP_DF);

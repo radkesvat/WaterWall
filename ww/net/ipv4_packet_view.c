@@ -1,8 +1,8 @@
 #include "ipv4_packet_view.h"
 
-bool ipv4packetviewParse(const uint8_t *packet, size_t available_length, ipv4_packet_view_t *view)
+static bool parseIpv4Packet(const uint8_t *packet, size_t available_length, ipv4_packet_view_t *view, bool exact_length)
 {
-    if (UNLIKELY(packet == NULL || view == NULL || available_length < IP_HLEN))
+    if (UNLIKELY(packet == NULL || available_length < IP_HLEN))
     {
         return false;
     }
@@ -13,12 +13,19 @@ bool ipv4packetviewParse(const uint8_t *packet, size_t available_length, ipv4_pa
         return false;
     }
 
-    uint16_t ip_header_length = IPH_HL_BYTES(ipheader);
-    uint16_t ip_total_length  = lwip_ntohs(IPH_LEN(ipheader));
+    uint16_t   ip_header_length = IPH_HL_BYTES(ipheader);
+    uint16_t   ip_total_length  = lwip_ntohs(IPH_LEN(ipheader));
+    const bool length_matches =
+        exact_length ? ip_total_length == available_length : ip_total_length <= available_length;
     if (UNLIKELY(ip_header_length < IP_HLEN || ip_header_length > IP_HLEN_MAX || ip_header_length > available_length ||
-                 ip_total_length < ip_header_length || ip_total_length > available_length))
+                 ip_total_length < ip_header_length || ! length_matches))
     {
         return false;
+    }
+
+    if (view == NULL)
+    {
+        return true;
     }
 
     uint16_t fragment_state = lwip_ntohs(IPH_OFFSET(ipheader));
@@ -42,6 +49,16 @@ bool ipv4packetviewParse(const uint8_t *packet, size_t available_length, ipv4_pa
     };
 
     return true;
+}
+
+bool ipv4packetviewParse(const uint8_t *packet, size_t available_length, ipv4_packet_view_t *view)
+{
+    return view != NULL && parseIpv4Packet(packet, available_length, view, false);
+}
+
+bool ipv4packetviewParseExact(const uint8_t *packet, size_t length, ipv4_packet_view_t *view)
+{
+    return parseIpv4Packet(packet, length, view, true);
 }
 
 bool ipv4packetviewParseTcp(const uint8_t *packet, size_t available_length, ipv4_packet_view_t *view)

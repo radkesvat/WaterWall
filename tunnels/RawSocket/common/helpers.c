@@ -11,14 +11,6 @@ enum
 static atomic_log_rate_limiter_t rawsocket_checksum_failure_log;
 static atomic_log_rate_limiter_t rawsocket_invalid_packet_log;
 
-static bool rawsocketPacketIsExactIpv4(const sbuf_t *buf)
-{
-    ipv4_packet_view_t packet = {0};
-    const uint32_t     length = sbufGetLength(buf);
-
-    return ipv4packetviewParse(sbufGetRawPtr(buf), length, &packet) && packet.ip_total_length == length;
-}
-
 void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, sbuf_t *buf, wid_t wid)
 {
     // packet is correctly filtered based on src/dest ip since we told net filter system
@@ -31,7 +23,7 @@ void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, 
     }
 
     /* Validate before any logging, typed header access, or packet dispatch. */
-    if (UNLIKELY(! rawsocketPacketIsExactIpv4(buf)))
+    if (UNLIKELY(! ipv4packetviewParseExact(sbufGetRawPtr(buf), sbufGetLength(buf), NULL)))
     {
         if (atomicLogRateLimiterShouldLog(&rawsocket_invalid_packet_log, kRawSocketChecksumLogIntervalMs))
         {
