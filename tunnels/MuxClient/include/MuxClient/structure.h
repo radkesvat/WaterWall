@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MuxCommon/mux_child_flow.h"
+#include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_parent_output.h"
 #include "MuxCommon/mux_retention.h"
@@ -26,6 +27,7 @@ typedef struct muxclient_parent_state_s
     mux_hold_list_t       local_holds;
     mux_parent_output_t   output;
     buffer_budget_t       child_queue_budget;
+    unsigned              child_close_depth; // A sibling callback can return through this carrier during Close.
     unsigned              receive_depth;     // Nonzero defers enforcement and Resume's kept-byte reparse.
     bool                  receive_enforcing; // Close callbacks may re-enter parser/admission.
     mux_frame_t           read_frame;        // Header remains cached while its body is consumed incrementally.
@@ -49,15 +51,19 @@ typedef struct muxclient_parent_state_s
 
 typedef struct muxclient_worker_state_s
 {
-    muxclient_lstate_t *owned_parents;
-    line_t             *unsatisfied_line;
-    local_idle_table_t *keepalive_table;
-    buffer_budget_t     detached_queue_budget;
-    uint32_t            detached_child_count;
-    uint64_t            next_parent_id;
-    uint64_t            next_child_key;
-    uint32_t            stall_retired_parents;
-    bool                quiescing;
+    muxclient_lstate_t   *owned_parents;
+    line_t               *unsatisfied_line;
+    local_idle_table_t   *keepalive_table;
+    buffer_budget_t       detached_queue_budget;
+    buffer_budget_t       pending_loss_queue_budget; // Child queues waiting for their first detached drain.
+    mux_deferred_closes_t deferred_closes;
+    uint32_t              detached_child_count;
+    uint32_t              blocked_child_count; // Paused subset of the detached registry.
+    size_t                blocked_child_charge;
+    uint64_t              next_parent_id;
+    uint64_t              next_child_key;
+    uint32_t              stall_retired_parents;
+    bool                  quiescing;
 } muxclient_worker_state_t;
 
 typedef struct muxclient_tstate_s
@@ -90,7 +96,9 @@ typedef enum muxclient_child_close_state_e
 {
     kMuxClientChildCloseOpen = 0,
     kMuxClientChildClosePeerDraining,
+    kMuxClientChildCloseParentGonePending,
     kMuxClientChildCloseParentGoneDraining,
+    kMuxClientChildCloseLocalPending,
 } muxclient_child_close_state_t;
 
 typedef enum muxclient_child_drain_result_e
@@ -109,6 +117,7 @@ struct muxclient_lstate_s
     struct muxclient_lstate_s *child_prev;         // previous child in the parent connection
     struct muxclient_lstate_s *child_next;         // next child in the parent connection
     mux_child_flow_t              child_flow;
+    mux_deferred_close_t          deferred_close;
     buffer_queue_t                pending_child_data;         // ordered decoded byte chunks retained while paused
     uint64_t  creation_epoch;             // monotonic creation time in milliseconds, used for timer mode
     mux_cid_t connection_id;              // unique connection id, used for multiplexing
@@ -209,6 +218,9 @@ bool muxclientResumeChildSource(tunnel_t *t, line_t *parent_l, muxclient_lstate_
                                 bool parent_write);
 bool muxclientQueueChildPayload(tunnel_t *t, line_t *parent_l, muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls,
                                 muxclient_lstate_t *child_ls, sbuf_t *buf);
+bool muxclientDeferOpenChildInput(tunnel_t *t, muxclient_lstate_t *child);
+void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
+void muxclientResumeAttachedInput(tunnel_t *t, muxclient_lstate_t *child);
 muxclient_child_drain_result_t muxclientDrainAttachedChild(tunnel_t *t, line_t *parent_l, muxclient_lstate_t *parent_ls,
                                                            line_t *child_l, muxclient_lstate_t *child_ls);
 /* For a resumed child whose queue drained, parse the Data body the parent stream kept for it. */
@@ -216,10 +228,12 @@ void muxclientDeliverKeptChildData(tunnel_t *t, line_t *parent_l, muxclient_lsta
 muxclient_child_drain_result_t muxclientDrainDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls);
 bool muxclientBeginPeerCloseDrain(tunnel_t *t, line_t *parent_l, muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls,
                                   muxclient_lstate_t *child_ls);
-bool muxclientFinalizeAttachedPeerClose(tunnel_t *t, line_t *parent_l, muxclient_tstate_t *ts,
-                                        muxclient_lstate_t *parent_ls, muxclient_lstate_t *child_ls);
+bool muxclientAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls,
+                               muxclient_lstate_t *child_ls);
 void muxclientFinalizeDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls);
 void muxclientAbortDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls, bool notify_child_prev);
+/* Cancel any queued notification and settle an unlinked child. */
+void muxclientFinishPendingChild(tunnel_t *t, muxclient_lstate_t *child_ls, bool notify_child_prev);
 void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_next);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);

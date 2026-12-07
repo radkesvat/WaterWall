@@ -60,12 +60,13 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
 
     case kMuxFlagData:
         // LOGD("MuxClient: DownStreamPayload: Data frame received, cid: %u", frame->cid);
-        if (childRetainsData(child_ls))
+        if (child_ls->deferred_close.line != NULL || childRetainsData(child_ls))
         {
             lineRef(child_l);
             const bool parent_alive = muxclientQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
             if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
-                child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused)
+                child_ls->close_state == kMuxClientChildCloseOpen && ! child_ls->paused &&
+                child_ls->deferred_close.line == NULL)
                 discard muxclientDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
             lineUnref(child_l);
             return lineIsAlive(parent_l);
@@ -141,6 +142,8 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
             break;
         const bool finished = count == state->read_remaining;
         const bool deliver  = frame.flags == kMuxFlagData && ! state->discard_frame && count != 0;
+        if (deliver)
+            discard muxclientDeferOpenChildInput(t, child_ls);
         // A retaining child takes the rest of this frame as one queue entry once it has arrived.
         if (deliver && ! finished && childRetainsData(child_ls))
             break;

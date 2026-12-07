@@ -170,12 +170,15 @@ static bool processFrameForChild(tunnel_t *t, line_t *parent_l, mux_frame_t *fra
         {
             muxserverRefreshChildIdle(t, child_ls);
         }
-        if (childRetainsData(child_ls))
+        /* Even a writable sibling can lead back into the child whose close is
+         * submitting parent output. Keep its DATA in the ordinary child FIFO. */
+        if ((! child_ls->paused && muxserverDeferChildDelivery(t, child_ls)) || childRetainsData(child_ls))
         {
             lineRef(child_l);
             const bool parent_alive = muxserverQueueChildPayload(t, parent_l, ts, parent_ls, child_ls, frame_buffer);
             if (parent_alive && lineIsAlive(child_l) && child_ls->parent == parent_ls &&
-                child_ls->close_state == kMuxServerChildCloseOpen && ! child_ls->paused)
+                child_ls->close_state == kMuxServerChildCloseOpen && ! child_ls->paused &&
+                child_ls->deferred_close.line == NULL)
                 discard muxserverDrainAttachedChild(t, parent_l, parent_ls, child_l, child_ls);
             lineUnref(child_l);
             return lineIsAlive(parent_l);

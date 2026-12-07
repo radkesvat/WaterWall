@@ -66,6 +66,8 @@ void mxbMuxClientCreate(mxb_fixture_t *fixture)
     ts->workers_count                 = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
+                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 }
 
 void mxbMuxClientInitializeLines(mxb_fixture_t *fixture)

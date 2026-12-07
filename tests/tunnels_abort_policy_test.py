@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 199
+EXPECTED_TOTAL_ABORTS = 200
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +263,9 @@ MANIFEST = [
     ("tunnels/Internals/MuxCommon/src/mux_child_flow.c", "muxHoldRemove", 1,
      ("Mux: local hold count underflow",),
      "shared helper invariant: Mux local hold registry count integrity"),
-    ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy", 10,
-     ("MuxClient: destroying state with local source holds still linked",
+    ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy", 11,
+     ("MuxClient: destroying state with a pending child notification",
+      "MuxClient: destroying state with local source holds still linked",
       "MuxClient: destroying a published owned parent",
       "MuxClient: Trying to destroy parent line state with %u children still attached",
       "MuxClient: Trying to destroy parent line state with child links still present",

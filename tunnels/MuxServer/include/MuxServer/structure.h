@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MuxCommon/mux_child_flow.h"
+#include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_parent_output.h"
 #include "MuxCommon/mux_retention.h"
@@ -21,6 +22,8 @@ typedef enum muxserver_child_close_state_e
 {
     kMuxServerChildCloseOpen = 0,
     kMuxServerChildClosePeerDraining,
+    kMuxServerChildCloseLocalPending,
+    kMuxServerChildCloseParentGonePending,
     kMuxServerChildCloseParentGoneDraining,
 } muxserver_child_close_state_t;
 
@@ -37,6 +40,8 @@ typedef struct muxserver_detached_registry_s
     muxserver_lstate_t *head;
     uint32_t            count;
     buffer_budget_t     queue_budget;
+    uint32_t            blocked_count;
+    size_t              blocked_charge; // Writable deliveries retain registry ownership but consume no blocked quota.
 } muxserver_detached_registry_t;
 
 typedef struct muxserver_rejection_bucket_s
@@ -64,7 +69,10 @@ typedef struct muxserver_parent_state_s
 typedef struct muxserver_worker_state_s
 {
     muxserver_detached_registry_t detached_registry;
+    buffer_budget_t               pending_close_budget;
+    mux_deferred_closes_t         deferred_closes;
     local_idle_table_t           *child_idle_table;
+    unsigned                      close_depth;
     bool                          quiescing;
 } muxserver_worker_state_t;
 
@@ -111,6 +119,7 @@ struct muxserver_lstate_s
     struct muxserver_lstate_s *detached_prev;      // child-only detached owner registry link
     struct muxserver_lstate_s *detached_next;      // child-only detached owner registry link
     mux_child_flow_t              child_flow;
+    mux_deferred_close_t          deferred_close;
     buffer_queue_t                pending_child_data;         // ordered decoded byte chunks retained while paused
     mux_cid_t connection_id;              // unique connection id, used for multiplexing
     muxserver_child_close_state_t close_state; // child: monotonic ordered-close/drain state
@@ -200,8 +209,7 @@ void                         muxserverArmChildIdle(tunnel_t *t, muxserver_lstate
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 
 /**
- * Close one child of a still-live parent connection: unlink it, release its flow control, emit the Close frame,
- * destroy the child line state and destroy the child line.
+ * Retire one child of a still-live parent connection: unlink it, release its flow control and emit the Close frame.
  *
  * MuxServer creates its child lines, so it is also the node that destroys them.
  *
@@ -209,7 +217,8 @@ void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_ls
  *                          a Finish received from that same side.
  *
  * The parent may be dead afterwards. A caller that continues must hold its own parent reference and
- * recheck parent life/state; the owned child is logically dead.
+ * recheck parent life/state. A received Finish always destroys the owned child before returning.
+ * A nested local close stages the unlinked child for Finish and destruction after the active close returns.
  */
 void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
                                    muxserver_lstate_t *child_ls, bool notify_child_next);
@@ -224,6 +233,9 @@ bool muxserverResumeChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_
                                 bool parent_write);
 bool muxserverQueueChildPayload(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
                                 muxserver_lstate_t *child_ls, sbuf_t *buf);
+bool muxserverDeferChildDelivery(tunnel_t *t, muxserver_lstate_t *child);
+void muxserverDeliverChildData(tunnel_t *t, muxserver_lstate_t *child);
+void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);
 muxserver_child_drain_result_t muxserverDrainAttachedChild(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
                                                            line_t *child_l, muxserver_lstate_t *child_ls);
 /* For a resumed child whose queue drained, parse the Data body the parent stream kept for it. */
@@ -231,8 +243,8 @@ void muxserverDeliverKeptChildData(tunnel_t *t, line_t *parent_l, muxserver_lsta
 muxserver_child_drain_result_t muxserverDrainDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls);
 bool muxserverBeginPeerCloseDrain(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
                                   muxserver_lstate_t *child_ls);
-bool muxserverFinalizeAttachedPeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
-                                        muxserver_lstate_t *child_ls);
+bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
+                               muxserver_lstate_t *child_ls);
 void muxserverFinalizeDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls);
 void muxserverAbortDetachedChild(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls, bool notify_child_next);
 void muxserverHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_prev);

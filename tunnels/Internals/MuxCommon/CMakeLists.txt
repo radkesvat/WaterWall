@@ -1,5 +1,6 @@
 add_library(MuxCommon STATIC
     src/mux_child_flow.c
+    src/mux_deferred_close.c
     src/mux_wire.c
 )
 

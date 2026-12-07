@@ -108,6 +108,8 @@ static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, ui
     ts->workers_count                 = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
+                     (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
 
     if (mode == kConcurrencyModeFixedConnectionsCount)
     {
@@ -304,6 +306,7 @@ static void caseEmbeddedWorkerStates(void)
     muxclient_worker_state_t zero;
     memoryZero(&zero, sizeof(zero));
     bufferbudgetInit(&zero.detached_queue_budget, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    bufferbudgetInit(&zero.pending_loss_queue_budget, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     for (wid_t wid = 0; wid < 4; ++wid)
         twfRequire(memcmp(&ts->worker_states[wid], &zero, sizeof(zero)) == 0,
                    "constructor did not initialize an embedded worker state");
@@ -581,6 +584,7 @@ static void caseProductionHashDispatchAtScale(void)
 }
 
 static line_t *g_shutdown_other_parent;
+static bool    g_shutdown_other_finished;
 
 static void shutdownSourceFinish(tunnel_t *t, line_t *child_l)
 {
@@ -591,7 +595,11 @@ static void shutdownSourceFinish(tunnel_t *t, line_t *child_l)
     {
         line_t *other           = g_shutdown_other_parent;
         g_shutdown_other_parent = NULL;
-        muxclientTunnelDownStreamFinish(g_client_fixture->mux, other);
+        if (lineIsAlive(other))
+        {
+            g_shutdown_other_finished = true;
+            muxclientTunnelDownStreamFinish(g_client_fixture->mux, other);
+        }
     }
 }
 
@@ -651,15 +659,18 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
     {
         g_shutdown_other_parent = reentrant == 2 ? parent_b : parent_a;
     }
+    g_shutdown_other_finished = false;
     muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(parent_a) && ! lineIsAlive(parent_b), "owner drain left a parent alive");
     twfRequire(! lineIsAlive(first) && ! lineIsAlive(second), "source Finish left borrowed children alive");
     twfRequire(ts->worker_states[0].owned_parents == NULL, "owner inventory survived drain");
     twfRequire(ts->worker_states[0].unsatisfied_line == NULL, "selected parent survived drain");
+    twfRequire(g_shutdown_other_finished == (reentrant == 1),
+               "child shutdown callback did not distinguish a live parent from the one already retired");
     twfRequireEqualU32(fixture.trace.prev_finish, order == 1 ? 0 : 2, "source Finish reflected or repeated");
     twfRequireEqualU32(fixture.trace.next_finish,
                        (mode == kConcurrencyModeFixedConnectionsCount ? 3U : 2U) - (order == 2 ? 1U : 0U) -
-                           (reentrant ? 1U : 0U),
+                           (g_shutdown_other_finished ? 1U : 0U),
                        "parent Finish reflected or repeated");
     twfRequireEqualU32(fixture.trace.next_payload + fixture.trace.prev_payload, 0, "shutdown emitted Payload");
     for (uint32_t i = 0; i < fixture.trace.len; ++i)
@@ -731,8 +742,12 @@ static void caseWorkerDrainIsLocal(void)
         states[instance]                                = tunnelGetState(muxes[instance]);
         states[instance]->workers_count                 = 2;
         for (wid_t wid = 0; wid < 2; ++wid)
+        {
             bufferbudgetInit(&states[instance]->worker_states[wid].detached_queue_budget,
                              (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+            bufferbudgetInit(&states[instance]->worker_states[wid].pending_loss_queue_budget,
+                             (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+        }
         states[instance]->concurrency_mode              = kConcurrencyModeCounter;
         states[instance]->concurrency_capacity          = UINT32_MAX;
         states[instance]->keepalive                     = true;

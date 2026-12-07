@@ -315,9 +315,19 @@ static void caseThousandsOfChildren(void)
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
     f.prev->fnFinD                 = pqQuietOwnerFinish;
     f.next->fnFinU                 = pqQuietBorrowedFinish;
-    ts->worker_states[0].quiescing = true;
+    const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
+    discard                       wloopRequestQuiesce(f.env.loop);
+    pqQuiesce(f.mux, 0, shutdown);
+    wloopQuiesceNormalWork(f.env.loop);
+#ifndef MUX_OUTPUT_CLIENT
+    /* The source owns the server parents. Client parents belong to worker Stop. */
     for (unsigned p = 0; p < 4; ++p)
-        pqLoss(f.mux, parents[p], true);
+    {
+        muxserverTunnelUpStreamFinish(f.mux, parents[p]);
+        lineDestroy(parents[p]);
+    }
+#endif
+    pqStop(f.mux, 0, shutdown);
     for (unsigned c = 0; c < 10000; ++c)
     {
         twfRequire(! lineIsAlive(children[c]), "high-child shutdown retained an owned/source line");

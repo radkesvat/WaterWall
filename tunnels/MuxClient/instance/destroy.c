@@ -9,6 +9,14 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
     {
+        const buffer_budget_cost_t pending_loss =
+            bufferbudgetGetUsage(&ts->worker_states[wid].pending_loss_queue_budget);
+        if (UNLIKELY(ts->worker_states[wid].deferred_closes.head != NULL || pending_loss.bytes != 0 ||
+                     pending_loss.charge != 0))
+        {
+            LOGF("MuxClient: destroy observed undelivered child notifications on worker %u", wid);
+            abortProgramNow(1);
+        }
         if (UNLIKELY(ts->worker_states[wid].owned_parents != NULL || ts->worker_states[wid].unsatisfied_line != NULL ||
                      ts->worker_states[wid].stall_retired_parents != 0 ||
                      ts->worker_states[wid].keepalive_table != NULL))
@@ -17,7 +25,9 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
             abortProgramNow(1);
         }
         const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ts->worker_states[wid].detached_queue_budget);
-        if (UNLIKELY(ts->worker_states[wid].detached_child_count != 0 || usage.bytes != 0 || usage.charge != 0))
+        if (UNLIKELY(ts->worker_states[wid].detached_child_count != 0 ||
+                     ts->worker_states[wid].blocked_child_count != 0 ||
+                     ts->worker_states[wid].blocked_child_charge != 0 || usage.bytes != 0 || usage.charge != 0))
         {
             LOGF("MuxClient: destroy observed detached borrowed children on worker %u", wid);
             abortProgramNow(1);

@@ -240,15 +240,11 @@ static WTHREAD_ROUTINE(admissionRaceMain)
             muxserverHandleParentLoss(fixture->mux, fixture->parents[wid], false);
             lineDestroy(fixture->parents[wid]);
             fixture->parents[wid] = NULL;
+            muxserverTunnelOnWorkerStop(fixture->mux, wid, wwLifecycleProcessShutdown());
             require(ts->worker_states[wid].detached_registry.count == 0,
                     "aggregate race retained a detached child during teardown");
-            if (ts->worker_states[wid].child_idle_table != NULL)
-            {
-                require(localidletableGetItemCount(ts->worker_states[wid].child_idle_table) == 0,
-                        "aggregate race retained an idle item during teardown");
-                localidletableDestroy(ts->worker_states[wid].child_idle_table);
-                ts->worker_states[wid].child_idle_table = NULL;
-            }
+            require(ts->worker_states[wid].child_idle_table == NULL,
+                    "aggregate race retained an idle table during teardown");
         }
 
         racePublishTimerCount(fixture, wid);
@@ -348,6 +344,7 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture)
     {
         bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
                          (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     }
 
     fixture->chain                      = tunnelchainCreate(kRaceWorkers);

@@ -105,6 +105,7 @@ static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
     ts->memory_low_watermark_percent      = 75;
     ts->workers_count                     = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     fixture->chain                      = tunnelchainCreate(1);
     fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
@@ -116,18 +117,6 @@ static void idleFixtureSetup(muxserver_idle_fixture_t *fixture)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent_l), IP_PROTO_TCP);
     muxserverTunnelUpStreamInit(fixture->mux, fixture->parent_l);
     g_idle_fixture = fixture;
-}
-
-static void idleFixtureDestroyTable(muxserver_idle_fixture_t *fixture)
-{
-    muxserver_tstate_t *ts    = tunnelGetState(fixture->mux);
-    local_idle_table_t *table = ts->worker_states[0].child_idle_table;
-    if (table != NULL)
-    {
-        twfRequireEqualU32((uint32_t) localidletableGetItemCount(table), 0, "idle fixture retained a timer item");
-        localidletableDestroy(table);
-        ts->worker_states[0].child_idle_table = NULL;
-    }
 }
 
 static void idleFixtureTeardown(muxserver_idle_fixture_t *fixture)
@@ -143,11 +132,11 @@ static void idleFixtureTeardown(muxserver_idle_fixture_t *fixture)
         fixture->parent_l = NULL;
     }
 
+    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "idle fixture retained a live-child reservation");
     twfRequireEqualU32(ts->worker_states[0].detached_registry.count, 0, "idle fixture retained a detached child");
-    idleFixtureDestroyTable(fixture);
     twfRequireNoLeakedBuffers();
     tunnelchainDestroy(fixture->chain);
     twfLinePoolTeardown(&fixture->parent_lines);
@@ -480,17 +469,11 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         }
     }
     twfRequireEqualU32(ts->worker_states[0].detached_registry.count, 1, "mixed fixture lost detached child");
-    for (unsigned i = 0; i < 4; ++i)
-    {
-        muxserver_lstate_t *child = lineGetState(children[i], fixture.mux);
-        if (i == 0 || i == 3)
-        {
-            child->paused = false; // writable retained queues still must be discarded
-        }
-    }
     memoryZero(&fixture.trace, sizeof(fixture.trace));
     fixture.next->fnFinU = shutdownChildFinish;
     muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
+    muxserverTunnelDownStreamResume(fixture.mux, children[0]);
+    muxserverTunnelDownStreamResume(fixture.mux, children[3]);
     if (order == 1)
     {
         muxserverTunnelUpStreamFinish(fixture.mux, fixture.parent_l);
@@ -579,6 +562,7 @@ static void caseWorkerDrainIsLocal(void)
     {
         bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
                          (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     }
     ts->max_live_children             = 2;
     ts->initial_child_idle_timeout_ms = 60000;

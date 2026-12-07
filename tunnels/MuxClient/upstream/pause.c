@@ -14,8 +14,13 @@ void muxclientTunnelUpStreamPause(tunnel_t *t, line_t *child_l)
 
     assert(child_ls->is_child);
 
+    if (child_ls->close_state == kMuxClientChildCloseParentGonePending ||
+        child_ls->close_state == kMuxClientChildCloseParentGoneDraining)
+    {
+        muxclientSetDetachedPaused(t, child_ls, true);
+        return;
+    }
     child_ls->paused = true;
-
     if (child_ls->close_state != kMuxClientChildCloseOpen)
     {
         return;

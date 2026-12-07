@@ -80,6 +80,11 @@ void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls)
     }
     else
     {
+        if (ls->deferred_close.line != NULL)
+        {
+            muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, ls->l);
+            muxDeferredCloseRemove(&worker_state->deferred_closes, &ls->deferred_close);
+        }
         // If this is a child, it should not be linked to a parent
         if (ls->parent != NULL)
         {

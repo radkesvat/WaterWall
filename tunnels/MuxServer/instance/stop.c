@@ -26,6 +26,7 @@ void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         abortProgramNow(1);
     }
     ts->worker_states[wid].quiescing = true;
+    muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
     local_idle_table_t *table = ts->worker_states[wid].child_idle_table;
     if (table != NULL)
     {
@@ -40,19 +41,30 @@ void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
 
     muxserver_worker_state_t      *worker_state = &ts->worker_states[wid];
     muxserver_detached_registry_t *registry     = &worker_state->detached_registry;
+    muxDeferredClosesStop(&worker_state->deferred_closes);
     if (worker_state->child_idle_table != NULL)
     {
         localidletableDrainItems(worker_state->child_idle_table);
     }
 
+    const buffer_budget_cost_t pending = bufferbudgetGetUsage(&worker_state->pending_close_budget);
+    if (UNLIKELY(worker_state->deferred_closes.head != NULL || pending.bytes != 0 || pending.charge != 0))
+    {
+        LOGF("MuxServer: worker %d deferred close accounting remained after drain", (int) wid);
+        abortProgramNow(1);
+    }
+
     const buffer_budget_cost_t retained = bufferbudgetGetUsage(&registry->queue_budget);
-    if (UNLIKELY(registry->head != NULL || registry->count != 0 || retained.bytes != 0 || retained.charge != 0))
+    if (UNLIKELY(registry->head != NULL || registry->count != 0 || retained.bytes != 0 || retained.charge != 0 ||
+                 registry->blocked_count != 0 || registry->blocked_charge != 0))
     {
         LOGF("MuxServer: worker %d detached registry accounting remained after drain "
-             "(count=%u retained-charge=%zu)",
+             "(count=%u retained-charge=%zu blocked-count=%u blocked-charge=%zu)",
              (int) wid,
              (unsigned int) registry->count,
-             retained.charge);
+             retained.charge,
+             registry->blocked_count,
+             registry->blocked_charge);
         abortProgramNow(1);
     }
 

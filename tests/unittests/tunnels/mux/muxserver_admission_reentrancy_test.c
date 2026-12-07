@@ -148,6 +148,7 @@ static void fixtureSetup(muxserver_admission_fixture_t *fixture, uint32_t captur
     ts->memory_low_watermark_percent      = 75;
     ts->workers_count                     = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 
     fixture->chain                      = tunnelchainCreate(1);
     fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
@@ -156,21 +157,6 @@ static void fixtureSetup(muxserver_admission_fixture_t *fixture, uint32_t captur
 
     twfLinePoolSetup(&fixture->parent_lines, fixture->mux->lstate_size, kServerTestMaxParents);
     g_server_fixture = fixture;
-}
-
-static void fixtureDestroyIdleTable(muxserver_admission_fixture_t *fixture)
-{
-    muxserver_tstate_t *ts    = tunnelGetState(fixture->mux);
-    local_idle_table_t *table = ts->worker_states[0].child_idle_table;
-    if (table == NULL)
-    {
-        return;
-    }
-
-    twfRequireEqualU32(
-        (uint32_t) localidletableGetItemCount(table), 0, "MuxServer fixture retained a child idle entry");
-    localidletableDestroy(table);
-    ts->worker_states[0].child_idle_table = NULL;
 }
 
 static void fixtureTeardown(muxserver_admission_fixture_t *fixture)
@@ -192,11 +178,11 @@ static void fixtureTeardown(muxserver_admission_fixture_t *fixture)
         fixture->parents[i] = NULL;
     }
 
+    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        0,
                        "MuxServer fixture retained an aggregate child reservation");
-    fixtureDestroyIdleTable(fixture);
     twfRequireNoLeakedBuffers();
 
     tunnelchainDestroy(fixture->chain);
@@ -796,8 +782,6 @@ static void caseDuplicatePeerDrainingCidClosesParent(void)
                        1,
                        "detached draining child released its slot before true destruction");
 
-    child_ls         = lineGetState(child_l, fixture.mux);
-    child_ls->paused = false;
     lineRef(child_l);
     muxserverTunnelDownStreamResume(fixture.mux, child_l);
     twfRequire(! lineIsAlive(child_l), "detached Resume did not finalize the owned child");

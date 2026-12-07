@@ -13,6 +13,7 @@ void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         abortProgramNow(1);
     }
     ts->worker_states[wid].quiescing = true;
+    muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
     local_idle_table_t *table        = ts->worker_states[wid].keepalive_table;
     if (table != NULL)
     {
@@ -28,6 +29,7 @@ void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     {
         muxclientHandleParentLoss(t, ts->worker_states[wid].owned_parents->l, true);
     }
+    muxDeferredClosesStop(&ts->worker_states[wid].deferred_closes);
     local_idle_table_t *table = ts->worker_states[wid].keepalive_table;
     if (table != NULL)
     {

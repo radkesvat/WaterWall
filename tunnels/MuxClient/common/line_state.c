@@ -38,6 +38,11 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
 
 void muxclientLinestateDestroy(muxclient_lstate_t *ls)
 {
+    if (UNLIKELY(ls->deferred_close.line != NULL))
+    {
+        LOGF("MuxClient: destroying state with a pending child notification");
+        abortProgramNow(1);
+    }
     if (UNLIKELY(ls->child_flow.parent_write_paused || ls->child_flow.hold_prev || ls->child_flow.hold_next ||
                  (! ls->is_child && ls->parent_state &&
                   (ls->parent_state->local_holds.count || ls->parent_state->local_holds.head ||

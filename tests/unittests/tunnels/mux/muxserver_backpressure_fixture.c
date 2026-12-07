@@ -63,6 +63,7 @@ void mxbMuxServerCreate(mxb_fixture_t *fixture)
     ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 }
 
 void mxbMuxServerInitializeLines(mxb_fixture_t *fixture)

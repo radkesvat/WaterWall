@@ -280,6 +280,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     {
         bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
                          (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     }
     ts->log_main_line_stats               = log_main_line_stats;
 
