@@ -157,7 +157,8 @@ bool connectionfisherclientFlushPendingToSelected(tunnel_t *t, line_t *main_l, l
     return alive;
 }
 
-static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *main_l, bool send_downstream_finish)
+static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *main_l, bool send_downstream_finish,
+                                                        line_t *failed_child)
 {
     if (! lineIsAlive(main_l))
     {
@@ -198,15 +199,18 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
         }
     }
 
-    /* Closing one child calls into the shared next-side tunnel and may
-     * synchronously close another child.  Retain the whole authoritative
-     * snapshot before the first callback so later entries cannot become stale
-     * pointers while this loop is in progress. */
+    /* A shared next-side tunnel can deliver data or Finish on another child
+     * during retirement. Detach every backlink before calling out and retain
+     * the children until their own notification or independent Finish. */
     for (uint32_t i = 0; children != NULL && i < child_count; ++i)
     {
         if (children[i] != NULL)
         {
             lineRef(children[i]);
+            connectionfisherclient_lstate_t *child_ls = lineGetState(children[i], t);
+            assert(child_ls->main_line == main_l);
+            child_ls->main_line = NULL;
+            lineUnref(main_l);
         }
     }
 
@@ -216,6 +220,17 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
     main_ls->selected_child   = NULL;
 
     connectionfisherclientLinestateDestroyMain(main_ls);
+
+    if (failed_child != NULL)
+    {
+        /* Retire the child that triggered the failure first, after publishing
+         * the rest of the group's retirement. */
+        connectionfisherclient_lstate_t *child_ls = lineGetState(failed_child, t);
+        assert(children[child_ls->child_slot] == failed_child);
+        children[child_ls->child_slot] = NULL;
+        connectionfisherclientCloseChildLine(t, failed_child, false);
+        lineUnref(failed_child);
+    }
 
     if (children != NULL)
     {
@@ -259,12 +274,12 @@ static void connectionfisherclientCloseMainLineInternal(tunnel_t *t, line_t *mai
 
 void connectionfisherclientCloseMainLine(tunnel_t *t, line_t *main_l)
 {
-    connectionfisherclientCloseMainLineInternal(t, main_l, true);
+    connectionfisherclientCloseMainLineInternal(t, main_l, true, NULL);
 }
 
 void connectionfisherclientCloseMainLineFromUpstream(tunnel_t *t, line_t *main_l)
 {
-    connectionfisherclientCloseMainLineInternal(t, main_l, false);
+    connectionfisherclientCloseMainLineInternal(t, main_l, false, NULL);
 }
 
 static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *child_l, bool force_close_main,
@@ -290,22 +305,25 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
 
         if (main_ls->role == kConnectionFisherClientRoleMain)
         {
-            assert(child_slot < main_ls->child_count);
-            if (main_ls->child_lines[child_slot] == child_l)
+            assert(child_slot < main_ls->child_count && main_ls->child_lines[child_slot] == child_l);
+            assert(main_ls->open_child_count != 0);
+            should_close_main = should_close_main || main_ls->selected_child == child_l ||
+                                (main_ls->selected_child == NULL && main_ls->open_child_count == 1);
+
+            if (send_upstream_finish && should_close_main)
             {
-                assert(main_ls->open_child_count > 0);
-                main_ls->child_lines[child_slot] = NULL;
-                main_ls->open_child_count -= 1;
+                /* The next side may deliver data on other candidates during
+                 * the failed child's Finish. Retire their mapping first. */
+                connectionfisherclientCloseMainLineInternal(t, main_l, true, child_l);
+                lineUnref(child_l);
+                return;
             }
 
+            main_ls->child_lines[child_slot] = NULL;
+            main_ls->open_child_count -= 1;
             if (main_ls->selected_child == child_l)
             {
                 main_ls->selected_child = NULL;
-                should_close_main       = true;
-            }
-            else if (! should_close_main && main_ls->selected_child == NULL && main_ls->open_child_count == 0)
-            {
-                should_close_main = true;
             }
         }
     }
@@ -406,6 +424,10 @@ bool connectionfisherclientSelectChild(tunnel_t *t, line_t *child_l)
             lineRef(candidate);
             losers[loser_count++]   = candidate;
             main_ls->child_lines[i] = NULL;
+            connectionfisherclient_lstate_t *candidate_ls = lineGetState(candidate, t);
+            assert(candidate_ls->main_line == main_l);
+            candidate_ls->main_line = NULL;
+            lineUnref(main_l);
         }
 
         main_ls->open_child_count = 1;

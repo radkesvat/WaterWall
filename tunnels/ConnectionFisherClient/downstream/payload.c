@@ -17,17 +17,24 @@ void connectionfisherclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_
         return;
     }
 
+    if (ls->main_line == NULL)
+    {
+        /* A retired candidate may still receive admitted data before its own
+         * Finish. A detached winner is only draining output toward next. */
+        lineReuseBuffer(l, buf);
+        return;
+    }
+
     if (! ls->child_handshake_complete)
     {
         connectionfisherclientHandleChildHandshakePayload(t, l, buf);
         return;
     }
 
-    if (ls->main_line == NULL || ! lineIsAlive(ls->main_line))
+    if (! lineIsAlive(ls->main_line))
     {
         lineReuseBuffer(l, buf);
-        if (! closeDrainIsActive(&ls->close_drain))
-            connectionfisherclientCloseChildLine(t, l, false);
+        connectionfisherclientCloseChildLine(t, l, false);
         return;
     }
 

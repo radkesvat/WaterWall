@@ -857,9 +857,9 @@ static void pipeFinishDownstreamSource(void *worker, void *arg1, void *arg2, voi
     discard                      worker;
     discard                      arg3;
     pipe_message_case_fixture_t *fixture = arg1;
-    fixture->wrapper->fnPayloadD(fixture->wrapper, fixture->owned, arg2);
+    tunnelPrevDownStreamPayload(fixture->child, fixture->owned, arg2);
     lineRef(fixture->owned);
-    fixture->wrapper->fnFinD(fixture->wrapper, fixture->owned);
+    tunnelPrevDownStreamFinish(fixture->child, fixture->owned);
     require(! lineIsAlive(fixture->owned), "PipeTunnel did not destroy its owned line on Finish");
 }
 
@@ -888,6 +888,29 @@ static void pipeOnWorker(wid_t wid, WorkerMessageCallback callback, void *arg1, 
                 "pipe test worker callback refused");
         pipeWaitForQueue(wid);
     }
+}
+
+static void pipeRunCanceledFinish(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipe_payload_lifetime_t     lifetime;
+    pipeMessageCaseSetup(&fixture);
+
+    /* Worker 0 has yet to dispatch the companion's payload and Finish. The owned
+     * line must already be dead, and the borrowed transport is still attached. */
+    pipeOnWorker(1, pipeFinishDownstreamSource, &fixture, pipeTestPayload(&lifetime));
+    lineUnref(fixture.owned);
+    fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+    workerMessagesCleanupPending(getWorker(0));
+    require(atomicLoadRelaxed(&lifetime.releases) == 1, "cancellation did not release the queued payload");
+    require(atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0 &&
+                atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0,
+            "PipeTunnel dispatched a normal callback from message cancellation");
+
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1 && atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0,
+            "worker stop did not notify only the surviving transport exactly once");
 }
 
 static void pipeRunQueuedSourceClose(bool upstream)
@@ -1289,6 +1312,7 @@ void testPipePayloadFinishLateAndRefused(void)
 {
     pipeRunQueuedSourceClose(true);
     pipeRunQueuedSourceClose(false);
+    pipeRunCanceledFinish();
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
     const worker_message_enqueue_test_failure_e failures[] = {
         kWorkerMessageEnqueueFailWakeupPost,

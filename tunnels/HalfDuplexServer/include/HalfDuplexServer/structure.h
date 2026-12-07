@@ -52,7 +52,7 @@ enum connection_status
     kCsUploadDirect,
     kCsDownloadInTable,
     kCsDownloadDirect,
-    kCsDownloadFinishPending,
+    kCsTransportFinishPending,
     kCsUploadDetached
 };
 
@@ -176,6 +176,9 @@ void halfduplexserverAbortPair(tunnel_t *t, line_t *main);
 void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *line, bool is_download);
 void halfduplexserverDiscardWaitingUpload(tunnel_t *t, line_t *line);
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line);
+void halfduplexserverDetachTransport(tunnel_t *t, line_t *line);
+void halfduplexserverFinishPendingTransport(tunnel_t *t, line_t *line);
+void halfduplexserverScheduleTransportFinish(tunnel_t *t, line_t *line, bool may_finish_inline);
 void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadline_ms);
 void halfduplexserverCloseService(tunnel_t *t, line_t *main, bool send_finish, const char *reason);
 void halfduplexserverPumpClose(tunnel_t *t, line_t *main);

@@ -130,8 +130,9 @@ static void nextPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
 
 static void nextFinish(tunnel_t *next, line_t *line)
 {
-    discard next;
-    discard line;
+    require(next == g_fixture->next && line == g_fixture->upstream_line, "Finish used the wrong reverse line");
+    const reverseclient_lstate_t *ls = lineGetState(line, g_fixture->reverse);
+    require(ls->pair == NULL, "reverse line remained associated during Finish");
     g_fixture->upstream_finish_count++;
 }
 
@@ -209,8 +210,9 @@ static void prevPayload(tunnel_t *prev, line_t *line, sbuf_t *buf)
 
 static void prevFinish(tunnel_t *prev, line_t *line)
 {
-    discard prev;
-    discard line;
+    require(prev == g_fixture->prev && line == g_fixture->downstream_line, "Finish used the wrong destination line");
+    const reverseclient_lstate_t *ls = lineGetState(line, g_fixture->reverse);
+    require(ls->pair == NULL, "destination line remained associated during Finish");
     g_fixture->downstream_finish_count++;
 }
 
@@ -726,6 +728,34 @@ static void testFinishBeforeDrainDoesNotDuplicateClose(void)
     fixtureTeardown(&fixture);
 }
 
+static void testActiveFinishClosesOwnedLines(bool from_destination)
+{
+    reverseclient_fixture_t fixture;
+    fixtureSetup(&fixture, kEndpointEstablish);
+    createFirstPair(&fixture);
+    const uint8_t activation[] = {0, 0, 0, 4};
+    reverseclientTunnelDownStreamPayload(
+        fixture.reverse, fixture.upstream_line, activationPart(activation, sizeof(activation)));
+    require(fixture.downstream_init_count == 1, "activation did not initialize the destination");
+    lineRef(fixture.upstream_line);
+    lineRef(fixture.downstream_line);
+    if (from_destination)
+        tunnelNextUpStreamFinish(fixture.prev, fixture.downstream_line);
+    else
+        tunnelPrevDownStreamFinish(fixture.next, fixture.upstream_line);
+    require(! lineIsAlive(fixture.upstream_line) && ! lineIsAlive(fixture.downstream_line),
+            "owner Finish returned with a live pair member");
+    require(reverseclientOwnedPairCount(fixture.reverse, 0) == 0, "owner Finish retained an active pair");
+    lineUnref(fixture.downstream_line);
+    lineUnref(fixture.upstream_line);
+
+    quiesceAndDrain(&fixture);
+    require(fixture.upstream_finish_count == (from_destination ? 1U : 0U) &&
+                fixture.downstream_finish_count == (from_destination ? 0U : 1U),
+            "Finish did not reach exactly the opposite line's receiver");
+    fixtureTeardown(&fixture);
+}
+
 static void testCanceledIdleDeliveryPreservesPairForDrain(void)
 {
     reverseclient_fixture_t fixture;
@@ -805,6 +835,8 @@ int main(void)
     testInitialBodyLimit();
     testReentrantInitClose();
     testFinishBeforeDrainDoesNotDuplicateClose();
+    testActiveFinishClosesOwnedLines(false);
+    testActiveFinishClosesOwnedLines(true);
     testCanceledIdleDeliveryPreservesPairForDrain();
 
     teardownGlobalState();

@@ -332,12 +332,10 @@ static void cleanupQueuedPipeMessage(void *arg1, void *arg2, void *arg3, worker_
     line_t      *line_to = arg2;
     sbuf_t      *payload = arg3;
 
+    /* Leave remaining attachments for worker Stop. Cancellation can run
+     * on the destination worker before the sender's close returns. */
     atomicStoreExplicit(&pair->terminal, true, memory_order_release);
     pipeDiscardPayload(payload);
-    if (currentThreadOwnsWorker(lineGetWID(line_to)))
-    {
-        pipeReconcileLine(pair, line_to);
-    }
     lineUnref(line_to);
     pipePairUnref(pair);
 }

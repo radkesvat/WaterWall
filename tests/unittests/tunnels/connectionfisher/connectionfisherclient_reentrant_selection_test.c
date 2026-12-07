@@ -4,7 +4,8 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseReentrantSiblingFinishKeepsSnapshotValid,
- * caseReentrantSiblingFinishKeepsMainCloseSnapshotValid, caseSelectedChildFinishClosesDetachedLosers,
+ * caseReentrantSiblingFinishKeepsMainCloseSnapshotValid, caseFatalReplyRetiresSiblingsBeforeFinish,
+ * caseSelectedChildFinishClosesDetachedLosers,
  * caseTimeoutAdmissionClosureClosesEveryRoleOnce, caseSynchronousTransportAndAlreadyEstablishedChild,
  * caseEarlyEstAndPauseAwareSelectionBacklog, caseCoalescedReplyPrecedesNewResponse,
  * casePendingBudgetBeforeSelection; the driver lists the remaining cases
@@ -48,7 +49,10 @@ typedef struct connectionfisher_selection_fixture_s
     line_t          *reentrant_loser;
     line_t          *reentrant_target;
     uint32_t         reentrant_target_refcount;
+    uint32_t         next_finishes;
+    bool             admit_sibling_reply;
     bool             reentered;
+    bool             reentered_from_first_finish;
 } connectionfisher_selection_fixture_t;
 
 static connectionfisher_selection_fixture_t *fixtureFromNext(tunnel_t *t)
@@ -56,22 +60,38 @@ static connectionfisher_selection_fixture_t *fixtureFromNext(tunnel_t *t)
     return *(connectionfisher_selection_fixture_t **) tunnelGetState(t);
 }
 
+static void sendReply(tunnel_t *next, line_t *child, const char *reply, size_t length)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(child));
+    sbufWrite(buf, reply, length);
+    sbufSetLength(buf, length);
+    tunnelPrevDownStreamPayload(next, child, buf);
+}
+
 static void reentrantNextFinish(tunnel_t *t, line_t *l)
 {
     connectionfisher_selection_fixture_t *fixture = fixtureFromNext(t);
+    ++fixture->next_finishes;
 
     if (l != fixture->first_loser || fixture->reentered)
     {
         return;
     }
 
-    fixture->reentered                 = true;
-    fixture->reentrant_target_refcount = twfLineRefCount(fixture->reentrant_target);
+    fixture->reentered                   = true;
+    fixture->reentered_from_first_finish = fixture->next_finishes == 1;
+    fixture->reentrant_target_refcount   = twfLineRefCount(fixture->reentrant_target);
 
-    /* This is not Finish reflection: the next-side tunnel received Finish for
-     * first_loser and independently closes a different line it also owns
-     * state for. */
+    /* The shared next-side tunnel can deliver admitted input on a different
+     * candidate and then close that candidate independently. */
+    if (fixture->admit_sibling_reply)
+    {
+        sendReply(t, fixture->reentrant_target, "FISH!Z", 6);
+        twfRequire(lineIsAlive(fixture->reentrant_target), "retired sibling reply started its own Finish");
+        twfRequireEqualU32(fixture->trace.prev_payload, 0, "retired sibling reply reached the main owner");
+    }
     tunnelPrevDownStreamFinish(t, fixture->reentrant_target);
+    twfRequire(! lineIsAlive(fixture->reentrant_target), "independent sibling Finish left the owned candidate alive");
 }
 
 static void ownerPrevFinish(tunnel_t *t, line_t *l)
@@ -86,6 +106,7 @@ static void initializeChild(connectionfisher_selection_fixture_t *fixture, line_
     connectionfisherclient_lstate_t *child_ls = lineGetState(child, fixture->fisher);
 
     connectionfisherclientLinestateInitializeChild(child_ls, child, fixture->main_line, slot);
+    child_ls->ping_sent        = true;
     main_ls->child_lines[slot] = child;
     ++main_ls->open_child_count;
 }
@@ -108,7 +129,9 @@ static void fixtureSetup(connectionfisher_selection_fixture_t *fixture)
 
     *(connectionfisher_selection_fixture_t **) tunnelGetState(fixture->next) = fixture;
     fixture->next->fnFinU                                                    = reentrantNextFinish;
-    fixture->fisher->fnFinD = connectionfisherclientTunnelDownStreamFinish;
+    fixture->fisher->fnFinU     = connectionfisherclientTunnelUpStreamFinish;
+    fixture->fisher->fnFinD     = connectionfisherclientTunnelDownStreamFinish;
+    fixture->fisher->fnPayloadD = connectionfisherclientTunnelDownStreamPayload;
     tunnelBind(fixture->prev, fixture->fisher);
     tunnelBind(fixture->fisher, fixture->next);
 
@@ -154,8 +177,8 @@ static void caseReentrantSiblingFinishKeepsSnapshotValid(void)
     connectionfisher_selection_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    twfRequire(connectionfisherclientSelectChild(fixture.fisher, fixture.selected_child),
-               "selection failed after the next tunnel closed another losing child");
+    fixture.admit_sibling_reply = true;
+    sendReply(fixture.next, fixture.selected_child, "FISH!", 5);
     twfRequire(fixture.reentered, "closing the first loser did not exercise cross-line re-entry");
     twfRequireEqualU32(
         fixture.reentrant_target_refcount, 2, "the losing-child snapshot did not retain the re-entrantly closed line");
@@ -177,7 +200,8 @@ static void caseReentrantSiblingFinishKeepsMainCloseSnapshotValid(void)
     connectionfisher_selection_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    connectionfisherclientCloseMainLineFromUpstream(fixture.fisher, fixture.main_line);
+    fixture.admit_sibling_reply = true;
+    tunnelNextUpStreamFinish(fixture.prev, fixture.main_line);
 
     twfRequire(fixture.reentered, "main close did not exercise cross-line child re-entry");
     twfRequireEqualU32(fixture.reentrant_target_refcount,
@@ -189,6 +213,28 @@ static void caseReentrantSiblingFinishKeepsMainCloseSnapshotValid(void)
                        "main close retained a physical child line after cross-line re-entry");
     twfRequireNoLeakedBuffers();
 
+    fixtureTeardown(&fixture);
+}
+
+static void caseFatalReplyRetiresSiblingsBeforeFinish(void)
+{
+    connectionfisher_selection_fixture_t fixture;
+    fixtureSetup(&fixture);
+    twfSetCase("fatal candidate reply detaches the main and all sibling candidates before notifying next");
+    fixture.admit_sibling_reply = true;
+    fixture.prev->fnFinD        = ownerPrevFinish;
+    lineRef(fixture.main_line);
+
+    sendReply(fixture.next, fixture.first_loser, "FISH?", 5);
+
+    twfRequire(fixture.reentered_from_first_finish, "failed candidate did not receive Finish before its siblings");
+    twfRequireEqualU32(fixture.next_finishes, 2, "fatal reply sent Finish to a candidate that closed independently");
+    twfRequireEqualU32(fixture.reentrant_target_refcount, 2, "fatal reply did not retain the detached sibling");
+    twfRequire(! lineIsAlive(fixture.main_line), "fatal reply did not reach the main owner");
+    twfRequireLineStateZeroed(fixture.main_line, fixture.fisher, "fatal reply retained main state");
+    lineUnref(fixture.main_line);
+    fixture.main_line = NULL;
+    twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
 
@@ -808,6 +854,7 @@ int main(void)
 {
     caseReentrantSiblingFinishKeepsSnapshotValid();
     caseReentrantSiblingFinishKeepsMainCloseSnapshotValid();
+    caseFatalReplyRetiresSiblingsBeforeFinish();
     caseSelectedChildFinishClosesDetachedLosers();
     caseTimeoutAdmissionClosureClosesEveryRoleOnce();
     caseEarlyEstAndPauseAwareSelectionBacklog();

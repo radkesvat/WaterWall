@@ -40,6 +40,7 @@ typedef struct reverse_fixture_s
     bool             user_initialized;
     unsigned         activation_count;
     uint32_t         expected_close_bytes;
+    bool             expect_inline_finish;
 } reverse_fixture_t;
 
 static reverse_fixture_t *fixture;
@@ -106,6 +107,8 @@ static void setup(reverse_fixture_t *f)
     f->reverse                        = tunnelCreate(
         NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_thread_box_t), sizeof(reverseserver_lstate_t));
     twfRequire(f->reverse != NULL, "construct reverse fixture");
+    f->reverse->fnFinU = reverseserverTunnelUpStreamFinish;
+    f->reverse->fnFinD = reverseserverTunnelDownStreamFinish;
     tunnelBind(f->prev, f->reverse);
     tunnelBind(f->reverse, f->next);
     reverseserver_tstate_t *ts = tunnelGetState(f->reverse);
@@ -403,9 +406,9 @@ static void testPausedActivation(bool close_waiting, bool splice, uint32_t activ
 static void fixtureFinishHalf(reverse_fixture_t *f, line_t *line)
 {
     if (line == f->u)
-        reverseserverTunnelDownStreamFinish(f->reverse, line);
+        tunnelPrevDownStreamFinish(f->next, line);
     else
-        reverseserverTunnelUpStreamFinish(f->reverse, line);
+        tunnelNextUpStreamFinish(f->prev, line);
     lineDestroy(line);
 }
 
@@ -417,7 +420,13 @@ static void closeDestinationOnPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 
 static void requireCloseAfterPayload(tunnel_t *t, line_t *line)
 {
-    const uint32_t received = t == fixture->prev ? fixture->downstream_length : fixture->upstream_length;
+    const bool reverse = t == fixture->prev;
+    twfRequire(line == (reverse ? fixture->d : fixture->u), "Finish reached the wrong half's receiver");
+    line_t        *source   = reverse ? fixture->u : fixture->d;
+    const uint32_t received = reverse ? fixture->downstream_length : fixture->upstream_length;
+    twfRequireLineStateZeroed(source, fixture->reverse, "source half remained associated during sibling Finish");
+    twfRequireLineStateZeroed(line, fixture->reverse, "drained half remained associated during its Finish");
+    twfRequire(lineIsAlive(source) == fixture->expect_inline_finish, "sibling Finish crossed the wrong close boundary");
     twfRequireEqualU32(received, fixture->expected_close_bytes, "ReverseServer sent Finish before its accepted bytes");
     ownerFinish(t, line);
 }
@@ -464,6 +473,7 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
     twfRequire(*received == 0, "paired payload bypassed destination Pause");
     f.prev->fnFinD = f.next->fnFinU = requireCloseAfterPayload;
     f.expected_close_bytes          = scenario == kCloseAfterResume ? sizeof(body) - 1 : 0;
+    f.expect_inline_finish          = scenario == kCloseWithoutPayload;
     fixtureFinishHalf(&f, source);
     if (scenario != kCloseWithoutPayload)
     {

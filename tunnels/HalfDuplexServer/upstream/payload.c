@@ -484,7 +484,7 @@ void halfduplexserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     case kCsDownloadDirect:
     case kCsDownloadInTable:
-    case kCsDownloadFinishPending:
+    case kCsTransportFinishPending:
         lineReuseBuffer(l, buf);
         break;
     case kCsUploadDetached:
