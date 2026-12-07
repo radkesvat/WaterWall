@@ -14,6 +14,7 @@ static bool     close_in_payload;
 static bool     close_in_resume;
 static bool     check_resume_progress;
 static unsigned pauses, resumes;
+static unsigned owner_finishes, datagram_borrower_finishes;
 static unsigned reverse_borrower_finishes;
 
 static void reverseBorrowerFinished(tunnel_t *t, line_t *l)
@@ -23,15 +24,13 @@ static void reverseBorrowerFinished(tunnel_t *t, line_t *l)
     ++reverse_borrower_finishes;
 }
 
-/* The onward datagram neighbor causes the source to send Finish on their
- * common borrowed line. Its creator can destroy the line after this returns. */
-static void finishDatagramSource(tunnel_t *next, line_t *line)
+static void datagramBorrowerFinished(tunnel_t *next, line_t *line)
 {
     tunnel_t                *controller = next->prev;
     usercontroller_lstate_t *state      = usercontrollerGetLineState(controller, line);
-    require(state->phase == kUserControllerNotifyingOwner && ! state->managed,
+    require(lineIsAlive(line) && state->phase == kUserControllerClosed && ! state->managed,
             "internal close kept the account reservation during Finish");
-    tunnelUpStreamFin(controller, line);
+    ++datagram_borrower_finishes;
 }
 
 static void initialized(tunnel_t *t, line_t *l)
@@ -43,6 +42,7 @@ static void initialized(tunnel_t *t, line_t *l)
 static void finished(tunnel_t *t, line_t *l)
 {
     discard t;
+    ++owner_finishes;
     lineDestroy(l);
 }
 
@@ -62,10 +62,10 @@ static void consumed(tunnel_t *t, line_t *l, sbuf_t *b)
     }
 }
 
-static void finishDatagramSourceDuringPayload(tunnel_t *next, line_t *line, sbuf_t *payload)
+static void finishReceiverDuringPayload(tunnel_t *next, line_t *line, sbuf_t *payload)
 {
     consumed(next, line, payload);
-    tunnelUpStreamFin(next->prev, line);
+    tunnelPrevDownStreamFinish(next, line);
 }
 
 static void paused(tunnel_t *t, line_t *l)
@@ -176,6 +176,7 @@ static void controllerTraceReset(void)
 {
     memoryZero(delivered, sizeof(delivered));
     frames = pauses = resumes = 0;
+    owner_finishes = datagram_borrower_finishes = 0;
     close_in_payload = close_in_resume = false;
     check_resume_progress              = false;
 }
@@ -414,12 +415,6 @@ static void controllerFinishWithFullSharedBudget(tunnel_t *auth, tunnel_chain_t 
     authTestControllerDestroy(t);
 }
 
-static void finishStreamReceiverDuringPayload(tunnel_t *next, line_t *line, sbuf_t *payload)
-{
-    consumed(next, line, payload);
-    tunnelDownStreamFin(next->prev, line);
-}
-
 static void controllerInterruptedFinish(tunnel_t *auth, tunnel_chain_t *chain, void (*advance)(unsigned), bool disabled)
 {
     controllerTraceReset();
@@ -435,7 +430,7 @@ static void controllerInterruptedFinish(tunnel_t *auth, tunnel_chain_t *chain, v
         authTestControllerUpdateUser(auth, &update);
     }
     else
-        t->next->fnPayloadU = finishStreamReceiverDuringPayload;
+        t->next->fnPayloadU = finishReceiverDuringPayload;
     t->next->fnFinU           = reverseBorrowerFinished;
     reverse_borrower_finishes = 0;
     tunnelUpStreamFin(t, line);
@@ -565,16 +560,14 @@ void authTestControllerBandwidthCases(tunnel_t *auth, tunnel_chain_t *chain, voi
         controllerPolicy(auth, 0, 0, 3);
         a                                                                   = authTestControllerCreate(auth);
         ((usercontroller_tstate_t *) tunnelGetState(a))->fixed_payload_mode = kUserControllerPayloadDatagram;
+        a->next->fnFinU                                                     = datagramBorrowerFinished;
         if (finish_in_payload)
-            a->next->fnPayloadU = finishDatagramSourceDuringPayload;
-        else
-            a->next->fnFinU = finishDatagramSource;
+            a->next->fnPayloadU = finishReceiverDuringPayload;
         first = authTestControllerOpen(a, chain);
         controllerSend(a, first, 5, 'q', true);
-        require(lineIsAlive(first) && usercontrollerGetLineState(a, first)->phase == kUserControllerClosed &&
-                    delivered[0] == 5 && controllerStats(auth).traffic.u == 5,
-                "datagram quota close reflected Finish to the source or lost its committed delivery");
-        lineDestroy(first);
+        require(! lineIsAlive(first) && owner_finishes == 1 && datagram_borrower_finishes == ! finish_in_payload &&
+                    frames == 1 && delivered[0] == 5 && controllerStats(auth).traffic.u == 5,
+                "datagram quota close repeated Finish or lost its committed delivery");
         lineUnref(first);
         authTestControllerDestroy(a);
     }

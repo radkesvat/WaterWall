@@ -205,7 +205,8 @@ bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationse
             bufferpoolReuseBuffer(ls->pool, chunk);
             chunk = compact;
         }
-        if (UNLIKELY(! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, chunk)))
+        /* Finish can retire this endpoint while an intermediate node still drains the borrowed line. */
+        if (UNLIKELY(! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, chunk) || ! ls->response_draining))
         {
             return false;
         }

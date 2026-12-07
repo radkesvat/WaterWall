@@ -538,6 +538,42 @@ static void testMaximumAndReentry(bool paused, bool finish)
     teardown();
 }
 
+static void closeEndpointDuringResponse(tunnel_t *transport, line_t *l, sbuf_t *buf)
+{
+    twfRequire(l == line && ++callbacks == 1, "transport received output after closing the endpoint");
+    lineReuseBuffer(l, buf);
+    tunnelNextUpStreamFinish(transport, l);
+}
+
+static void testEndpointRetiresBeforeOwnerFinish(void)
+{
+    authenticationserver_lstate_t *ls        = setup();
+    tunnel_t                      *transport = tunnelCreate(NULL, 0, 0);
+    twfRequire(transport != NULL, "could not construct borrowed response transport");
+    transport->fnPayloadD = closeEndpointDuringResponse;
+    tunnelBind(owner, transport);
+    tunnelBind(transport, server);
+
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sbuf_t *response = bufferpoolGetBestFit(env.pool, 1, 64);
+        sbufSetLength(response, 1);
+        sbufGetMutablePtr(response)[0] = (uint8_t) i;
+        twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "could not queue test response");
+    }
+    const bool drained = authenticationserverFlushResponses(server, line, ls);
+    twfRequire(! drained && lineIsAlive(line) && callbacks == 1 && closes == 0,
+               "response drain continued after the endpoint retired on a live borrowed line");
+    twfRequireLineStateZeroed(line, server, "retired endpoint kept response state");
+
+    /* A draining transport notifies its creator only after completing local output. */
+    tunnelPrevDownStreamFinish(transport, line);
+    twfRequire(! lineIsAlive(line) && closes == 1, "the creator did not settle the delayed Finish");
+    tunnelBind(owner, server);
+    tunnelDestroy(transport);
+    teardown();
+}
+
 static cJSON *producerResponse(uint8_t operation, const void *data, uint32_t size, const char *error)
 {
     memoryFree(received);
@@ -1181,6 +1217,7 @@ int main(void)
     testMaximumAndReentry(false, false);
     testMaximumAndReentry(true, false);
     testMaximumAndReentry(false, true);
+    testEndpointRetiresBeforeOwnerFinish();
     testPreauthBounds();
     testFrameCount();
     testAuthenticateValidation();

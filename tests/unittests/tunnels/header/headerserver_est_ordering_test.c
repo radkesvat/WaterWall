@@ -1,5 +1,5 @@
-/* HeaderServer Est ordering with a worker-zero loop/pool, an owning previous
- * mock and borrowing node/next mocks. Checks synchronous Est, nested ABC order,
+/* HeaderServer Est ordering with a worker-zero loop/pool and mock endpoints.
+ * A previous borrower can delay downstream Finish to the owner. Checks synchronous Est, nested ABC order,
  * close during Est, exact byte/charge reentry limits, state/buffer reclamation,
  * protocol markers, metadata preservation and (WW_HAVE_SPLICE) split headers,
  * identity and PROXY modes via private pipes.
@@ -137,9 +137,9 @@ typedef enum header_startup_case_e
     kHeaderStartupPauseInInit,
     kHeaderStartupNestedPayload,
     kHeaderStartupCloseInPause,
-    kHeaderStartupBorrowedFinishInPause,
+    kHeaderStartupDelayedOwnerFinishInPause,
     kHeaderStartupCloseInInit,
-    kHeaderStartupBorrowedFinishInInit,
+    kHeaderStartupDelayedOwnerFinishInInit,
     kHeaderStartupHeaderOnly
 } header_startup_case_t;
 
@@ -154,6 +154,22 @@ static void headerStartupEvent(char event)
     header_startup_trace[header_startup_trace_length]   = '\0';
 }
 
+static void headerStartupDeferFinish(tunnel_t *t, line_t *l)
+{
+    est_fixture_t *f = estContext(t);
+    twfRequire(t == f->prev && l == f->line && f->down_finish_count == 0,
+               "startup Finish used the wrong previous borrower or line");
+    ++f->down_finish_count;
+}
+
+static void headerStartupOwnerFinish(tunnel_t *t, line_t *l)
+{
+    est_fixture_t *f = estContext(t);
+    twfRequire(t == f->prev->prev && l == f->line && f->down_finish_count == 1,
+               "delayed startup Finish used the wrong owner or line");
+    lineDestroy(l);
+}
+
 static void headerStartupInit(est_fixture_t *f, line_t *l)
 {
     headerStartupEvent('I');
@@ -163,10 +179,9 @@ static void headerStartupInit(est_fixture_t *f, line_t *l)
         tunnelUpStreamPause(f->node, l);
     else if (header_startup_case == kHeaderStartupNestedPayload)
         tunnelUpStreamPayload(f->node, l, estBytes(l, "B", 1));
-    else if (header_startup_case == kHeaderStartupCloseInInit)
-        tunnelDownStreamFin(f->node, l);
-    else if (header_startup_case == kHeaderStartupBorrowedFinishInInit)
-        tunnelUpStreamFin(f->node, l);
+    else if (header_startup_case == kHeaderStartupCloseInInit ||
+             header_startup_case == kHeaderStartupDelayedOwnerFinishInInit)
+        tunnelPrevDownStreamFinish(f->next, l);
 }
 
 static void headerStartupPause(tunnel_t *t, line_t *l)
@@ -178,10 +193,9 @@ static void headerStartupPause(tunnel_t *t, line_t *l)
     headerStartupEvent('U');
     if (header_startup_case == kHeaderStartupNestedPayload)
         tunnelUpStreamPayload(f->node, l, estBytes(l, "C", 1));
-    else if (header_startup_case == kHeaderStartupCloseInPause)
-        tunnelDownStreamFin(f->node, l);
-    else if (header_startup_case == kHeaderStartupBorrowedFinishInPause)
-        tunnelUpStreamFin(f->node, l);
+    else if (header_startup_case == kHeaderStartupCloseInPause ||
+             header_startup_case == kHeaderStartupDelayedOwnerFinishInPause)
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 static void headerStartupResume(tunnel_t *t, line_t *l)
@@ -212,7 +226,21 @@ static void testStartupPause(void)
         f.on_up                                                           = headerStartupPayload;
         f.next->fnPauseU                                                  = headerStartupPause;
         f.next->fnResumeU                                                 = headerStartupResume;
-        tunnelUpStreamInit(f.node, f.line);
+        const bool delayed_finish =
+            scenario == kHeaderStartupDelayedOwnerFinishInPause || scenario == kHeaderStartupDelayedOwnerFinishInInit;
+        tunnel_t *owner = NULL;
+        if (delayed_finish)
+        {
+            /* Keep the line active while a previous transform owes its owner Finish. */
+            owner = tunnelCreate(NULL, sizeof(est_fixture_t *), 0);
+            twfRequire(owner != NULL, "allocate owner behind previous borrower");
+            owner->chain_index                        = 3;
+            owner->fnFinD                             = headerStartupOwnerFinish;
+            *(est_fixture_t **) tunnelGetState(owner) = &f;
+            f.prev->fnFinD                            = headerStartupDeferFinish;
+            tunnelBind(owner, f.prev);
+        }
+        tunnelNextUpStreamInit(delayed_finish ? owner : f.prev, f.line);
         const uint8_t input[] = {0x01, 0xbb, 'A'};
         tunnelUpStreamPayload(f.node, f.line, estBytes(f.line, input, 1));
         tunnelUpStreamPause(f.node, f.line);
@@ -226,13 +254,10 @@ static void testStartupPause(void)
         twfRequire(stringCompare(header_startup_trace, traces[scenario]) == 0,
                    "HeaderServer lost, duplicated or reordered startup pressure");
         const bool owner_closed = scenario == kHeaderStartupCloseInPause || scenario == kHeaderStartupCloseInInit;
-        const bool borrowed_finish =
-            scenario == kHeaderStartupBorrowedFinishInPause || scenario == kHeaderStartupBorrowedFinishInInit;
         twfRequire(lineIsAlive(f.line) == ! owner_closed, "HeaderServer startup close changed line ownership");
-        if (owner_closed || borrowed_finish)
+        if (owner_closed || delayed_finish)
         {
-            twfRequire(f.up_len == 0 && f.up_finish_count == (unsigned) borrowed_finish &&
-                           f.down_finish_count == (unsigned) owner_closed,
+            twfRequire(f.up_len == 0 && f.up_finish_count == 0 && f.down_finish_count == 1,
                        "HeaderServer sent payload or reflected Finish after startup close");
             twfRequireLineStateZeroed(f.line, f.node, "HeaderServer startup close retained state");
         }
@@ -246,7 +271,13 @@ static void testStartupPause(void)
             headerRequireBypassed(&f);
             tunnelUpStreamFin(f.node, f.line);
         }
-        if (lineIsAlive(f.line))
+        if (delayed_finish)
+        {
+            tunnelPrevDownStreamFinish(f.prev, f.line);
+            twfRequire(! lineIsAlive(f.line), "owner returned from delayed Finish with a live line");
+            tunnelDestroy(owner);
+        }
+        else if (lineIsAlive(f.line))
             lineDestroy(f.line);
         estFixtureDestroy(&f);
     }

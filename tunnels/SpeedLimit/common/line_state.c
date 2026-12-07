@@ -54,11 +54,6 @@ void speedlimitLinestateDestroy(speedlimit_lstate_t *state)
 void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
 {
     speedlimit_lstate_t *state = lineGetState(line, tunnel);
-    if (state->close_phase == kSpeedLimitClosingBoth)
-    {
-        state->close_phase = kSpeedLimitClosed;
-        return;
-    }
     if (state->close_phase == kSpeedLimitFlushing)
     {
         /* The receiver closed inside a final Payload callback. */
@@ -72,6 +67,7 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
         state->close_phase = kSpeedLimitFlushing;
         trafficshaperQuiesce(&state->up);
         trafficshaperQuiesce(&state->down);
+        trafficshaperDiscardPending(upstream ? &state->down : &state->up);
         sbuf_t *buffer;
         while ((buffer = trafficshaperPopForFinish(output, SIZE_MAX)) != NULL)
         {

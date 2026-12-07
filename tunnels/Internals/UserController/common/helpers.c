@@ -348,13 +348,6 @@ static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)
 void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin_t origin)
 {
     usercontroller_lstate_t *ls = usercontrollerGetLineState(t, l);
-    if (ls->phase == kUserControllerNotifyingOwner)
-    {
-        /* The creator initiated its own close during our first notification. */
-        assert(origin != kUserControllerCloseInternal);
-        ls->phase = kUserControllerClosed;
-        return;
-    }
     if (ls->phase == kUserControllerFlushingToPrev || ls->phase == kUserControllerFlushingToNext)
     {
         /* Both shapers are quiesced. Only the receiver can send Finish during final Payload. */
@@ -364,31 +357,23 @@ void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin
         return;
     }
     assert(ls->phase == kUserControllerOpen);
-    const bool owner_next = ls->started_from_next;
-    lineRef(l);
     if (origin == kUserControllerCloseInternal)
     {
+        const bool owner_next = ls->started_from_next;
         usercontrollerLinestateDestroy(t, l);
-        /* Notify the borrower first. A nested close can consume the owner's
-         * notification while its physical line remains logically alive. */
-        ls->phase = kUserControllerNotifyingOwner;
         usercontrollerFinishNeighbor(t, l, ! owner_next);
-        if (lineIsAlive(l) && ls->phase == kUserControllerNotifyingOwner)
-        {
-            ls->phase = kUserControllerClosed;
-            usercontrollerFinishNeighbor(t, l, owner_next);
-        }
+        usercontrollerFinishNeighbor(t, l, owner_next);
+        return;
     }
-    else
+
+    const bool next = origin == kUserControllerCloseFromPrev;
+    ls->phase       = next ? kUserControllerFlushingToNext : kUserControllerFlushingToPrev;
+    lineRef(l);
+    usercontrollerFlushAccepted(t, l, next);
+    if (lineIsAlive(l) && ls->phase != kUserControllerClosed)
     {
-        bool next = origin == kUserControllerCloseFromPrev;
-        ls->phase = next ? kUserControllerFlushingToNext : kUserControllerFlushingToPrev;
-        usercontrollerFlushAccepted(t, l, next);
-        if (lineIsAlive(l) && ls->phase != kUserControllerClosed)
-        {
-            usercontrollerLinestateDestroy(t, l);
-            usercontrollerFinishNeighbor(t, l, next);
-        }
+        usercontrollerLinestateDestroy(t, l);
+        usercontrollerFinishNeighbor(t, l, next);
     }
     lineUnref(l);
 }

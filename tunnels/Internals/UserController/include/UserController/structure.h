@@ -58,8 +58,7 @@ struct usercontroller_lstate_s
         kUserControllerClosed,
         kUserControllerOpen,
         kUserControllerFlushingToPrev,
-        kUserControllerFlushingToNext,
-        kUserControllerNotifyingOwner
+        kUserControllerFlushingToNext
     } phase;
     user_handle_t handle;            // copy of the authenticated user handle (empty when anonymous)
     user_ip_key_t ip_key;            // connecting peer IP, used to release the IP slot on close

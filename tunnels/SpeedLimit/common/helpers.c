@@ -127,16 +127,8 @@ void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *state, sbuf_t *detac
         lineReuseBuffer(line, detached);
     speedlimitLinestateDestroy(state);
 
-    /* The first callback can make the source finish this same line. */
-    state->close_phase = kSpeedLimitClosingBoth;
-    lineRef(line);
     tunnelNextUpStreamFinish(tunnel, line);
-    if (lineIsAlive(line) && state->close_phase == kSpeedLimitClosingBoth)
-    {
-        state->close_phase = kSpeedLimitClosed;
-        tunnelPrevDownStreamFinish(tunnel, line);
-    }
-    lineUnref(line);
+    tunnelPrevDownStreamFinish(tunnel, line);
 }
 
 static traffic_shaper_preview_t speedlimitPreview(void *context, size_t requested, bool queued)

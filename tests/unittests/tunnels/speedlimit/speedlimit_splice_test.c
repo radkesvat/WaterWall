@@ -30,7 +30,7 @@ static uint8_t          received[65536];
 static size_t           received_length, materialized;
 static unsigned         payloads, pauses, resumes, finishes;
 static bool upstream, measuring, expect_splice, expect_ordinary, pause_output, close_output, close_resume, inject_input;
-static bool finish_source_on_payload, inside_payload, nested_finish;
+static bool    finish_source_on_pause, inside_payload, nested_finish;
 static size_t  bytes_at_finish;
 static sbuf_t *expected_identity;
 static bool    independent_sources;
@@ -151,18 +151,23 @@ static void closeFrom(tunnel_t *t, line_t *l)
 {
     if (t == prev)
     {
-        node->fnFinU(node, l);
+        tunnelNextUpStreamFinish(t, l);
         lineDestroy(l);
     }
     else
-        node->fnFinD(node, l);
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 static void pauseSource(tunnel_t *t, line_t *l)
 {
-    discard t;
-    discard l;
     ++pauses;
+    if (finish_source_on_pause)
+    {
+        finish_source_on_pause = false;
+        /* The producer can still hand off already admitted input on Pause. */
+        submit(ordinary("BCD", 3));
+        closeFrom(t, l);
+    }
 }
 
 static void resumeSource(tunnel_t *t, line_t *l)
@@ -176,6 +181,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const bool previous = inside_payload;
     inside_payload      = true;
+    if (state()->close_phase == kSpeedLimitFlushing)
+    {
+        traffic_shaper_t    *discarded = upstream ? &state()->down : &state()->up;
+        buffer_budget_cost_t usage     = bufferbudgetGetUsage(discarded->budget);
+        twfRequire(trafficshaperPending(discarded) == 0 && usage.bytes == 0 && usage.charge == 0,
+                   "output to the finished source survived into final handoff");
+    }
     twfRequire(t == (upstream ? next : prev), "limiter changed callback direction");
     twfRequire(! expected_identity || buf == expected_identity, "whole-buffer forwarding replaced input");
     if (expect_splice)
@@ -201,18 +213,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         pauseConsumer();
     if (close_output)
         closeFrom(t, l);
-    if (finish_source_on_payload)
-    {
-        finish_source_on_payload = false;
-        closeFrom(upstream ? prev : next, l);
-    }
     inside_payload = previous;
 }
 
 static void setupWithProtocols(bool up, const char *work_mode, const char *limit_mode, uint8_t source,
                                uint8_t destination)
 {
-    finish_source_on_payload = inside_payload = nested_finish = false;
+    finish_source_on_pause = inside_payload = nested_finish   = false;
     bytes_at_finish                                           = 0;
     upstream                                                  = up;
     received_length = materialized = 0;
@@ -675,6 +682,12 @@ static void testFinishDrain(bool up, bool receiver_closes)
     pauseConsumer();
     submit(input("AB", 2, WW_HAVE_SPLICE, 1));
     submit(ordinary("CDEFGH", 6));
+    sbuf_t *toward_source = ordinary("retired", 7);
+    if (up)
+        tunnelPrevDownStreamPayload(next, line, toward_source);
+    else
+        tunnelNextUpStreamPayload(prev, line, toward_source);
+    twfRequire(trafficshaperPending(up ? &state()->down : &state()->up) == 1, "setup did not retain both directions");
     unsigned pauses_before = pauses;
     pause_output           = true;
     close_output           = receiver_closes;
@@ -693,38 +706,13 @@ static void testFinishDrain(bool up, bool receiver_closes)
 static void testSourceFinishDuringPayload(bool up)
 {
     setup(up, "pause", "per-line");
-    tokens(0);
-    submit(ordinary("ABCD", 4));
     tokens(1);
-    finish_source_on_payload = true;
-    tick();
-    twfRequire(! lineIsAlive(line) && received_length == 4 && memoryCompare(received, "ABCD", 4) == 0 &&
+    pause_output           = true;
+    finish_source_on_pause = true;
+    submit(ordinary("A", 1));
+    twfRequire(! lineIsAlive(line) && received_length == 4 && memoryCompare(received, "ABCD", 4) == 0 && pauses == 1 &&
                    finishes == 1 && bytes_at_finish == 4 && nested_finish,
                "nested source Finish must hand off the retained suffix before finishing the original line");
-    teardown();
-}
-
-static void closeSourceDuringFailure(tunnel_t *t, line_t *l)
-{
-    twfRequire(t == next && l == line && lineIsAlive(line), "unexpected first terminal callback");
-    ++finishes;
-    node->fnPauseU(node, l);
-    node->fnResumeU(node, l);
-    node->fnPayloadU(node, l, ordinary("X", 1));
-    /* Here the previous node borrows the line, so the owner can still be live
-     * after the nested Finish. The pending notification must be consumed. */
-    node->fnFinU(node, l);
-}
-
-static void testReentrantClose(void)
-{
-    setup(true, "pause", "per-line");
-    next->fnFinU = closeSourceDuringFailure;
-    speedlimitCloseLineOnDrainFailure(state(), NULL);
-    twfRequire(lineIsAlive(line) && finishes == 1 && payloads == 0 && pauses == 0 && resumes == 0,
-               "terminal close forwarded data or reflected Finish");
-    twfRequireLineStateZeroed(line, node, "nested close kept the borrowed state active");
-    lineDestroy(line);
     teardown();
 }
 
@@ -780,7 +768,6 @@ int main(void)
     logger_t *logger = createInternalLogger(NULL, false);
     twfRequire(logger != NULL, "could not create admission diagnostic logger");
     loggerSetHandler(logger, captureAdmissionLog);
-    testReentrantClose();
     testDatagramFinish();
     testWorkerPacketStop();
     testSharedRateArithmetic();

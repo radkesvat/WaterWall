@@ -76,6 +76,7 @@ typedef struct router_fixture_s
     node_t          node;
     tunnel_t       *router;
     tunnel_t       *prev;
+    tunnel_t       *owner;
     tunnel_t       *next;
     tunnel_t       *target;
     tunnel_chain_t *chain;
@@ -93,7 +94,7 @@ typedef struct router_fixture_s
     bool            close_on_init;
     bool            close_on_payload;
     bool            close_on_pause;
-    bool            borrowed_close;
+    bool            owner_finish_pending;
     bool            reenter_init;
     bool            reenter_empty;
     bool            reenter_payload;
@@ -164,7 +165,7 @@ static void pauseSignal(tunnel_t *t, line_t *l)
         }
         if (fixture->close_on_pause)
         {
-            tunnelDownStreamFin(fixture->router, l);
+            tunnelPrevDownStreamFinish(t, l);
             return;
         }
         recordCallback('u');
@@ -231,13 +232,41 @@ static void repeatSignals(router_fixture_t *f)
 
 static void finish(tunnel_t *t, line_t *l)
 {
+    require(l == fixture->line, "Finish used a different line");
     recordCallback('F');
     ++fixture->finishes;
-    if (t == fixture->prev && ! fixture->borrowed_close)
+    if (t != fixture->prev)
     {
-        lineDestroy(l);
-        fixture->line = NULL;
+        return;
     }
+
+    if (fixture->owner != NULL)
+    {
+        require(! fixture->owner_finish_pending, "previous borrower received a duplicate Finish");
+        fixture->owner_finish_pending = true;
+        return;
+    }
+
+    lineDestroy(l);
+    fixture->line = NULL;
+}
+
+static void finishOwner(tunnel_t *t, line_t *l)
+{
+    require(t == fixture->owner && l == fixture->line, "delayed Finish used the wrong owner or line");
+    lineDestroy(l);
+    fixture->line = NULL;
+}
+
+static void addDelayedFinishBorrower(router_fixture_t *f)
+{
+    /* A previous transform can accept downstream Finish and complete its drain
+     * before notifying the owner. Its Finish handler never destroys the line. */
+    f->owner = tunnelCreate(NULL, 0, 0);
+    require(f->owner != NULL, "construct owner behind previous borrower");
+    f->owner->chain_index = 4;
+    f->owner->fnFinD      = finishOwner;
+    tunnelBind(f->owner, f->prev);
 }
 
 static void init(tunnel_t *t, line_t *l)
@@ -268,7 +297,7 @@ static void init(tunnel_t *t, line_t *l)
     fixture->init_running = false;
     recordCallback('i');
     if (fixture->close_on_init)
-        tunnelDownStreamFin(fixture->router, l);
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -295,7 +324,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelUpStreamPayload(fixture->router, l, payload("P", 1, false, 0));
         }
         if (fixture->close_on_payload)
-            tunnelDownStreamFin(fixture->router, l);
+            tunnelPrevDownStreamFinish(t, l);
         return;
     }
     if (fixture->record_startup)
@@ -314,7 +343,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelUpStreamPayload(fixture->router, l, payload("P", 1, false, 0));
         }
         if (fixture->close_on_payload)
-            tunnelDownStreamFin(fixture->router, l);
+            tunnelPrevDownStreamFinish(t, l);
         return;
     }
     require(sbufIsSplice(buf) == fixture->expect_splice, "incorrect payload representation");
@@ -329,7 +358,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     ++fixture->payloads;
     if (fixture->close_on_payload)
-        tunnelDownStreamFin(fixture->router, l);
+        tunnelPrevDownStreamFinish(t, l);
 }
 
 static void setupBeforeInit(router_fixture_t *f, bool sniffrouter, bool target, bool sniffing, bool resolve_domains)
@@ -402,10 +431,20 @@ static void setup(router_fixture_t *f, bool sniffrouter, bool target, bool sniff
 
 static void teardown(router_fixture_t *f)
 {
+    if (f->owner != NULL)
+    {
+        require(f->owner_finish_pending && lineIsAlive(f->line), "previous borrower lost the delayed Finish");
+        f->owner_finish_pending = false;
+        line_t *line            = f->line;
+        lineRef(line);
+        tunnelPrevDownStreamFinish(f->prev, line);
+        require(f->line == NULL && ! lineIsAlive(line), "owner returned from delayed Finish with a live line");
+        lineUnref(line);
+        tunnelDestroy(f->owner);
+    }
     if (f->line)
     {
-        if (! f->borrowed_close)
-            tunnelUpStreamFin(f->router, f->line);
+        tunnelUpStreamFin(f->router, f->line);
         lineDestroy(f->line);
     }
     tunnelchainDestroy(f->chain);
@@ -839,13 +878,15 @@ static void testPendingPause(bool sniffrouter, bool target)
     }
 }
 
-static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_init, bool borrowed_close)
+static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_init, bool delayed_finish)
 {
     router_fixture_t f;
-    setup(&f, sniffrouter, target, true, false);
+    setupBeforeInit(&f, sniffrouter, target, true, false);
+    if (delayed_finish)
+        addDelayedFinishBorrower(&f);
+    tunnelNextUpStreamInit(delayed_finish ? f.owner : f.prev, f.line);
     f.record_startup   = true;
     f.record_callbacks = true;
-    f.borrowed_close   = borrowed_close;
     f.reenter_init     = true;
     f.reenter_pause    = true;
     f.close_on_init    = during_init;
@@ -863,8 +904,8 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
             "pending Pause continued after a terminal callback");
     require(f.inits == 1 && f.finishes == 1 && f.payloads == 0, "pending Pause leaked payload after Finish");
     require(atomic_load(&disposed) == 1, "pending Pause did not settle the classified input exactly once");
-    require(atomicLoadU32Relaxed(&line->refc) == (borrowed_close ? 2U : 1U), "pending Pause leaked a line reference");
-    if (borrowed_close)
+    require(atomicLoadU32Relaxed(&line->refc) == (delayed_finish ? 2U : 1U), "pending Pause leaked a line reference");
+    if (delayed_finish)
     {
         require(f.line != NULL && lineIsAlive(f.line), "pending Pause destroyed a borrowed line");
         require(tunnelIsActiveForLine(f.router, f.line), "pending Pause bypassed a finished router");
@@ -884,8 +925,9 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
 static void testBorrowedFinish(bool sniffrouter, bool target, bool during_init)
 {
     router_fixture_t f;
-    setup(&f, sniffrouter, target, true, false);
-    f.borrowed_close            = true;
+    setupBeforeInit(&f, sniffrouter, target, true, false);
+    addDelayedFinishBorrower(&f);
+    tunnelNextUpStreamInit(f.owner, f.line);
     f.record_startup            = true;
     f.reenter_init              = true;
     f.close_on_init             = during_init;
@@ -1009,7 +1051,7 @@ static void testCapabilities(void)
     }
 }
 
-static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned close_mode, bool borrowed_close)
+static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned close_mode, bool delayed_finish)
 {
     router_fixture_t f;
     setupBeforeInit(&f, true, target, true, false);
@@ -1033,8 +1075,9 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     f.reenter_init = f.reenter_empty = f.reenter_payload = true;
     f.close_on_init                                      = close_mode == 1;
     f.close_on_payload                                   = close_mode == 2;
-    f.borrowed_close                                     = borrowed_close;
-    tunnelUpStreamInit(f.router, f.line);
+    if (delayed_finish)
+        addDelayedFinishBorrower(&f);
+    tunnelNextUpStreamInit(delayed_finish ? f.owner : f.prev, f.line);
     tunnelUpStreamPayload(f.router, f.line, payload(request, split, false, 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete UDP sniff input committed early");
     tunnelUpStreamPayload(f.router, f.line, payload(request + split, sizeof(request) - 1U - split, false, 0));
@@ -1042,7 +1085,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     {
         require(f.finishes == 1 && f.payloads == (close_mode == 1 ? 0U : 1U),
                 "SniffRouter UDP replay continued after Finish");
-        if (borrowed_close)
+        if (delayed_finish)
         {
             require(f.line != NULL && lineIsAlive(f.line), "borrowed UDP Finish destroyed its owner's line");
             const uint8_t *state = lineGetState(f.line, f.router);

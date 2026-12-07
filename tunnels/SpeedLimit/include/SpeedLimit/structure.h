@@ -46,8 +46,7 @@ typedef enum speedlimit_close_phase_e
 {
     kSpeedLimitClosed,
     kSpeedLimitOpen,
-    kSpeedLimitFlushing,
-    kSpeedLimitClosingBoth
+    kSpeedLimitFlushing
 } speedlimit_close_phase_t;
 
 struct speedlimit_lstate_s
