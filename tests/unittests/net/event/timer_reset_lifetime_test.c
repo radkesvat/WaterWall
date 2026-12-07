@@ -3,9 +3,10 @@
  * define this suite. Setup: Isolated wloop and timer APIs with real collection/dispatch and heap/pooled memory
  * tracking. Cases: Scheduled reset, pending reset kept, self-rearm, self-reset then delete, other pending
  * different/same priority, multiple pending resets kept/cancelled, finite repetition, repeating self-rearm, infinite
- * repetition, allocation during cancellation, and shutdown/quiescence routes. Checks: Assertion labels include: timer
- * installation failed; timer lost pool provenance; reset must keep pending; replacement timer must not reuse pending
- * timer storage; quiescence recycled timers before owner drain. Limits: Component fixtures do not establish
+ * repetition, owner-slot cancellation, allocation during cancellation, and shutdown/quiescence routes.
+ * Checks: Assertion labels include: timer installation failed; timer lost pool provenance; reset must keep pending;
+ * replacement timer must not reuse pending timer storage; quiescence recycled timers before owner drain.
+ * Limits: Component fixtures do not establish
  * host-network or application-throughput behavior. CTest: waterwall.timer_reset_lifetime_unit
  */
 #include "ev_memory.h"
@@ -1194,16 +1195,19 @@ static void case12ReplacementCb(wtimer_t *timer)
 
 static void case12CtrlCb(wtimer_t *timer)
 {
-    struct case12_ctrl_ctx *ctx = (struct case12_ctrl_ctx *) timer->userdata;
+    struct case12_ctrl_ctx *ctx    = (struct case12_ctrl_ctx *) timer->userdata;
+    wtimer_t               *target = ctx->target;
     ctx->ctrl_calls++;
-    ctx->target_addr = (uintptr_t) ctx->target;
+    ctx->target_addr = (uintptr_t) target;
 
-    bool ok = wtimerReset(ctx->target, 2000);
+    bool ok = wtimerReset(target, 2000);
     require(ok, "reset ok");
+    require(target->pending, "cancelled timer must still be pending");
     const long   heap_before_delete = eventloopAllocCount() - eventloopFreeCount();
     const size_t pool_before_delete =
         ctx->fix->mode == TEST_MODE_POOLED ? masterpoolGetCheckedOut(ctx->fix->master) : 0;
-    wtimerDelete(ctx->target);
+    wtimerDeleteAndClear(&ctx->target);
+    require(ctx->target == NULL, "pending timer cancellation did not clear its slot");
     if (ctx->fix->mode == TEST_MODE_POOLED)
     {
         require(masterpoolGetCheckedOut(ctx->fix->master) == pool_before_delete,
@@ -1214,6 +1218,7 @@ static void case12CtrlCb(wtimer_t *timer)
         require(eventloopAllocCount() - eventloopFreeCount() == heap_before_delete,
                 "pending timer storage retained before replacement allocation");
     }
+    require(weventGetUserdata(target) == NULL, "pending timer cancellation did not detach its userdata");
 
     ctx->replacement           = addTimer(ctx->fix, case12ReplacementCb, 4000, 1);
     ctx->replacement->userdata = ctx;
@@ -1227,6 +1232,21 @@ static void case12CtrlCb(wtimer_t *timer)
     {
         ctx->pool_checked_out_in_cb = masterpoolGetCheckedOut(ctx->fix->master);
     }
+}
+
+static void testDeleteAndClearScheduled(void)
+{
+    test_fixture_t fix;
+    fixtureInit(&fix, TEST_MODE_HEAP);
+
+    wtimer_t *timer = addTimer(&fix, unexpectedTimer, 60000, 1);
+    wtimerDeleteAndClear(&timer);
+    require(timer == NULL && fix.loop->ntimers == 0 && fix.loop->timers.root == NULL,
+            "scheduled timer cancellation did not clear its slot and heap entry");
+    wtimerDeleteAndClear(&timer);
+    require(timer == NULL && fix.loop->ntimers == 0, "cancelling an empty slot changed timer state");
+
+    fixtureCleanup(&fix);
 }
 
 static void testAllocationDuringCancellation(test_mode_t mode)
@@ -1366,7 +1386,8 @@ static void testShutdownQuiesceThenOwnerDelete(test_mode_t mode)
     }
 
     /* Delete once during owner cleanup */
-    wtimerDelete(timer);
+    wtimerDeleteAndClear(&timer);
+    require(timer == NULL, "quiesced timer cancellation did not clear its slot");
     if (mode == TEST_MODE_POOLED)
     {
         require(masterpoolGetCheckedOut(fix.master) == 1, "owner deletion returned timer to pool");
@@ -1539,6 +1560,7 @@ int main(void)
     testFiniteRepetition();
     testRepeatingSelfRearm();
     testInfiniteRepetition();
+    testDeleteAndClearScheduled();
     testAllocationDuringCancellation(TEST_MODE_HEAP);
     testAllocationDuringCancellation(TEST_MODE_POOLED);
 

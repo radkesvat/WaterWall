@@ -1822,6 +1822,20 @@ void wtimerDelete(wtimer_t *timer)
     }
 }
 
+void wtimerDeleteAndClear(wtimer_t **slot)
+{
+    assert(slot != NULL);
+    wtimer_t *timer = *slot;
+    if (timer == NULL)
+    {
+        return;
+    }
+
+    *slot = NULL;
+    weventSetUserData(timer, NULL);
+    wtimerDelete(timer);
+}
+
 const char *wioGetEngine(void)
 {
 #ifdef EVENT_SELECT

@@ -2,18 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void packetstostreamDeleteTimer(wtimer_t **timer)
-{
-    if (*timer == NULL)
-    {
-        return;
-    }
-
-    weventSetUserData(*timer, NULL);
-    wtimerDelete(*timer);
-    *timer = NULL;
-}
-
 /*
  * A finalized packet chain has exactly one persistent packet line per worker.
  * Startup rollback can reach the lifecycle surface before finalization, in
@@ -80,12 +68,12 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 
     if (ts->worker_timers != NULL)
     {
-        packetstostreamDeleteTimer(&ts->worker_timers[wid]);
+        wtimerDeleteAndClear(&ts->worker_timers[wid]);
     }
 
     if (ts->worker_timeout_timers != NULL)
     {
-        packetstostreamDeleteTimer(&ts->worker_timeout_timers[wid]);
+        wtimerDeleteAndClear(&ts->worker_timeout_timers[wid]);
     }
 }
 

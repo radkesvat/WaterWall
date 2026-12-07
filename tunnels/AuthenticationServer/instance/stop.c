@@ -2,18 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void authenticationserverDeleteTimer(wtimer_t **timer)
-{
-    if (UNLIKELY(*timer == NULL))
-    {
-        return;
-    }
-
-    weventSetUserData(*timer, NULL);
-    wtimerDelete(*timer);
-    *timer = NULL;
-}
-
 void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard context;
@@ -30,6 +18,6 @@ void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
         LOGD("AuthenticationServer: worker 0 stopping; deleting save and session-expiry timers");
     }
 
-    authenticationserverDeleteTimer(&ts->save_timer);
-    authenticationserverDeleteTimer(&ts->session_expiry_timer);
+    wtimerDeleteAndClear(&ts->save_timer);
+    wtimerDeleteAndClear(&ts->session_expiry_timer);
 }

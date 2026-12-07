@@ -2,18 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void usercontrollerDeleteTimer(wtimer_t **timer)
-{
-    if (*timer == NULL)
-    {
-        return;
-    }
-
-    weventSetUserData(*timer, NULL);
-    wtimerDelete(*timer);
-    *timer = NULL;
-}
-
 void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                  context;
@@ -32,7 +20,7 @@ void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecy
         return;
     }
 
-    usercontrollerDeleteTimer(&ts->worker_states[wid].sweep_timer);
+    wtimerDeleteAndClear(&ts->worker_states[wid].sweep_timer);
     usercontroller_worker_state_t *ws = &ts->worker_states[wid];
     ws->quiesced                      = true;
     for (size_t i = 0; i < ws->line_count; ++i)

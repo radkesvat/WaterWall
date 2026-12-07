@@ -2,18 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void authenticationclientDeleteTimer(wtimer_t **timer)
-{
-    if (UNLIKELY(*timer == NULL))
-    {
-        return;
-    }
-
-    weventSetUserData(*timer, NULL);
-    wtimerDelete(*timer);
-    *timer = NULL;
-}
-
 void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                        context;
@@ -46,11 +34,11 @@ void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
         LOGD("AuthenticationClient: worker 0 quiescing; deleting timers");
     }
 
-    authenticationclientDeleteTimer(&ts->ping_timer);
-    authenticationclientDeleteTimer(&ts->sync_timer);
-    authenticationclientDeleteTimer(&ts->reconnect_timer);
-    authenticationclientDeleteTimer(&ts->request_timer);
-    authenticationclientDeleteTimer(&ts->progress_timer);
+    wtimerDeleteAndClear(&ts->ping_timer);
+    wtimerDeleteAndClear(&ts->sync_timer);
+    wtimerDeleteAndClear(&ts->reconnect_timer);
+    wtimerDeleteAndClear(&ts->request_timer);
+    wtimerDeleteAndClear(&ts->progress_timer);
 }
 
 void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

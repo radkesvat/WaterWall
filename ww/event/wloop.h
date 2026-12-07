@@ -255,6 +255,10 @@ WW_EXPORT wtimer_t *wtimerAddPeriod(wloop_t *loop, wtimer_cb cb, int8_t minute D
                                     uint32_t repeat DEFAULT(INFINITE));
 
 WW_EXPORT void wtimerDelete(wtimer_t *timer);
+/* On the owner worker, clear the stored timer pointer and detach its userdata
+ * before deleting it. The slot may contain NULL. Executing one-shots follow
+ * the reclamation rules below. */
+WW_EXPORT void wtimerDeleteAndClear(wtimer_t **slot);
 /*
  * A due one-shot is already detached and marked for reclamation before its
  * callback runs. A successful reset revives it. If reset is refused, the

@@ -188,19 +188,9 @@ static void fixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode
 
 static void fixtureTeardown(packetstostream_fixture_t *fixture)
 {
-    if (fixture->worker_timer_slot[0] != NULL)
-    {
-        weventSetUserData(fixture->heartbeat_timer, NULL);
-        wtimerDelete(fixture->heartbeat_timer);
-        fixture->worker_timer_slot[0] = NULL;
-    }
-
-    if (fixture->timeout_timer_slot[0] != NULL)
-    {
-        weventSetUserData(fixture->timeout_timer_slot[0], NULL);
-        wtimerDelete(fixture->timeout_timer_slot[0]);
-        fixture->timeout_timer_slot[0] = NULL;
-    }
+    packetstostreamTunnelOnWorkerQuiesce(fixture->p2s, 0, wwLifecycleProcessShutdown());
+    twfRequire(fixture->worker_timer_slot[0] == NULL && fixture->timeout_timer_slot[0] == NULL,
+               "worker quiescence retained a sensitive-mode timer");
 
     packetstostream_lstate_t *ls = lineGetState(fixture->packet_line, fixture->p2s);
     packetstostreamLinestateDestroy(ls);
