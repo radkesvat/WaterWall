@@ -225,6 +225,89 @@ bool domainresolverTunnelAttachEmbedded(tunnel_t *resolver, tunnel_t *owner, tun
     return true;
 }
 
+void domainresolverTunnelChainOwner(tunnel_t *owner, tunnel_chain_t *chain, tunnel_t *resolver, tunnel_t *shared_entry)
+{
+    const node_t *node       = tunnelGetNode(owner);
+    const char   *owner_type = node->type != NULL ? node->type : "Proxy client";
+
+    if (owner->prev == NULL)
+    {
+        if (chain->tunnels.len != 0)
+        {
+            LOGF("%s: cannot defer chaining without a previous tunnel on a non-empty chain", owner_type);
+            startupFailureRecord(1);
+            return;
+        }
+        tunnelchainDestroy(chain);
+        return;
+    }
+
+    if (node->hash_next == 0)
+    {
+        LOGF("%s: a next node is required", owner_type);
+        goto failure;
+    }
+
+    const node_t *next_node = nodemanagerGetConfigNodeByHash(node->node_manager_config, node->hash_next);
+    if (next_node == NULL)
+    {
+        LOGF("Node Map Failure: node (\"%s\")->next (\"%s\") not found", node->name, node->next);
+        goto failure;
+    }
+
+    tunnel_t *next_tunnel = next_node->instance;
+    if (next_tunnel == NULL)
+    {
+        LOGF("%s: next node \"%s\" has no tunnel instance", owner_type, next_node->name);
+        goto failure;
+    }
+    if (resolver != NULL && (resolver->prev != NULL || resolver->next != NULL))
+    {
+        LOGF("%s: internal DomainResolver tunnel is already bound", owner_type);
+        goto failure;
+    }
+    if (next_tunnel->prev != NULL && next_tunnel->prev != owner)
+    {
+        LOGF("Node Map Failure: Node (%s) wanted to bind to (%s) which is already bounded by %s",
+             node->name,
+             next_tunnel->node->name,
+             next_tunnel->prev->node->name);
+        goto failure;
+    }
+
+    if (resolver != NULL && ! tunnelInsertBefore(owner, resolver, chain))
+    {
+        return;
+    }
+
+    tunnelBind(owner, next_tunnel);
+    tunnelchainInsert(chain, owner);
+    if (startupFailurePending())
+    {
+        return;
+    }
+
+    if (next_tunnel->chain != NULL)
+    {
+        tunnelchainCombine(next_tunnel->chain, chain);
+    }
+    else
+    {
+        next_tunnel->onChain(next_tunnel, chain);
+    }
+
+    /* Onward chaining can consume chain. Attachment reads the resolver's current chain. */
+    if (! startupFailurePending() && resolver != NULL &&
+        ! domainresolverTunnelAttachEmbedded(resolver, owner, shared_entry))
+    {
+        goto failure;
+    }
+    return;
+
+failure:
+    startupFailureRecord(1);
+}
+
 void domainresolverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
 {
     tunnelDefaultOnChain(t, chain);
