@@ -10,5 +10,5 @@ void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls)
 {
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(reverseclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

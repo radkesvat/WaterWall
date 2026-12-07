@@ -574,14 +574,14 @@ static uint32_t tunnelGetCorrectAlignedStateSize(uint32_t size)
  * @param size Size to be aligned.
  * @return uint32_t Correctly aligned line state size.
  */
-static uint32_t tunnelGetCorrectAlignedLineStateSize(uint32_t size)
+static uint32_t tunnelGetCorrectAlignedLineStateSize(size_t size)
 {
     uint32_t   aligned_size = 0;
-    const bool valid        = tunnelTryAlignLineStateSize((size_t) size, &aligned_size);
+    const bool valid        = tunnelTryAlignLineStateSize(size, &aligned_size);
     assert(valid);
     if (UNLIKELY(! valid))
     {
-        printError("tunnelGetCorrectAlignedLineStateSize: line state size %u alignment overflow", (unsigned int) size);
+        printError("tunnelGetCorrectAlignedLineStateSize: line state size %zu alignment overflow", size);
         abortProgramNow(1);
     }
     return aligned_size;

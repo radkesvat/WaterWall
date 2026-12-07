@@ -30,7 +30,7 @@ void junkdatagramsenderLinestateInitialize(junkdatagramsender_lstate_t *ls, cons
 
 void junkdatagramsenderLinestateDestroy(junkdatagramsender_lstate_t *ls)
 {
-    memoryZero(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(junkdatagramsender_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 static uint32_t junkdatagramsenderProtocolCount(uint64_t mask)

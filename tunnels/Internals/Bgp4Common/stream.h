@@ -36,7 +36,7 @@ static inline void bgpStreamDestroy(bgp_stream_t *s)
 {
     spliceframereaderDestroy(&s->reader);
     bufferqueueDestroy(&s->output);
-    memoryZeroAligned32(s, tunnelGetCorrectAlignedLineStateSize(sizeof(*s)));
+    lineZeroState(s, sizeof(*s));
 }
 
 static inline void bgpClose(tunnel_t *t, line_t *l, bgp_stream_t *s, const char *reason)

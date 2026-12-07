@@ -7,7 +7,7 @@ void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_k
 {
     lineRef(l);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
     ls->tunnel = t;
     ls->line   = l;
     ls->engine = wwLwipEngineCurrent();
@@ -105,6 +105,6 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
     assert(ls->route_ctx == NULL);
 #endif
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(ptc_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
     lineUnref(l);
 }

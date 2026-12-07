@@ -21,5 +21,5 @@ void realityserverLinestateDestroy(realityserver_lstate_t *ls)
     realityserverTls12RecordTrackerDestroy(&ls->client_record_tracker);
     realityserverTls12RecordTrackerDestroy(&ls->server_record_tracker);
     realityserverTlsRecordBoundaryTrackerDestroy(&ls->destination_record_boundary);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

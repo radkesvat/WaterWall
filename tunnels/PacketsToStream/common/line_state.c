@@ -22,5 +22,5 @@ void packetstostreamLinestateDestroy(packetstostream_lstate_t *ls)
         bufferstreamDestroy(&ls->read_stream);
     }
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(packetstostream_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

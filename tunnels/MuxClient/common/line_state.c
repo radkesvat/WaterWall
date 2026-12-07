@@ -120,5 +120,5 @@ void muxclientLinestateDestroy(muxclient_lstate_t *ls)
         ls->parent_state = NULL;
     }
     bufferqueueDestroy(&(ls->pending_child_data));
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(muxclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

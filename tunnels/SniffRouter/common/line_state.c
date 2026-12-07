@@ -24,5 +24,5 @@ void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls)
         ls->pending = NULL;
     }
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

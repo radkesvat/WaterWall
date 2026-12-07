@@ -19,5 +19,5 @@ void reverseserverLinestateDestroy(reverseserver_lstate_t *ls)
     bufferqueueDestroy(&ls->pending);
     bufferbudgetAssertEmpty(&ls->pending_budget);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(reverseserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

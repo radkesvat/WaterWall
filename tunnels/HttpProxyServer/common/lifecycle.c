@@ -18,7 +18,7 @@ void hpsRelease(hps_session_t *s)
 
 void hpsClearLineState(line_t *l, tunnel_t *t)
 {
-    memoryZeroAligned32(lineGetState(l, t), tunnelGetCorrectAlignedLineStateSize(sizeof(hps_lstate_t)));
+    lineZeroState(lineGetState(l, t), sizeof(hps_lstate_t));
 }
 
 void hpsDetachTimer(hps_session_t *s)

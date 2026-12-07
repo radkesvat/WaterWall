@@ -15,7 +15,7 @@ void connectionfisherserverLinestateDestroy(connectionfisherserver_lstate_t *ls)
 {
     bufferqueueDestroy(&ls->pending_up);
     bufferstreamDestroy(&ls->in_stream);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void connectionfisherserverRetireReadStream(connectionfisherserver_lstate_t *ls)

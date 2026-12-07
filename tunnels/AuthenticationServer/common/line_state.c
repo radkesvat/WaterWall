@@ -23,5 +23,5 @@ void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls)
     }
     bufferbudgetReservationRelease(&ls->active_response_cost);
     bufferbudgetAssertEmpty(&ls->response_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(authenticationserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

@@ -39,7 +39,7 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
     bufferbudgetAssertEmpty(&ls->downstream_budget);
     memorySecureZero(ls->response_key, sizeof(ls->response_key));
     memorySecureZero(ls->response_iv, sizeof(ls->response_iv));
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 /* Retain the smallest ordinary pool tier when a short fragment arrived in a

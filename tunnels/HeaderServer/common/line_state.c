@@ -19,5 +19,5 @@ void headerserverLinestateDestroy(headerserver_lstate_t *ls)
 
     nextinitgateDestroy(&ls->gate, ls->read_stream.pool);
     bufferstreamDestroy(&ls->read_stream);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

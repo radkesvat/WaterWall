@@ -20,7 +20,7 @@ void udpovertcpclientLinestateDestroy(udpovertcpclient_lstate_t *ls)
              ls->last_rejected_bytes,
              (unsigned) kMaxAllowedUDPPacketLength);
     spliceframereaderDestroy(&ls->reader);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(udpovertcpclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void udpovertcpclientLogSizeDrop(udpovertcpclient_lstate_t *ls, size_t length)

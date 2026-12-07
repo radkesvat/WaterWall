@@ -77,7 +77,7 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
             context->next_finished |= origin == kVmessClientCloseFromNext;
             context->prev_finished |= origin == kVmessClientCloseFromPrev;
             bool owned = ls->kind == kVmessClientLineKindUdpCarrier;
-            memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+            lineZeroState(ls, sizeof(*ls));
             if (owned)
                 lineDestroy(l);
         }
@@ -116,7 +116,7 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     }
     if (lineIsAlive(carrier))
     {
-        memoryZeroAligned32(carrier_ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*carrier_ls)));
+        lineZeroState(carrier_ls, sizeof(*carrier_ls));
         if (! direct)
             lineDestroy(carrier);
     }

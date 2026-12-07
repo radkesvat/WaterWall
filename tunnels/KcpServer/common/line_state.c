@@ -4,7 +4,7 @@
 
 void kcpserverLinestateDestroy(kcpserver_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void kcpserverCarrierRetain(kcpserver_carrier_t *carrier)

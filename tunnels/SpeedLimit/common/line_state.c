@@ -48,7 +48,7 @@ void speedlimitLinestateDestroy(speedlimit_lstate_t *state)
     trafficshaperDestroy(&state->down);
     bufferbudgetAssertEmpty(&state->up_budget);
     bufferbudgetAssertEmpty(&state->down_budget);
-    memoryZeroAligned32(state, tunnelGetCorrectAlignedLineStateSize(sizeof(*state)));
+    lineZeroState(state, sizeof(*state));
 }
 
 void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)

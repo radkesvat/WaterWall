@@ -50,5 +50,5 @@ void socks5serverLinestateDestroy(socks5server_lstate_t *ls)
         memoryFree(ls->auth_password);
         ls->auth_password = NULL;
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

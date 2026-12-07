@@ -55,7 +55,7 @@ struct gns_association_s
 
 static void endpointLinestateDestroy(gns_endpoint_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 /* Calls one flow routine on a line that can die during the call. The caller touches no state afterwards unless it

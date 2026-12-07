@@ -218,7 +218,7 @@ static void stripeLineClear(tunnel_t *t, line_t *line)
     stripeUnlinkPending(ls);
     if (spliceframereaderIsAttached(&ls->reader))
         spliceframereaderDestroy(&ls->reader);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 /* Only call after removing the line from the session. A received Finish has

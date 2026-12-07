@@ -18,5 +18,5 @@ void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls)
         bufferpoolReuseBuffer(ls->startup_pool, initial);
     bufferqueueDestroy(&ls->startup_pending);
     bufferbudgetAssertEmpty(&ls->startup_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(halfduplexserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

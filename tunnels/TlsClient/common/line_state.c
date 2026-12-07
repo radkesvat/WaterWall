@@ -84,7 +84,7 @@ static void tlsclientLinestateReleasePartial(tlsclient_lstate_t *ls)
     bufferbudgetReservationRelease(&ls->pending_reservation);
     bufferbudgetAssertEmpty(&ls->pending_budget);
     bufferstreamDestroy(&(ls->takeover_stream));
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tlsclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 bool tlsclientLinestateInitializeWithShaping(tlsclient_lstate_t *ls, SSL_CTX *sctx, buffer_pool_t *pool,
@@ -198,5 +198,5 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
 void tlsclientLinestateDestroy(tlsclient_lstate_t *ls)
 {
     tlsclientLinestateRelease(ls);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tlsclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

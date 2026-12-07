@@ -40,7 +40,7 @@ void streamfragmenterLinestateDestroy(streamfragmenter_lstate_t *ls)
     }
     bufferbudgetAssertEmpty(&ls->budget);
     assert(ls->job_count == 0);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void streamfragmenterCloseLine(tunnel_t *t, line_t *l)

@@ -47,7 +47,7 @@ static void quicDetachSide(quic_context_t *context, bool application, bool notif
     const quic_tstate_t *state = tunnelGetState(t);
     bool                 owned = application != state->client;
     lineRef(line);
-    memoryZeroAligned32(lineGetState(line, t), tunnelGetCorrectAlignedLineStateSize(sizeof(quic_lstate_t)));
+    lineZeroState(lineGetState(line, t), sizeof(quic_lstate_t));
     if (notify)
     {
         if (owned)
@@ -153,7 +153,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
 {
     assert(lineIsOnCurrentWorker(l));
     quic_lstate_t *line_state = lineGetState(l, t);
-    memoryZeroAligned32(line_state, tunnelGetCorrectAlignedLineStateSize(sizeof(*line_state)));
+    lineZeroState(line_state, sizeof(*line_state));
     quic_tstate_t *state = tunnelGetState(t);
     if (atomicLoadRelaxed(&state->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
         return NULL;

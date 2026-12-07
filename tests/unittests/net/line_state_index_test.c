@@ -2,7 +2,7 @@
  * Covers: line state index through 255, distinct dense slots, large offsets and complete line geometry.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: large offsets, dense slots, size limits, and final release of owned source and destination domains.
+ * Cases: large offsets, dense slot clearing, size limits, and final release of owned source and destination domains.
  * Checks: Assertion labels include: unexpected aligned line-state size; 19th line-state offset wrapped
  * below 64 KiB; indexed line-state total is incorrect; indexed and accumulated line-state totals differ
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -185,12 +185,18 @@ static void testDenseSlots(void)
             require((uintptr_t) state % 32 == 0, "line-state pointer is not 32-byte aligned");
             memorySet(state, 0xA5, reserved[i]);
         }
-        require((uintptr_t) lineGetState(line, tunnels[2]) % kCpuLineCacheSize == 32,
+        uint8_t *padded_state = lineGetState(line, tunnels[2]);
+        require((uintptr_t) padded_state % kCpuLineCacheSize == 32,
                 "fixture did not exercise a state inside a cache line");
+        lineZeroState(padded_state, sizes[2]);
+        require(padded_state[sizes[2]] == 0, "line-state clearing left the slot's padding dirty");
+        require(states[tunnels[2]->lstate_offset - 1] == 0xA5 && padded_state[reserved[2]] == 0xA5,
+                "line-state clearing changed a neighboring slot");
+        memorySet(padded_state, 0xA5, reserved[2]);
 
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
         {
-            memoryZeroAligned32(lineGetState(line, tunnels[i]), tunnelGetCorrectAlignedLineStateSize(sizes[i]));
+            lineZeroState(lineGetState(line, tunnels[i]), sizes[i]);
             const size_t cleared = tunnels[i]->lstate_offset + reserved[i];
             for (size_t byte = 0; byte < item_size - sizeof(line_t); ++byte)
             {

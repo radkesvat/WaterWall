@@ -14,5 +14,5 @@ void encryptionclientLinestateDestroy(encryptionclient_lstate_t *ls)
     if (! ls->datagram)
         bufferstreamDestroy(&ls->read_stream);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(encryptionclient_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

@@ -23,5 +23,5 @@ void realityclientLinestateDestroy(realityclient_lstate_t *ls)
     bufferqueueDestroy(&ls->pending_up);
     bufferbudgetReservationRelease(&ls->pending_reservation);
     bufferbudgetAssertEmpty(&ls->pending_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

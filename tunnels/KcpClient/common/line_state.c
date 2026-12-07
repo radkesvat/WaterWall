@@ -4,7 +4,7 @@
 
 void kcpclientLinestateDestroy(kcpclient_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void kcpclientDetachApplication(kcpclient_session_t *session, bool notify)

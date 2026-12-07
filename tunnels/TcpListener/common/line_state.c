@@ -20,5 +20,5 @@ void tcplistenerLinestateDestroy(tcplistener_lstate_t *ls)
         LOGF("TcpListener: idle item still exists for FD:%x ", wioGetFD(ls->io));
         abortProgramNow(1);
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tcplistener_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

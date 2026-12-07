@@ -119,5 +119,5 @@ void tlsserverLinestateDestroy(tlsserver_lstate_t *ls)
     tlsserverLinestateRelease(ls);
     fallbackReplayDestroy(&ls->fallback, ls->line != NULL ? lineGetBufferPool(ls->line) : NULL);
     bufferbudgetAssertEmpty(&ls->fallback_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tlsserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

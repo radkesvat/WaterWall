@@ -7,5 +7,5 @@ void tcpudpconnectorLinestateInitialize(tcpudpconnector_lstate_t *ls, tunnel_t *
 
 void tcpudpconnectorLinestateDestroy(tcpudpconnector_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tcpudpconnector_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

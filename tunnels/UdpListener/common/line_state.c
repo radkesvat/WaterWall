@@ -58,5 +58,5 @@ void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_
 
 void udplistenerLinestateDestroy(udplistener_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(udplistener_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

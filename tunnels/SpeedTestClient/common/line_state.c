@@ -40,5 +40,5 @@ void speedtestclientLinestateDestroy(speedtestclient_lstate_t *ls)
 {
     splicestreamDestroy(ls->recv_stream);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

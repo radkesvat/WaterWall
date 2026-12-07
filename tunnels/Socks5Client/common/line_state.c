@@ -28,5 +28,5 @@ void socks5clientLinestateDestroy(socks5client_lstate_t *ls)
     bufferqueueDestroy(&ls->pending_up);
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->pending_budget);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(socks5client_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

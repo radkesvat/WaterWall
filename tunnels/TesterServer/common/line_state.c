@@ -22,5 +22,5 @@ void testerserverLinestateDestroy(testerserver_lstate_t *ls)
     bufferstreamDestroy(&ls->read_stream);
     bufferqueueDestroy(&ls->response_queue);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(testerserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

@@ -64,5 +64,5 @@ void disturberLinestateDestroy(line_t *l, disturber_lstate_t *ls)
         lineReuseBuffer(l, ls->downstream.held_payload);
         ls->downstream.held_payload = NULL;
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(disturber_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

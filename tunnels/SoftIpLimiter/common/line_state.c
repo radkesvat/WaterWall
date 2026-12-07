@@ -17,5 +17,5 @@ void softiplimiterLinestateDestroy(softiplimiter_lstate_t *ls)
 {
     nextinitgateDestroy(&ls->gate, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

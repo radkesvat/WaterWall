@@ -48,7 +48,7 @@ void connectionfisherclientLinestateDestroyMain(connectionfisherclient_lstate_t 
 
     bufferqueueDestroy(&ls->pending_up);
     memoryFree(ls->child_lines);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void connectionfisherclientLinestateDestroyChild(connectionfisherclient_lstate_t *ls)
@@ -58,7 +58,7 @@ void connectionfisherclientLinestateDestroyChild(connectionfisherclient_lstate_t
     closeDrainEnd(&ls->close_drain);
     bufferqueueDestroy(&ls->pending_up);
     bufferstreamDestroy(&ls->read_stream);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 void connectionfisherclientRetireReadStream(connectionfisherclient_lstate_t *ls)

@@ -63,7 +63,7 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
     bufferbudgetAssertEmpty(&ls->pending_up_budget);
     contextqueueDestroy(&ls->events_down);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 
 bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)

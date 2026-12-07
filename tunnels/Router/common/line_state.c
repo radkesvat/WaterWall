@@ -27,5 +27,5 @@ void routerLinestateDestroy(line_t *l, router_lstate_t *ls)
         ls->pending = NULL;
     }
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

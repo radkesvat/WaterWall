@@ -570,7 +570,7 @@ MANIFEST = [
      ("tunnelGetCorrectAlignedStateSize: tunnel state size %u alignment overflow",),
      "runtime geometry invariant: tunnel-state alignment overflow"),
     ("ww/net/tunnel.h", "tunnelGetCorrectAlignedLineStateSize", 1,
-     ("tunnelGetCorrectAlignedLineStateSize: line state size %u alignment overflow",),
+     ("tunnelGetCorrectAlignedLineStateSize: line state size %zu alignment overflow",),
      "runtime geometry invariant: line-state alignment overflow"),
 ]
 

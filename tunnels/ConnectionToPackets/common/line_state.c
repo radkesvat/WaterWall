@@ -8,7 +8,7 @@ void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_k
 
     lineRef(l);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
     ls->tunnel = t;
     ls->line   = l;
     ls->kind   = (uint8_t) kind;
@@ -64,6 +64,6 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
     assert(ls->flow_registered == false);
 #endif
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(ctp_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
     lineUnref(l);
 }

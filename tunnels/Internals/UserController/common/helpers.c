@@ -334,7 +334,7 @@ void usercontrollerLinestateDestroy(tunnel_t *tunnel, line_t *line)
     usercontroller_lstate_t *state = usercontrollerGetLineState(tunnel, line);
     usercontrollerReleaseAccounting(tunnel, line, state);
     usercontrollerBandwidthDestroy(state);
-    memoryZeroAligned32(state, tunnelGetCorrectAlignedLineStateSize(sizeof(*state)));
+    lineZeroState(state, sizeof(*state));
 }
 
 static void usercontrollerFinishNeighbor(tunnel_t *t, line_t *l, bool next)

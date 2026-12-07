@@ -61,7 +61,7 @@ void hpcDestroyState(tunnel_t *t, line_t *l)
         bufferbudgetAssertEmpty(&ls->budgets[d]);
     }
     hpcReleaseResponseStorage(ls);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }
 void hpcClose(tunnel_t *t, line_t *l)
 {

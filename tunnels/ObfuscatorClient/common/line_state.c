@@ -8,5 +8,5 @@ void obfuscatorclientLinestateInitialize(obfuscatorclient_lstate_t *ls, line_t *
 void obfuscatorclientLinestateDestroy(obfuscatorclient_lstate_t *ls)
 {
     bufferstreamDestroy(&ls->read_stream);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

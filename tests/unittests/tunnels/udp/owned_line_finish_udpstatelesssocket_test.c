@@ -219,7 +219,7 @@ static void caseBorrowedLineFinishDoesNotDestroy(void)
     lineUnref(fixture.line);
 
     // Stand in for the real owner, so the line returns to the pool before teardown.
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
     lineDestroy(fixture.line);
 
     fixtureTeardown(&fixture);
@@ -421,7 +421,7 @@ static void caseDisabledDnsDropsBorrowedDatagram(void)
     twfRequire(fixture.trace.next_finish == 0 && fixture.trace.prev_finish == 0,
                "disabled DNS emitted Finish for a borrowed datagram");
     udpstatelesssocket_lstate_t *ls = lineGetState(fixture.line, fixture.uss);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
     lineDestroy(fixture.line);
     fixtureTeardown(&fixture);
 }
@@ -736,7 +736,7 @@ static void caseProtectedDnsProvider(void)
     twfRequire(domainresolverTunnelAttachEmbedded(protected_dns_provider, fixture.uss, egress),
                "failed to select stateless DNS fixture egress");
     udpstatelesssocket_lstate_t *borrowed = lineGetState(fixture.line, fixture.uss);
-    memoryZeroAligned32(borrowed, tunnelGetCorrectAlignedLineStateSize(sizeof(*borrowed)));
+    lineZeroState(borrowed, sizeof(*borrowed));
     lineDestroy(fixture.line);
     twfLinePoolTeardown(&fixture.lines);
     fixture.uss->lstate_offset = protected_dns_provider->lstate_size;

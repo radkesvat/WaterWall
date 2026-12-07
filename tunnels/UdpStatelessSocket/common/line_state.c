@@ -35,5 +35,5 @@ void udpstatelesssocketLinestateDestroy(udpstatelesssocket_lstate_t *ls)
         LOGF("UdpStatelessSocket: idle item still exists while destroying peer line state");
         abortProgramNow(1);
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(udpstatelesssocket_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

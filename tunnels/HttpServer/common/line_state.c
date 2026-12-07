@@ -68,5 +68,5 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     bufferqueueDestroy(&ls->split_pending_up);
     contextqueueDestroy(&ls->events_up);
 
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

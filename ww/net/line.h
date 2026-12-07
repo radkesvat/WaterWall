@@ -335,7 +335,18 @@ static inline void *lineGetState(line_t *l, tunnel_t *t)
 }
 
 /**
- * @brief Clears the state of the line.
+ * @brief Zeroes a single aligned line-state slot, including its padding, in every build.
+ *
+ * @param state Start of the 32-byte-aligned slot.
+ * @param size Size of the line-state type before rounding.
+ */
+static inline void lineZeroState(void *state, size_t size)
+{
+    memoryZeroAligned32(state, tunnelGetCorrectAlignedLineStateSize(size));
+}
+
+/**
+ * @brief Clears exactly size bytes of line state in Debug builds.
  *
  * @param state Pointer to the state.
  * @param size Size of the state.

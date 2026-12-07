@@ -55,5 +55,5 @@ void vmessserverLinestateDestroy(vmessserver_lstate_t *ls)
     memorySecureZero(&ls->request, sizeof(ls->request));
     memorySecureZero(ls->auth_key.cmd_key, sizeof(ls->auth_key.cmd_key));
     memorySecureZero(ls->auth_key.auth_key, sizeof(ls->auth_key.auth_key));
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

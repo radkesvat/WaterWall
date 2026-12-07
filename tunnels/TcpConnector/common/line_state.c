@@ -18,5 +18,5 @@ void tcpconnectorLinestateDestroy(tcpconnector_lstate_t *ls)
         LOGF("TcpConnector: idle item still exists for FD:%x ", wioGetFD(ls->io));
         abortProgramNow(1);
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(tcpconnector_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

@@ -11,5 +11,5 @@ void trojanclientLinestateDestroy(trojanclient_lstate_t *ls)
     firstPayloadWindowCancel(&ls->first_payload);
     addresscontextReset(&ls->target_addr);
     bufferreaderDestroy(&ls->reader);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

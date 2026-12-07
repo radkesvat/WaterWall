@@ -27,5 +27,5 @@ void trojanserverLinestateDestroy(trojanserver_lstate_t *ls)
     memoryFree(ls->remote_key);
     memoryFree(ls->auth_username);
     memoryFree(ls->auth_password);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

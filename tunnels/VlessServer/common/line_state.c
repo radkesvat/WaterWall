@@ -35,5 +35,5 @@ void vlessserverLinestateDestroy(vlessserver_lstate_t *ls)
     {
         memoryFree(ls->auth_password);
     }
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(*ls)));
+    lineZeroState(ls, sizeof(*ls));
 }

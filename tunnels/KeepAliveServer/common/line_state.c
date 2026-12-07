@@ -22,5 +22,5 @@ void keepaliveserverLinestateDestroy(keepaliveserver_lstate_t *ls)
         bufferpoolReuseBuffer(ls->pool, ls->write_active);
     bufferqueueDestroy(&ls->write_reentry);
     spliceframereaderDestroy(&ls->reader);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(keepaliveserver_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

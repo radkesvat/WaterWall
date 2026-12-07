@@ -9,5 +9,5 @@ void ipmanipulatorLinestateInitialize(ipmanipulator_lstate_t *ls)
 
 void ipmanipulatorLinestateDestroy(ipmanipulator_lstate_t *ls)
 {
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(ipmanipulator_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }

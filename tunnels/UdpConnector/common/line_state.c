@@ -95,5 +95,5 @@ void udpconnectorLinestateDestroy(udpconnector_lstate_t *ls)
     udpconnectorPacketDestinationCachesDestroy(ls);
     bufferbudgetAssertEmpty(&ls->write_budget);
     udpconnector_peer_binding_map_drop(&ls->peer_bindings);
-    memoryZeroAligned32(ls, tunnelGetCorrectAlignedLineStateSize(sizeof(udpconnector_lstate_t)));
+    lineZeroState(ls, sizeof(*ls));
 }
