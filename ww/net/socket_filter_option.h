@@ -4,6 +4,7 @@
  * Defines listener socket filter options, port ranges, and ACL lists.
  */
 
+#include "cJSON.h"
 #include "wlibc.h"
 
 #define i_type vec_ipmask_t, ipmask_t
@@ -56,6 +57,13 @@ typedef struct socket_filter_option_s
  * @param sfo Filter option object to initialize.
  */
 void socketfilteroptionInit(socket_filter_option_t *sfo);
+
+/**
+ * Parse the listener port settings and select the backend in an initialized
+ * filter with an empty port list. On failure, the caller must deinitialize
+ * the filter, which may contain a partially parsed list.
+ */
+bool socketfilteroptionParsePorts(socket_filter_option_t *sfo, const cJSON *settings, const char *settings_path);
 
 /**
  * @brief Release dynamically managed resources in a socket filter option.

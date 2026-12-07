@@ -31,6 +31,10 @@ if(TARGET UdpListener)
       "-Wl,--wrap=socketfilteroptionDeInit"
       "-Wl,--wrap=tunnelDestroy"
     )
+    if(TARGET TcpListener)
+      target_compile_definitions(udplistener_acl_copy_test PRIVATE LISTENER_PORT_TEST_WITH_TCP=1)
+      target_link_libraries(udplistener_acl_copy_test PRIVATE TcpListener)
+    endif()
   endif()
   target_link_libraries(udplistener_acl_copy_test PRIVATE UdpListener ww)
   add_dependencies(waterwall_unit_tests udplistener_acl_copy_test)

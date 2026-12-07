@@ -2,158 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void failInvalidPortValue(const char *field_name, int index)
-{
-    if (index >= 0)
-    {
-        LOGF("JSON Error: TcpListener->settings->%s (array of positive-integer ports) index %d : The data was empty "
-             "or invalid",
-             field_name,
-             index);
-    }
-    else
-    {
-        LOGF("JSON Error: TcpListener->settings->%s (positive-integer port field) : The data was empty or invalid",
-             field_name);
-    }
-    startupFailureRecord(1);
-    return;
-}
-
-static uint16_t parsePortNumber(const cJSON *port_json, const char *field_name, int index)
-{
-    int64_t val = 0;
-    if (! jsonGetIntegerInRange(port_json, 1, UINT16_MAX, &val))
-    {
-        failInvalidPortValue(field_name, index);
-    }
-
-    return (uint16_t) val;
-}
-
-static bool listenerPortListContains(const vec_listener_port_t *ports, uint16_t port)
-{
-    for (isize i = 0; i < vec_listener_port_t_size(ports); ++i)
-    {
-        if (*vec_listener_port_t_at(ports, i) == port)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void parseSinglePort(tcplistener_tstate_t *state, const cJSON *port_json)
-{
-    uint16_t port          = parsePortNumber(port_json, "port", -1);
-    state->listen_port_min = port;
-    state->listen_port_max = port;
-}
-
-static void addPortListEntry(tcplistener_tstate_t *state, socket_filter_option_t *filter_opt, uint16_t port)
-{
-    if (! listenerPortListContains(&filter_opt->ports, port))
-    {
-        vec_listener_port_t_push(&filter_opt->ports, port);
-    }
-
-    if (state->listen_port_min == 0 || port < state->listen_port_min)
-    {
-        state->listen_port_min = port;
-    }
-    if (port > state->listen_port_max)
-    {
-        state->listen_port_max = port;
-    }
-}
-
-static void parsePortList(tcplistener_tstate_t *state, socket_filter_option_t *filter_opt, const cJSON *port_json)
-{
-    assert(cJSON_IsArray(port_json));
-    if (cJSON_GetArraySize(port_json) <= 0)
-    {
-        failInvalidPortValue("port", -1);
-    }
-
-    int          index     = 0;
-    const cJSON *port_item = NULL;
-    cJSON_ArrayForEach(port_item, port_json)
-    {
-        uint16_t port = parsePortNumber(port_item, "port", index);
-        addPortListEntry(state, filter_opt, port);
-        index++;
-    }
-}
-
-static void parsePortRange(tcplistener_tstate_t *state, const cJSON *port_range_json)
-{
-    if (! cJSON_IsArray(port_range_json) || cJSON_GetArraySize(port_range_json) != 2)
-    {
-        failInvalidPortValue("port-range", -1);
-    }
-
-    const cJSON *port_min_json = cJSON_GetArrayItem(port_range_json, 0);
-    const cJSON *port_max_json = cJSON_GetArrayItem(port_range_json, 1);
-    uint16_t     port_min      = parsePortNumber(port_min_json, "port-range", 0);
-    uint16_t     port_max      = parsePortNumber(port_max_json, "port-range", 1);
-
-    if (port_min > port_max)
-    {
-        LOGF("JSON Error: TcpListener->settings->port-range (array[2] field) : min port must be lower than or equal "
-             "to max port");
-        startupFailureRecord(1);
-        return;
-    }
-
-    state->listen_port_min = port_min;
-    state->listen_port_max = port_max;
-}
-
-static void parsePortSection(tcplistener_tstate_t *state, socket_filter_option_t *filter_opt, const cJSON *settings)
-{
-    const cJSON *port_json       = cJSON_GetObjectItemCaseSensitive(settings, "port");
-    const cJSON *port_range_json = cJSON_GetObjectItemCaseSensitive(settings, "port-range");
-
-    if (port_json != NULL && port_range_json != NULL)
-    {
-        LOGF("JSON Error: TcpListener->settings : use either \"port\" or \"port-range\", not both");
-        startupFailureRecord(1);
-        return;
-    }
-
-    if (port_range_json != NULL)
-    {
-        parsePortRange(state, port_range_json);
-        return;
-    }
-
-    if (cJSON_IsNumber(port_json))
-    {
-        parseSinglePort(state, port_json);
-        return;
-    }
-
-    if (cJSON_IsArray(port_json))
-    {
-        parsePortList(state, filter_opt, port_json);
-        return;
-    }
-
-    LOGF("JSON Error: TcpListener->settings->port (positive-integer port or array of positive-integer ports field) : "
-         "The data was empty or invalid");
-    startupFailureRecord(1);
-    return;
-}
-
-static bool hasMultiplePorts(const tcplistener_tstate_t *state, const socket_filter_option_t *filter_opt)
-{
-    if (vec_listener_port_t_size(&filter_opt->ports) > 1)
-    {
-        return true;
-    }
-    return state->listen_port_min != state->listen_port_max;
-}
-
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
     t->fnInitD    = &tcplistenerTunnelDownStreamInit;
@@ -240,38 +88,6 @@ static bool parseIdleTimeoutSettings(tcplistener_tstate_t *state, const cJSON *s
                &state->active_idle_timeout_ms, settings, "active-idle-timeout-ms", kEstablishedKeepAliveTimeOutMs);
 }
 
-static void configureMultiportBackend(socket_filter_option_t *filter_opt, tcplistener_tstate_t *state,
-                                      const cJSON *settings)
-{
-    filter_opt->multiport_backend = kMultiportBackendNone;
-
-    if (! hasMultiplePorts(state, filter_opt))
-    {
-        return;
-    }
-
-    if (vec_listener_port_t_size(&filter_opt->ports) > 0)
-    {
-        filter_opt->multiport_backend = kMultiportBackendSockets;
-        return;
-    }
-
-    if (state->listen_port_max != 0)
-    {
-        filter_opt->multiport_backend = kMultiportBackendDefault;
-        dynamic_value_t dy_mb =
-            parseDynamicStrValueFromJsonObject(settings, "multiport-backend", 2, "iptables", "socket");
-        if (dy_mb.status == kDvsFirstOption)
-        {
-            filter_opt->multiport_backend = kMultiportBackendIptables;
-        }
-        if (dy_mb.status == kDvsSecondOption)
-        {
-            filter_opt->multiport_backend = kMultiportBackendSockets;
-        }
-    }
-}
-
 static void parseIpMaskListEntry(const cJSON *list_item, vec_ipmask_t *target_list, const char *list_name, int index)
 {
     char    *ip_str = NULL;
@@ -317,9 +133,14 @@ static void parseIpMaskList(const cJSON *settings, const char *list_name, vec_ip
     }
 }
 
-static void setupFilterOptions(socket_filter_option_t *filter_opt, tcplistener_tstate_t *state, const cJSON *settings)
+static bool setupFilterOptions(socket_filter_option_t *filter_opt, tcplistener_tstate_t *state, const cJSON *settings)
 {
     socketfilteroptionInit(filter_opt);
+    if (! socketfilteroptionParsePorts(filter_opt, settings, "TcpListener->settings"))
+    {
+        return false;
+    }
+
     filter_opt->no_delay         = state->option_tcp_no_delay;
     filter_opt->send_buffer_size = state->send_buffer_size;
     filter_opt->recv_buffer_size = state->recv_buffer_size;
@@ -329,15 +150,12 @@ static void setupFilterOptions(socket_filter_option_t *filter_opt, tcplistener_t
     getIntFromJsonObject((int *) &(filter_opt->balance_group_interval), settings, "balance-interval");
     getIntFromJsonObjectOrDefault(&(filter_opt->fwmark), settings, "fwmark", -1);
 
-    parsePortSection(state, filter_opt, settings);
-    configureMultiportBackend(filter_opt, state, settings);
     parseIpMaskList(settings, "whitelist", &filter_opt->white_list);
     parseIpMaskList(settings, "blacklist", &filter_opt->black_list);
 
     filter_opt->host     = state->listen_address;
-    filter_opt->port_min = state->listen_port_min;
-    filter_opt->port_max = state->listen_port_max;
     filter_opt->protocol = IPPROTO_TCP;
+    return true;
 }
 
 tunnel_t *tcplistenerTunnelCreate(node_t *node)
@@ -359,12 +177,16 @@ tunnel_t *tcplistenerTunnelCreate(node_t *node)
         return NULL;
     }
 
+    socket_filter_option_t filter_opt;
+    if (! setupFilterOptions(&filter_opt, state, settings))
+    {
+        socketfilteroptionDeInit(&filter_opt);
+        tcplistenerTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
+
     state->idle_tables = memoryAllocateZero(sizeof(*state->idle_tables) * getWorkersCount());
     atomicStoreRelaxed(&state->stopping, false);
-
-    socket_filter_option_t filter_opt;
-    setupFilterOptions(&filter_opt, state, settings);
-
     socketacceptorRegister(t, filter_opt, tcplistenerOnInboundConnected);
 
     return t;

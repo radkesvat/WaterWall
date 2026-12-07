@@ -48,8 +48,6 @@ typedef struct udplistener_tstate_s
     int                            fwmark;           // optional fwmark (-1 if none)
     vec_ipmask_t                   white_list;       // white list of client addresses (if any)
     vec_ipmask_t                   black_list;       // black list of client addresses (if any)
-    uint16_t                       listen_port_min;  // min port to listen on (minimum of the range)
-    uint16_t                       listen_port_max;  // max port to listen on (maximum of the range)
     int                            send_buffer_size; // optional socket SO_SNDBUF size
     int                            recv_buffer_size; // optional socket SO_RCVBUF size
     wid_t                          workers_count;

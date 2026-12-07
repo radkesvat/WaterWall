@@ -1,11 +1,10 @@
 /*
- * Covers: udplistener acl copy; the explicit inputs, callbacks and expected results below define this
- * suite.
+ * Covers: UdpListener ACL copying and socket listener port configuration.
  * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
  * shown below.
  * Cases: testEmptyAclCopiesKeepInitializedStorage, testAclCopiesGrowAndPreserveMatching,
  * testAclCopyRejectsUnrepresentableGeometry,
- * testCreateDestroyEmptyAndPopulatedAcls
+ * testCreateDestroyEmptyAndPopulatedAcls, testListenerPortSettings
  * Checks: Assertion labels include: empty whitelist copy failed; empty blacklist copy failed; empty
  * whitelist copy replaced initialized storage; empty blacklist copy replaced initialized storage
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -13,6 +12,10 @@
  * CTest: waterwall.udplistener_acl_copy_unit
  */
 #include "UdpListener/structure.h"
+
+#if defined(LISTENER_PORT_TEST_WITH_TCP)
+#include "TcpListener/interface.h"
+#endif
 
 #include "test_assert.h"
 
@@ -27,12 +30,24 @@ enum
 };
 
 #if defined(OS_LINUX)
-static uint32_t g_registration_calls;
-static uint32_t g_option_deinit_calls;
-static uint32_t g_tunnel_destroy_calls;
-static uint32_t g_registered_whitelist_size;
-static uint32_t g_registered_blacklist_size;
-static bool     g_registered_has_interface;
+typedef struct listener_port_case_s
+{
+    const char         *json;
+    uint16_t            min;
+    uint16_t            max;
+    multiport_backend_t backend;
+    isize_t             port_count;
+    uint16_t            ports[3];
+} listener_port_case_t;
+
+static uint32_t                    g_registration_calls;
+static uint32_t                    g_option_deinit_calls;
+static uint32_t                    g_tunnel_destroy_calls;
+static uint32_t                    g_registered_whitelist_size;
+static uint32_t                    g_registered_blacklist_size;
+static bool                        g_registered_has_interface;
+static const listener_port_case_t *g_expected_ports;
+static uint8_t                     g_expected_protocol;
 
 void __real_socketfilteroptionDeInit(socket_filter_option_t *option);
 void __real_tunnelDestroy(tunnel_t *t);
@@ -61,6 +76,21 @@ void __wrap_socketacceptorRegister(tunnel_t *tunnel, socket_filter_option_t opti
     g_registered_whitelist_size = (uint32_t) vec_ipmask_t_size(&option.white_list);
     g_registered_blacklist_size = (uint32_t) vec_ipmask_t_size(&option.black_list);
     g_registered_has_interface  = option.interface_name != NULL;
+
+    if (g_expected_ports != NULL)
+    {
+        require(option.protocol == g_expected_protocol, "registered filter has the wrong protocol");
+        require(option.port_min == g_expected_ports->min && option.port_max == g_expected_ports->max,
+                "registered filter has the wrong port bounds");
+        require(option.multiport_backend == g_expected_ports->backend, "registered filter has the wrong backend");
+        require(vec_listener_port_t_size(&option.ports) == g_expected_ports->port_count,
+                "registered filter has the wrong explicit port count");
+        for (isize_t i = 0; i < g_expected_ports->port_count; ++i)
+        {
+            require(*vec_listener_port_t_at(&option.ports, i) == g_expected_ports->ports[i],
+                    "registered filter changed the order of explicit ports");
+        }
+    }
 
     /* The real SocketManager consumes these fields after registration. This
      * narrow replacement mirrors that transfer without publishing a global
@@ -263,6 +293,85 @@ static void testCreateDestroyEmptyAndPopulatedAcls(void)
 
     uninstallCreateWorkerContext();
 }
+
+static void testListenerPortSettings(node_t node, uint8_t protocol)
+{
+    const listener_port_case_t valid[] = {
+        {"{\"port\":1}", 1, 1, kMultiportBackendNone, 0, {0}},
+        {"{\"port\":[65535,1,65535,3],\"multiport-backend\":\"iptables\"}",
+         1,
+         65535,
+         kMultiportBackendSockets,
+         3,
+         {65535, 1, 3}},
+        {"{\"port\":[53,53]}", 53, 53, kMultiportBackendNone, 1, {53}},
+        {"{\"port-range\":[53,53]}", 53, 53, kMultiportBackendNone, 0, {0}},
+        {"{\"port-range\":[65534,65535]}", 65534, 65535, kMultiportBackendDefault, 0, {0}},
+        {"{\"port-range\":[53,54],\"multiport-backend\":\"unknown\"}", 53, 54, kMultiportBackendDefault, 0, {0}},
+        {"{\"port-range\":[65534,65535],\"multiport-backend\":\"iptables\"}",
+         65534,
+         65535,
+         kMultiportBackendIptables,
+         0,
+         {0}},
+        {"{\"port-range\":[65534,65535],\"multiport-backend\":\"socket\"}",
+         65534,
+         65535,
+         kMultiportBackendSockets,
+         0,
+         {0}},
+    };
+    const char *invalid[] = {
+        "{}",
+        "{\"port\":53.5}",
+        "{\"port\":[]}",
+        "{\"port\":[51,52,53,54,55,0]}",
+        "{\"port-range\":[53]}",
+        "{\"port-range\":[54,53]}",
+        "{\"port\":53,\"port-range\":[53,54]}",
+    };
+
+    installCreateWorkerContext();
+    g_expected_protocol = protocol;
+    for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
+    {
+        resetCreateCounters();
+        g_expected_ports = &valid[i];
+
+        cJSON *settings = cJSON_Parse(valid[i].json);
+        require(settings != NULL && cJSON_AddStringToObject(settings, "address", "127.0.0.1") != NULL,
+                "failed to create port settings fixture");
+        node.node_settings_json = settings;
+
+        tunnel_t *t = node.createHandle(&node);
+        require(t != NULL, "valid port settings failed to construct listener");
+        require(g_registration_calls == 1, "valid port settings did not register a filter exactly once");
+        t->onDestroy(t, wwLifecycleStartupRollback());
+        cJSON_Delete(settings);
+    }
+
+    g_expected_ports = NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        resetCreateCounters();
+
+        cJSON *settings = cJSON_Parse(invalid[i]);
+        require(settings != NULL && cJSON_AddStringToObject(settings, "address", "127.0.0.1") != NULL,
+                "failed to create invalid port settings fixture");
+        node.node_settings_json = settings;
+
+        ww_startup_context_t startup = {0};
+        wwStartupContextBegin(&startup);
+        tunnel_t *t = node.createHandle(&node);
+        discard   wwStartupContextEnd(&startup);
+        require(t == NULL, "invalid port settings constructed a listener");
+        require(g_registration_calls == 0, "invalid port settings registered a filter");
+        require(g_option_deinit_calls == 1, "invalid port settings did not release filter storage exactly once");
+        require(g_tunnel_destroy_calls == 1, "invalid port settings did not destroy the partial listener exactly once");
+        cJSON_Delete(settings);
+    }
+    uninstallCreateWorkerContext();
+}
 #endif
 
 int main(void)
@@ -273,6 +382,10 @@ int main(void)
     testAclCopyRejectsUnrepresentableGeometry();
 #if defined(OS_LINUX)
     testCreateDestroyEmptyAndPopulatedAcls();
+    testListenerPortSettings(nodeUdpListenerGet(), IPPROTO_UDP);
+#if defined(LISTENER_PORT_TEST_WITH_TCP)
+    testListenerPortSettings(nodeTcpListenerGet(), IPPROTO_TCP);
+#endif
 #endif
 
     puts("udplistener_acl_copy_test: all cases passed");
