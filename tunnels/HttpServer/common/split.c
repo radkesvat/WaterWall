@@ -690,7 +690,8 @@ static void splitCloseTimer(wtimer_t *timer)
     httpserver_split_worker_t *worker = weventGetUserdata(timer);
     assert(worker->close_timer == timer);
     worker->close_timer = NULL;
-    LIST_HEAD(pending);
+    struct list_head pending;
+    list_init(&pending);
     list_splice_init(&worker->pending_close, &pending);
     splitRunPendingClose(&pending);
 }
