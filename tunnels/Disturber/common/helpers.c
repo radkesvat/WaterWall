@@ -247,14 +247,11 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
 
     if (nonCryptoPercentGateStep(&dir_ls->payload_delay_gate))
     {
-        int delay_range = ts->delay_max_ms - ts->delay_min_ms + 1;
-        if (delay_range <= 0)
-        {
-            // Fallback safety for malformed runtime config.
-            delay_range = 1;
-        }
-        int delay_ms = ts->delay_min_ms + ((int) fastRand() % delay_range);
-        LOGD("Disturber: Delaying %s payload by %d ms (chance: %d%%)", dir_name, delay_ms, ts->chance_payload_delay);
+        const uint32_t delay_ms = fastRandRange32((uint32_t) ts->delay_min_ms, (uint32_t) ts->delay_max_ms);
+        LOGD("Disturber: Delaying %s payload by %u ms (chance: %d%%)",
+             dir_name,
+             (unsigned int) delay_ms,
+             ts->chance_payload_delay);
         /* Fault-injection delay traffic is intentionally lossy on refusal. */
         const line_task_submit_result_e result = lineScheduleDelayedTaskWithBuf(l, forward, delay_ms, t, buf, NULL);
         discard                         result;

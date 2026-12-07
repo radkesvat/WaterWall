@@ -27,6 +27,7 @@
 #include "Disturber/structure.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "wfrand.h"
 
 enum
 {
@@ -323,6 +324,60 @@ static void caseNormalOwnerDestroysBeforeDelayedOutput(void)
     tosRequireNoProcessApiCall();
 
     lineUnref(line);
+    twfLinePoolTeardown(&line_pool);
+    fixtureTeardown(&fixture);
+}
+
+static void caseFullRangeDelayArmsExactTimer(void)
+{
+    twfSetCase("disturber delay uses full [0, INT_MAX] range without 15-bit truncation");
+    tosResetProcessApi(true);
+
+    disturber_fixture_t fixture;
+    fixtureSetup(&fixture);
+
+    disturber_tstate_t *state   = tunnelGetState(fixture.disturber);
+    state->chance_payload_delay = 100;
+    state->delay_min_ms         = 0;
+    state->delay_max_ms         = INT_MAX;
+
+    twf_line_pool_t line_pool;
+    twfLinePoolSetup(&line_pool, fixture.disturber->lstate_size, 4);
+    line_t *line = twfLinePoolCreateLine(&line_pool);
+    disturberTunnelUpStreamInit(fixture.disturber, line);
+    twfRequireEqualU32(fixture.trace.next_init, 1, "upstream Init did not reach next");
+
+    static const uint8_t kDelaySeedKey[32] = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba,
+                                              0xcb, 0xdc, 0xed, 0xfe, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69,
+                                              0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0, 0x01};
+    wfrandTestReset(kDelaySeedKey, 0);
+    const uint32_t expected_delay = fastRandRange32(0, (uint32_t) INT_MAX);
+    twfRequire(expected_delay > 32767U && expected_delay <= (uint32_t) INT_MAX,
+               "seeded delay draw did not exceed 15-bit fastRand range");
+    wfrandTestReset(kDelaySeedKey, 0);
+
+    disturberTunnelUpStreamPayload(fixture.disturber, line, fixturePayload(line, UINT8_C(0xA5)));
+
+    twfRequireEqualU32(fixture.trace.next_payload, 0, "delayed payload ran inline");
+    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 1, "delayed payload did not arm exactly one timer");
+    twfRequire(fixture.env.loops[0]->timers.root != NULL, "loop timer heap is empty after arming delay");
+    const wtimeout_t *armed = (const wtimeout_t *) TIMER_ENTRY(fixture.env.loops[0]->timers.root);
+    twfRequireEqualU32(armed->timeout, expected_delay, "armed timer delay did not match full-range RNG draw");
+
+    disturberTunnelUpStreamFinish(fixture.disturber, line);
+    twfRequireEqualU32(fixture.trace.next_finish, 1, "upstream Finish did not propagate");
+    twfRequireLineStateZeroed(line, fixture.disturber, "Finish did not zero Disturber line state");
+    lineDestroy(line);
+
+    workerMessagesCloseAdmission(&fixture.env.workers[0]);
+    workerMessagesCleanupPending(&fixture.env.workers[0]);
+    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 0, "cancelled delay timer remained armed");
+    twfRequireEqualU32(fixture.trace.next_payload, 0, "cancelled delayed payload published after Finish");
+    twfRequireNoLeakedBuffers();
+    twfRequireEqualU32(
+        g_twf_buffers.total_recycled, g_twf_buffers.total_acquired, "delayed payload buffer was not settled once");
+    tosRequireNoProcessApiCall();
+
     twfLinePoolTeardown(&line_pool);
     fixtureTeardown(&fixture);
 }
@@ -820,6 +875,7 @@ int main(void)
         caseNormalPendingOutput(pending, kDisturberNormalNoFinish);
     }
     caseNormalOwnerDestroysBeforeDelayedOutput();
+    caseFullRangeDelayArmsExactTimer();
     caseUpstreamFinishSuppressesScheduledDelayedPayload();
     caseDownstreamFinishSettlesHeldPayload();
     caseUpstreamFinishSuppressesQueuedDownstreamReflection();
