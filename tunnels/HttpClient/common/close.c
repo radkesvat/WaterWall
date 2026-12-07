@@ -47,6 +47,11 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls  = lineGetState(application, t);
     line_t              *carrier = app_ls->carrier_line;
+    if (carrier == NULL)
+    {
+        httpclientLinestateDestroy(app_ls);
+        return;
+    }
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
     httpclient_tstate_t *ts      = tunnelGetState(t);
     lineRef(carrier);

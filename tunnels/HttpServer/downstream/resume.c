@@ -5,9 +5,10 @@
 void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->split_role == kHttpServerSplitRoleMain && ls->split_upload_line != NULL)
+    if (ls->split_role == kHttpServerSplitRoleMain)
     {
-        tunnelPrevDownStreamResume(t, ls->split_upload_line);
+        if (ls->split_upload_line != NULL)
+            tunnelPrevDownStreamResume(t, ls->split_upload_line);
         return;
     }
     if (ls->split_role == kHttpServerSplitRoleNone)

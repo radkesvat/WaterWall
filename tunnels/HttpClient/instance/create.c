@@ -436,7 +436,9 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
     const cJSON         *settings = node->node_settings_json;
 
     ts->worker_count  = getWorkersCount();
-    ts->carrier_heads = memoryAllocateZero(sizeof(*ts->carrier_heads) * ts->worker_count);
+    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
+    for (wid_t wid = 0; wid < ts->worker_count; ++wid)
+        list_init(&ts->workers[wid].split_closes);
     atomicStoreRelaxed(&ts->stopping, false);
 
     if (! checkJsonIsObjectAndHasChild(settings))

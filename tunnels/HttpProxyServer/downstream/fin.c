@@ -4,7 +4,14 @@ void httpproxyserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
     hps_lstate_t  *ls = lineGetState(l, t);
     hps_session_t *s  = ls->session;
-    assert(s && ls->child);
+    assert(ls->child);
+    if (! s)
+    {
+        /* Client Finish reached this detached child through another session. */
+        hpsClearLineState(l, t);
+        lineDestroy(l);
+        return;
+    }
     hpsRetain(s);
     if (s->phase == kHpsFallback && lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown))
         lineRequestCloseLinger(s->client, kLineCloseLingerPeerWriteShutdown);

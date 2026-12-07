@@ -8,9 +8,13 @@ void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
 
     if (ls->line_role == kHttpClientLineApplication)
     {
-        httpclient_lstate_t *carrier_ls     = lineGetState(ls->carrier_line, t);
-        carrier_ls->application_read_paused = false;
-        tunnelNextUpStreamResume(t, ls->carrier_line);
+        line_t *carrier = ls->carrier_line;
+        if (carrier != NULL)
+        {
+            httpclient_lstate_t *carrier_ls     = lineGetState(carrier, t);
+            carrier_ls->application_read_paused = false;
+            tunnelNextUpStreamResume(t, carrier);
+        }
         return;
     }
 

@@ -18,6 +18,11 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->line_role == kHttpClientLineApplication)
     {
         line_t *carrier = ls->carrier_line;
+        if (carrier == NULL)
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
         lineRef(carrier);
         httpclientTunnelUpStreamPayload(t, carrier, buf);
         if (lineIsAlive(carrier))

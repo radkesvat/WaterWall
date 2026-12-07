@@ -1288,7 +1288,48 @@ static void caseHttp2QueueHardLimit(bool charge)
     teardown(&f);
 }
 
-static void caseHttp2FinishReleasesApplicationReadPause(void)
+static void finishDetachedApplicationFromOwner(tunnel_t *next, line_t *carrier)
+{
+    fixture_t *f = active;
+    twfRequire(carrier == f->carrier && carrier != f->line && lineIsAlive(f->line),
+               "carrier callback reached the wrong identity");
+    twfNextFinish(next, carrier);
+
+    /* A next-side Mux close can close another application's branch. Its source
+     * can then lose the shared prev-side parent and finish this application. */
+    tunnelNextUpStreamPayload(f->prev, f->line, textPayload(f, "late"));
+    tunnelNextUpStreamPause(f->prev, f->line);
+    tunnelNextUpStreamResume(f->prev, f->line);
+    tunnelNextUpStreamFinish(f->prev, f->line);
+    twfRequireLineStateZeroed(f->line, f->http, "independent application Finish retained its closing state");
+    lineDestroy(f->line);
+}
+
+static void caseHttp2CarrierCloseAllowsIndependentApplicationFinish(void)
+{
+    twfSetCase("HttpClient local carrier close absorbs an independent application Finish");
+    fixture_t f;
+    setupBlockedUpload(&f);
+    f.next->fnFinU = finishDetachedApplicationFromOwner;
+
+    httpclientTunnelUpStreamPayload(f.http, f.line, payload(&f, 16 * 1024 * 1024 + 1U, false));
+    requireCarrierClosed(&f, 1);
+    twfRequire(! lineIsAlive(f.line) && f.trace.prev_finish == 0 && f.writes == 0,
+               "carrier close reflected to the finished application or admitted more output");
+    teardown(&f);
+}
+
+static void finishCarrierOnReadResume(tunnel_t *next, line_t *carrier)
+{
+    fixture_t *f = active;
+    twfRequire(carrier == f->carrier && carrier != f->line, "Resume reached the wrong transport");
+    twfRequireLineStateZeroed(f->line, f->http, "Resume found the original application still associated");
+    twfNextResume(next, carrier);
+    httpclientTunnelDownStreamFinish(f->http, carrier);
+    twfRequire(! lineIsAlive(carrier), "Finish during Resume returned with the owned carrier alive");
+}
+
+static void caseHttp2FinishReleasesApplicationReadPause(bool carrier_finishes)
 {
     twfSetCase("HttpClient application Finish releases response-read Pause for upload control frames");
     fixture_t f;
@@ -1297,8 +1338,16 @@ static void caseHttp2FinishReleasesApplicationReadPause(void)
     f.trace.seq[0] = '\0';
     httpclientTunnelUpStreamPause(f.http, f.line);
     twfRequireEqualText(f.trace.seq, "U", "application read Pause did not reach its owned carrier");
+    if (carrier_finishes)
+        f.next->fnResumeU = finishCarrierOnReadResume;
     finishApplication(&f);
     twfRequireEqualText(f.trace.seq, "UR", "application Finish did not release the carrier read hold");
+    if (carrier_finishes)
+    {
+        requireCarrierClosed(&f, 0);
+        teardown(&f);
+        return;
+    }
     twfRequire(nghttp2_submit_window_update(f.peer, NGHTTP2_FLAG_NONE, 1, kLargeBody + 1) == 0,
                "resumed carrier could not receive upload credit");
     peerPump(&f);
@@ -1358,7 +1407,9 @@ int main(void)
     caseHttp2PressureCombinesTransportPause();
     caseHttp2QueueHardLimit(false);
     caseHttp2QueueHardLimit(true);
-    caseHttp2FinishReleasesApplicationReadPause();
+    caseHttp2CarrierCloseAllowsIndependentApplicationFinish();
+    caseHttp2FinishReleasesApplicationReadPause(false);
+    caseHttp2FinishReleasesApplicationReadPause(true);
     caseWebSocketStartup();
     caseH2cSettings();
     caseCustomUpgrade(0);

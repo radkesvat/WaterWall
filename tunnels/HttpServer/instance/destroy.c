@@ -39,6 +39,7 @@ void httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     memoryFree(ts->split_token);
     memoryFree(ts->split_token_name);
 
+    httpserverSplitDestroyWorkers(ts);
     if (ts->split_maps_initialized)
     {
         mutexDestroy(&ts->split_upload_map_mutex);

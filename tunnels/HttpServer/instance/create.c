@@ -470,6 +470,8 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
 
     if (ts->h1_transport_mode == kHttpServerH1TransportSplit)
     {
+        httpserverSplitInitWorkers(ts);
+        t->onWorkerStop       = httpserverSplitWorkerStop;
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);
         if (! pipe_tunnel)
         {

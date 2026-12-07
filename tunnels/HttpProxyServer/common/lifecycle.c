@@ -39,14 +39,13 @@ void hpsDetachTimer(hps_session_t *s)
     wtimerDelete(timer);
 }
 
-void hpsCloseChild(hps_session_t *s, bool from_child)
+static line_t *detachChild(hps_session_t *s)
 {
     line_t *child = s->child;
     if (! child)
-        return;
+        return NULL;
     hps_lstate_t *ls               = lineGetState(child, s->t);
     hps_worker_t *w                = &hpsSettings(s)->workers[lineGetWID(child)];
-    tunnel_t     *entry            = s->child_entry;
     s->child_entry                 = NULL;
     s->child                       = NULL;
     s->child_established           = false;
@@ -60,12 +59,26 @@ void hpsCloseChild(hps_session_t *s, bool from_child)
         w->children = ls->next;
     if (ls->next)
         ls->next->prev = ls->prev;
+    *ls = (hps_lstate_t) {.child = true};
+    return child;
+}
+
+static void finishDetachedChild(tunnel_t *t, line_t *child, tunnel_t *entry)
+{
     lineRef(child);
-    hpsClearLineState(child, s->t);
-    if (! from_child)
+    hpsClearLineState(child, t);
+    if (entry)
         tunnelUpStreamFin(entry, child);
     lineDestroy(child);
     lineUnref(child);
+}
+
+void hpsCloseChild(hps_session_t *s, bool from_child)
+{
+    tunnel_t *entry = s->child_entry;
+    line_t   *child = detachChild(s);
+    if (child)
+        finishDetachedChild(s->t, child, from_child ? NULL : entry);
 }
 
 void hpsClose(hps_session_t *s, bool from_client)
@@ -74,7 +87,10 @@ void hpsClose(hps_session_t *s, bool from_client)
     s->phase = kHpsClosed;
     hpsDetachTimer(s);
     hpsClearLineState(s->client, s->t);
-    hpsCloseChild(s, false);
+    tunnel_t *entry = s->child_entry;
+    line_t   *child = detachChild(s);
+    if (child)
+        lineRef(child);
     for (unsigned i = 0; i < 2; ++i)
     {
         hps_direction_state_t *dir = &s->directions[i];
@@ -84,8 +100,17 @@ void hpsClose(hps_session_t *s, bool from_client)
         hpsDiscardBuffer(s, &dir->incoming);
         hpsClearHeader(s, i);
     }
+    /* Finish the client direction before notifying the child branch. Closing
+     * the child can close another session through a shared next transport,
+     * and its client-side close can in turn finish this client. */
     if (! from_client)
         tunnelPrevDownStreamFinish(s->t, s->client);
+    if (child)
+    {
+        if (lineIsAlive(child))
+            finishDetachedChild(s->t, child, entry);
+        lineUnref(child);
+    }
     hpsRelease(s); /* borrowed client slot's session reference */
 }
 

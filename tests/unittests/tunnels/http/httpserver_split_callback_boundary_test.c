@@ -83,6 +83,12 @@ static void callbackCaptureInit(tunnel_t *t, line_t *l)
     callbackCaptureRecord(t, l, 'I');
 }
 
+static void callbackCaptureReferencedInit(tunnel_t *t, line_t *l)
+{
+    callbackCaptureInit(t, l);
+    lineRef(l);
+}
+
 static void callbackCaptureEst(tunnel_t *t, line_t *l)
 {
     callbackCaptureRecord(t, l, 'E');
@@ -143,6 +149,13 @@ static void fixtureSetup(httpserver_split_callback_fixture_t *fixture)
     fixture->next = callbackCaptureCreateNext(&fixture->next_capture);
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
 
+    fixture->http->fnInitU    = httpserverTunnelUpStreamInit;
+    fixture->http->fnPayloadU = httpserverTunnelUpStreamPayload;
+    fixture->http->fnFinU     = httpserverTunnelUpStreamFinish;
+    fixture->http->fnPayloadD = httpserverTunnelDownStreamPayload;
+    fixture->http->fnFinD     = httpserverTunnelDownStreamFinish;
+    fixture->http->fnPauseD   = httpserverTunnelDownStreamPause;
+    fixture->http->fnResumeD  = httpserverTunnelDownStreamResume;
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 }
@@ -179,6 +192,50 @@ static void fixtureTeardown(httpserver_split_callback_fixture_t *fixture)
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);
     twfWorkerEnvTeardown(&fixture->env);
+}
+
+static void dispatchSplitClose(httpserver_split_callback_fixture_t *fixture)
+{
+    for (unsigned i = 0; i < 4 && wloopNTimers(fixture->env.loop) != 0; ++i)
+    {
+        twfRequire(wloopProcessEvents(fixture->env.loop, 5) >= 0, "split close dispatch failed");
+    }
+    twfRequire(wloopNTimers(fixture->env.loop) == 0, "split close timer did not settle");
+}
+
+static line_t *createObservedTransport(httpserver_split_callback_fixture_t *fixture)
+{
+    line_t *line = lineCreate(tunnelchainGetLinePools(fixture->http->chain), 0);
+    lineRef(line);
+    return line;
+}
+
+static void releaseClosedTransport(line_t *line)
+{
+    twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 1, "transport owner did not settle its line");
+    lineUnref(line);
+}
+
+static void recordOwnedTransportFinish(tunnel_t *prev, line_t *line)
+{
+    twfRequireLineStateZeroed(line, prev->next, "transport Finish exposed live split state");
+    twfPrevFinish(prev, line);
+    lineDestroy(line);
+}
+
+static void finishOwnedTransport(tunnel_t *prev, line_t *line)
+{
+    tunnelNextUpStreamFinish(prev, line);
+    twfRequireLineStateZeroed(line, prev->next, "borrowed transport kept state on owner Finish");
+    lineDestroy(line);
+}
+
+static void finishServiceFromNext(tunnel_t *next, line_t *line)
+{
+    lineRef(line);
+    tunnelPrevDownStreamFinish(next, line);
+    twfRequire(! lineIsAlive(line), "service Finish returned before its owner destroyed the line");
+    lineUnref(line);
 }
 
 static void invokeEstPauseResume(tunnel_t *http, line_t *l)
@@ -394,13 +451,17 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     ts->split_download_map              = hmap_httpserver_split_t_init();
     mutexInit(&ts->split_upload_map_mutex);
     mutexInit(&ts->split_download_map_mutex);
+    httpserverSplitInitWorkers(ts);
     tunnel_chain_t *chain      = tunnelchainCreate(1);
     chain->sum_line_state_size = fixture.http->lstate_size;
     tunnelchainFinalize(chain);
     fixture.http->chain      = chain;
+    fixture.prev->fnFinD     = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = waitingBody;
     fixture.next->fnFinU     = callbackCaptureFinish;
-    line_t *upload           = twfLineCreate(fixture.http->lstate_size);
+    if (complete_tail)
+        fixture.next->fnInitU = callbackCaptureReferencedInit;
+    line_t *upload = createObservedTransport(&fixture);
     httpserverSplitUpStreamInit(fixture.http, upload);
     const uint64_t limit = httpserverSplitWaitingLimit(upload);
     sbuf_t        *data  = bufferpoolGetLargeBuffer(fixture.env.pool);
@@ -426,7 +487,7 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     else
     {
         twfRequire(fixture.prev_trace.prev_finish == 0, "split valid header/body delivery closed");
-        line_t *download = twfLineCreate(fixture.http->lstate_size);
+        line_t *download = createObservedTransport(&fixture);
         httpserverSplitUpStreamInit(fixture.http, download);
         const char *request = "GET /download?id=seven HTTP/1.1\r\nHost: example.test\r\n\r\n";
         sbuf_t     *peer    = bufferpoolGetSmallBuffer(fixture.env.pool);
@@ -436,20 +497,31 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
         httpserverSplitUpStreamPayload(fixture.http, download, peer);
         twfRequire(waiting_bytes == (complete_tail ? 1 : length), "split partner arrival lost waiting data");
         httpserver_lstate_t *upload_ls = lineGetState(upload, fixture.http);
-        line_t              *main_line = upload_ls->split_main_line;
+        line_t              *main_line = fixture.next_capture.lines[0];
         twfRequire(main_line != NULL, "split pair has no main line");
         if (complete_tail)
         {
+            twfRequire(! lineIsAlive(main_line), "request completion retained the owned service line");
+            lineUnref(main_line);
             twfRequire(upload_ls->h1_request_finished, "pairing did not complete the short waiting body");
             twfRequire(bufferstreamGetLength(&upload_ls->in_stream) == 0 &&
                            bufferstreamGetCharge(&upload_ls->in_stream) == 0,
                        "pairing retained a large suffix beyond the completed request");
+            finishOwnedTransport(fixture.prev, upload);
+            twfRequire(! lineIsAlive(upload) && lineIsAlive(download), "completed upload did not retire independently");
+            twfRequire(fixture.prev_trace.prev_finish == 0, "completed upload closed its surviving download");
+            twfRequireEqualText(fixture.next_capture.events, "IF", "completed request repeated service Finish");
         }
-        httpserverSplitDownStreamFinish(fixture.http, main_line);
+        else
+        {
+            finishServiceFromNext(fixture.next, main_line);
+        }
+        dispatchSplitClose(&fixture);
         twfRequireLineStateZeroed(download, fixture.http, "split download retained state");
-        twfLineDestroy(download);
+        releaseClosedTransport(download);
     }
-    twfLineDestroy(upload);
+    releaseClosedTransport(upload);
+    httpserverSplitDestroyWorkers(ts);
     hmap_httpserver_split_t_drop(&ts->split_upload_map);
     hmap_httpserver_split_t_drop(&ts->split_download_map);
     mutexDestroy(&ts->split_upload_map_mutex);
@@ -477,6 +549,7 @@ static void fixtureSetupSplitPairing(httpserver_split_callback_fixture_t *fixtur
     ts->split_download_map    = hmap_httpserver_split_t_init();
     mutexInit(&ts->split_upload_map_mutex);
     mutexInit(&ts->split_download_map_mutex);
+    httpserverSplitInitWorkers(ts);
     tunnel_chain_t *chain      = tunnelchainCreate(1);
     chain->sum_line_state_size = fixture->http->lstate_size;
     tunnelchainFinalize(chain);
@@ -486,6 +559,7 @@ static void fixtureSetupSplitPairing(httpserver_split_callback_fixture_t *fixtur
 static void fixtureTeardownSplitPairing(httpserver_split_callback_fixture_t *fixture)
 {
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    httpserverSplitDestroyWorkers(ts);
     hmap_httpserver_split_t_drop(&ts->split_upload_map);
     hmap_httpserver_split_t_drop(&ts->split_download_map);
     mutexDestroy(&ts->split_upload_map_mutex);
@@ -515,7 +589,7 @@ static void captureSplitBody(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void finishDuringSplitPause(tunnel_t *t, line_t *main)
 {
     callbackCapturePause(t, main);
-    httpserverSplitDownStreamFinish(t->prev, main);
+    finishServiceFromNext(t, main);
 }
 
 static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
@@ -526,19 +600,214 @@ static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
     httpserverTunnelUpStreamPayload(t, l, buf);
 }
 
+typedef struct split_close_capture_s
+{
+    line_t  *upload;
+    line_t  *download;
+    unsigned upload_finishes;
+    unsigned download_finishes;
+    bool     originating_close;
+    bool     close_on_output;
+} split_close_capture_t;
+
+static split_close_capture_t *split_close_capture;
+
+static void captureTransportFinish(tunnel_t *t, line_t *l)
+{
+    split_close_capture_t *capture = split_close_capture;
+    twfRequire(! capture->originating_close, "transport Finish nested in the original close");
+    if (l == capture->upload)
+        ++capture->upload_finishes;
+    else
+    {
+        twfRequire(l == capture->download, "transport Finish used an uninitialized line");
+        ++capture->download_finishes;
+    }
+    recordOwnedTransportFinish(t, l);
+}
+
+static void captureFinalOutput(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    split_close_capture_t *capture = split_close_capture;
+    twfRequire(l == capture->download, "final response used the wrong transport");
+    twfRequire(! capture->originating_close, "final response nested in the original close");
+    twfRequire(sbufGetLength(buf) == 5 && memcmp(sbufGetRawPtr(buf), "0\r\n\r\n", 5) == 0,
+               "download did not end with one HTTP/1 terminator");
+    twfPrevPayload(t, l, buf);
+    if (capture->close_on_output)
+        finishOwnedTransport(t, l);
+}
+
+static const char kIncompleteUploadRequest[] =
+    "POST /upload?id=close HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\n\r\n";
+
+static line_t *setupSplitClose(httpserver_split_callback_fixture_t *fixture, split_close_capture_t *capture,
+                               const char *upload_request)
+{
+    fixtureSetupSplitPairing(fixture);
+    fixture->next->fnInitU = callbackCaptureReferencedInit;
+    fixture->next->fnFinU  = callbackCaptureFinish;
+    fixture->prev->fnFinD  = captureTransportFinish;
+    split_close_capture    = capture;
+    capture->upload        = createObservedTransport(fixture);
+    capture->download      = createObservedTransport(fixture);
+    httpserverSplitUpStreamInit(fixture->http, capture->upload);
+    httpserverSplitUpStreamInit(fixture->http, capture->download);
+    submitSplitRequest(fixture->http, capture->upload, upload_request);
+    submitSplitRequest(
+        fixture->http, capture->download, "GET /download?id=close HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    line_t *main = fixture->next_capture.lines[0];
+    twfRequire(main != NULL, "split close fixture did not pair");
+    return main;
+}
+
+static void teardownSplitClose(httpserver_split_callback_fixture_t *fixture, line_t *main)
+{
+    twfRequire(! lineIsAlive(main) && ! lineIsAlive(split_close_capture->upload) &&
+                   ! lineIsAlive(split_close_capture->download),
+               "split close left an owned line alive");
+    lineUnref(main);
+    lineUnref(split_close_capture->upload);
+    lineUnref(split_close_capture->download);
+    split_close_capture = NULL;
+    fixtureTeardownSplitPairing(fixture);
+}
+
+static void caseServiceFinishesSplit(bool close_on_output, bool download_closes_first)
+{
+    twfSetCase("HttpServer split settles its service line before the final download write");
+    httpserver_split_callback_fixture_t fixture;
+    split_close_capture_t               capture = {.close_on_output = close_on_output};
+    line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
+    sbuf_t                             *tail    = bufferpoolGetSmallBuffer(fixture.env.pool);
+    sbufWrite(tail, "tail", 4);
+    sbufSetLength(tail, 4);
+    tunnelPrevDownStreamPayload(fixture.next, main, tail);
+    twfRequireEqualText(fixture.prev_trace.seq, "pp", "response headers or tail did not precede the close");
+
+    fixture.prev->fnPayloadD  = captureFinalOutput;
+    capture.originating_close = true;
+    tunnelPrevDownStreamFinish(fixture.next, main);
+    capture.originating_close = false;
+    twfRequire(! lineIsAlive(main), "owned service line survived its Finish callback");
+    twfRequireLineStateZeroed(main, fixture.http, "owned service line retained split state");
+    twfRequireEqualText(fixture.prev_trace.seq, "pp", "service Finish delivered sibling work inline");
+    if (download_closes_first)
+        finishOwnedTransport(fixture.prev, capture.download);
+    dispatchSplitClose(&fixture);
+
+    twfRequireEqualText(fixture.next_capture.events, "I", "service received a reflected Finish");
+    twfRequireEqualText(fixture.prev_trace.seq,
+                        download_closes_first ? "ppf" : (close_on_output ? "pppf" : "pppff"),
+                        "final response and transport Finish order was incorrect");
+    twfRequire(capture.upload_finishes == 1 &&
+                   capture.download_finishes == (! close_on_output && ! download_closes_first),
+               "transport finished the wrong direction or finished twice");
+    teardownSplitClose(&fixture, main);
+}
+
+static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_refused)
+{
+    twfSetCase("HttpServer split shutdown settles deferred close in either owner order");
+    httpserver_split_callback_fixture_t fixture;
+    split_close_capture_t               capture = {0};
+    line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
+    if (timer_refused || server_stops_first)
+        twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
+    if (! server_stops_first)
+    {
+        capture.originating_close = true;
+        finishOwnedTransport(fixture.prev, capture.upload);
+        capture.originating_close = false;
+        twfRequire(lineIsAlive(main) && capture.download_finishes == 0,
+                   "upload Finish closed another line while its callback was active");
+        twfRequire(wloopNTimers(fixture.env.loop) == ! timer_refused, "unexpected split timer admission result");
+        if (! timer_refused)
+            twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
+        tunnelPrevDownStreamPause(fixture.next, main);
+        tunnelPrevDownStreamResume(fixture.next, main);
+        twfRequireEqualText(fixture.prev_trace.seq, "", "retired main mapped control to a closed upload");
+        finishOwnedTransport(fixture.prev, capture.download);
+    }
+    wloopQuiesceNormalWork(fixture.env.loop);
+    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+
+    twfRequireEqualText(fixture.next_capture.events, "IF", "shutdown lost or duplicated service Finish");
+    requireCallbacksOnLine(&fixture.next_capture, main, "shutdown used the wrong service line");
+    twfRequire(capture.upload_finishes == server_stops_first && capture.download_finishes == server_stops_first,
+               "shutdown did not settle the open transport directions exactly once");
+    teardownSplitClose(&fixture, main);
+}
+
+static void caseTransportFinishThenServiceFinish(void)
+{
+    twfSetCase("HttpServer split settles an independently finished service before deferred transport close");
+    httpserver_split_callback_fixture_t fixture;
+    split_close_capture_t               capture = {.originating_close = true};
+    line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
+    finishOwnedTransport(fixture.prev, capture.upload);
+    twfRequire(lineIsAlive(main), "transport Finish nested service Finish");
+    tunnelPrevDownStreamFinish(fixture.next, main);
+    capture.originating_close = false;
+    twfRequire(! lineIsAlive(main), "service owner's Finish did not settle the pending close");
+    twfRequireEqualText(fixture.prev_trace.seq, "", "transport notification escaped either originating close");
+    dispatchSplitClose(&fixture);
+    twfRequireEqualText(fixture.next_capture.events, "I", "deferred close reflected Finish to the service");
+    twfRequire(capture.upload_finishes == 0 && capture.download_finishes == 1,
+               "deferred close did not finish the one open transport direction");
+    teardownSplitClose(&fixture, main);
+}
+
+static void caseInBandRequestClosesService(bool chunked)
+{
+    twfSetCase("HttpServer split upload body end closes its owned service line");
+    httpserver_split_callback_fixture_t fixture;
+    split_close_capture_t               capture = {.originating_close = true};
+    const char                         *request =
+        chunked ? "POST /upload?id=close HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                        : "POST /upload?id=close HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    line_t *main = setupSplitClose(&fixture, &capture, request);
+    if (chunked)
+    {
+        twfRequire(lineIsAlive(main), "split service closed before the upload's final chunk");
+        submitSplitRequest(fixture.http, capture.upload, "0\r\n\r\n");
+    }
+    capture.originating_close = false;
+    twfRequire(! lineIsAlive(main), "split service survived upload completion");
+    twfRequireLineStateZeroed(main, fixture.http, "split service retained state after upload completion");
+    twfRequireEqualText(fixture.next_capture.events, "IF", "upload completion did not send one service Finish");
+    requireCallbacksOnLine(&fixture.next_capture, main, "upload completion notified the wrong service line");
+    twfRequireEqualText(fixture.prev_trace.seq, "", "upload completion delivered transport work inline");
+    finishOwnedTransport(fixture.prev, capture.upload);
+    twfRequire(lineIsAlive(capture.download), "upload transport Finish closed its download too soon");
+
+    uint8_t bytes[1024];
+    fixture.prev_trace.capture          = bytes;
+    fixture.prev_trace.capture_capacity = sizeof(bytes);
+    dispatchSplitClose(&fixture);
+    twfRequireEqualText(fixture.prev_trace.seq, "ppf", "download did not finish its response after upload retirement");
+    twfRequire(fixture.prev_trace.capture_len > 5 &&
+                   memcmp(bytes + fixture.prev_trace.capture_len - 5, "0\r\n\r\n", 5) == 0,
+               "download response terminator was lost");
+    twfRequire(capture.upload_finishes == 0 && capture.download_finishes == 1,
+               "download completion renotified the uploaded request");
+    teardownSplitClose(&fixture, main);
+}
+
 static void casePendingDownloadPressure(bool download_first, bool cancel_before_pairing,
                                         TunnelFlowRoutinePause during_init, bool finish_on_pause, const char *expected)
 {
     twfSetCase("HttpServer split preserves the pending download Pause across pairing");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD     = recordOwnedTransportFinish;
     fixture.next->fnInitU    = signalDuringSplitInit;
     fixture.next->fnPayloadU = captureSplitBody;
     if (finish_on_pause)
         fixture.next->fnPauseU = finishDuringSplitPause;
     signal_during_main_init = during_init;
-    line_t *upload          = twfLineCreate(fixture.http->lstate_size);
-    line_t *download        = twfLineCreate(fixture.http->lstate_size);
+    line_t *upload          = createObservedTransport(&fixture);
+    line_t *download        = createObservedTransport(&fixture);
     httpserverSplitUpStreamInit(fixture.http, upload);
     httpserverSplitUpStreamInit(fixture.http, download);
     const char *get  = "GET /download?id=hold HTTP/1.1\r\nHost: example.test\r\n\r\n";
@@ -559,7 +828,9 @@ static void casePendingDownloadPressure(bool download_first, bool cancel_before_
     twfRequireEqualText(fixture.next_capture.events, expected, "pressure was lost, stale or replayed after body");
     if (finish_on_pause)
     {
-        twfRequire(lineIsAlive(upload) && lineIsAlive(download), "fixture must keep both borrowed transports live");
+        twfRequire(lineIsAlive(upload) && lineIsAlive(download), "service Finish closed a transport inline");
+        twfRequireEqualU32(fixture.prev_trace.prev_finish, 0, "pairing notified a sibling during the main Finish");
+        dispatchSplitClose(&fixture);
         twfRequireLineStateZeroed(upload, fixture.http, "Finish during Pause left upload HTTP state");
         twfRequireLineStateZeroed(download, fixture.http, "Finish during Pause left download HTTP state");
         twfRequireEqualU32(fixture.prev_trace.prev_finish, 2, "pairing repeated Finish on a retired transport");
@@ -567,10 +838,11 @@ static void casePendingDownloadPressure(bool download_first, bool cancel_before_
     else
     {
         requireCallbacksOnLine(&fixture.next_capture, ls->split_main_line, "split pressure crossed on the wrong line");
-        httpserverSplitDownStreamFinish(fixture.http, ls->split_main_line);
+        finishServiceFromNext(fixture.next, ls->split_main_line);
+        dispatchSplitClose(&fixture);
     }
-    twfLineDestroy(upload);
-    twfLineDestroy(download);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
     fixtureTeardownSplitPairing(&fixture);
 }
 
@@ -579,10 +851,11 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
     twfSetCase("HttpServer paired split progressively drains a 1 GiB declared chunk");
     httpserver_split_callback_fixture_t fixture;
     fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD     = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = waitingBody;
 
-    line_t *upload   = twfLineCreate(fixture.http->lstate_size);
-    line_t *download = twfLineCreate(fixture.http->lstate_size);
+    line_t *upload   = createObservedTransport(&fixture);
+    line_t *download = createObservedTransport(&fixture);
     httpserverSplitUpStreamInit(fixture.http, upload);
     httpserverSplitUpStreamInit(fixture.http, download);
     waiting_bytes = waiting_depth = waiting_max_depth = 0;
@@ -630,11 +903,12 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
                    "paired split retained unbounded chunk input");
     }
     twfRequireEqualU32(waiting_max_depth, 1, "pair-triggered upload recursively entered body delivery");
-    httpserverSplitDownStreamFinish(fixture.http, main_line);
+    finishServiceFromNext(fixture.next, main_line);
+    dispatchSplitClose(&fixture);
     twfRequireLineStateZeroed(upload, fixture.http, "paired upload retained state after Finish");
     twfRequireLineStateZeroed(download, fixture.http, "paired download retained state after Finish");
-    twfLineDestroy(upload);
-    twfLineDestroy(download);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
     fixtureTeardownSplitPairing(&fixture);
     waiting_nested_after = waiting_nested_length = 0;
     waiting_http                                 = NULL;
@@ -814,6 +1088,15 @@ static void caseMigrationReplay(bool nested_input, bool paused, migration_result
 
 int main(void)
 {
+    caseServiceFinishesSplit(false, false);
+    caseServiceFinishesSplit(true, false);
+    caseServiceFinishesSplit(false, true);
+    caseInBandRequestClosesService(false);
+    caseInBandRequestClosesService(true);
+    caseSplitCloseDuringShutdown(false, false);
+    caseSplitCloseDuringShutdown(false, true);
+    caseSplitCloseDuringShutdown(true, false);
+    caseTransportFinishThenServiceFinish();
     caseMigrationReplay(false, true, kMigrationComplete, 2);
     caseMigrationReplay(true, true, kMigrationComplete, 4);
     caseMigrationReplay(true, false, kMigrationComplete, 4);
@@ -850,7 +1133,6 @@ int main(void)
     caseTransportRoleAbsorbsAllCallbacks(kHttpServerSplitRoleUpload,
                                          "HttpServer split upload transport callback boundary");
     caseInitializedRoleForwardsSameLine(kHttpServerSplitRoleNone, "HttpServer single-mode callback forwarding");
-    caseInitializedRoleForwardsSameLine(kHttpServerSplitRoleMain, "HttpServer split main-line callback forwarding");
     caseFinishedNextSuppressesBackpressure();
     return 0;
 }

@@ -49,6 +49,10 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
 {
+    if (ls->split_entry.next != NULL)
+    {
+        list_del(&ls->split_entry);
+    }
     httpserverCancelCloseDrain(ls);
     if (ls->session != NULL)
     {

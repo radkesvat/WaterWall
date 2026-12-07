@@ -157,6 +157,11 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);
+    if (ls->split_retiring)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     lineRef(l);
     const http_receive_result_t admitted = httpReceiveAdmit(&ls->receive, lineGetBufferPool(l), buf);
     if (admitted == kHttpReceiveRejected)
@@ -190,7 +195,7 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
     {
         processPayload(t, l, slice);
-        if (! lineIsAlive(l) || ls->line == NULL)
+        if (! lineIsAlive(l) || ls->line == NULL || ls->split_retiring)
         {
             lineUnref(l);
             return;

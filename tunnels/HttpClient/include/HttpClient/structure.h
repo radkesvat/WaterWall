@@ -8,6 +8,7 @@
 
 #include "http2_def.h"
 #include "http_def.h"
+#include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
 typedef enum httpclient_version_mode_e
@@ -66,9 +67,16 @@ typedef enum httpclient_line_role_e
 
 struct httpclient_lstate_s;
 
+typedef struct httpclient_worker_state_s
+{
+    struct httpclient_lstate_s *owned_lines;
+    struct list_head            split_closes;
+    wtimer_t                   *split_close_timer;
+} httpclient_worker_state_t;
+
 typedef struct httpclient_tstate_s
 {
-    struct httpclient_lstate_s **carrier_heads;
+    httpclient_worker_state_t   *workers;
     uint32_t                     close_drain_timeout_ms;
     wid_t                        worker_count;
     atomic_bool                  stopping;
@@ -165,8 +173,12 @@ typedef struct httpclient_lstate_s
     line_t                 *split_main_line;
     line_t                 *split_upload_line;
     line_t                 *split_download_line;
+    struct list_node        split_close_node;
     char                    split_id[48];
 
+    bool split_retiring : 1;
+    bool split_send_final_chunk : 1;
+    bool split_upload_started : 1;
     bool startup_in_progress : 1;
     bool h2_sending : 1;
     bool close_driving : 1;
@@ -252,7 +264,8 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application);
 void httpclientStartTransport(tunnel_t *t, line_t *l);
 void httpclientCarrierClose(tunnel_t *t, line_t *carrier);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
-void httpclientCarrierUnlink(httpclient_lstate_t *ls);
+void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
+void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
 void httpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
@@ -302,6 +315,8 @@ void httpclientSplitDownStreamFinish(tunnel_t *t, line_t *l);
 void httpclientSplitProcessDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpclientSplitRejectInput(tunnel_t *t, line_t *l);
+void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful);
+void httpclientSplitStop(tunnel_t *t, line_t *line, bool graceful);
 
 /* Render field lengths only: request paths and peer header values may contain
  * credentials or control bytes that must not enter diagnostic records. */

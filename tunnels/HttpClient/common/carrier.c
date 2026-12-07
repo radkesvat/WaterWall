@@ -15,19 +15,33 @@ bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts)
     return true;
 }
 
-void httpclientCarrierUnlink(httpclient_lstate_t *ls)
+void httpclientOwnedLineRegister(httpclient_lstate_t *ls)
 {
-    if (ls->line_role != kHttpClientLineCarrier)
+    httpclient_tstate_t *ts  = tunnelGetState(ls->tunnel);
+    const wid_t          wid = lineGetWID(ls->line);
+    assert(currentThreadOwnsWorker(wid) && wid < ts->worker_count);
+    httpclient_worker_state_t *ws = &ts->workers[wid];
+    ls->inventory_next            = ws->owned_lines;
+    if (ls->inventory_next != NULL)
+        ls->inventory_next->inventory_prev = ls;
+    ws->owned_lines = ls;
+}
+
+void httpclientOwnedLineUnlink(httpclient_lstate_t *ls)
+{
+    if (ls->line_role != kHttpClientLineCarrier && ls->split_role != kHttpClientSplitRoleUpload &&
+        ls->split_role != kHttpClientSplitRoleDownload)
         return;
     httpclient_tstate_t *ts  = tunnelGetState(ls->tunnel);
     const wid_t          wid = lineGetWID(ls->line);
     assert(currentThreadOwnsWorker(wid) && wid < ts->worker_count);
+    httpclient_worker_state_t *ws = &ts->workers[wid];
     if (ls->inventory_prev != NULL)
         ls->inventory_prev->inventory_next = ls->inventory_next;
     else
     {
-        assert(ts->carrier_heads[wid] == ls);
-        ts->carrier_heads[wid] = ls->inventory_next;
+        assert(ws->owned_lines == ls);
+        ws->owned_lines = ls->inventory_next;
     }
     if (ls->inventory_next != NULL)
         ls->inventory_next->inventory_prev = ls->inventory_prev;
@@ -38,16 +52,18 @@ void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
     httpclient_lstate_t *ls = lineGetState(carrier, t);
     assert(ls->line_role == kHttpClientLineCarrier);
     lineRef(carrier);
-    line_t *application = ls->application_line;
-    bool    send_next   = ! ls->next_finished;
+    line_t              *application = ls->application_line;
+    httpclient_lstate_t *app_ls      = NULL;
+    const bool           send_next   = ! ls->next_finished;
     if (application != NULL)
     {
         lineRef(application);
-        httpclient_lstate_t *app_ls = lineGetState(application, t);
+        app_ls = lineGetState(application, t);
         assert(app_ls->carrier_line == carrier);
+        /* Closing next can independently finish the application through prev.
+         * Keep its role available to that Finish after removing the carrier. */
         app_ls->carrier_line = NULL;
         ls->application_line = NULL;
-        httpclientLinestateDestroy(app_ls);
     }
     httpclientLinestateDestroy(ls);
     if (send_next)
@@ -55,8 +71,11 @@ void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
     lineDestroy(carrier);
     if (application != NULL)
     {
-        if (lineIsAlive(application))
+        if (lineIsAlive(application) && app_ls->line_role == kHttpClientLineApplication)
+        {
+            httpclientLinestateDestroy(app_ls);
             tunnelPrevDownStreamFinish(t, application);
+        }
         lineUnref(application);
     }
     lineUnref(carrier);
@@ -86,11 +105,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
 
     lineCopyContext(carrier, application);
 
-    assert(wid < ts->worker_count);
-    ls->inventory_next = ts->carrier_heads[wid];
-    if (ls->inventory_next != NULL)
-        ls->inventory_next->inventory_prev = ls;
-    ts->carrier_heads[wid] = ls;
+    httpclientOwnedLineRegister(ls);
 
     lineRef(carrier);
     httpclientStartTransport(t, carrier);
@@ -117,9 +132,24 @@ void httpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t 
 
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
-    httpclient_tstate_t *ts = tunnelGetState(t);
-    while (ts->carrier_heads[wid] != NULL)
-        httpclientCarrierClose(t, ts->carrier_heads[wid]->line);
+    httpclient_tstate_t       *ts       = tunnelGetState(t);
+    httpclient_worker_state_t *ws       = &ts->workers[wid];
+    const bool                 graceful = context != NULL && context->close_policy == kWwLifecycleCloseGraceful;
+    if (ws->split_close_timer != NULL)
+    {
+        wtimerDelete(ws->split_close_timer);
+        ws->split_close_timer = NULL;
+    }
+    while (ws->owned_lines != NULL)
+    {
+        httpclientSplitDrainCloses(ws, graceful);
+        httpclient_lstate_t *ls = ws->owned_lines;
+        if (ls == NULL)
+            break;
+        if (ls->line_role == kHttpClientLineCarrier)
+            httpclientCarrierClose(t, ls->line);
+        else
+            httpclientSplitStop(t, ls->line, graceful);
+    }
 }

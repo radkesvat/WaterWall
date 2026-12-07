@@ -9,8 +9,12 @@ void httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
     httpclient_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < ts->worker_count; ++wid)
-        assert(ts->carrier_heads[wid] == NULL);
-    memoryFree(ts->carrier_heads);
+    {
+        assert(ts->workers[wid].owned_lines == NULL);
+        assert(list_empty(&ts->workers[wid].split_closes));
+        assert(ts->workers[wid].split_close_timer == NULL);
+    }
+    memoryFree(ts->workers);
 
     if (ts->cbs != NULL)
     {

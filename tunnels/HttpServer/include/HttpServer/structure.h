@@ -9,6 +9,7 @@
 
 #include "http2_def.h"
 #include "http_def.h"
+#include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
 #define i_type hmap_httpserver_split_t      // NOLINT
@@ -61,6 +62,21 @@ typedef enum httpserver_split_placement_e
     kHttpServerSplitPlacementPath   = 3
 } httpserver_split_placement_t;
 
+typedef enum httpserver_split_close_e
+{
+    kHttpServerSplitCloseNone,
+    kHttpServerSplitCloseFinish,
+    kHttpServerSplitCloseResponse
+} httpserver_split_close_t;
+
+typedef struct httpserver_split_worker_s
+{
+    struct list_head main_lines;
+    struct list_head pending_close;
+    wtimer_t        *close_timer;
+    bool             stopping;
+} httpserver_split_worker_t;
+
 typedef struct httpserver_lstate_s
 {
     tunnel_t *tunnel;
@@ -101,6 +117,8 @@ typedef struct httpserver_lstate_s
     line_t                 *split_download_line;
     buffer_queue_t          split_pending_up;
     hash_t                  split_hash;
+    struct list_head         split_entry;
+    httpserver_split_close_t split_close;
 
     bool h1_headers_parsed : 1;
     bool h1_request_finished : 1;
@@ -171,6 +189,8 @@ typedef struct httpserver_tstate_s
     wmutex_t                split_download_map_mutex;
     hmap_httpserver_split_t split_upload_map;
     hmap_httpserver_split_t split_download_map;
+    httpserver_split_worker_t *split_workers;
+    wid_t                      split_worker_count;
 
     httpserver_version_mode_t      version_mode;
     httpserver_h1_transport_mode_t h1_transport_mode;
@@ -264,11 +284,15 @@ bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
 void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
 
 bool httpserverSplitIsEnabled(tunnel_t *t);
+void httpserverSplitInitWorkers(httpserver_tstate_t *ts);
+void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts);
+void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void httpserverSplitUpStreamInit(tunnel_t *t, line_t *l);
 void httpserverSplitUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitUpStreamFinish(tunnel_t *t, line_t *l);
 void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpserverSplitDownStreamFinish(tunnel_t *t, line_t *l);
+void httpserverSplitFinishRequest(tunnel_t *t, line_t *main);
 
 static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 {

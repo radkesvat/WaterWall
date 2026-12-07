@@ -530,28 +530,6 @@ static bool httpserverForwardUpstreamPayload(tunnel_t *t, line_t *l, httpserver_
     return lineIsAlive(l) && httpserverLinestateIsActive(ls) && httpserverUpstreamTargetLine(ls, l) == target;
 }
 
-static void httpserverForwardUpstreamFinish(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
-{
-    line_t *target = httpserverUpstreamTargetLine(ls, l);
-    if (! lineIsAlive(target))
-    {
-        return;
-    }
-
-    /*
-     * A split upload targets the created main line rather than l. Keep the
-     * finished marker on that target so splitCloseMain cannot send Finish twice.
-     */
-    httpserver_lstate_t *target_ls = lineGetState(target, t);
-    if (target_ls->next_finished)
-    {
-        return;
-    }
-    target_ls->next_finished = true;
-
-    tunnelNextUpStreamFinish(t, target);
-}
-
 static const char *statusReasonPhrase(int status_code)
 {
     const char *reason = httpStatusStr((enum http_status) status_code);
@@ -2392,7 +2370,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
             if (httpserverRequestEndReflectsFinish(ls))
             {
                 memoryFree(header_text);
-                httpserverForwardUpstreamFinish(t, l, ls);
+                httpserverSplitFinishRequest(t, ls->split_main_line);
                 return true;
             }
         }
@@ -2404,7 +2382,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         if (httpserverRequestEndReflectsFinish(ls))
         {
             memoryFree(header_text);
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
             return true;
         }
     }
@@ -2428,7 +2406,7 @@ bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, htt
         case kHttpChunkDone:
             ls->h1_request_finished = true;
             if (httpserverRequestEndReflectsFinish(ls))
-                httpserverForwardUpstreamFinish(t, l, ls);
+                httpserverSplitFinishRequest(t, ls->split_main_line);
             return true;
         case kHttpChunkData:
             if (! httpserverForwardUpstreamPayload(t, l, ls, body))
@@ -2450,7 +2428,7 @@ bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver
         if (ls->h1_body_mode == kHttpServerH1BodyNone && ls->h1_request_finished &&
             httpserverRequestEndReflectsFinish(ls))
         {
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
         }
         return true;
     }
@@ -2485,7 +2463,7 @@ bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver
         ls->h1_request_finished = true;
         if (httpserverRequestEndReflectsFinish(ls))
         {
-            httpserverForwardUpstreamFinish(t, l, ls);
+            httpserverSplitFinishRequest(t, ls->split_main_line);
         }
         return true;
     }

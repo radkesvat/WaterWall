@@ -299,6 +299,11 @@ bool httpserverDrainSplitInput(tunnel_t *t, line_t *l)
 void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->split_close != kHttpServerSplitCloseNone)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     lineRef(l);
     const http_receive_result_t admitted = httpReceiveAdmit(&ls->receive, lineGetBufferPool(l), buf);
     if (admitted == kHttpReceiveRejected)
