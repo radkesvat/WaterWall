@@ -182,7 +182,7 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
 
     if (close_next && LIKELY(lineIsAlive(l)))
     {
-        if (use_target && target != NULL)
+        if (use_target)
         {
             tunnelUpStreamFin(target, l);
         }

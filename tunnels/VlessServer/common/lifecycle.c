@@ -113,7 +113,7 @@ static void vlessserverCloseLine(tunnel_t *t, line_t *l, vlessserver_close_origi
 
     if (close_next)
     {
-        if (use_target && target != NULL)
+        if (use_target)
         {
             tunnelUpStreamFin(target, l);
         }
