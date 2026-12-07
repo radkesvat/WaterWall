@@ -75,6 +75,14 @@ typedef bool (*TunnelSolvedTopologyFn)(tunnel_t *, tunnel_chain_t *chain);
 typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
+/*
+ * When closing one line affects siblings, publish which members are closing and
+ * detach retiring associations before calling out. If a sibling notification can
+ * lead back into the original line's active close, deliver it only after that
+ * close returns. The same ordering applies on queue refusal and shutdown.
+ * The owner receiving Finish on its own normal line must still return with that
+ * line logically dead. See Part 2, "Sibling notifications during Finish".
+ */
 typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
 /*
  * Pause/Resume are repeatable advisory notifications, not counted holds or a
