@@ -143,12 +143,22 @@ void disturberPacketLineFinish(tunnel_t *t, line_t *l, disturber_payload_directi
 
 static void disturberCloseNormalLine(tunnel_t *t, line_t *l)
 {
-    disturber_lstate_t *ls = lineGetState(l, t);
-
+    disturber_lstate_t *ls             = lineGetState(l, t);
+    const bool          init_from_next = ls->init_from_next;
     disturberLinestateDestroy(l, ls);
 
-    tunnelNextUpStreamFinish(t, l);
-    tunnelPrevDownStreamFinish(t, l);
+    /* Finish the side that received Init before notifying the owner. */
+    if (init_from_next)
+    {
+        if (lineCallWithRef(l, tunnelPrevDownStreamFinish, t))
+        {
+            tunnelNextUpStreamFinish(t, l);
+        }
+    }
+    else if (lineCallWithRef(l, tunnelNextUpStreamFinish, t))
+    {
+        tunnelPrevDownStreamFinish(t, l);
+    }
 }
 
 void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_payload_direction_e direction)

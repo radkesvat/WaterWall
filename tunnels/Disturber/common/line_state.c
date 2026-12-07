@@ -39,6 +39,7 @@ static void disturberDirectionLinestateInitialize(disturber_direction_lstate_t *
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts)
 {
+    ls->init_from_next = false;
     disturberDirectionLinestateInitialize(&ls->upstream, ts);
     disturberDirectionLinestateInitialize(&ls->downstream, ts);
 }

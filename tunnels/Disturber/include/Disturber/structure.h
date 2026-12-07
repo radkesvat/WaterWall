@@ -40,6 +40,7 @@ typedef struct disturber_lstate_s
 {
     disturber_direction_lstate_t upstream;
     disturber_direction_lstate_t downstream;
+    bool                         init_from_next;
 } disturber_lstate_t;
 
 typedef enum disturber_payload_direction_e
