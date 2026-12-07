@@ -7,8 +7,8 @@
  * client transports and the server application are owned by the tested nodes.
  * Cases: settings and malformed wire input, lane counts, fragmented/reordered
  * duplex data, server-first output and immediate close, byte/frame credit,
- * Close overtaking data, transport loss, quiescence, synchronous Resume payload
- * and rejection.
+ * Close overtaking data, transport loss, sibling Finish, quiescence,
+ * synchronous Resume payload and rejection.
  * Checks: exact application bytes and callback targets, all owned lines dead,
  * cleared line state, balanced references, and complete buffer settlement.
  * Limits: no sockets, worker migration, or throughput claims; namespace
@@ -58,19 +58,22 @@ typedef struct fixture_s
     node_t           client_node, server_node;
     tunnel_t        *client, *server_wrapper, *server;
     tunnel_t        *application, *client_transport, *server_transport, *backend;
+    tunnel_t        *server_middle;
     line_t          *client_main, *server_main;
+    line_t          *original_server_close;
     lane_t           lanes[kMaxLanes];
     unsigned         lane_count, expected_lanes;
     unsigned         backend_inits, app_established, app_finishes, backend_finishes;
     unsigned         app_pauses, app_resumes, backend_pauses, backend_resumes;
     uint8_t          upload[kCaptureCapacity], download[kCaptureCapacity];
     size_t           upload_length, download_length, server_first_length;
+    size_t           upload_at_finish, download_at_finish;
     bool             reject_backend_init, reject_application_est, reject_backend_payload;
     bool             reject_application_payload, server_first, finish_server_first;
     bool             application_resume_payload, backend_resume_payload, finish_resume_payload;
     bool             retire_application_during_transport_finish, retire_backend_during_transport_finish;
     bool             reject_upload_output, reject_download_output;
-    bool             injected_finish;
+    bool             injected_finish, server_close_active;
     unsigned         wire_splice[2], wire_ordinary[2], application_splice[2];
 } fixture_t;
 
@@ -199,6 +202,14 @@ static void serverTransportFinish(tunnel_t *t, line_t *line)
     twfRequire(++lane->server_finishes == 1, "server transport received duplicate Finish");
     enqueue(&lane->download, NULL, true, false);
     lineDestroy(line);
+    /* A shared owner losing a sibling can close the original lane while its
+     * middle tunnel is still waiting for the first Finish to return. */
+    line_t *original = f.original_server_close;
+    if (original && line != original && lineIsAlive(original))
+    {
+        tunnelNextUpStreamFinish(t, original);
+        lineDestroy(original);
+    }
     if (f.retire_backend_during_transport_finish && ! f.injected_finish && f.server_main != NULL &&
         lineIsAlive(f.server_main))
     {
@@ -212,6 +223,7 @@ static void applicationFinish(tunnel_t *t, line_t *line)
 {
     twfRequire(t == f.application && line == f.client_main, "application Finish used wrong line");
     ++f.app_finishes;
+    f.download_at_finish = f.download_length;
     lineDestroy(line);
 }
 
@@ -219,6 +231,7 @@ static void backendFinish(tunnel_t *t, line_t *line)
 {
     twfRequire(t == f.backend && line == f.server_main, "backend Finish used wrong line");
     ++f.backend_finishes;
+    f.upload_at_finish = f.upload_length;
 }
 
 static void noop(tunnel_t *t, line_t *line)
@@ -513,7 +526,13 @@ static void pump(size_t fragment)
             progress |= deliver(n - 1, false, fragment);
         }
         if (! progress)
-            return;
+        {
+            /* Owner-loop Finish delivery can put more records on the wire. */
+            const int callbacks = wloopProcessEvents(f.env.loop, 2);
+            twfRequire(callbacks >= 0, "owner loop failed while delivering Finish");
+            if (callbacks == 0)
+                return;
+        }
     }
     twfRequire(false, "wire delivery failed to quiesce within a finite bound");
 }
@@ -571,6 +590,8 @@ static void teardown(void)
     tunnelDestroy(f.application);
     tunnelDestroy(f.client_transport);
     tunnelDestroy(f.server_transport);
+    if (f.server_middle)
+        tunnelDestroy(f.server_middle);
     tunnelDestroy(f.backend);
     tunnelchainDestroy(f.client_chain);
     tunnelchainDestroy(f.server_chain);
@@ -792,30 +813,38 @@ static void caseResumePayload(bool upload, bool finish)
     teardown();
 }
 
-static void caseTransportFailure(bool upload)
+static void caseTransportFailure(bool upload, unsigned index)
 {
-    twfSetCase("ConnectionStripe losing one transport closes the complete session");
+    twfSetCase("ConnectionStripe losing a control or data transport closes the complete session");
     setup(8);
     start(SIZE_MAX);
-    line_t *lost = upload ? f.lanes[3].server : f.lanes[3].client;
+    lane_t *lane = &f.lanes[index];
     if (upload)
     {
-        tunnelNextUpStreamFinish(f.server_transport, lost);
-        lineDestroy(lost);
+        tunnelNextUpStreamFinish(f.server_transport, lane->server);
+        twfRequire(lineIsAlive(lane->server), "server Stripe destroyed its borrowed transport");
+        lineDestroy(lane->server);
     }
     else
-        tunnelPrevDownStreamFinish(f.client_transport, lost);
+    {
+        tunnelPrevDownStreamFinish(f.client_transport, lane->client);
+        twfRequire(! lineIsAlive(lane->client), "client Stripe left its lost owned transport alive on return");
+        twfRequire(f.lanes[(index + 1) % f.lane_count].client_finishes == 1,
+                   "client Stripe deferred a sibling after settling its owned transport");
+    }
     pump(SIZE_MAX);
     twfRequire(! lineIsAlive(f.client_main) && ! lineIsAlive(f.server_main),
                "unexpected transport loss left its application alive");
     twfRequire(f.app_finishes == 1 && f.backend_finishes == 1,
                "transport loss did not finish both applications exactly once");
+    twfRequire((upload ? lane->server_finishes : lane->client_finishes) == 0,
+               "transport loss reflected Finish to the source on the same line");
     teardown();
 }
 
 static void caseSiblingFinishReentry(bool client)
 {
-    twfSetCase("ConnectionStripe sibling Finish may synchronously retire the still-published application");
+    twfSetCase("ConnectionStripe sibling Finish can retire the application without a reflected Finish");
     setup(8);
     start(SIZE_MAX);
     f.retire_application_during_transport_finish = client;
@@ -833,6 +862,81 @@ static void caseSiblingFinishReentry(bool client)
     twfRequire((client ? f.app_finishes : f.backend_finishes) == 0,
                "outer transport cleanup reflected Finish toward the reentrantly finished application");
     teardown();
+}
+
+static void serverMiddleUpstreamFinish(tunnel_t *t, line_t *line)
+{
+    if (line == f.original_server_close)
+    {
+        /* This middle already sent Finish to Stripe on the original lane. */
+        twfRequire(! f.server_close_active, "sibling Finish reentered the original transport close from its owner");
+        return;
+    }
+    tunnelNextUpStreamFinish(t, line);
+}
+
+typedef enum
+{
+    kSiblingNormal,
+    kSiblingAdmissionClosed,
+    kSiblingTimerQuiesced,
+} server_sibling_mode_t;
+
+static void caseServerSiblingFinish(server_sibling_mode_t mode)
+{
+    twfSetCase(mode == kSiblingNormal ? "server Stripe defers sibling Finish and skips an already-finished line"
+               : mode == kSiblingAdmissionClosed ? "server Stripe drains siblings when close cannot queue a turn"
+                                                 : "server Stripe drains siblings when an admitted turn is quiesced");
+    setup(3);
+    f.server_middle = tunnelCreate(NULL, 0, 0);
+    twfRequire(f.server_middle != NULL, "failed to create the test transport middle");
+    f.server_middle->fnInitU    = tunnelNextUpStreamInit;
+    f.server_middle->fnPayloadU = tunnelNextUpStreamPayload;
+    f.server_middle->fnPayloadD = tunnelPrevDownStreamPayload;
+    f.server_middle->fnEstD     = tunnelPrevDownStreamEst;
+    f.server_middle->fnFinU     = serverMiddleUpstreamFinish;
+    f.server_middle->fnFinD     = tunnelPrevDownStreamFinish;
+    tunnelBind(f.server_transport, f.server_middle);
+    tunnelBind(f.server_middle, f.server_wrapper);
+    start(SIZE_MAX);
+
+    f.original_server_close = f.lanes[1].server;
+    f.server_close_active   = true;
+    if (mode == kSiblingAdmissionClosed)
+        discard wloopRequestQuiesce(f.env.loop);
+    tunnelNextUpStreamFinish(f.server_middle, f.original_server_close);
+    twfRequire(lineIsAlive(f.original_server_close), "server Stripe destroyed its borrowed original transport");
+    tunnelPrevDownStreamFinish(f.server_middle, f.original_server_close);
+    f.server_close_active = false;
+    twfRequire(! lineIsAlive(f.original_server_close) && f.lanes[1].server_finishes == 1 &&
+                   f.lanes[0].server_finishes == 0 && f.lanes[2].server_finishes == 0,
+               "the original owner must settle its line before Stripe notifies sibling transports");
+
+    if (mode == kSiblingNormal)
+    {
+        tunnelNextUpStreamFinish(f.server_middle, f.lanes[2].server);
+        tunnelPrevDownStreamFinish(f.server_middle, f.lanes[2].server);
+        twfRequire(! lineIsAlive(f.lanes[2].server) && f.lanes[2].server_finishes == 1,
+                   "the second lane's owner must finish it before the deferred turn");
+        for (unsigned turn = 0; turn < 10 && f.lanes[0].server_finishes == 0; ++turn)
+            discard wloopProcessEvents(f.env.loop, 2);
+        twfRequire(f.lanes[0].server_finishes == 1 && f.lanes[2].server_finishes == 1,
+                   "deferred close must finish the remaining lane exactly once and skip the closed lane");
+        twfRequire(f.backend_finishes == 1 && ! lineIsAlive(f.server_main),
+                   "deferred close did not settle the owned service line");
+    }
+    else
+    {
+        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+        discard                       wloopRequestQuiesce(f.env.loop);
+        f.server->onWorkerQuiesce(f.server, 0, context);
+        discard wloopProcessEvents(f.env.loop, 2);
+        twfRequire(f.lanes[0].server_finishes == 0 && f.lanes[2].server_finishes == 0 && f.backend_finishes == 0,
+                   "quiescence dispatched normal sibling notifications before worker Stop");
+    }
+    teardown();
+    twfRequire(f.lanes[0].server_finishes == 1 && f.lanes[2].server_finishes == 1 && f.backend_finishes == 1,
+               "sibling close did not settle the surviving lanes and service exactly once");
 }
 
 static void caseCloseOvertakesData(bool upload)
@@ -863,6 +967,8 @@ static void caseCloseOvertakesData(bool upload)
     requirePattern(upload, length, 91);
     twfRequire((upload ? f.backend_finishes : f.app_finishes) == 1,
                "complete final offset did not finish the destination exactly once");
+    twfRequire((upload ? f.upload_at_finish : f.download_at_finish) == length,
+               "destination received Finish before it had every accepted application byte");
     teardown();
 }
 
@@ -1364,10 +1470,15 @@ static void runCases(void)
     caseCloseAfterQuiesce(true);
     caseCloseAfterQuiesce(false);
     caseJoinAfterQuiesce();
-    caseTransportFailure(true);
-    caseTransportFailure(false);
+    caseTransportFailure(true, 0);
+    caseTransportFailure(false, 0);
+    caseTransportFailure(true, 3);
+    caseTransportFailure(false, 3);
     caseSiblingFinishReentry(true);
     caseSiblingFinishReentry(false);
+    caseServerSiblingFinish(kSiblingNormal);
+    caseServerSiblingFinish(kSiblingAdmissionClosed);
+    caseServerSiblingFinish(kSiblingTimerQuiesced);
     for (unsigned mode = 0; mode < 6; ++mode)
         caseInvalidJoin(mode);
     for (unsigned mode = 0; mode < 5; ++mode)
