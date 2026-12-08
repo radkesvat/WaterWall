@@ -32,13 +32,12 @@ static void dnsLoggerHandleOnlyStdStream(int loglevel, const char *buf, int len)
 static void dnsLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     dnsLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(dns_logger, buf, len);
+    loggerWriteWithLevel(dns_logger, loglevel, buf, len);
 }
 
 static void dnsLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(dns_logger, buf, len);
+    loggerWriteWithLevel(dns_logger, loglevel, buf, len);
 }
 
 logger_t *getDnsLogger(void)

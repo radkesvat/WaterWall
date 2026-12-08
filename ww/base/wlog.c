@@ -189,6 +189,13 @@ static thread_local unsigned int s_producer_slot = kLogForeignSlot;
 // Preserve the write-through contract of legacy/custom loggerWrite handlers.
 static thread_local bool s_write_through = false;
 
+/* A nested logging operation may escalate urgency, but must never downgrade
+ * the write-through context established by an enclosing FATAL handler. */
+static inline bool loggerNeedsWriteThrough(int level)
+{
+    return level == LOG_LEVEL_FATAL || s_write_through;
+}
+
 static bool loggerWriterRegister(logger_t *logger);
 static void loggerWriterUnregister(logger_t *logger);
 static void loggerDrainRingsLocked(void);
@@ -1424,6 +1431,11 @@ void loggerWrite(logger_t *logger, const char *buf, int len)
     loggerWriteImpl(logger, buf, len, s_write_through, NULL);
 }
 
+void loggerWriteWithLevel(logger_t *logger, int level, const char *buf, int len)
+{
+    loggerWriteImpl(logger, buf, len, loggerNeedsWriteThrough(level), NULL);
+}
+
 /**
  * @brief Append one character to bounded output buffer.
  *
@@ -1717,7 +1729,7 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
             }
             mutexUnlock(&logger->handler_mutex_);
         }
-        loggerWriteImpl(logger, buf, len, level == LOG_LEVEL_FATAL, patches);
+        loggerWriteImpl(logger, buf, len, loggerNeedsWriteThrough(level), patches);
     }
     else if (handler)
     {
@@ -1725,7 +1737,7 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
         // without blocking logger configuration or formatting on mutex_.
         mutexLock(&logger->handler_mutex_);
         const bool write_through = s_write_through;
-        s_write_through          = level == LOG_LEVEL_FATAL;
+        s_write_through          = loggerNeedsWriteThrough(level);
         handler(level, buf, len);
         s_write_through = write_through;
         mutexUnlock(&logger->handler_mutex_);
@@ -1762,5 +1774,5 @@ void stderrLogger(int loglevel, const char *buf, int len)
 
 void fileLogger(int loglevel, const char *buf, int len)
 {
-    loggerWriteImpl(loggerGetDefaultLogger(), buf, len, loglevel == LOG_LEVEL_FATAL || s_write_through, NULL);
+    loggerWriteWithLevel(loggerGetDefaultLogger(), loglevel, buf, len);
 }

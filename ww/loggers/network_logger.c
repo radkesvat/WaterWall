@@ -33,13 +33,12 @@ static void networkLoggerHandleOnlyStdStream(int loglevel, const char *buf, int 
 static void networkLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     networkLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(network_logger, buf, len);
+    loggerWriteWithLevel(network_logger, loglevel, buf, len);
 }
 
 static void networkLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(network_logger, buf, len);
+    loggerWriteWithLevel(network_logger, loglevel, buf, len);
 }
 
 logger_t *getNetworkLogger(void)

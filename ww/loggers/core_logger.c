@@ -32,13 +32,12 @@ static void coreLoggerHandleOnlyStdStream(int loglevel, const char *buf, int len
 static void coreLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     coreLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(core_logger, buf, len);
+    loggerWriteWithLevel(core_logger, loglevel, buf, len);
 }
 
 static void coreLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(core_logger, buf, len);
+    loggerWriteWithLevel(core_logger, loglevel, buf, len);
 }
 
 logger_t *getCoreLogger(void)
