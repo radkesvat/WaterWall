@@ -16,6 +16,7 @@
 #include "loggers/internal_logger.h"
 
 #include "loggers/dns_logger.h"
+#include "wlog_internal.h"
 
 thread_local wid_t tl_wid = kInvalidWID;
 
@@ -65,11 +66,13 @@ void workerBindCurrentThread(worker_t *worker)
     }
 
     tl_wid      = wid;
+    loggerBindProducer(wid);
     worker->tid = getTID();
 }
 
 void workerUnbindCurrentThread(void)
 {
+    loggerUnbindProducer();
     tl_wid = kInvalidWID;
 }
 
