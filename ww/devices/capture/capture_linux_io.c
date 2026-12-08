@@ -472,9 +472,14 @@ static void captureReaderRun(capture_worker_reader_t *lane, worker_t *worker)
     quiescenceGateLeave(&generation->gate);
     if (shutdown)
     {
-        LOGE("CaptureDevice: worker %u receive/verdict failure: %s", (unsigned) worker->wid, strerror(errno));
+        const int error = errno;
+        LOGE("CaptureDevice: worker %u receive/verdict failure: %s", (unsigned) worker->wid, strerror(error));
         if (! requestProgramShutdown(1))
+        {
+            LOGF("CaptureDevice: worker %u receive/verdict failure: %s; orderly shutdown unavailable",
+                 (unsigned) worker->wid, strerror(error));
             abortProgramNow(1);
+        }
     }
 }
 

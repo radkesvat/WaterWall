@@ -445,6 +445,7 @@ startup_failed:
             signalmanagerArbitrateStartupFailure(startup_result.exit_code);
         if (request_result == kApplicationShutdownRequestUnavailable && ! applicationShutdownWasRequested())
         {
+            LOGF("Core: startup failed with status %d; orderly shutdown unavailable", startup_result.exit_code);
             abortProgramNow(startup_result.exit_code);
         }
     }

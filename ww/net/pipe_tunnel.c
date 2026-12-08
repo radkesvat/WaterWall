@@ -311,6 +311,7 @@ static void pipeEscalateRefusal(void)
      * race it and replace status zero with an operational failure. */
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
+        LOGF("PipeTunnel: required owner message was refused; orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }

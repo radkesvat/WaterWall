@@ -191,7 +191,10 @@ static void authScheduleFailure(vmessserver_auth_runtime_t *runtime, wid_t wid)
         return;
     LOGE("VmessServer: could not schedule required authentication work");
     if (! requestProgramShutdown(1))
+    {
+        LOGF("VmessServer: could not schedule required authentication work; orderly shutdown unavailable");
         abortProgramNow(1);
+    }
 }
 
 static void authPumpCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)

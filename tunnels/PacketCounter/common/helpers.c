@@ -367,6 +367,7 @@ void packetcounterFinalizeReport(tunnel_t *t, bool terminate_after_write)
          */
         if (! requestProgramShutdown(0))
         {
+            LOGF("PacketCounter: report written, but orderly shutdown unavailable");
             abortProgramNow(1);
         }
         return;

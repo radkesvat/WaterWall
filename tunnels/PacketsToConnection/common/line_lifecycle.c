@@ -139,6 +139,8 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
     LOGE("PacketsToConnection: required owner control '%s' was refused; flow detached", operation);
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
+        LOGF("PacketsToConnection: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
+             operation);
         abortProgramNow(1);
     }
     return aborted;

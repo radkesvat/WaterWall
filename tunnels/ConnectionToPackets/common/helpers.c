@@ -135,6 +135,8 @@ bool ctpRequiredControlRefusedLocked(tunnel_t *t, ctp_lstate_t *ls, const char *
     LOGE("ConnectionToPackets: required owner control '%s' was refused; flow detached", operation);
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
+        LOGF("ConnectionToPackets: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
+             operation);
         abortProgramNow(1);
     }
     return aborted;

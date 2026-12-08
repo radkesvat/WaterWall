@@ -584,6 +584,7 @@ static void tunReaderRun(tun_worker_reader_t *lane, worker_t *worker)
     quiescenceGateLeave(&generation->gate);
     if (shutdown && ! requestProgramShutdown(1))
     {
+        LOGF("TunDevice: native reader failed on worker %u; orderly shutdown unavailable", (unsigned) worker->wid);
         abortProgramNow(1);
     }
 }

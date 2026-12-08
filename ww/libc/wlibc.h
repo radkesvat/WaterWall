@@ -35,6 +35,9 @@ void initWLibc(void);
  * cleanup callback and is used for heap allocation failure, corrupted state,
  * or failures reached while arbitrary locks may still be held. Allocation
  * failure must not enter ordinary logging or request asynchronous cleanup.
+ * File logging below FATAL is asynchronous: at call sites where logging is
+ * safe, use a FATAL diagnostic before a deliberate hard abort. Do not flush
+ * loggers in abortProgramNow() itself.
  *
  */
 bool           requestProgramShutdown(int exit_code); // in signal_manager.c
