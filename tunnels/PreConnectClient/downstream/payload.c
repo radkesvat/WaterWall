@@ -22,6 +22,6 @@ void preconnectclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
              sbufGetLength(buf),
              (unsigned int) kPreConnectClientHeldBytes);
         lineReuseBuffer(l, buf);
-        preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
+        preconnectclientCloseSpare(spare, kPreConnectClientCloseHeldOverflow);
     }
 }

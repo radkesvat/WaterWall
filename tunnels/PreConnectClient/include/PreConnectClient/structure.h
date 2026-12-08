@@ -14,7 +14,7 @@ typedef struct preconnectclient_thread_box_s
     /* Opens reserved on this worker: queued or delayed messages plus spares waiting for Est. */
     uint32_t connecting_count;
     uint32_t ready_count;
-    /* Untaken spares lost to the far side since the last one reached Est. */
+    /* Failed unused spares since the last successful handoff or ready expiry. */
     uint32_t failure_streak;
 } preconnectclient_thread_box_t;
 
@@ -62,7 +62,8 @@ typedef enum preconnectclient_close_origin_e
 {
     kPreConnectClientCloseInternal = 0,
     kPreConnectClientCloseFromNext,
-    kPreConnectClientCloseFromPrev
+    kPreConnectClientCloseFromPrev,
+    kPreConnectClientCloseHeldOverflow
 } preconnectclient_close_origin_e;
 
 enum
