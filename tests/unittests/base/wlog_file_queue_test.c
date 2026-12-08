@@ -5,7 +5,7 @@
  * Cases: testStalledFileDoesNotBlockLogging, testStalledFileQueueIsBoundedAndReportsDrops,
  * testSyncFileWritesQueuedLines, testFatalLineReachesTheFileBeforeReturn, testFatalLineIsKeptWhenTheQueueIsFull,
  * testLinesAreWrittenDirectlyWhenTheWriterCannotStart, testFatalDiagnosticSurvivesImmediateAbort,
- * testErrorDiagnosticRemainsAsynchronous
+ * testErrorDiagnosticRemainsAsynchronous, testDirectFatalSurvivesImmediateAbort
  * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
  * lines reached the file out of order; written plus dropped lines do not add up;
  * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
@@ -17,6 +17,7 @@
  * CTest: waterwall.wlog_file_queue_unit
  */
 #include "loggers/network_logger.h"
+#include "loggers/internal_logger.h"
 
 #include "test_assert.h"
 
@@ -78,7 +79,8 @@ static bool fail_thread_create = false;
 
 // Used only in the forked hard-abort test: keep any asynchronous writer from
 // consuming its queue before the child exits. The parent never sets this flag.
-static bool hold_child_writer = false;
+static bool         hold_child_writer = false;
+static unsigned int held_child_writer_starts;
 
 static void *holdWriterUntilExit(void *userdata)
 {
@@ -101,6 +103,7 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
     }
     if (hold_child_writer)
     {
+        ++held_child_writer_starts;
         return __real_pthread_create(thread, attr, holdWriterUntilExit, NULL);
     }
     return __real_pthread_create(thread, attr, routine, arg);
@@ -572,6 +575,85 @@ static void testFatalDiagnosticSurvivesImmediateAbort(void)
     fixtureRemove(&fixture);
 }
 
+/* A custom handler may forward a FATAL message with a different severity.
+ * Keep the enclosing FATAL handler's write-through contract in that case. */
+static void fileLoggerAsError(int loglevel, const char *buf, int len)
+{
+    discard loglevel;
+    fileLogger(LOG_LEVEL_ERROR, buf, len);
+}
+
+/* Hold the writer so a direct call cannot pass by racing an asynchronous
+ * flush. Exercise a cold logger, a pending record, and a saturated queue.
+ * No orderly cleanup runs in the child. */
+static void testDirectFatalSurvivesImmediateAbort(int pending_lines, bool via_handler)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+
+    static const char fatal_line[] = "direct fatal diagnostic\n";
+    pid_t child = fork();
+    require(child >= 0, "could not fork the direct FATAL test");
+    if (child == 0)
+    {
+        hold_child_writer = true;
+        logger_t *logger = createInternalLogger(fixture.base, false);
+        require(logger != NULL, "could not create the default file logger");
+
+        char line[kBigLineSize];
+        for (int i = 0; i < pending_lines; ++i)
+        {
+            int size = floodLineSize(i);
+            renderLine(line, i, size);
+            fileLogger(LOG_LEVEL_ERROR, line, size);
+        }
+
+        if (via_handler)
+        {
+            loggerSetFormat(logger, "%s");
+            loggerSetHandler(logger, fileLoggerAsError);
+            loggerPrint(logger, LOG_LEVEL_FATAL, "direct fatal diagnostic");
+        }
+        else
+        {
+            fileLogger(LOG_LEVEL_FATAL, fatal_line, (int) sizeof(fatal_line) - 1);
+        }
+        require(held_child_writer_starts == (pending_lines > 0 ? 1U : 0U),
+                "direct FATAL unexpectedly started a writer or pending lines were not queued");
+        abortProgramNow(7);
+    }
+
+    int status = 0;
+    require(waitpid(child, &status, 0) == child, "could not wait for the direct FATAL child");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 7, "direct FATAL child returned the wrong exit status");
+
+    FILE *file = fopen(fixture.file, "r");
+    require(file != NULL, "direct FATAL was lost before hard abort");
+    const size_t capacity = DEFAULT_LOG_FILE_QUEUE_SIZE + 256;
+    char *data = calloc(1, capacity);
+    require(data != NULL, "could not allocate direct FATAL capture");
+    const size_t len = fread(data, 1, capacity - 1, file);
+    require(feof(file) && ! ferror(file), "could not read the complete direct FATAL log");
+    fclose(file);
+
+    const size_t fatal_len = sizeof(fatal_line) - 1;
+    require(len >= fatal_len && memcmp(data + len - fatal_len, fatal_line, fatal_len) == 0,
+            "direct FATAL did not reach the file after pending records");
+    const int written = checkLinesAndDrops(data, len - fatal_len, pending_lines);
+    require(written >= 0, "pending lines or drop counts before direct FATAL were incorrect");
+    if (pending_lines == kFloodLines)
+    {
+        require(written > 0 && written < pending_lines, "direct FATAL test did not saturate the queue");
+    }
+    else
+    {
+        require(written == pending_lines, "direct FATAL lost a pending line");
+    }
+
+    free(data);
+    fixtureRemove(&fixture);
+}
+
 static void *errorJobMain(void *userdata)
 {
     log_job_t *job = userdata;
@@ -583,25 +665,44 @@ static void *errorJobMain(void *userdata)
     return NULL;
 }
 
-/* ERROR is still a normal, asynchronous severity on the actual network
- * logger. A recoverable error must not stall a worker on the file sink. */
-static void testErrorDiagnosticRemainsAsynchronous(void)
+static void *directErrorJobMain(void *userdata)
+{
+    log_job_t *job = userdata;
+    static const char line[] = "recoverable error\n";
+    fileLogger(LOG_LEVEL_ERROR, line, (int) sizeof(line) - 1);
+    pthread_mutex_lock(&job->mutex);
+    job->done = true;
+    pthread_cond_signal(&job->cond);
+    pthread_mutex_unlock(&job->mutex);
+    return NULL;
+}
+
+/* A recoverable ERROR must not stall a worker on the file sink, whether
+ * emitted through the network logger or directly through fileLogger(). */
+static void testErrorDiagnosticRemainsAsynchronous(bool direct)
 {
     log_file_fixture_t fixture;
     fixtureCreate(&fixture);
     require(mkfifo(fixture.file, 0600) == 0, "could not create the FIFO");
 
-    logger_t *logger = createNetworkLogger(fixture.base, false);
-    require(logger != NULL, "could not create the network logger");
+    logger_t *logger = direct ? createInternalLogger(fixture.base, false) : createNetworkLogger(fixture.base, false);
+    require(logger != NULL, "could not create the file logger");
 
     pthread_t thread;
     log_job_t job;
-    require(logFromThreadWithRoutine(logger, 1, &thread, &job, errorJobMain),
+    require(logFromThreadWithRoutine(logger, 1, &thread, &job, direct ? directErrorJobMain : errorJobMain),
             "recoverable ERROR blocked on the stalled log file");
     logJobJoin(thread, &job);
 
     fifo_reader_t *reader = fifoReaderStart(fixture.file);
-    networkloggerDestroy();
+    if (direct)
+    {
+        loggerDestroyDefaultLogger();
+    }
+    else
+    {
+        networkloggerDestroy();
+    }
     fifoReaderFinish(reader);
     require(strstr(reader->data, "recoverable error") != NULL, "recoverable ERROR was lost after draining");
     readerFree(reader);
@@ -613,7 +714,12 @@ int main(void)
     testCaseSet("wlog_file_queue_test");
     atexit(fixtureRemoveAtExit);
     testFatalDiagnosticSurvivesImmediateAbort();
-    testErrorDiagnosticRemainsAsynchronous();
+    testDirectFatalSurvivesImmediateAbort(0, false);
+    testDirectFatalSurvivesImmediateAbort(1, false);
+    testDirectFatalSurvivesImmediateAbort(kFloodLines, false);
+    testDirectFatalSurvivesImmediateAbort(1, true);
+    testErrorDiagnosticRemainsAsynchronous(false);
+    testErrorDiagnosticRemainsAsynchronous(true);
     testStalledFileDoesNotBlockLogging();
     testStalledFileQueueIsBoundedAndReportsDrops();
     testSyncFileWritesQueuedLines();

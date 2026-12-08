@@ -764,13 +764,13 @@ static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len)
     mutexUnlock(&logger->write_mutex_);
 }
 
-void loggerWrite(logger_t *logger, const char *buf, int len)
+static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool write_through)
 {
     if (logger == NULL || buf == NULL || len <= 0)
     {
         return;
     }
-    if (s_write_through)
+    if (write_through)
     {
         loggerWriteFileNow(logger, buf, (size_t) len);
         return;
@@ -800,6 +800,11 @@ void loggerWrite(logger_t *logger, const char *buf, int len)
     }
     condvarSignal(&logger->queue_cond_);
     condmutexUnlock(&logger->queue_mutex_);
+}
+
+void loggerWrite(logger_t *logger, const char *buf, int len)
+{
+    loggerWriteImpl(logger, buf, len, s_write_through);
 }
 
 /**
@@ -1166,6 +1171,5 @@ void stderrLogger(int loglevel, const char *buf, int len)
 
 void fileLogger(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(loggerGetDefaultLogger(), buf, len);
+    loggerWriteImpl(loggerGetDefaultLogger(), buf, len, loglevel == LOG_LEVEL_FATAL || s_write_through);
 }

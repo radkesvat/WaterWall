@@ -120,6 +120,10 @@ WW_EXPORT void stderrLogger(int loglevel, const char *buf, int len);
 /**
  * @brief File sink that writes through the default logger.
  *
+ * FATAL messages write through on the calling thread, even when this sink is
+ * called directly rather than from a loggerPrint() handler. Other messages
+ * use the normal queue, unless invoked within a FATAL handler.
+ *
  * @param loglevel Message log level.
  * @param buf Rendered message bytes.
  * @param len Number of bytes in `buf`.
