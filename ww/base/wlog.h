@@ -185,6 +185,9 @@ WW_EXPORT int            loggerCheckWriteLevel(logger_t *logger, log_level_e lev
 /**
  * @brief Get the currently configured sink callback.
  *
+ * Built-in file callbacks honor FATAL write-through even when called
+ * directly. They accept already-formatted bytes, not a format string.
+ *
  * @param logger Logger instance.
  * @return Sink callback.
  */

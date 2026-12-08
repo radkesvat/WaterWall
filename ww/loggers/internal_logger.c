@@ -32,13 +32,12 @@ static void internalLoggerHandleOnlyStdStream(int loglevel, const char *buf, int
 static void internalLoggerHandleWithStdStream(int loglevel, const char *buf, int len)
 {
     internalLoggerHandleOnlyStdStream(loglevel, buf, len);
-    loggerWrite(internal_logger, buf, len);
+    loggerWriteWithLevel(internal_logger, loglevel, buf, len);
 }
 
 static void internalLoggerHandle(int loglevel, const char *buf, int len)
 {
-    discard loglevel;
-    loggerWrite(internal_logger, buf, len);
+    loggerWriteWithLevel(internal_logger, loglevel, buf, len);
 }
 
 logger_t *getInternalLogger(void)

@@ -9,7 +9,8 @@
  * testSharedWriterAndRingOrder, testWorkerRingSaturation, testDisabledAndReconfiguredFile,
  * testConcurrentFileReconfiguration, testDeferredClockAndCalendarRotation,
  * testCalendarRetentionAcrossDST, testFileErrorRateLimitAndRecovery,
- * testFullDeviceFlushAndClose, testShortWriteRecovery, testFatalFileErrorFallback
+ * testFullDeviceFlushAndClose, testShortWriteRecovery, testFatalFileErrorFallback,
+ * testReturnedBuiltinCallback, testNestedWriteThrough
  * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
  * lines reached the file out of order; written plus dropped lines do not add up;
  * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
@@ -1526,6 +1527,199 @@ static unsigned int countErrorText(const char *buf, const char *text)
     return count;
 }
 
+typedef struct builtin_sink_fixture_s
+{
+    logger_t *(*create)(const char *path, bool console);
+    logger_handler (*get)(void);
+} builtin_sink_fixture_t;
+
+static const builtin_sink_fixture_t s_builtin_sinks[] = {
+    {createCoreLogger, getCoreLoggerHandle},
+    {createDnsLogger, getDnsLoggerHandle},
+    {createInternalLogger, getInternalLoggerHandle},
+    {createNetworkLogger, getNetworkLoggerHandle},
+};
+
+/* Both public getter routes expose the actual sink. With the consumer held,
+ * ordinary ERROR must remain queued, a direct FATAL must drain it and force
+ * a flush, and a later ERROR must not inherit urgency. Check that the file
+ * contains exactly the accepted raw bytes after an immediate exit. */
+static void testReturnedBuiltinCallback(const builtin_sink_fixture_t *builtin, bool console, bool file_sync,
+                                        bool pending)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    const int capture = createErrorCapture();
+
+    static const char before[]        = "callback error before\n";
+    static const char fatal[]         = "callback fatal\n";
+    static const char after[]         = "callback error after\n";
+    static const char warm_expected[] = "callback error before\ncallback fatal\n";
+
+    pid_t child = fork();
+    require(child >= 0, "could not fork returned callback test");
+    if (child == 0)
+    {
+        discard redirectErrorCapture(capture);
+        hold_child_writer = true;
+        logger_t *logger  = builtin->create(fixture.base, console);
+        require(logger != NULL, "could not create built-in callback logger");
+        loggerEnableFileSync(logger, file_sync);
+        loggerSetFormat(logger, "unexpected prefix %s");
+        if (pending)
+        {
+            loggerBindProducer(7);
+        }
+        logger_handler sink = loggerGetHandle(logger);
+        require(sink != NULL && sink == builtin->get(), "built-in callback getters disagreed");
+
+        if (pending)
+        {
+            sink(LOG_LEVEL_ERROR, before, (int) sizeof(before) - 1);
+            require(held_child_writer_starts == 1, "ordinary returned callback did not start the writer");
+            require(access(fixture.file, F_OK) != 0 && errno == ENOENT,
+                    "ordinary returned callback was not asynchronous");
+        }
+
+        sink(LOG_LEVEL_FATAL, fatal, (int) sizeof(fatal) - 1);
+        require(held_child_writer_starts == (pending ? 1U : 0U),
+                "returned FATAL callback unexpectedly started a writer");
+        requireFileContents(fixture.file, pending ? warm_expected : fatal);
+
+        sink(LOG_LEVEL_ERROR, after, (int) sizeof(after) - 1);
+        require(held_child_writer_starts == 1, "ordinary callback after FATAL did not use the writer");
+        requireFileContents(fixture.file, pending ? warm_expected : fatal);
+        abortProgramNow(7);
+    }
+
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+            "returned built-in FATAL callback failed before immediate exit");
+    requireFileContents(fixture.file, pending ? warm_expected : fatal);
+    char data[256];
+    readErrorCapture(capture, data, sizeof(data));
+    if (console)
+    {
+        require(strcmp(data,
+                       pending ? "callback error before\ncallback fatal\ncallback error after\n"
+                               : "callback fatal\ncallback error after\n") == 0,
+                "returned callback did not preserve synchronous console delivery");
+    }
+    else
+    {
+        require(data[0] == '\0', "file-only callback unexpectedly wrote to the console");
+    }
+    close(capture);
+    fixtureRemove(&fixture);
+}
+
+static logger_t      *s_nested_target;
+static logger_t      *s_nested_inner;
+static logger_handler s_nested_sink;
+static const char    *s_nested_path;
+
+static void nestedRawHandler(int level, const char *buf, int len)
+{
+    discard level;
+    // The legacy raw API must still inherit the outer handler's urgency.
+    loggerWrite(s_nested_target, buf, len);
+}
+
+static void nestedOuterHandler(int level, const char *buf, int len)
+{
+    discard buf;
+    discard len;
+    if (level == LOG_LEVEL_FATAL)
+    {
+        loggerPrint(s_nested_inner, LOG_LEVEL_ERROR, "nested raw");
+        requireFileContents(s_nested_path, "pending\nnested raw\n");
+
+        // This separately catches a severity-aware helper that checks only
+        // the supplied severity, forgetting the enclosing FATAL scope.
+        static const char callback[] = "nested callback\n";
+        s_nested_sink(LOG_LEVEL_ERROR, callback, (int) sizeof(callback) - 1);
+        requireFileContents(s_nested_path, "pending\nnested raw\nnested callback\n");
+
+        loggerPrint(s_nested_target, LOG_LEVEL_ERROR, "nested builtin");
+        requireFileContents(s_nested_path, "pending\nnested raw\nnested callback\nnested builtin\n");
+
+        // A nested custom handler must restore the outer scope on return.
+        loggerWrite(s_nested_target, "outer raw\n", 10);
+        requireFileContents(s_nested_path, "pending\nnested raw\nnested callback\nnested builtin\nouter raw\n");
+    }
+    else
+    {
+        // A FATAL nested inside an ordinary handler escalates only for the
+        // nested call. The following ordinary callback stays asynchronous.
+        loggerPrint(s_nested_inner, LOG_LEVEL_FATAL, "escalated");
+        requireFileContents(s_nested_path,
+                            "pending\nnested raw\nnested callback\nnested builtin\nouter raw\nordinary\nescalated\n");
+        static const char after[] = "after escalation\n";
+        s_nested_sink(LOG_LEVEL_ERROR, after, (int) sizeof(after) - 1);
+        requireFileContents(s_nested_path,
+                            "pending\nnested raw\nnested callback\nnested builtin\nouter raw\nordinary\nescalated\n");
+    }
+}
+
+/* Nested ERRORs under FATAL must remain urgent through custom handlers,
+ * directly invoked callbacks, and the built-in formatting fast path. Test
+ * the reverse nesting too, so urgency cannot leak after a FATAL returns. */
+static void testNestedWriteThrough(bool console)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    const int         capture = createErrorCapture();
+    static const char expected[] =
+        "pending\nnested raw\nnested callback\nnested builtin\nouter raw\nordinary\nescalated\n";
+
+    pid_t child = fork();
+    require(child >= 0, "could not fork nested FATAL test");
+    if (child == 0)
+    {
+        discard redirectErrorCapture(capture);
+        hold_child_writer = true;
+        s_nested_target   = createNetworkLogger(fixture.base, console);
+        s_nested_inner    = loggerCreate();
+        logger_t *outer   = loggerCreate();
+        require(s_nested_target != NULL && s_nested_inner != NULL && outer != NULL,
+                "could not create nested logging fixture");
+        s_nested_sink = loggerGetHandle(s_nested_target);
+        s_nested_path = fixture.file;
+        require(s_nested_sink != NULL, "missing nested built-in callback");
+
+        loggerEnableFileSync(s_nested_target, 0);
+        loggerSetFormat(s_nested_target, "%s");
+        loggerSetFormat(s_nested_inner, "%s");
+        loggerSetFormat(outer, "%s");
+        loggerSetHandler(s_nested_inner, nestedRawHandler);
+        loggerSetHandler(outer, nestedOuterHandler);
+
+        loggerWrite(s_nested_target, "pending\n", 8);
+        require(held_child_writer_starts == 1, "nested FATAL fixture did not start a writer");
+        loggerPrint(outer, LOG_LEVEL_FATAL, "outer");
+        static const char after_outer[] = "pending\nnested raw\nnested callback\nnested builtin\nouter raw\n";
+        requireFileContents(fixture.file, after_outer);
+
+        // The outer FATAL has returned. An ordinary fast-path call must queue.
+        loggerPrint(s_nested_target, LOG_LEVEL_ERROR, "ordinary");
+        requireFileContents(fixture.file, after_outer);
+
+        loggerPrint(outer, LOG_LEVEL_ERROR, "ordinary outer");
+        requireFileContents(fixture.file, expected);
+        loggerWrite(s_nested_target, "after outer\n", 12);
+        requireFileContents(fixture.file, expected);
+        require(held_child_writer_starts == 1, "nested logging started another writer");
+        abortProgramNow(7);
+    }
+
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+            "nested FATAL write-through contract failed");
+    requireFileContents(fixture.file, expected);
+    close(capture);
+    fixtureRemove(&fixture);
+}
+
 /* Real open failures on an absent directory, including an exact fake-clock
  * rate-limit boundary. Healthy destinations keep using the same consumer;
  * creating the missing directory lets subsequent records recover. */
@@ -1727,6 +1921,20 @@ int main(void)
     atexit(fixtureRemoveAtExit);
     testDeferredClockAndCalendarRotation();
     testCalendarRetentionAcrossDST();
+    // Keep these forked cases before the parent starts native threads.
+    for (unsigned int i = 0; i < sizeof(s_builtin_sinks) / sizeof(s_builtin_sinks[0]); ++i)
+    {
+        for (unsigned int console = 0; console < 2; ++console)
+        {
+            for (unsigned int sync = 0; sync < 2; ++sync)
+            {
+                testReturnedBuiltinCallback(&s_builtin_sinks[i], console != 0, sync != 0, false);
+                testReturnedBuiltinCallback(&s_builtin_sinks[i], console != 0, sync != 0, true);
+            }
+        }
+    }
+    testNestedWriteThrough(false);
+    testNestedWriteThrough(true);
     testFatalFileErrorFallback(false, false);
     testFatalFileErrorFallback(true, false);
     testFatalFileErrorFallback(false, true);
