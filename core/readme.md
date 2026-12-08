@@ -237,13 +237,24 @@ Each logger object accepts:
 `log.path` is the base directory used to build log file paths. Waterwall creates
 this directory during startup if needed.
 
-Each logger writes its file from its own thread. The thread that logs a line only
-queues it (up to 256 KiB per logger), so a slow or stalled disk delays the file,
-not the workers. When the queue is full, lines are left out of the file and a
-`Logger: N log lines were dropped because the log file did not keep up` line marks
-the place. Console output is written right away and keeps every line. A `FATAL`
-line is in the file before the process exits; other lines still queued when the
-process crashes or is killed can be missing from the file.
+All file loggers share one private writer thread, started lazily by the first
+queued file write. It is not a WaterWall worker and has no worker ID or event
+loop. Each logging worker uses a 64 KiB ring shared by all its file destinations;
+non-worker callers share a 256 KiB ring. Storage is allocated lazily and is
+bounded by the worker limit (at most about 16 MiB of ring storage). A disk
+stall delays all file sinks, not ordinary
+network-worker file submissions. Full rings drop records, with counts reported
+in the corresponding file. Records keep their order within each producer and
+destination, not necessarily across workers. Files rotate by the time the
+writer processes a record. Changing a file path drains accepted records and
+temporarily refuses submissions to that destination.
+
+Console output remains synchronous. FATAL messages drain pending records and
+write through on the calling thread, flushing their destination even when
+ordinary file flushing is disabled. Explicit synchronization and shutdown can
+also wait for storage. If the writer cannot start, the caller falls back to a
+synchronous write. Pending non-FATAL records can be lost on immediate exit or
+a crash.
 
 Defaults:
 

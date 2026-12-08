@@ -3,7 +3,7 @@
  * @brief Implementation of thread-safe logging, formatting, and file rotation.
  */
 
-#include "wlog.h"
+#include "wlog_internal.h"
 #include "wmutex.h"
 #include "wthread.h"
 
@@ -11,8 +11,6 @@
 #define SECONDS_PER_HOUR 3600
 #define SECONDS_PER_DAY  86400  // 24*3600
 #define SECONDS_PER_WEEK 604800 // 7*24*3600;
-
-static int s_gmtoff = 28800; // 8*3600
 
 #if defined(va_copy)
 #define LOGGER_VA_COPY(dst, src) va_copy(dst, src)
@@ -22,10 +20,43 @@ static int s_gmtoff = 28800; // 8*3600
 #define LOGGER_VA_COPY(dst, src) ((dst) = (src))
 #endif
 
+/* Each slot has one producer (a bound worker, or the serialized foreign
+ * producers). Sequence numbers are per destination and per producer, so gaps
+ * can be reported in the right file without storing a record for every drop. */
+enum
+{
+    kLogWorkerSlots   = 255,
+    kLogForeignSlot   = kLogWorkerSlots,
+    kLogProducerSlots = kLogWorkerSlots + 1
+};
+
+typedef struct logger_sequence_s
+{
+    atomic_ullong published;
+    uint64_t      consumed; // consumer mutex
+    uint64_t      snapshot; // consumer mutex
+    atomic_bool   submitting;
+} logger_sequence_t;
+
+typedef enum logger_file_admission_e
+{
+    kLoggerFileDisabled,
+    kLoggerFileEnabled,
+    kLoggerFileReconfiguring
+} logger_file_admission_t;
+
+typedef enum logger_handler_mode_e
+{
+    kLoggerCustomHandler,
+    kLoggerBuiltinFileHandler,
+    kLoggerBuiltinFileAndConsoleHandler
+} logger_handler_mode_t;
+
 struct logger_s
 {
-    logger_handler handler;
-    atomic_uint    bufsize;
+    logger_handler        handler;
+    logger_handler_mode_t handler_mode;
+    atomic_uint           bufsize;
 
     atomic_int level;
     atomic_int enable_color;
@@ -40,30 +71,93 @@ struct logger_s
     char               cur_logfile[256];
     time_t             last_logfile_ts;
     int                can_write_cnt;
+    int                gmtoff;
 
     wmutex_t mutex_;         // protects handler + format (level/color/bufsize are lock-free atomics)
     wmutex_t handler_mutex_; // serializes sink/handler calls without blocking config or formatting
     wmutex_t write_mutex_;   // protects file state; held by whoever writes queued lines to the file
 
-    // loggerWrite() only appends a length-prefixed line to file_queue; the writer
-    // thread does every open/rotate/fwrite/fflush, so a stalled disk delays the
-    // log file instead of the threads that log. Lock order: write_mutex_, then queue_mutex_.
-    wcond_mutex_t      queue_mutex_; // protects everything below
-    wcondvar_t         queue_cond_;
-    char              *file_queue; // DEFAULT_LOG_FILE_QUEUE_SIZE bytes, filled by loggerWrite()
-    size_t             file_queue_len;
-    char              *file_batch; // same size; swapped with file_queue by the write_mutex_ holder
-    unsigned long long file_queue_dropped;
-    wthread_t          writer_thread;
-    bool               writer_started; // on the first line for the file, so a logger without one starts no thread
-    bool               writer_stopping;
+    atomic_int        file_admission; // logger_file_admission_t
+    logger_sequence_t sequence[kLogProducerSlots];
+    struct logger_s  *writer_next; // protected by the consumer mutex
 };
 
-// set by loggerPrintVA() around the handler for a FATAL line: loggerWrite() then writes the line to the file
-// itself, after the queued lines, as it did before the queue (the process usually exits next)
+typedef struct log_ring_s
+{
+    // The two indices are written by different threads. Keep them on separate
+    // cache lines; unsigned arithmetic supports wrap at UINT32_MAX.
+    _Alignas(64) atomic_u32_t read_pos;
+    _Alignas(64) atomic_u32_t write_pos;
+    atomic_ptr_t storage; // lazily allocated; retained until the last logger
+} log_ring_t;
+
+typedef struct log_record_s
+{
+    logger_t *destination;
+    uint64_t  sequence;
+    uint32_t  length;
+} log_record_t;
+
+_Static_assert((DEFAULT_LOG_FILE_QUEUE_SIZE & (DEFAULT_LOG_FILE_QUEUE_SIZE - 1)) == 0,
+               "foreign log ring capacity must be a power of two");
+_Static_assert((DEFAULT_LOG_WORKER_RING_SIZE & (DEFAULT_LOG_WORKER_RING_SIZE - 1)) == 0,
+               "worker log ring capacity must be a power of two");
+
+/* The service is deliberately independent of GSTATE and worker_t. The
+ * lifecycle lock protects construction/join; a separate start lock never
+ * waits for disk operations. Neither is acquired on the already-started
+ * producer path. The consumer lock serializes the
+ * single writer, synchronous FATAL/control drains, and logger registry.
+ * Neither the producer rings nor the foreign-producer lock are held across
+ * file I/O. Lock order: lifecycle -> consumer -> logger write_mutex_. */
+#ifdef OS_WIN
+static SRWLOCK s_lifecycle_mutex = SRWLOCK_INIT;
+#define loggerLifecycleLock()   AcquireSRWLockExclusive(&s_lifecycle_mutex)
+#define loggerLifecycleUnlock() ReleaseSRWLockExclusive(&s_lifecycle_mutex)
+#else
+static pthread_mutex_t s_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define loggerLifecycleLock()   pthread_mutex_lock(&s_lifecycle_mutex)
+#define loggerLifecycleUnlock() pthread_mutex_unlock(&s_lifecycle_mutex)
+#endif
+
+static struct
+{
+    wmutex_t    consumer_mutex;
+    wmutex_t    foreign_mutex;
+    wmutex_t    start_mutex;
+    wsem_t      wake;
+    atomic_bool started;
+    atomic_bool stopping;
+    atomic_bool wake_pending;
+    wthread_t   thread;
+    size_t      references;
+    logger_t   *loggers;
+    log_ring_t  rings[kLogProducerSlots];
+} s_writer;
+
+static thread_local unsigned int s_producer_slot = kLogForeignSlot;
+// Preserve the write-through contract of legacy/custom loggerWrite handlers.
 static thread_local bool s_write_through = false;
 
-static void loggerFlushQueueLocked(logger_t *logger);
+static bool loggerWriterRegister(logger_t *logger);
+static void loggerWriterUnregister(logger_t *logger);
+static void loggerDrainRingsLocked(void);
+static void loggerCloseFileAdmissionLocked(logger_t *logger);
+
+void loggerBindProducer(unsigned int slot)
+{
+    if (UNLIKELY(slot >= kLogWorkerSlots))
+    {
+        printError("Logger: invalid producer slot\n");
+        abortProgramNow(1);
+    }
+    s_producer_slot = slot;
+}
+
+void loggerUnbindProducer(void)
+{
+    s_producer_slot = kLogForeignSlot;
+}
 
 static bool loggerFilePathDisablesFile(const char *filepath)
 {
@@ -93,8 +187,9 @@ static bool loggerFilePathDisablesFile(const char *filepath)
  */
 static bool initLogger(logger_t *logger)
 {
-    logger->handler = NULL;
-    logger->bufsize = DEFAULT_LOG_MAX_BUFSIZE;
+    logger->handler      = NULL;
+    logger->handler_mode = kLoggerCustomHandler;
+    logger->bufsize      = DEFAULT_LOG_MAX_BUFSIZE;
 
     logger->level        = DEFAULT_LOG_LEVEL;
     logger->enable_color = 0;
@@ -125,62 +220,41 @@ static bool initLogger(logger_t *logger)
         mutexDestroy(&logger->mutex_);
         return false;
     }
-#ifdef OS_WIN
-    bool queue_lock_ready = InitializeCriticalSectionEx(&logger->queue_mutex_, 0, 0) != FALSE;
-    bool queue_cond_ready = queue_lock_ready;
-    if (queue_cond_ready)
+    for (unsigned int i = 0; i < kLogProducerSlots; ++i)
     {
-        condvarInit(&logger->queue_cond_);
+        atomic_init(&logger->sequence[i].published, 0);
+        logger->sequence[i].consumed = 0;
+        logger->sequence[i].snapshot = 0;
+        atomic_init(&logger->sequence[i].submitting, false);
     }
-#else
-    bool queue_lock_ready = condmutexInit(&logger->queue_mutex_) == 0;
-    bool queue_cond_ready = queue_lock_ready && condvarInit(&logger->queue_cond_) == 0;
-#endif
-    if (UNLIKELY(! queue_cond_ready))
+    atomic_init(&logger->file_admission, kLoggerFileEnabled);
+    stringCopyN(logger->filepath, DEFAULT_LOG_FILE, sizeof(logger->filepath));
+    logger->writer_next = NULL;
+    if (! loggerWriterRegister(logger))
     {
-        if (queue_lock_ready)
-        {
-            condmutexDestroy(&logger->queue_mutex_);
-        }
         mutexDestroy(&logger->write_mutex_);
         mutexDestroy(&logger->handler_mutex_);
         mutexDestroy(&logger->mutex_);
         return false;
     }
-    logger->file_queue         = NULL;
-    logger->file_queue_len     = 0;
-    logger->file_batch         = NULL;
-    logger->file_queue_dropped = 0;
-    logger->writer_started     = false;
-    logger->writer_stopping    = false;
-    loggerSetFile(logger, DEFAULT_LOG_FILE);
     return true;
 }
 
 logger_t *loggerCreate(void)
 {
-    // init gmtoff here
-    time_t                        ts = time(NULL);
-    static thread_local struct tm local_tm;
+    time_t    ts = time(NULL);
+    struct tm local_tm;
+    struct tm gmt_tm;
 #ifdef OS_UNIX
     localtime_r(&ts, &local_tm);
+    gmtime_r(&ts, &gmt_tm);
 #else
     localtime_s(&local_tm, &ts);
+    gmtime_s(&gmt_tm, &ts);
 #endif
-    int local_hour = local_tm.tm_hour;
-
-#ifdef OS_UNIX
-    struct tm *gmt_tm = gmtime(&ts);
-#else
-    struct tm  gmt_tm_buf;
-    struct tm *gmt_tm = &gmt_tm_buf;
-    gmtime_s(gmt_tm, &ts);
-#endif
-
-    int gmt_hour = gmt_tm->tm_hour;
-    s_gmtoff     = (local_hour - gmt_hour) * SECONDS_PER_HOUR;
-
     logger_t *logger = (logger_t *) memoryAllocate(sizeof(logger_t));
+    // Keep the existing rotation policy, but avoid shared mutable timezone state.
+    logger->gmtoff = (local_tm.tm_hour - gmt_tm.tm_hour) * SECONDS_PER_HOUR;
     if (UNLIKELY(! initLogger(logger)))
     {
         memoryFree(logger);
@@ -191,37 +265,11 @@ logger_t *loggerCreate(void)
 
 void loggerDestroy(logger_t *logger)
 {
-    if (logger)
+    if (logger != NULL)
     {
-        // the writer drains the queue before it exits
-        condmutexLock(&logger->queue_mutex_);
-        const bool writer_started = logger->writer_started;
-        logger->writer_stopping   = true;
-        condvarSignal(&logger->queue_cond_);
-        condmutexUnlock(&logger->queue_mutex_);
-        if (writer_started)
-        {
-            if (! safeThreadJoin(logger->writer_thread))
-            {
-                // the writer may still use the queue and the file; the logger cannot log about itself
-                printError("Logger: cannot join the log file writer thread\n");
-                abortProgramNow(1);
-            }
-            memoryFree(logger->file_queue);
-            memoryFree(logger->file_batch);
-        }
-
-        mutexLock(&logger->mutex_);
-        mutexLock(&logger->write_mutex_);
-        if (logger->fp_)
-        {
-            fclose(logger->fp_);
-            logger->fp_ = NULL;
-        }
-        mutexUnlock(&logger->write_mutex_);
-        mutexUnlock(&logger->mutex_);
-        contvarDestroy(&logger->queue_cond_);
-        condmutexDestroy(&logger->queue_mutex_);
+        // As before, the owner must quiesce users of this logger before freeing it.
+        // Unregister drains all records referencing it before releasing storage.
+        loggerWriterUnregister(logger);
         mutexDestroy(&logger->write_mutex_);
         mutexDestroy(&logger->handler_mutex_);
         mutexDestroy(&logger->mutex_);
@@ -236,7 +284,20 @@ void loggerSetHandler(logger_t *logger, logger_handler fn)
         return;
     }
     mutexLock(&logger->mutex_);
-    logger->handler = fn;
+    logger->handler      = fn;
+    logger->handler_mode = kLoggerCustomHandler;
+    mutexUnlock(&logger->mutex_);
+}
+
+void loggerSetBuiltinFileHandler(logger_t *logger, logger_handler fn, bool console)
+{
+    if (logger == NULL)
+    {
+        return;
+    }
+    mutexLock(&logger->mutex_);
+    logger->handler      = fn;
+    logger->handler_mode = console ? kLoggerBuiltinFileAndConsoleHandler : kLoggerBuiltinFileHandler;
     mutexUnlock(&logger->mutex_);
 }
 
@@ -377,10 +438,12 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
         return false;
     }
 
-    // when path ends with / means no log file
+    // Close admission before draining the old destination. Producers do not
+    // take this lock; while a path is changing, new file submissions are refused.
+    mutexLock(&s_writer.consumer_mutex);
+    loggerCloseFileAdmissionLocked(logger);
+    loggerDrainRingsLocked();
     mutexLock(&logger->write_mutex_);
-    // lines queued so far were logged for the previous file
-    loggerFlushQueueLocked(logger);
     if (loggerFilePathDisablesFile(filepath))
     {
         if (logger->fp_)
@@ -393,6 +456,8 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
         logger->last_logfile_ts = 0;
         logger->can_write_cnt   = -1;
         mutexUnlock(&logger->write_mutex_);
+        atomicStore(&logger->file_admission, kLoggerFileDisabled);
+        mutexUnlock(&s_writer.consumer_mutex);
         return false;
     }
 
@@ -414,6 +479,8 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
     logger->last_logfile_ts = 0;
     logger->can_write_cnt   = -1;
     mutexUnlock(&logger->write_mutex_);
+    atomicStore(&logger->file_admission, kLoggerFileEnabled);
+    mutexUnlock(&s_writer.consumer_mutex);
     return true;
 }
 
@@ -488,13 +555,15 @@ void loggerSyncFile(logger_t *logger)
     {
         return;
     }
+    mutexLock(&s_writer.consumer_mutex);
+    loggerDrainRingsLocked();
     mutexLock(&logger->write_mutex_);
-    loggerFlushQueueLocked(logger);
     if (logger->fp_)
     {
         fflush(logger->fp_);
     }
     mutexUnlock(&logger->write_mutex_);
+    mutexUnlock(&s_writer.consumer_mutex);
 }
 
 const char *loggerSetCurrentFile(logger_t *logger)
@@ -503,7 +572,11 @@ const char *loggerSetCurrentFile(logger_t *logger)
     {
         return "";
     }
-    return logger->cur_logfile;
+    static thread_local char snapshot[sizeof(logger->cur_logfile)];
+    mutexLock(&logger->write_mutex_);
+    stringCopyN(snapshot, logger->cur_logfile, sizeof(snapshot));
+    mutexUnlock(&logger->write_mutex_);
+    return snapshot;
 }
 
 #if defined(__GNUC__) && ! defined(__clang__)
@@ -547,10 +620,10 @@ static FILE *shiftLogFile(logger_t *logger)
     }
 
     time_t ts_now = time(NULL);
-    int    interval_days =
-        logger->last_logfile_ts == 0
-            ? 0
-            : (int) ((ts_now + s_gmtoff) / SECONDS_PER_DAY - (logger->last_logfile_ts + s_gmtoff) / SECONDS_PER_DAY);
+    int    interval_days = logger->last_logfile_ts == 0
+                               ? 0
+                               : (int) ((ts_now + logger->gmtoff) / SECONDS_PER_DAY -
+                                     (logger->last_logfile_ts + logger->gmtoff) / SECONDS_PER_DAY);
     if (logger->fp_ == NULL || interval_days > 0)
     {
         // close old logfile
@@ -648,120 +721,373 @@ static FILE *shiftLogFile(logger_t *logger)
     return logger->fp_;
 }
 
-/**
- * @brief Append one line to the current logfile. Caller holds write_mutex_.
- */
-static void loggerWriteFileLocked(logger_t *logger, const char *buf, size_t len)
+/* Write a single record (possibly wrapped in its ring). Keep rotation and
+ * flushing at record granularity. Caller holds the destination write mutex. */
+static void loggerWriteFilePartsLocked(logger_t *logger, const char *first, size_t first_len, const char *second,
+                                       size_t second_len, bool force_flush)
 {
     FILE *fp = shiftLogFile(logger);
-    if (fp)
+    if (fp != NULL)
     {
-        fwrite(buf, 1, len, fp);
-        if (logger->enable_fsync)
+        fwrite(first, 1, first_len, fp);
+        if (second_len != 0)
+        {
+            fwrite(second, 1, second_len, fp);
+        }
+        if (force_flush || logger->enable_fsync)
         {
             fflush(fp);
         }
     }
 }
 
-/**
- * @brief Write every queued line, then the count of dropped lines. Caller holds write_mutex_.
- */
-static void loggerFlushQueueLocked(logger_t *logger)
+static void loggerWriteFileLocked(logger_t *logger, const char *buf, size_t len, bool force_flush)
 {
-    condmutexLock(&logger->queue_mutex_);
-    char                    *batch   = logger->file_queue;
-    const size_t             len     = logger->file_queue_len;
-    const unsigned long long dropped = logger->file_queue_dropped;
-    logger->file_queue               = logger->file_batch;
-    logger->file_queue_len           = 0;
-    logger->file_queue_dropped       = 0;
-    logger->file_batch               = batch;
-    condmutexUnlock(&logger->queue_mutex_);
+    loggerWriteFilePartsLocked(logger, buf, len, NULL, 0, force_flush);
+}
 
-    size_t pos = 0;
-    while (pos < len)
+static void loggerWriterNotify(void)
+{
+    // Reset by the writer *before* scanning. A publication either belongs to
+    // that scan or posts the next token; a stalled writer accumulates at most
+    // one wakeup, not one semaphore permit per message.
+    if (! atomicExchangeExplicit(&s_writer.wake_pending, true, memory_order_acq_rel))
     {
-        uint32_t line_len;
-        memoryCopy(&line_len, batch + pos, sizeof(line_len));
-        pos += sizeof(line_len);
-        loggerWriteFileLocked(logger, batch + pos, line_len);
-        pos += line_len;
+#if defined(OS_WIN) || defined(__MACH__)
+        const bool posted = semaphorePost(&s_writer.wake) != 0;
+#else
+        const bool posted = semaphorePost(&s_writer.wake) == 0;
+#endif
+        if (UNLIKELY(! posted))
+        {
+            printError("Logger: cannot signal file writer\n");
+            abortProgramNow(1);
+        }
     }
-    if (dropped > 0)
+}
+
+static uint32_t loggerRingCapacity(unsigned int slot)
+{
+    return slot == kLogForeignSlot ? DEFAULT_LOG_FILE_QUEUE_SIZE : DEFAULT_LOG_WORKER_RING_SIZE;
+}
+
+static void loggerRingCopyIn(char *storage, uint32_t capacity, uint32_t pos, const void *data, size_t len)
+{
+    const size_t offset = pos & (capacity - 1U);
+    const size_t first  = min(len, (size_t) capacity - offset);
+    memoryCopy(storage + offset, data, first);
+    if (len > first)
+    {
+        memoryCopy(storage, (const char *) data + first, len - first);
+    }
+}
+
+static void loggerRingCopyOut(const char *storage, uint32_t capacity, uint32_t pos, void *data, size_t len)
+{
+    const size_t offset = pos & (capacity - 1U);
+    const size_t first  = min(len, (size_t) capacity - offset);
+    memoryCopy(data, storage + offset, first);
+    if (len > first)
+    {
+        memoryCopy((char *) data + first, storage, len - first);
+    }
+}
+
+static void loggerReportDropsLocked(logger_t *logger, uint64_t count)
+{
+    if (count != 0)
     {
         char note[128];
-        int  note_len = snprintf(
-            note, sizeof(note), "Logger: %llu log lines were dropped because the log file did not keep up\n", dropped);
-        if (note_len > 0)
+        const int len = snprintf(note,
+                                 sizeof(note),
+                                 "Logger: %llu log lines were dropped because the log file did not keep up\n",
+                                 (unsigned long long) count);
+        if (len > 0)
         {
-            loggerWriteFileLocked(logger, note, min((size_t) note_len, sizeof(note) - 1));
+            loggerWriteFileLocked(logger, note, min((size_t) len, sizeof(note) - 1), false);
+        }
+    }
+}
+
+/* Only the consumer mutex holder may advance a ring's read position. A
+ * bounded snapshot per producer gives other rings a turn even under a flood.
+ * Snapshot attempts BEFORE the tail: a published attempt for an accepted
+ * record always follows its tail publication. Hence any missing sequence up
+ * to that snapshot is a real drop, not an accepted but unconsumed record. */
+static void loggerDrainRingLocked(unsigned int slot)
+{
+    log_ring_t *ring    = &s_writer.rings[slot];
+    const char *storage = atomicLoadPtrExplicit(&ring->storage, memory_order_acquire);
+    if (storage == NULL)
+    {
+        return;
+    }
+    for (logger_t *logger = s_writer.loggers; logger != NULL; logger = logger->writer_next)
+    {
+        logger_sequence_t *seq = &logger->sequence[slot];
+        seq->snapshot          = atomicLoadU64Explicit(&seq->published, memory_order_acquire);
+    }
+
+    const uint32_t capacity = loggerRingCapacity(slot);
+    uint32_t       pos      = atomicLoadU32Relaxed(&ring->read_pos);
+    const uint32_t end      = atomicLoadU32Explicit(&ring->write_pos, memory_order_acquire);
+    while (pos != end)
+    {
+        log_record_t record;
+        loggerRingCopyOut(storage, capacity, pos, &record, sizeof(record));
+        pos += (uint32_t) sizeof(record);
+        logger_t          *logger = record.destination;
+        logger_sequence_t *seq    = &logger->sequence[slot];
+        const size_t       offset = pos & (capacity - 1U);
+        const size_t       first  = min((size_t) record.length, (size_t) capacity - offset);
+
+        mutexLock(&logger->write_mutex_);
+        loggerReportDropsLocked(logger, record.sequence - seq->consumed - 1U);
+        loggerWriteFilePartsLocked(logger, storage + offset, first, storage, (size_t) record.length - first, false);
+        mutexUnlock(&logger->write_mutex_);
+        seq->consumed = record.sequence;
+
+        pos += record.length;
+        // All native writes have returned; the producer may reuse these bytes.
+        atomicStoreU32Explicit(&ring->read_pos, pos, memory_order_release);
+    }
+    for (logger_t *logger = s_writer.loggers; logger != NULL; logger = logger->writer_next)
+    {
+        logger_sequence_t *seq = &logger->sequence[slot];
+        if (seq->snapshot > seq->consumed)
+        {
+            mutexLock(&logger->write_mutex_);
+            loggerReportDropsLocked(logger, seq->snapshot - seq->consumed);
+            mutexUnlock(&logger->write_mutex_);
+            seq->consumed = seq->snapshot;
+        }
+    }
+}
+
+static void loggerDrainRingsLocked(void)
+{
+    for (unsigned int slot = 0; slot < kLogProducerSlots; ++slot)
+    {
+        loggerDrainRingLocked(slot);
+    }
+}
+
+/* Stop accepting records for a changing/destroyed destination. The SC
+ * store/load pair on each producer's submission flag and file_admission makes
+ * the closure a barrier without a shared producer-side read/modify/write.
+ * No producer holds its flag while acquiring the lifecycle or consumer lock. */
+static void loggerCloseFileAdmissionLocked(logger_t *logger)
+{
+    atomicStore(&logger->file_admission, kLoggerFileReconfiguring);
+    for (unsigned int slot = 0; slot < kLogProducerSlots; ++slot)
+    {
+        while (atomicLoad(&logger->sequence[slot].submitting))
+        {
+            wwSleepMS(1);
         }
     }
 }
 
 static WTHREAD_ROUTINE(loggerFileWriterThread) // NOLINT
 {
-    logger_t *logger = (logger_t *) userdata;
-
-    condmutexLock(&logger->queue_mutex_);
-    while (true)
+    discard userdata;
+    // Intentionally no worker binding, event loop, worker pools or GSTATE access.
+    for (;;)
     {
-        while (logger->file_queue_len == 0 && logger->file_queue_dropped == 0 && ! logger->writer_stopping)
-        {
 #ifdef OS_WIN
-            bool waited = condvarWait(&logger->queue_cond_, &logger->queue_mutex_) != FALSE;
+        const bool waited = semaphoreWait(&s_writer.wake) == WAIT_OBJECT_0;
 #else
-            bool waited = condvarWait(&logger->queue_cond_, &logger->queue_mutex_) == 0;
+        const bool waited = semaphoreWait(&s_writer.wake);
 #endif
-            if (! waited)
-            {
-                printError("Logger: log file writer condition wait failed\n");
-                abortProgramNow(1);
-            }
-        }
-        if (logger->file_queue_len == 0 && logger->file_queue_dropped == 0)
+        if (UNLIKELY(! waited))
         {
-            break; // stopping, and nothing is left to write
+            printError("Logger: file writer wait failed\n");
+            abortProgramNow(1);
         }
-        condmutexUnlock(&logger->queue_mutex_);
+        discard atomicExchangeExplicit(&s_writer.wake_pending, false, memory_order_acq_rel);
 
-        mutexLock(&logger->write_mutex_);
-        loggerFlushQueueLocked(logger);
-        mutexUnlock(&logger->write_mutex_);
-
-        condmutexLock(&logger->queue_mutex_);
+        mutexLock(&s_writer.consumer_mutex);
+        loggerDrainRingsLocked();
+        mutexUnlock(&s_writer.consumer_mutex);
+        if (atomicLoadExplicit(&s_writer.stopping, memory_order_acquire))
+        {
+            break;
+        }
     }
-    condmutexUnlock(&logger->queue_mutex_);
     return 0;
 }
 
-/**
- * @brief Start the file writer thread. Caller holds queue_mutex_, which the thread waits for.
- *
- * @return false when the thread cannot start.
- */
-static bool loggerStartWriterLocked(logger_t *logger)
+/* The synchronization objects live from the first logger to the last. Rings
+ * and the native thread are lazy, so a console-only process has neither. */
+static bool loggerWriterRegister(logger_t *logger)
 {
-    if (threadCreate(&logger->writer_thread, loggerFileWriterThread, logger) != kWThreadErrorNone)
+    loggerLifecycleLock();
+    if (s_writer.references == 0)
     {
-        return false;
+        if (! mutexTryInit(&s_writer.consumer_mutex))
+        {
+            loggerLifecycleUnlock();
+            return false;
+        }
+        if (! mutexTryInit(&s_writer.foreign_mutex))
+        {
+            mutexDestroy(&s_writer.consumer_mutex);
+            loggerLifecycleUnlock();
+            return false;
+        }
+        if (! mutexTryInit(&s_writer.start_mutex))
+        {
+            mutexDestroy(&s_writer.foreign_mutex);
+            mutexDestroy(&s_writer.consumer_mutex);
+            loggerLifecycleUnlock();
+            return false;
+        }
+        if (! semaphoreTryInit(&s_writer.wake, 0))
+        {
+            mutexDestroy(&s_writer.start_mutex);
+            mutexDestroy(&s_writer.foreign_mutex);
+            mutexDestroy(&s_writer.consumer_mutex);
+            loggerLifecycleUnlock();
+            return false;
+        }
+        atomicStoreRelaxed(&s_writer.started, false);
+        atomicStoreRelaxed(&s_writer.stopping, false);
+        atomicStoreRelaxed(&s_writer.wake_pending, false);
     }
-    logger->file_queue     = (char *) memoryAllocate(DEFAULT_LOG_FILE_QUEUE_SIZE);
-    logger->file_batch     = (char *) memoryAllocate(DEFAULT_LOG_FILE_QUEUE_SIZE);
-    logger->writer_started = true;
+
+    mutexLock(&s_writer.consumer_mutex);
+    logger->writer_next = s_writer.loggers;
+    s_writer.loggers    = logger;
+    ++s_writer.references;
+    mutexUnlock(&s_writer.consumer_mutex);
+    loggerLifecycleUnlock();
     return true;
 }
 
-/**
- * @brief Write the queued lines, then this one, on the calling thread.
- */
-static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len)
+static bool loggerWriterEnsureStarted(void)
 {
+    if (atomicLoadExplicit(&s_writer.started, memory_order_acquire))
+    {
+        return true;
+    }
+    // A live logger keeps the service alive. Do not use the lifecycle lock
+    // here: a concurrent logger registration/destruction may wait for I/O.
+    mutexLock(&s_writer.start_mutex);
+    bool started = atomicLoadRelaxed(&s_writer.started);
+    if (! started)
+    {
+        started = threadCreate(&s_writer.thread, loggerFileWriterThread, NULL) == kWThreadErrorNone;
+        if (started)
+        {
+            atomicStoreExplicit(&s_writer.started, true, memory_order_release);
+        }
+    }
+    mutexUnlock(&s_writer.start_mutex);
+    return started;
+}
+
+static void loggerWriterUnregister(logger_t *logger)
+{
+    loggerLifecycleLock();
+    mutexLock(&s_writer.consumer_mutex);
+    loggerCloseFileAdmissionLocked(logger);
+    loggerDrainRingsLocked();
+
+    logger_t **link = &s_writer.loggers;
+    while (*link != logger)
+    {
+        link = &(*link)->writer_next;
+    }
+    *link = logger->writer_next;
+
     mutexLock(&logger->write_mutex_);
-    loggerFlushQueueLocked(logger);
-    loggerWriteFileLocked(logger, buf, len);
+    if (logger->fp_ != NULL)
+    {
+        fclose(logger->fp_);
+        logger->fp_ = NULL;
+    }
     mutexUnlock(&logger->write_mutex_);
+    mutexUnlock(&s_writer.consumer_mutex);
+
+    if (--s_writer.references == 0)
+    {
+        if (atomicLoadRelaxed(&s_writer.started))
+        {
+            atomicStoreExplicit(&s_writer.stopping, true, memory_order_release);
+            loggerWriterNotify();
+            if (! safeThreadJoin(s_writer.thread))
+            {
+                printError("Logger: cannot join the file writer thread\n");
+                abortProgramNow(1);
+            }
+        }
+        // No loggers or producers remain. The joined consumer can no longer
+        // reference any ring. TLS retains a slot number, never a freed pointer.
+        for (unsigned int slot = 0; slot < kLogProducerSlots; ++slot)
+        {
+            log_ring_t *ring    = &s_writer.rings[slot];
+            char       *storage = atomicLoadPtrExplicit(&ring->storage, memory_order_relaxed);
+            if (storage != NULL)
+            {
+                memoryFree(storage);
+            }
+            atomicStorePtrExplicit(&ring->storage, NULL, memory_order_relaxed);
+            atomicStoreU32Relaxed(&ring->read_pos, 0);
+            atomicStoreU32Relaxed(&ring->write_pos, 0);
+        }
+        atomicStoreRelaxed(&s_writer.started, false);
+        semaphoreDestroy(&s_writer.wake);
+        mutexDestroy(&s_writer.start_mutex);
+        mutexDestroy(&s_writer.foreign_mutex);
+        mutexDestroy(&s_writer.consumer_mutex);
+    }
+    loggerLifecycleUnlock();
+}
+
+static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len, bool force_flush)
+{
+    mutexLock(&s_writer.consumer_mutex);
+    if (atomicLoadRelaxed(&logger->file_admission) == kLoggerFileEnabled)
+    {
+        loggerDrainRingsLocked();
+        mutexLock(&logger->write_mutex_);
+        loggerWriteFileLocked(logger, buf, len, force_flush);
+        mutexUnlock(&logger->write_mutex_);
+    }
+    mutexUnlock(&s_writer.consumer_mutex);
+}
+
+static void loggerSubmitRecord(logger_t *logger, unsigned int slot, const char *buf, uint32_t len)
+{
+    logger_sequence_t *seq = &logger->sequence[slot];
+    atomicStore(&seq->submitting, true);
+    if (atomicLoad(&logger->file_admission) == kLoggerFileEnabled)
+    {
+        log_ring_t    *ring     = &s_writer.rings[slot];
+        const uint32_t capacity = loggerRingCapacity(slot);
+        char          *storage  = atomicLoadPtrExplicit(&ring->storage, memory_order_relaxed);
+        if (storage == NULL)
+        {
+            storage = (char *) memoryAllocate(capacity);
+            atomicStorePtrExplicit(&ring->storage, storage, memory_order_release);
+        }
+        const uint64_t sequence = atomicLoadU64Relaxed(&seq->published) + 1U;
+        const uint32_t tail     = atomicLoadU32Relaxed(&ring->write_pos);
+        const uint32_t head     = atomicLoadU32Explicit(&ring->read_pos, memory_order_acquire);
+        const size_t   need     = sizeof(log_record_t) + (size_t) len;
+        if (need <= (size_t) capacity - (tail - head))
+        {
+            const log_record_t record = {.destination = logger, .sequence = sequence, .length = len};
+            loggerRingCopyIn(storage, capacity, tail, &record, sizeof(record));
+            loggerRingCopyIn(storage, capacity, tail + (uint32_t) sizeof(record), buf, len);
+            atomicStoreU32Explicit(&ring->write_pos, tail + (uint32_t) need, memory_order_release);
+        }
+        // A full ring drops the record but publishes its sequence. The writer
+        // will infer and report the gap, including a trailing run of drops.
+        atomicStoreU64Explicit(&seq->published, sequence, memory_order_release);
+        loggerWriterNotify();
+    }
+    atomicStore(&seq->submitting, false);
 }
 
 static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool write_through)
@@ -770,36 +1096,42 @@ static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool wri
     {
         return;
     }
+    // A FATAL write must wait for an in-progress file configuration change;
+    // temporary admission closure is not permission to drop it.
+    const int admission = (int) atomicLoadExplicit(&logger->file_admission, memory_order_acquire);
     if (write_through)
     {
-        loggerWriteFileNow(logger, buf, (size_t) len);
+        if (admission != kLoggerFileDisabled)
+        {
+            // FATAL must leave stdio buffering behind even when normal flushing is disabled.
+            loggerWriteFileNow(logger, buf, (size_t) len, true);
+        }
+        return;
+    }
+    if (admission != kLoggerFileEnabled)
+    {
+        return;
+    }
+    if (UNLIKELY(! loggerWriterEnsureStarted()))
+    {
+        // Keep the existing thread-creation-failure contract.
+        loggerWriteFileNow(logger, buf, (size_t) len, false);
         return;
     }
 
-    const size_t need = sizeof(uint32_t) + (size_t) len;
-    condmutexLock(&logger->queue_mutex_);
-    if (UNLIKELY(! logger->writer_started) && ! loggerStartWriterLocked(logger))
+    const unsigned int slot = s_producer_slot;
+    if (slot == kLogForeignSlot)
     {
-        // no writer thread: write on this thread, as before
-        condmutexUnlock(&logger->queue_mutex_);
-        loggerWriteFileNow(logger, buf, (size_t) len);
-        return;
-    }
-    // once a line is dropped, later lines are dropped too until the writer takes the queue, so the count
-    // written in their place covers exactly the gap
-    if (logger->file_queue_dropped == 0 && need <= DEFAULT_LOG_FILE_QUEUE_SIZE - logger->file_queue_len)
-    {
-        const uint32_t line_len = (uint32_t) len;
-        memoryCopy(logger->file_queue + logger->file_queue_len, &line_len, sizeof(line_len));
-        memoryCopy(logger->file_queue + logger->file_queue_len + sizeof(line_len), buf, (size_t) len);
-        logger->file_queue_len += need;
+        // Foreign callers are serialized only against other foreign producers,
+        // never the consumer or a worker-owned ring.
+        mutexLock(&s_writer.foreign_mutex);
+        loggerSubmitRecord(logger, slot, buf, (uint32_t) len);
+        mutexUnlock(&s_writer.foreign_mutex);
     }
     else
     {
-        logger->file_queue_dropped += 1;
+        loggerSubmitRecord(logger, slot, buf, (uint32_t) len);
     }
-    condvarSignal(&logger->queue_cond_);
-    condmutexUnlock(&logger->queue_mutex_);
 }
 
 void loggerWrite(logger_t *logger, const char *buf, int len)
@@ -972,7 +1304,8 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
     // and emit the line outside of it so stdout/stderr/file writes never hold it.
     mutexLock(&logger->mutex_);
     logger_handler handler = logger->handler;
-    char           format[64];
+    const logger_handler_mode_t handler_mode = logger->handler_mode;
+    char                        format[64];
     stringCopyN(format, logger->format, sizeof(format));
     mutexUnlock(&logger->mutex_);
 
@@ -1128,9 +1461,28 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
 
     loggerAppendChar(buf, bufsize, &len, '\n');
 
-    if (handler)
+    if (handler && handler_mode != kLoggerCustomHandler)
     {
-        // serialize sink calls so concurrent log lines are not interleaved,
+        if (handler_mode == kLoggerBuiltinFileAndConsoleHandler)
+        {
+            // Preserve synchronous console serialization, but do not hold
+            // the handler lock while submitting or synchronously writing a file.
+            mutexLock(&logger->handler_mutex_);
+            if (level == LOG_LEVEL_WARN || level == LOG_LEVEL_ERROR || level == LOG_LEVEL_FATAL)
+            {
+                stderrLogger(level, buf, len);
+            }
+            else
+            {
+                stdoutLogger(level, buf, len);
+            }
+            mutexUnlock(&logger->handler_mutex_);
+        }
+        loggerWriteImpl(logger, buf, len, level == LOG_LEVEL_FATAL);
+    }
+    else if (handler)
+    {
+        // serialize custom sink calls so concurrent log lines are not interleaved,
         // without blocking logger configuration or formatting on mutex_.
         mutexLock(&logger->handler_mutex_);
         const bool write_through = s_write_through;

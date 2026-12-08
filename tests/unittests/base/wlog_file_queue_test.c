@@ -5,7 +5,9 @@
  * Cases: testStalledFileDoesNotBlockLogging, testStalledFileQueueIsBoundedAndReportsDrops,
  * testSyncFileWritesQueuedLines, testFatalLineReachesTheFileBeforeReturn, testFatalLineIsKeptWhenTheQueueIsFull,
  * testLinesAreWrittenDirectlyWhenTheWriterCannotStart, testFatalDiagnosticSurvivesImmediateAbort,
- * testErrorDiagnosticRemainsAsynchronous, testDirectFatalSurvivesImmediateAbort
+ * testErrorDiagnosticRemainsAsynchronous, testDirectFatalSurvivesImmediateAbort,
+ * testSharedWriterAndRingOrder, testWorkerRingSaturation, testDisabledAndReconfiguredFile,
+ * testConcurrentFileReconfiguration
  * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
  * lines reached the file out of order; written plus dropped lines do not add up;
  * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
@@ -16,8 +18,14 @@
  * correct build.
  * CTest: waterwall.wlog_file_queue_unit
  */
+// The first logger header selects the LOGx() macros for this test.
 #include "loggers/network_logger.h"
+
+#include "loggers/core_logger.h"
+#include "loggers/dns_logger.h"
 #include "loggers/internal_logger.h"
+#include "wlog_internal.h"
+#include "worker.h"
 
 #include "test_assert.h"
 
@@ -76,6 +84,21 @@ static log_file_fixture_t *active_fixture = NULL;
 
 // pthread_create is wrapped at link time so a case can make the logger's writer thread fail to start
 static bool fail_thread_create = false;
+static atomic_uint thread_create_attempts;
+static atomic_bool observe_next_writer;
+static atomic_bool writer_entered_unbound;
+static atomic_bool writer_exited_unbound;
+static void *(*observed_writer_routine)(void *);
+static void *observed_writer_arg;
+
+static void *observeWriterIdentity(void *userdata)
+{
+    discard userdata;
+    atomic_store(&writer_entered_unbound, getWID() == kInvalidWID && ! currentThreadIsWorker());
+    void *result = observed_writer_routine(observed_writer_arg);
+    atomic_store(&writer_exited_unbound, getWID() == kInvalidWID && ! currentThreadIsWorker());
+    return result;
+}
 
 // Used only in the forked hard-abort test: keep any asynchronous writer from
 // consuming its queue before the child exits. The parent never sets this flag.
@@ -97,6 +120,7 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
 
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*routine)(void *), void *arg)
 {
+    atomic_fetch_add(&thread_create_attempts, 1);
     if (fail_thread_create)
     {
         return EAGAIN;
@@ -105,6 +129,12 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
     {
         ++held_child_writer_starts;
         return __real_pthread_create(thread, attr, holdWriterUntilExit, NULL);
+    }
+    if (atomic_exchange(&observe_next_writer, false))
+    {
+        observed_writer_routine = routine;
+        observed_writer_arg     = arg;
+        return __real_pthread_create(thread, attr, observeWriterIdentity, NULL);
     }
     return __real_pthread_create(thread, attr, routine, arg);
 }
@@ -542,7 +572,7 @@ static void testLinesAreWrittenDirectlyWhenTheWriterCannotStart(void)
  * loggerPrint returning. Even with the writer held back, FATAL must drain the
  * pending line and reach the file before abortProgramNow skips all cleanup.
  * Run before any other test starts a thread, so the parent forks single-threaded. */
-static void testFatalDiagnosticSurvivesImmediateAbort(void)
+static void testFatalDiagnosticSurvivesImmediateAbort(bool file_sync)
 {
     log_file_fixture_t fixture;
     fixtureCreate(&fixture);
@@ -552,7 +582,9 @@ static void testFatalDiagnosticSurvivesImmediateAbort(void)
     if (child == 0)
     {
         hold_child_writer = true;
-        require(createNetworkLogger(fixture.base, false) != NULL, "could not create the network logger");
+        logger_t *logger = createNetworkLogger(fixture.base, false);
+        require(logger != NULL, "could not create the network logger");
+        loggerEnableFileSync(logger, file_sync);
         LOGE("queued error before fatal");
         LOGF("terminal fatal diagnostic");
         abortProgramNow(7);
@@ -586,7 +618,7 @@ static void fileLoggerAsError(int loglevel, const char *buf, int len)
 /* Hold the writer so a direct call cannot pass by racing an asynchronous
  * flush. Exercise a cold logger, a pending record, and a saturated queue.
  * No orderly cleanup runs in the child. */
-static void testDirectFatalSurvivesImmediateAbort(int pending_lines, bool via_handler)
+static void testDirectFatalSurvivesImmediateAbort(int pending_lines, bool via_handler, bool worker_local, bool file_sync)
 {
     log_file_fixture_t fixture;
     fixtureCreate(&fixture);
@@ -599,6 +631,11 @@ static void testDirectFatalSurvivesImmediateAbort(int pending_lines, bool via_ha
         hold_child_writer = true;
         logger_t *logger = createInternalLogger(fixture.base, false);
         require(logger != NULL, "could not create the default file logger");
+        loggerEnableFileSync(logger, file_sync);
+        if (worker_local)
+        {
+            loggerBindProducer(7);
+        }
 
         char line[kBigLineSize];
         for (int i = 0; i < pending_lines; ++i)
@@ -709,15 +746,455 @@ static void testErrorDiagnosticRemainsAsynchronous(bool direct)
     fixtureRemove(&fixture);
 }
 
+enum
+{
+    kRingDestinations = 4,
+    kRingProducers    = 5, // three worker rings plus two foreign producers
+    kRingRounds       = 5,
+    kRingRoundRecords = 200
+};
+
+typedef struct ring_test_producer_s
+{
+    logger_t   **destinations;
+    unsigned int id;
+    unsigned int first;
+} ring_test_producer_t;
+
+static void *ringOrderProducer(void *userdata)
+{
+    ring_test_producer_t *producer = userdata;
+    if (producer->id <= 3)
+    {
+        loggerBindProducer(producer->id);
+    }
+    for (unsigned int i = 0; i < kRingRoundRecords; ++i)
+    {
+        for (unsigned int d = 0; d < kRingDestinations; ++d)
+        {
+            loggerPrint(producer->destinations[d], LOG_LEVEL_INFO, "%u %u", producer->id, producer->first + i);
+        }
+    }
+    loggerUnbindProducer();
+    return NULL;
+}
+
+static void verifyRingOrder(const char *path, bool extra_main_record)
+{
+    FILE *fp = fopen(path, "r");
+    require(fp != NULL, "shared writer did not open a destination");
+    unsigned int counts[kRingProducers + 1] = {0};
+    char         line[128];
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        unsigned int producer, sequence;
+        char         extra;
+        require(sscanf(line, "%u %u %c", &producer, &sequence, &extra) == 2 && producer <= kRingProducers,
+                "shared writer corrupted or unexpectedly dropped a record");
+        require(sequence == counts[producer]++, "shared writer reordered or duplicated a producer's record");
+    }
+    require(! ferror(fp), "could not read shared writer output");
+    fclose(fp);
+    require(counts[0] == (extra_main_record ? 2U : 1U), "main producer's records were lost");
+    for (unsigned int id = 1; id <= kRingProducers; ++id)
+    {
+        require(counts[id] == kRingRounds * kRingRoundRecords, "shared writer lost a producer's records");
+    }
+}
+
+/* All four actual built-in loggers share a single native thread. Repeated
+ * batches wrap the worker rings, including records split across the end.
+ * The two foreign threads share the fallback without becoming workers. */
+static void testSharedWriterAndRingOrder(void)
+{
+    log_file_fixture_t fixtures[kRingDestinations];
+    for (unsigned int d = 0; d < kRingDestinations; ++d)
+    {
+        fixtureCreate(&fixtures[d]);
+    }
+    const unsigned int before                     = atomic_load(&thread_create_attempts);
+    logger_t          *loggers[kRingDestinations] = {createCoreLogger(fixtures[0].base, false),
+                                                     createNetworkLogger(fixtures[1].base, false),
+                                                     createDnsLogger(fixtures[2].base, false),
+                                                     createInternalLogger(fixtures[3].base, false)};
+    for (unsigned int d = 0; d < kRingDestinations; ++d)
+    {
+        require(loggers[d] != NULL, "could not create built-in file logger");
+        loggerSetFormat(loggers[d], "%s");
+    }
+    require(atomic_load(&thread_create_attempts) == before, "creating loggers started a writer eagerly");
+
+    atomic_store(&writer_entered_unbound, false);
+    atomic_store(&writer_exited_unbound, false);
+    atomic_store(&observe_next_writer, true);
+    loggerBindProducer(0);
+    for (unsigned int d = 0; d < kRingDestinations; ++d)
+    {
+        loggerPrint(loggers[d], LOG_LEVEL_INFO, "0 0");
+    }
+    loggerUnbindProducer();
+    require(atomic_load(&thread_create_attempts) == before + 1, "four file destinations did not share one writer");
+
+    for (unsigned int round = 0; round < kRingRounds; ++round)
+    {
+        pthread_t            threads[kRingProducers];
+        ring_test_producer_t producers[kRingProducers];
+        for (unsigned int i = 0; i < kRingProducers; ++i)
+        {
+            producers[i] =
+                (ring_test_producer_t) {.destinations = loggers, .id = i + 1, .first = round * kRingRoundRecords};
+            require(pthread_create(&threads[i], NULL, ringOrderProducer, &producers[i]) == 0,
+                    "could not start ring test producer");
+        }
+        for (unsigned int i = 0; i < kRingProducers; ++i)
+        {
+            require(pthread_join(threads[i], NULL) == 0, "could not join ring test producer");
+        }
+        loggerSyncFile(loggers[0]);
+    }
+    require(atomic_load(&writer_entered_unbound), "the file writer acquired a WaterWall worker identity");
+
+    // Destroy one destination while the others remain live, then reuse a ring.
+    coreloggerDestroy();
+    loggerBindProducer(0);
+    for (unsigned int d = 1; d < kRingDestinations; ++d)
+    {
+        loggerPrint(loggers[d], LOG_LEVEL_INFO, "0 1");
+    }
+    loggerUnbindProducer();
+    require(atomic_load(&thread_create_attempts) == before + 1 + kRingRounds * kRingProducers,
+            "logging created additional writers or restarted a live writer");
+
+    networkloggerDestroy();
+    dnsloggerDestroy();
+    internaloggerDestroy();
+    require(atomic_load(&writer_exited_unbound), "the last logger did not join an unregistered writer");
+    for (unsigned int d = 0; d < kRingDestinations; ++d)
+    {
+        verifyRingOrder(fixtures[d].file, d != 0);
+        fixtureRemove(&fixtures[d]);
+    }
+}
+
+static logger_t *s_second_destination;
+
+static void *workerRingFlood(void *userdata)
+{
+    log_job_t *job = userdata;
+    char       line[kBigLineSize];
+    loggerBindProducer(1);
+    for (int i = 0; i < job->lines; ++i)
+    {
+        const int size = floodLineSize(i);
+        renderLine(line, i, size);
+        loggerWrite(job->logger, line, size);
+        loggerWrite(s_second_destination, line, size);
+    }
+    loggerUnbindProducer();
+    pthread_mutex_lock(&job->mutex);
+    job->done = true;
+    pthread_cond_signal(&job->cond);
+    pthread_mutex_unlock(&job->mutex);
+    return NULL;
+}
+
+static void *independentWorkerLog(void *userdata)
+{
+    log_job_t        *job       = userdata;
+    static const char message[] = "independent worker record\n";
+    loggerBindProducer(2);
+    loggerWrite(job->logger, message, (int) sizeof(message) - 1);
+    loggerUnbindProducer();
+    pthread_mutex_lock(&job->mutex);
+    job->done = true;
+    pthread_cond_signal(&job->cond);
+    pthread_mutex_unlock(&job->mutex);
+    return NULL;
+}
+
+/* One worker floods two destinations while the shared writer is unable to
+ * open the first one. The other worker still has its own queue space.
+ * Per-destination sequence gaps must account for every dropped record. */
+static void testWorkerRingSaturation(void)
+{
+    log_file_fixture_t blocked, regular, independent;
+    fixtureCreate(&blocked);
+    fixtureCreate(&regular);
+    fixtureCreate(&independent);
+    require(mkfifo(blocked.file, 0600) == 0, "could not create the blocked log FIFO");
+    logger_t *first  = loggerCreate();
+    logger_t *second = loggerCreate();
+    logger_t *third  = loggerCreate();
+    require(first != NULL && second != NULL && third != NULL, "could not create ring saturation loggers");
+    require(loggerSetFile(first, blocked.base) && loggerSetFile(second, regular.base) &&
+                loggerSetFile(third, independent.base),
+            "could not configure ring saturation destinations");
+    s_second_destination = second;
+
+    pthread_t thread;
+    log_job_t job;
+    require(logFromThreadWithRoutine(first, kFloodLines, &thread, &job, workerRingFlood),
+            "worker ring blocked on a stalled shared writer");
+    logJobJoin(thread, &job);
+    require(logFromThreadWithRoutine(third, 1, &thread, &job, independentWorkerLog),
+            "another worker blocked behind a saturated ring");
+    logJobJoin(thread, &job);
+
+    fifo_reader_t *reader = fifoReaderStart(blocked.file);
+    loggerDestroy(first);
+    loggerDestroy(second);
+    loggerDestroy(third);
+    s_second_destination = NULL;
+    fifoReaderFinish(reader);
+
+    char  data[DEFAULT_LOG_WORKER_RING_SIZE + 256];
+    FILE *fp = fopen(regular.file, "r");
+    require(fp != NULL, "regular destination did not receive its share of the worker ring");
+    const size_t len = fread(data, 1, sizeof(data) - 1, fp);
+    require(feof(fp) && ! ferror(fp), "regular destination exceeded its ring budget");
+    data[len] = '\0';
+    fclose(fp);
+    const int first_written  = checkLinesAndDrops(reader->data, reader->len, kFloodLines);
+    const int second_written = checkLinesAndDrops(data, len, kFloodLines);
+    require(first_written > 0 && first_written < kFloodLines && second_written > 0 && second_written < kFloodLines,
+            "mixed-destination worker ring lost ordering or drop accounting");
+    require(reader->len + len <= DEFAULT_LOG_WORKER_RING_SIZE + 256U, "worker ring exceeded its bounded storage");
+
+    fp = fopen(independent.file, "r");
+    require(fp != NULL, "a full worker ring starved another worker");
+    require(fgets(data, sizeof(data), fp) != NULL && strcmp(data, "independent worker record\n") == 0 &&
+                fgetc(fp) == EOF,
+            "independent worker record was lost or damaged");
+    fclose(fp);
+    readerFree(reader);
+    fixtureRemove(&blocked);
+    fixtureRemove(&regular);
+    fixtureRemove(&independent);
+}
+
+static void requireFileContents(const char *path, const char *expected)
+{
+    FILE *fp = fopen(path, "r");
+    require(fp != NULL, "expected log file did not exist");
+    char         data[128];
+    const size_t len = fread(data, 1, sizeof(data) - 1, fp);
+    require(feof(fp) && ! ferror(fp), "unexpected data in log file");
+    data[len] = '\0';
+    fclose(fp);
+    require(strcmp(data, expected) == 0, "file reconfiguration lost, redirected or retained the wrong record");
+}
+
+/* Force only the urgent flush, not a permanent change to the file's buffering
+ * policy. A forced thread-creation failure makes the ordinary writes synchronous
+ * without involving the background writer or relying on scheduling. */
+static void testFatalFlushPreservesBuffering(void)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    logger_t *logger = createInternalLogger(fixture.base, false);
+    require(logger != NULL, "could not create the buffered file logger");
+    loggerEnableFileSync(logger, 0);
+
+    static const char before[] = "ordinary before fatal\n";
+    static const char fatal[] = "fatal flush\n";
+    static const char after[] = "ordinary after fatal\n";
+
+    struct stat st;
+    fail_thread_create = true;
+    fileLogger(LOG_LEVEL_ERROR, before, (int) sizeof(before) - 1);
+    require(stat(fixture.file, &st) == 0 && st.st_size == 0,
+            "ordinary synchronous fallback ignored disabled flushing");
+
+    fileLogger(LOG_LEVEL_FATAL, fatal, (int) sizeof(fatal) - 1);
+    const off_t flushed = (off_t) (sizeof(before) + sizeof(fatal) - 2);
+    require(stat(fixture.file, &st) == 0 && st.st_size == flushed,
+            "FATAL did not flush both the pending stdio bytes and its own message");
+
+    fileLogger(LOG_LEVEL_ERROR, after, (int) sizeof(after) - 1);
+    fail_thread_create = false;
+    require(stat(fixture.file, &st) == 0 && st.st_size == flushed,
+            "FATAL permanently enabled ordinary flushing");
+
+    loggerSyncFile(logger);
+    requireFileContents(fixture.file, "ordinary before fatal\nfatal flush\nordinary after fatal\n");
+    loggerDestroyDefaultLogger();
+    fixtureRemove(&fixture);
+}
+
+static void testDisabledAndReconfiguredFile(void)
+{
+    log_file_fixture_t old_file, new_file;
+    fixtureCreate(&old_file);
+    fixtureCreate(&new_file);
+    const unsigned int before = atomic_load(&thread_create_attempts);
+    logger_t          *logger = loggerCreate();
+    require(logger != NULL, "could not create the disabled logger");
+
+    const char *disabled_paths[] = {NULL, "", "/"};
+    for (unsigned int i = 0; i < sizeof(disabled_paths) / sizeof(disabled_paths[0]); ++i)
+    {
+        require(! loggerSetFile(logger, disabled_paths[i]), "disabled path was enabled");
+        loggerBindProducer(0);
+        for (unsigned int j = 0; j < 1000; ++j)
+        {
+            loggerWrite(logger, "disabled\n", 9);
+        }
+        loggerUnbindProducer();
+        loggerWrite(logger, "foreign disabled\n", 17);
+    }
+    require(atomic_load(&thread_create_attempts) == before, "disabled file sink started a writer");
+
+    require(loggerSetFile(logger, old_file.base), "could not enable the log file");
+    loggerBindProducer(0);
+    loggerWrite(logger, "old path\n", 9);
+    loggerUnbindProducer();
+    require(! loggerSetFile(logger, NULL), "could not disable the active log file");
+    requireFileContents(old_file.file, "old path\n");
+    loggerWrite(logger, "disabled again\n", 15);
+    require(loggerSetFile(logger, new_file.base), "could not re-enable the log file");
+    loggerBindProducer(0);
+    loggerWrite(logger, "new path\n", 9);
+    loggerUnbindProducer();
+    loggerDestroy(logger);
+    require(atomic_load(&thread_create_attempts) == before + 1, "re-enabling a file restarted the writer");
+    requireFileContents(new_file.file, "new path\n");
+    fixtureRemove(&old_file);
+    fixtureRemove(&new_file);
+}
+
+enum
+{
+    kReconfigureProducers = 3,
+    kReconfigureRecords   = 2000
+};
+
+typedef struct reconfigure_producer_s
+{
+    logger_t    *logger;
+    unsigned int id;
+    atomic_uint *ready;
+    atomic_bool *go;
+} reconfigure_producer_t;
+
+static void *reconfigureProducer(void *userdata)
+{
+    reconfigure_producer_t *producer = userdata;
+    loggerBindProducer(producer->id);
+    atomic_fetch_add(producer->ready, 1);
+    while (! atomic_load(producer->go))
+    {
+        usleep(100);
+    }
+    for (unsigned int i = 0; i < kReconfigureRecords; ++i)
+    {
+        char      line[32];
+        const int len = snprintf(line, sizeof(line), "%u %u\n", producer->id, i);
+        loggerWrite(producer->logger, line, len);
+        if (i % 16 == 0)
+        {
+            usleep(100);
+        }
+    }
+    loggerUnbindProducer();
+    return NULL;
+}
+
+static unsigned int verifyReconfiguredRecords(const char *path, bool seen[kReconfigureProducers][kReconfigureRecords],
+                                              const char *marker)
+{
+    FILE *fp = fopen(path, "r");
+    require(fp != NULL, "reconfigured destination was not opened");
+    char         line[128];
+    bool         marker_seen = false;
+    unsigned int count       = 0;
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        if (strcmp(line, marker) == 0)
+        {
+            require(! marker_seen, "configuration marker was duplicated");
+            marker_seen = true;
+        }
+        else if (strncmp(line, "Logger: ", 8) != 0)
+        {
+            unsigned int id, sequence;
+            char         extra;
+            require(sscanf(line, "%u %u %c", &id, &sequence, &extra) == 2 && id < kReconfigureProducers &&
+                        sequence < kReconfigureRecords,
+                    "file reconfiguration corrupted a producer record");
+            require(! seen[id][sequence], "file reconfiguration duplicated a record across destinations");
+            seen[id][sequence] = true;
+            ++count;
+        }
+    }
+    require(! ferror(fp) && marker_seen, "file reconfiguration lost or redirected a boundary marker");
+    fclose(fp);
+    return count;
+}
+
+/* Race multiple SPSC producers against a control thread changing a live
+ * destination. Submissions during closed admission may be refused, but no
+ * accepted record may be duplicated, corrupted or access freed storage. */
+static void testConcurrentFileReconfiguration(void)
+{
+    log_file_fixture_t a, b;
+    fixtureCreate(&a);
+    fixtureCreate(&b);
+    logger_t *logger = loggerCreate();
+    require(logger != NULL && loggerSetFile(logger, a.base), "could not create reconfiguration logger");
+
+    loggerWrite(logger, "before switch\n", 14);
+    atomic_uint            ready = 0;
+    atomic_bool            go    = false;
+    pthread_t              threads[kReconfigureProducers];
+    reconfigure_producer_t producers[kReconfigureProducers];
+    for (unsigned int i = 0; i < kReconfigureProducers; ++i)
+    {
+        producers[i] = (reconfigure_producer_t) {.logger = logger, .id = i, .ready = &ready, .go = &go};
+        require(pthread_create(&threads[i], NULL, reconfigureProducer, &producers[i]) == 0,
+                "could not create reconfiguration producer");
+    }
+    while (atomic_load(&ready) != kReconfigureProducers)
+    {
+        usleep(100);
+    }
+    atomic_store(&go, true);
+    for (unsigned int i = 0; i < 48; ++i)
+    {
+        require(! loggerSetFile(logger, NULL), "reconfiguration could not close file admission");
+        require(loggerSetFile(logger, i % 2 == 0 ? a.base : b.base), "reconfiguration could not open file admission");
+        usleep(100);
+    }
+    for (unsigned int i = 0; i < kReconfigureProducers; ++i)
+    {
+        require(pthread_join(threads[i], NULL) == 0, "could not join reconfiguration producer");
+    }
+    require(loggerSetFile(logger, b.base), "could not set final destination");
+    loggerWrite(logger, "after switch\n", 13);
+    loggerDestroy(logger);
+
+    bool         seen[kReconfigureProducers][kReconfigureRecords] = {{false}};
+    unsigned int count = verifyReconfiguredRecords(a.file, seen, "before switch\n");
+    count += verifyReconfiguredRecords(b.file, seen, "after switch\n");
+    require(count > 0, "reconfiguration test did not exercise any producer records");
+    fixtureRemove(&a);
+    fixtureRemove(&b);
+}
+
 int main(void)
 {
     testCaseSet("wlog_file_queue_test");
     atexit(fixtureRemoveAtExit);
-    testFatalDiagnosticSurvivesImmediateAbort();
-    testDirectFatalSurvivesImmediateAbort(0, false);
-    testDirectFatalSurvivesImmediateAbort(1, false);
-    testDirectFatalSurvivesImmediateAbort(kFloodLines, false);
-    testDirectFatalSurvivesImmediateAbort(1, true);
+    // The same hard-abort contract must hold with or without ordinary flushing.
+    for (unsigned int sync = 0; sync < 2; ++sync)
+    {
+        const bool file_sync = sync != 0;
+        testFatalDiagnosticSurvivesImmediateAbort(file_sync);
+        testDirectFatalSurvivesImmediateAbort(0, false, false, file_sync);
+        testDirectFatalSurvivesImmediateAbort(1, false, false, file_sync);
+        testDirectFatalSurvivesImmediateAbort(kFloodLines, false, false, file_sync);
+        testDirectFatalSurvivesImmediateAbort(1, true, false, file_sync);
+        testDirectFatalSurvivesImmediateAbort(kFloodLines, false, true, file_sync);
+    }
     testErrorDiagnosticRemainsAsynchronous(false);
     testErrorDiagnosticRemainsAsynchronous(true);
     testStalledFileDoesNotBlockLogging();
@@ -726,5 +1203,10 @@ int main(void)
     testFatalLineReachesTheFileBeforeReturn();
     testFatalLineIsKeptWhenTheQueueIsFull();
     testLinesAreWrittenDirectlyWhenTheWriterCannotStart();
+    testFatalFlushPreservesBuffering();
+    testSharedWriterAndRingOrder();
+    testWorkerRingSaturation();
+    testDisabledAndReconfiguredFile();
+    testConcurrentFileReconfiguration();
     return 0;
 }

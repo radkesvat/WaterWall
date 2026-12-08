@@ -1,4 +1,5 @@
 #include "dns_logger.h"
+#include "wlog_internal.h"
 
 struct logger_s;
 static logger_t *dns_logger = NULL;
@@ -58,12 +59,12 @@ logger_t *createDnsLogger(const char *log_file, bool console)
     {
         return NULL;
     }
-    bool path_accepted = ((log_file != NULL) && loggerSetFile(logger, log_file)) != 0;
+    bool path_accepted = loggerSetFile(logger, log_file);
     if (console)
     {
         if (path_accepted)
         {
-            loggerSetHandler(logger, dnsLoggerHandleWithStdStream);
+            loggerSetBuiltinFileHandler(logger, dnsLoggerHandleWithStdStream, true);
         }
         else
         {
@@ -73,7 +74,7 @@ logger_t *createDnsLogger(const char *log_file, bool console)
     }
     else if (path_accepted)
     {
-        loggerSetHandler(logger, dnsLoggerHandle);
+        loggerSetBuiltinFileHandler(logger, dnsLoggerHandle, false);
     }
     else
     {
