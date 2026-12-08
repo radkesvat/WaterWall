@@ -238,6 +238,7 @@ static void tundeviceNoteUnexpectedThreadExit(tun_device_t *tdev, const char *wh
      */
     if (failed_from == kTunLifecycleUp && ! requestProgramShutdown(1))
     {
+        LOGF("TunDevice: %s thread exited unexpectedly; orderly shutdown unavailable", which);
         abortProgramNow(1);
     }
 }

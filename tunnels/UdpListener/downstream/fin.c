@@ -41,7 +41,7 @@ void udplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     bool deleted        = localidletableRemoveIdleItem(udpsockGetWorkerIdleTable(lstate->uio), idle);
     if (! deleted)
     {
-        LOGE("UdpListener: Failed to remove idle item for UDP listener on FD:%x", lstate->listener_fd);
+        LOGF("UdpListener: Failed to remove idle item for UDP listener on FD:%x", lstate->listener_fd);
         abortProgramNow(1);
     }
     LOGD("UdpListener: Finished down stream for 1 connection on FD:%x", lstate->listener_fd);

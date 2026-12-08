@@ -185,7 +185,10 @@ static void tunWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
     quiescenceGateLeave(&generation->gate);
     tunWriterGenerationUnref(generation);
     if (failed && ! requestProgramShutdown(1))
+    {
+        LOGF("TunWriter: native batch write failed on worker %u; orderly shutdown unavailable", (unsigned) worker->wid);
         abortProgramNow(1);
+    }
 }
 
 void tunWriterInit(tun_writer_t *writer)

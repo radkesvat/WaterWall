@@ -213,7 +213,10 @@ static void rawWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
     quiescenceGateLeave(&generation->gate);
     rawWriterGenerationUnref(generation);
     if (failed && ! requestProgramShutdown(1))
+    {
+        LOGF("RawWriter: native batch write failed on worker %u; orderly shutdown unavailable", (unsigned) worker->wid);
         abortProgramNow(1);
+    }
 }
 
 void rawWriterInit(raw_writer_t *writer)

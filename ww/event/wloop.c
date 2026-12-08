@@ -1248,7 +1248,7 @@ void wloopDestroy(wloop_t **pp)
          * running further teardown; the operating system reclaims the retained
          * dependency graph atomically with process exit.
          */
-        wloge("fatal native IOCP shutdown: dependency graph retained; terminating without further teardown");
+        wlogf("fatal native IOCP shutdown: dependency graph retained; terminating without further teardown");
         _Exit(EXIT_FAILURE);
     }
     EVENTLOOP_FREE(loop);

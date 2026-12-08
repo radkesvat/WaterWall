@@ -487,6 +487,7 @@ void testerclientFail(tunnel_t *t, line_t *l, const char *reason)
 
     if (! requestProgramShutdown(1))
     {
+        LOGF("TesterClient: worker %u failed: %s; orderly shutdown unavailable", (unsigned int) lineGetWID(l), reason);
         abortProgramNow(1);
     }
 }
@@ -893,6 +894,8 @@ static void testerclientScheduleCompletedStreamClose(tunnel_t *t)
             LOGE("TesterClient: failed to schedule completed-line inspection on worker %u", (unsigned int) wi);
             if (! requestProgramShutdown(1))
             {
+                LOGF("TesterClient: failed to schedule completed-line inspection on worker %u; orderly shutdown unavailable",
+                     (unsigned int) wi);
                 abortProgramNow(1);
             }
             return;
@@ -913,6 +916,7 @@ static void testerclientRequestSuccessfulShutdown(tunnel_chain_t *tc)
 
     if (! requestProgramShutdown(0))
     {
+        LOGF("TesterClient: all worker lines completed successfully, but orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }

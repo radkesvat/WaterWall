@@ -238,7 +238,7 @@ void printSSLState(const SSL *ssl) // NOLINT (ssl in unused problem)
 }
 
 // if you get compile error at this function , include the propper logger before this file
-void printSSLError(void)
+static void printSSLErrorWithSeverity(bool fatal)
 {
     BIO *bio = BIO_new(BIO_s_mem());
     ERR_print_errors(bio);
@@ -247,13 +247,25 @@ void printSSLError(void)
     if (bio_len > 0)
     {
         int print_len = bio_len > INT_MAX ? INT_MAX : (int) bio_len;
-        LOGE("%.*s", print_len, buf);
+        if (fatal)
+        {
+            LOGF("%.*s", print_len, buf);
+        }
+        else
+        {
+            LOGE("%.*s", print_len, buf);
+        }
     }
     BIO_free(bio);
 }
 
+void printSSLError(void)
+{
+    printSSLErrorWithSeverity(false);
+}
+
 _Noreturn void printSSLErrorAndAbort(void)
 {
-    printSSLError();
+    printSSLErrorWithSeverity(true);
     abort();
 }

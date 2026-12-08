@@ -540,6 +540,7 @@ static void tunWindowsReaderRequestShutdown(bool failed)
 {
     if (failed && ! requestProgramShutdown(1))
     {
+        LOGF("TunDevice: native reader failed; orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }

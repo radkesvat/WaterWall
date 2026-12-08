@@ -484,6 +484,7 @@ void testerserverFail(tunnel_t *t, line_t *l, const char *reason)
 
     if (! requestProgramShutdown(1))
     {
+        LOGF("TesterServer: worker %u failed: %s; orderly shutdown unavailable", (unsigned int) lineGetWID(l), reason);
         abortProgramNow(1);
     }
 }

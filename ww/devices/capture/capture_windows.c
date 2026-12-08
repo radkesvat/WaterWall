@@ -291,6 +291,7 @@ static void capturedeviceNoteUnexpectedReaderExit(capture_device_t *cdev)
 
     if (failed_from == kCaptureLifecycleUp && ! requestProgramShutdown(1))
     {
+        LOGF("CaptureDevice: reader thread exited unexpectedly; orderly shutdown unavailable");
         abortProgramNow(1);
     }
 }

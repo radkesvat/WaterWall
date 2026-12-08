@@ -62,7 +62,7 @@ static void __close_pending_cb(wevent_t *ev)
 
         if (ev->loop->ios.ptr[fd] && ev->loop->ios.ptr[fd]->pending)
         {
-            LOGE("__close_pending_cb: pending io fd=%d !\n", fd);
+            LOGF("__close_pending_cb: pending io fd=%d !\n", fd);
             abortProgramNow(1);
         }
     }

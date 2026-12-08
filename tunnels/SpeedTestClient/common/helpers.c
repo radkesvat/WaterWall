@@ -1093,6 +1093,8 @@ static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool
              */
             if (! requestProgramShutdown(final_success ? 0 : 1))
             {
+                LOGF("SpeedTestClient: test completed (success=%u), but orderly shutdown unavailable",
+                     (unsigned) final_success);
                 abortProgramNow(1);
             }
             return;
