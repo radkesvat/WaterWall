@@ -69,6 +69,11 @@ struct logger_s
     int64_t            last_logfile_day;
     int                can_write_cnt;
 
+    // Only the consumer/control path touches this state, under write_mutex_.
+    bool     file_error_reported;
+    uint64_t file_error_last_ms;
+    uint64_t file_errors_suppressed;
+
     wmutex_t mutex_;         // protects handler + format (level/color/bufsize are lock-free atomics)
     wmutex_t handler_mutex_; // serializes sink/handler calls without blocking config or formatting
     wmutex_t write_mutex_;   // protects file state; held by whoever writes queued lines to the file
@@ -248,8 +253,11 @@ static bool initLogger(logger_t *logger)
     logger->enable_fsync    = 1;
     logger->filepath[0]     = '\0';
     logger->cur_logfile[0]  = '\0';
-    logger->last_logfile_day = 0;
+    logger->last_logfile_day       = 0;
     logger->can_write_cnt   = -1;
+    logger->file_error_reported    = false;
+    logger->file_error_last_ms     = 0;
+    logger->file_errors_suppressed = 0;
     if (UNLIKELY(! mutexTryInit(&logger->mutex_)))
     {
         return false;
@@ -464,6 +472,93 @@ void loggerEnableColor(logger_t *logger, int on)
     atomicStoreRelaxed(&logger->enable_color, on);
 }
 
+enum
+{
+    kLoggerFileErrorIntervalMs = 5000
+};
+
+static uint64_t loggerFileErrorTimeMS(void)
+{
+#ifdef OS_WIN
+    return GetTickCount64();
+#else
+    return getHRTimeUs() / 1000ULL;
+#endif
+}
+
+/* Never call a logger handler or enqueue a diagnostic about this sink.
+ * In particular, the consumer may already own every relevant logging lock.
+ * Count suppressed failure events, not lost lines: a buffered I/O failure
+ * may affect more than one line and a short write may have persisted a prefix.
+ * FATAL failures bypass the limiter so their fallback cannot be silent. */
+static void loggerReportFileErrorLocked(logger_t *logger, const char *operation, int error, bool urgent)
+{
+    const uint64_t now = loggerFileErrorTimeMS();
+    if (! urgent && logger->file_error_reported && now >= logger->file_error_last_ms &&
+        now - logger->file_error_last_ms < kLoggerFileErrorIntervalMs)
+    {
+        if (logger->file_errors_suppressed != UINT64_MAX)
+        {
+            ++logger->file_errors_suppressed;
+        }
+        return;
+    }
+
+    char      note[512];
+    const int len                  = snprintf(note,
+                             sizeof(note),
+                             "Logger: %s failed for '%s' (errno=%d); log data may be lost; "
+                                              "%llu additional file errors suppressed\n",
+                             operation,
+                             logger->cur_logfile,
+                             error != 0 ? error : EIO,
+                             (unsigned long long) logger->file_errors_suppressed);
+    logger->file_error_reported    = true;
+    logger->file_error_last_ms     = now;
+    logger->file_errors_suppressed = 0;
+    if (len > 0)
+    {
+        stderrLogger(LOG_LEVEL_ERROR, note, (int) min((size_t) len, sizeof(note) - 1));
+    }
+}
+
+/* Close a stream exactly once, even when fclose reports an error. It may
+ * flush buffered data, so its return value matters just as much as fflush. */
+static bool loggerCloseFileLocked(logger_t *logger, bool urgent)
+{
+    FILE *fp              = logger->fp_;
+    logger->fp_           = NULL;
+    logger->can_write_cnt = -1;
+    if (fp != NULL)
+    {
+        errno = 0;
+        if (fclose(fp) != 0)
+        {
+            loggerReportFileErrorLocked(logger, "fclose", errno, urgent);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool loggerFlushFileLocked(logger_t *logger, bool urgent)
+{
+    FILE *fp = logger->fp_;
+    if (fp == NULL)
+    {
+        return true;
+    }
+    errno = 0;
+    if (fflush(fp) != 0 || ferror(fp))
+    {
+        loggerReportFileErrorLocked(logger, "fflush", errno, urgent);
+        // Do not replay uncertain data. A later record may reopen the file.
+        loggerCloseFileLocked(logger, false);
+        return false;
+    }
+    return true;
+}
+
 bool loggerSetFile(logger_t *logger, const char *filepath)
 {
     if (logger == NULL)
@@ -479,11 +574,7 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
     mutexLock(&logger->write_mutex_);
     if (loggerFilePathDisablesFile(filepath))
     {
-        if (logger->fp_)
-        {
-            fclose(logger->fp_);
-            logger->fp_ = NULL;
-        }
+        loggerCloseFileLocked(logger, false);
         logger->filepath[0]     = 0X0;
         logger->cur_logfile[0]  = '\0';
         logger->last_logfile_day = 0;
@@ -494,11 +585,7 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
         return false;
     }
 
-    if (logger->fp_)
-    {
-        fclose(logger->fp_);
-        logger->fp_ = NULL;
-    }
+    loggerCloseFileLocked(logger, false);
 
     stringCopyN(logger->filepath, filepath, sizeof(logger->filepath));
 
@@ -591,10 +678,7 @@ void loggerSyncFile(logger_t *logger)
     mutexLock(&s_writer.consumer_mutex);
     loggerDrainRingsLocked();
     mutexLock(&logger->write_mutex_);
-    if (logger->fp_)
-    {
-        fflush(logger->fp_);
-    }
+    loggerFlushFileLocked(logger, false);
     mutexUnlock(&logger->write_mutex_);
     mutexUnlock(&s_writer.consumer_mutex);
 }
@@ -741,32 +825,43 @@ static void logfile_name(const char *filepath, const datetime_t *date, char *buf
 #pragma GCC diagnostic pop
 #endif
 
+static FILE *loggerOpenFileLocked(logger_t *logger, const char *mode, bool urgent)
+{
+    FILE *fp = NULL;
+    errno    = 0;
+#ifdef OS_UNIX
+    fp              = fopen(logger->cur_logfile, mode);
+    const int error = errno;
+#else
+    const int error = (int) fopen_s(&fp, logger->cur_logfile, mode);
+#endif
+    if (fp == NULL)
+    {
+        loggerReportFileErrorLocked(logger, mode[0] == 'w' ? "fopen (truncate)" : "fopen (append)", error, urgent);
+    }
+    return fp;
+}
+
 /**
  * @brief Rotate/open current logfile and enforce retention/size rules.
  *
  * @param logger Logger instance.
  * @return Writable FILE handle, or NULL on failure.
  */
-static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock)
+static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock, bool urgent)
 {
     if (logger->filepath[0] == '\0')
     {
         return NULL;
     }
 
-    if (logger->fp_ == NULL || clock->day_number != logger->last_logfile_day)
+    if (clock->day_number != logger->last_logfile_day)
     {
-        int64_t interval_days = clock->day_number - logger->last_logfile_day;
-        if (logger->fp_ != NULL)
-        {
-            fclose(logger->fp_);
-            logger->fp_ = NULL;
-        }
-        else
-        {
-            interval_days = 30;
-        }
-
+        const int64_t interval_days = logger->last_logfile_day == 0 ? 30 : clock->day_number - logger->last_logfile_day;
+        loggerCloseFileLocked(logger, false);
+        // Do the daily retention scan once per date, even if opening the file
+        // fails repeatedly. Retrying an open must not repeat the entire scan.
+        logger->last_logfile_day = clock->day_number;
         if (logger->remain_days >= 0)
         {
             // Step through civil dates, not 24-hour intervals (DST days can
@@ -792,26 +887,41 @@ static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock)
     {
         logfile_name(logger->filepath, &clock->date, logger->cur_logfile, sizeof(logger->cur_logfile));
 
-#if defined(OS_UNIX)
-        logger->fp_ = fopen(logger->cur_logfile, "a");
-#else
-        fopen_s(&(logger->fp_), logger->cur_logfile, "a");
-#endif
-        logger->last_logfile_day = clock->day_number;
+        logger->fp_ = loggerOpenFileLocked(logger, "a", urgent);
     }
 
-    // NOTE: estimate can_write_cnt to avoid frequent fseek/ftell
+    // NOTE: estimate can_write_cnt to avoid frequent fseek/ftell.
+    // Seeking a non-seekable sink (e.g. a FIFO) is not a failed log write,
+    // but fseek can also fail while flushing pending stdio output.
     if (logger->fp_ && --logger->can_write_cnt < 0)
     {
+        errno = 0;
         if (fseek(logger->fp_, 0, SEEK_END) != 0)
         {
+            const int error = errno;
+            if (ferror(logger->fp_))
+            {
+                loggerReportFileErrorLocked(logger, "fseek (flush)", error, urgent);
+                loggerCloseFileLocked(logger, false);
+                return NULL;
+            }
+            if (error != ESPIPE)
+            {
+                loggerReportFileErrorLocked(logger, "fseek", error, false);
+            }
             logger->can_write_cnt = 0;
             return logger->fp_;
         }
 
+        errno         = 0;
         long file_pos = ftell(logger->fp_);
         if (file_pos < 0)
         {
+            const int error = errno;
+            if (error != ESPIPE)
+            {
+                loggerReportFileErrorLocked(logger, "ftell", error, false);
+            }
             logger->can_write_cnt = 0;
             return logger->fp_;
         }
@@ -819,24 +929,16 @@ static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock)
         unsigned long long filesize = (unsigned long long) file_pos;
         if (filesize > logger->max_filesize)
         {
-            fclose(logger->fp_);
-            logger->fp_ = NULL;
-            // ftruncate
-#if defined(OS_UNIX)
-            logger->fp_ = fopen(logger->cur_logfile, "w");
-#else
-            fopen_s(&(logger->fp_), logger->cur_logfile, "w");
-#endif
-
-            // reopen with O_APPEND for multi-processes
-            if (logger->fp_)
+            // Do not truncate after an uncertain close. Retry on a later record.
+            if (! loggerCloseFileLocked(logger, urgent))
             {
-                fclose(logger->fp_);
-#if defined(OS_UNIX)
-                logger->fp_ = fopen(logger->cur_logfile, "a");
-#else
-                fopen_s(&(logger->fp_), logger->cur_logfile, "a");
-#endif
+                return NULL;
+            }
+            logger->fp_ = loggerOpenFileLocked(logger, "w", urgent);
+            if (logger->fp_ != NULL && loggerCloseFileLocked(logger, urgent))
+            {
+                // Reopen in append mode for multi-process writers.
+                logger->fp_ = loggerOpenFileLocked(logger, "a", urgent);
             }
         }
         else
@@ -853,17 +955,34 @@ static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock)
 static void loggerWriteFilePartsLocked(logger_t *logger, const char *first, size_t first_len, const char *second,
                                        size_t second_len, bool force_flush, const logger_clock_t *clock)
 {
-    FILE *fp = shiftLogFile(logger, clock);
-    if (fp != NULL)
+    FILE *fp      = shiftLogFile(logger, clock, force_flush);
+    bool  written = fp != NULL;
+    if (written)
     {
-        fwrite(first, 1, first_len, fp);
+        errno = 0;
+        // Never write the second fragment after a failed first fragment.
+        // Replaying the entire record after a partial write would duplicate data.
+        if (fwrite(first, 1, first_len, fp) != first_len || ferror(fp) ||
+            (second_len != 0 && (fwrite(second, 1, second_len, fp) != second_len || ferror(fp))))
+        {
+            loggerReportFileErrorLocked(logger, "fwrite", errno, force_flush);
+            loggerCloseFileLocked(logger, false);
+            written = false;
+        }
+        else if (force_flush || logger->enable_fsync)
+        {
+            written = loggerFlushFileLocked(logger, force_flush);
+        }
+    }
+
+    if (! written && force_flush)
+    {
+        // The original fatal diagnostic is more useful than an I/O error alone.
+        // Best effort only; stderr itself may be unavailable or blocked.
+        stderrLogger(LOG_LEVEL_FATAL, first, (int) first_len);
         if (second_len != 0)
         {
-            fwrite(second, 1, second_len, fp);
-        }
-        if (force_flush || logger->enable_fsync)
-        {
-            fflush(fp);
+            stderrLogger(LOG_LEVEL_FATAL, second, (int) second_len);
         }
     }
 }
@@ -1151,11 +1270,7 @@ static void loggerWriterUnregister(logger_t *logger)
     *link = logger->writer_next;
 
     mutexLock(&logger->write_mutex_);
-    if (logger->fp_ != NULL)
-    {
-        fclose(logger->fp_);
-        logger->fp_ = NULL;
-    }
+    loggerCloseFileLocked(logger, false);
     mutexUnlock(&logger->write_mutex_);
     mutexUnlock(&s_writer.consumer_mutex);
 

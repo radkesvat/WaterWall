@@ -258,7 +258,14 @@ Console output remains synchronous. FATAL messages drain pending records and
 write through on the calling thread, flushing their destination even when
 ordinary file flushing is disabled. Explicit synchronization and shutdown can
 also wait for storage. If the writer cannot start, the caller falls back to a
-synchronous write. Pending non-FATAL records can be lost on immediate exit or
+synchronous write. File open, write, flush and close failures are reported
+directly to stderr, at most once every five seconds per logger for ordinary
+failures (with a count of suppressed error events in the next report). A
+failed stream is closed; subsequent records can reopen it, but uncertain
+partial writes are not replayed. Failed FATAL writes bypass the rate limit
+and attempt the original diagnostic on stderr, even for file-only loggers.
+Neither this fallback nor file flushing guarantees delivery to broken or
+stalled storage. Pending non-FATAL records can be lost on immediate exit or
 a crash.
 
 Defaults:

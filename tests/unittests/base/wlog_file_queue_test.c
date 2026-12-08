@@ -8,7 +8,8 @@
  * testErrorDiagnosticRemainsAsynchronous, testDirectFatalSurvivesImmediateAbort,
  * testSharedWriterAndRingOrder, testWorkerRingSaturation, testDisabledAndReconfiguredFile,
  * testConcurrentFileReconfiguration, testDeferredClockAndCalendarRotation,
- * testCalendarRetentionAcrossDST
+ * testCalendarRetentionAcrossDST, testFileErrorRateLimitAndRecovery,
+ * testFullDeviceFlushAndClose, testShortWriteRecovery, testFatalFileErrorFallback
  * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
  * lines reached the file out of order; written plus dropped lines do not add up;
  * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
@@ -89,6 +90,32 @@ static bool fail_thread_create = false;
 
 /* Fake wall clock only for focused calendar tests. Count calls on the current
  * producer/consumer independently so unrelated threads cannot affect checks. */
+static atomic_bool       fake_error_clock_enabled;
+static atomic_ullong     fake_error_clock_us;
+static thread_local bool inject_short_write;
+
+unsigned long long __real_getHRTimeUs(void);
+unsigned long long __wrap_getHRTimeUs(void);
+size_t             __real_fwrite(const void *data, size_t size, size_t count, FILE *stream);
+size_t             __wrap_fwrite(const void *data, size_t size, size_t count, FILE *stream);
+
+unsigned long long __wrap_getHRTimeUs(void)
+{
+    return atomic_load(&fake_error_clock_enabled) ? atomic_load(&fake_error_clock_us) : __real_getHRTimeUs();
+}
+
+size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *stream)
+{
+    if (inject_short_write && count != 0)
+    {
+        inject_short_write   = false;
+        const size_t written = __real_fwrite(data, size, count - 1, stream);
+        errno                = EIO;
+        return written;
+    }
+    return __real_fwrite(data, size, count, stream);
+}
+
 static atomic_bool               fake_clock_enabled;
 static atomic_ullong             fake_clock_us;
 static thread_local unsigned int clock_reads;
@@ -1453,12 +1480,257 @@ static void testCalendarRetentionAcrossDST(void)
     fixtureRemove(&fixture);
 }
 
+/* Use an unlinked regular file rather than a pipe for emergency stderr
+ * capture, so the test cannot block if a regression floods diagnostics. */
+static int createErrorCapture(void)
+{
+    char      path[] = "/tmp/waterwall-log-errors-XXXXXX";
+    const int fd     = mkstemp(path);
+    require(fd >= 0 && unlink(path) == 0, "could not create stderr capture");
+    return fd;
+}
+
+static int redirectErrorCapture(int fd)
+{
+    const int saved = dup(STDERR_FILENO);
+    require(saved >= 0 && dup2(fd, STDERR_FILENO) >= 0, "could not redirect stderr");
+    return saved;
+}
+
+static void restoreErrorCapture(int saved)
+{
+    require(dup2(saved, STDERR_FILENO) >= 0, "could not restore stderr");
+    close(saved);
+}
+
+static void readErrorCapture(int fd, char *buf, size_t capacity)
+{
+    struct stat st;
+    require(fstat(fd, &st) == 0 && st.st_size >= 0 && (uint64_t) st.st_size < capacity,
+            "stderr failure reports exceeded the capture budget");
+    const ssize_t len = pread(fd, buf, capacity - 1, 0);
+    require(len == st.st_size, "could not read emergency stderr capture");
+    buf[len] = '\0';
+}
+
+static unsigned int countErrorText(const char *buf, const char *text)
+{
+    unsigned int count = 0;
+    const size_t len   = strlen(text);
+    const char  *p     = buf;
+    while ((p = strstr(p, text)) != NULL)
+    {
+        ++count;
+        p += len;
+    }
+    return count;
+}
+
+/* Real open failures on an absent directory, including an exact fake-clock
+ * rate-limit boundary. Healthy destinations keep using the same consumer;
+ * creating the missing directory lets subsequent records recover. */
+static void testFileErrorRateLimitAndRecovery(void)
+{
+    log_file_fixture_t fixture, healthy;
+    fixtureCreate(&fixture);
+    fixtureCreate(&healthy);
+    char missing[192], bad_base[224], bad_path[256];
+    snprintf(missing, sizeof(missing), "%s/missing", fixture.dir);
+    snprintf(bad_base, sizeof(bad_base), "%s/test", missing);
+    snprintf(bad_path, sizeof(bad_path), "%s%s", bad_base, fixture.file + strlen(fixture.base));
+
+    const int capture = createErrorCapture();
+    const int saved   = redirectErrorCapture(capture);
+    atomic_store(&fake_error_clock_us, 1000000ULL);
+    atomic_store(&fake_error_clock_enabled, true);
+
+    logger_t *bad  = loggerCreate();
+    logger_t *good = loggerCreate();
+    require(bad != NULL && good != NULL, "could not create file error loggers");
+    require(loggerSetFile(bad, bad_base) && loggerSetFile(good, healthy.base), "could not configure failure fixture");
+    loggerSetRemainDays(bad, -1);
+    for (unsigned int i = 0; i < 11; ++i)
+    {
+        loggerWrite(bad, "unavailable\n", 12);
+    }
+    loggerWrite(good, "healthy\n", 8);
+    loggerSyncFile(bad);
+    loggerSyncFile(good);
+    requireFileContents(healthy.file, "healthy\n");
+
+    char data[4096];
+    readErrorCapture(capture, data, sizeof(data));
+    require(countErrorText(data, "fopen (append) failed") == 1 && strstr(data, bad_path) != NULL,
+            "missing directory was not reported once with its destination");
+
+    atomic_store(&fake_error_clock_us, 5999000ULL);
+    loggerWrite(bad, "still absent\n", 13);
+    loggerSyncFile(bad);
+    readErrorCapture(capture, data, sizeof(data));
+    require(countErrorText(data, "fopen (append) failed") == 1, "ordinary file errors bypassed the rate limit");
+
+    atomic_store(&fake_error_clock_us, 6000000ULL);
+    loggerWrite(bad, "still absent\n", 13);
+    loggerSyncFile(bad);
+    readErrorCapture(capture, data, sizeof(data));
+    require(countErrorText(data, "fopen (append) failed") == 2 &&
+                strstr(data, "11 additional file errors suppressed") != NULL,
+            "rate-limited error did not report the exact suppressed event count");
+
+    require(mkdir(missing, 0700) == 0, "could not restore missing log directory");
+    loggerWrite(bad, "recovered\n", 10);
+    loggerSyncFile(bad);
+    requireFileContents(bad_path, "recovered\n");
+    loggerDestroy(bad);
+    loggerDestroy(good);
+    atomic_store(&fake_error_clock_enabled, false);
+    restoreErrorCapture(saved);
+    close(capture);
+    unlink(bad_path);
+    rmdir(missing);
+    fixtureRemove(&fixture);
+    fixtureRemove(&healthy);
+}
+
+/* /dev/full reports ENOSPC on actual kernel writes. A small buffered write
+ * can succeed at fwrite and fail only at fflush or fclose. Test both paths
+ * with and without automatic flush, then recover on a replacement file. */
+static void testFullDeviceFlushAndClose(void)
+{
+    for (unsigned int mode = 0; mode < 3; ++mode)
+    {
+        log_file_fixture_t fixture;
+        fixtureCreate(&fixture);
+        require(symlink("/dev/full", fixture.file) == 0, "could not create full-device fixture");
+        const int capture = createErrorCapture();
+        const int saved   = redirectErrorCapture(capture);
+        logger_t *logger  = loggerCreate();
+        require(logger != NULL && loggerSetFile(logger, fixture.base), "could not configure full-device logger");
+        loggerSetRemainDays(logger, -1);
+        loggerEnableFileSync(logger, mode == 0);
+        loggerWrite(logger, "cannot persist\n", 15);
+        if (mode != 2)
+        {
+            // mode 0: consumer flush, mode 1: explicit synchronization.
+            loggerSyncFile(logger);
+            require(unlink(fixture.file) == 0, "could not replace failed log destination");
+            loggerEnableFileSync(logger, 1);
+            loggerWrite(logger, "after full\n", 11);
+            loggerSyncFile(logger);
+            requireFileContents(fixture.file, "after full\n");
+        }
+        // mode 2: the first flush occurs during fclose in destruction.
+        loggerDestroy(logger);
+        restoreErrorCapture(saved);
+        char data[2048], error_text[64];
+        readErrorCapture(capture, data, sizeof(data));
+        snprintf(error_text, sizeof(error_text), "(errno=%d)", ENOSPC);
+        require(strstr(data, mode == 2 ? "fclose failed" : "fflush failed") != NULL &&
+                    strstr(data, error_text) != NULL && strstr(data, fixture.file) != NULL,
+                "real full-device error was not reported with operation, path and errno");
+        close(capture);
+        fixtureRemove(&fixture);
+    }
+}
+
+/* Simulate a short fwrite with a real persisted prefix. Do not replay the
+ * uncertain record or append a second copy; reopen for the next record. */
+static void testShortWriteRecovery(void)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    const int capture = createErrorCapture();
+    const int saved   = redirectErrorCapture(capture);
+    logger_t *logger  = loggerCreate();
+    require(logger != NULL && loggerSetFile(logger, fixture.base), "could not configure short-write logger");
+    loggerSetRemainDays(logger, -1);
+    fail_thread_create = true;
+    inject_short_write = true;
+    loggerWrite(logger, "partial!", 8);
+    require(! inject_short_write, "short write injection was not reached");
+    loggerWrite(logger, " recovered\n", 11);
+    fail_thread_create = false;
+    loggerDestroy(logger);
+    restoreErrorCapture(saved);
+    char data[2048];
+    readErrorCapture(capture, data, sizeof(data));
+    require(strstr(data, "fwrite failed") != NULL && strstr(data, fixture.file) != NULL,
+            "short fwrite was not reported");
+    requireFileContents(fixture.file, "partial recovered\n");
+    close(capture);
+    fixtureRemove(&fixture);
+}
+
+/* Even if ordinary errors used the entire reporting budget, a FATAL file
+ * failure must report both the failure and the actual rendered message before
+ * the immediate-exit API bypasses cleanup. Exercise built-in and direct sink. */
+static void testFatalFileErrorFallback(bool direct, bool missing_path)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    char base[224], path[256];
+    if (missing_path)
+    {
+        snprintf(base, sizeof(base), "%s/missing/test", fixture.dir);
+        snprintf(path, sizeof(path), "%s%s", base, fixture.file + strlen(fixture.base));
+    }
+    else
+    {
+        snprintf(base, sizeof(base), "%s", fixture.base);
+        snprintf(path, sizeof(path), "%s", fixture.file);
+        require(symlink("/dev/full", fixture.file) == 0, "could not create FATAL full-device fixture");
+    }
+
+    const int capture = createErrorCapture();
+    pid_t     child   = fork();
+    require(child >= 0, "could not fork FATAL file failure test");
+    if (child == 0)
+    {
+        discard redirectErrorCapture(capture);
+        atomic_store(&fake_error_clock_us, 1000000ULL);
+        atomic_store(&fake_error_clock_enabled, true);
+        logger_t *logger = createInternalLogger(base, false);
+        require(logger != NULL, "could not create FATAL file failure logger");
+        loggerSetRemainDays(logger, -1);
+        loggerSetFormat(logger, "%L %s");
+        // Drain an ordinary error first so the rate limiter is already active.
+        fileLogger(LOG_LEVEL_ERROR, "ordinary file error\n", 20);
+        loggerSyncFile(logger);
+        loggerEnableFileSync(logger, 0);
+        if (direct)
+        {
+            fileLogger(LOG_LEVEL_FATAL, "direct fatal fallback\n", 22);
+        }
+        else
+        {
+            loggerPrint(logger, LOG_LEVEL_FATAL, "rendered fatal fallback");
+        }
+        abortProgramNow(7);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+            "FATAL file error child failed");
+    char data[4096];
+    readErrorCapture(capture, data, sizeof(data));
+    require(countErrorText(data, missing_path ? "fopen (append) failed" : "fflush failed") == 2 &&
+                strstr(data, path) != NULL,
+            "FATAL failure did not bypass the ordinary rate limit");
+    require(strstr(data, direct ? "direct fatal fallback\n" : "FATAL rendered fatal fallback\n") != NULL,
+            "FATAL message was lost when the file sink failed");
+    close(capture);
+    fixtureRemove(&fixture);
+}
+
 int main(void)
 {
     testCaseSet("wlog_file_queue_test");
     atexit(fixtureRemoveAtExit);
     testDeferredClockAndCalendarRotation();
     testCalendarRetentionAcrossDST();
+    testFatalFileErrorFallback(false, false);
+    testFatalFileErrorFallback(true, false);
+    testFatalFileErrorFallback(false, true);
+    testFatalFileErrorFallback(true, true);
     // The same hard-abort contract must hold with or without ordinary flushing.
     for (unsigned int sync = 0; sync < 2; ++sync)
     {
@@ -1483,5 +1755,8 @@ int main(void)
     testWorkerRingSaturation();
     testDisabledAndReconfiguredFile();
     testConcurrentFileReconfiguration();
+    testFileErrorRateLimitAndRecovery();
+    testFullDeviceFlushAndClose();
+    testShortWriteRecovery();
     return 0;
 }
