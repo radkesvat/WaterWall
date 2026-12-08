@@ -52,9 +52,11 @@ requirement.
   ready, the line bypasses `PreConnectClient` and opens normally.
 - **Refill.** The pool is topped up after every take, close and miss, keeping
   `ready + opening` at `minimum-unused` per worker. After an unused spare is
-  lost to the far side (or never reaches `Est`), refills open one spare at a
-  time after a jittered exponential delay (0.5 s doubling up to 30 s), until a
-  spare reaches `Est` again.
+  lost to the far side, never reaches `Est`, or exceeds its held-data budget,
+  background refills use a jittered exponential delay (0.5 s doubling up to
+  30 s before jitter). A transport `Est` alone does not reset the failure
+  streak: a completed take or normal expiry of a ready spare does. Actual
+  incoming lines still open immediately on a pool miss.
 - **Expiry.** An unused spare is closed and replaced after
   `unused-timeout-ms` (minus up to 1/8 random jitter). Set it below every idle
   timeout that applies to a line that has sent no bytes on the far side
@@ -62,7 +64,8 @@ requirement.
   `initial-idle-timeout-ms`, a backend's handshake timeout).
 - **Server-first data.** Bytes `next` delivers on a spare before it is taken
   are held (up to 64 KiB) and delivered in order after the `Est`. A spare that
-  exceeds that closes.
+  exceeds the held byte or allocation-charge budget closes. For an untaken
+  spare, this refusal counts as a failed open and delays its replacement.
 - **No retry after data.** A taken spare that fails closes the line, as an
   ordinary line would. Bytes are never re-sent on another spare.
 

@@ -24,3 +24,15 @@ if(TARGET ReverseClient AND UNIX)
   )
 endif()
 
+if(TARGET PreConnectClient AND LINUX)
+  waterwall_add_native_executable(preconnectclient_refill_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/preconnect/preconnectclient_refill_test.c
+    LIBRARIES PreConnectClient ww)
+  target_compile_definitions(preconnectclient_refill_test PRIVATE WW_IDLE_TABLE_TEST_SEAM=1)
+  target_link_options(preconnectclient_refill_test PRIVATE
+    "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
+    "-Wl,--wrap=sendWorkerMessageTimedWithCleanup")
+  add_dependencies(waterwall_unit_tests preconnectclient_refill_test)
+  add_waterwall_unit_test(waterwall.preconnectclient_refill_unit preconnectclient_refill_test
+    "unit;tunnels;preconnectclient;ownership;shutdown")
+endif()

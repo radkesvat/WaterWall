@@ -138,8 +138,10 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
         break;
     }
 
-    /* An untaken spare closed by the far side counts against the refill pace. */
-    if (! taken && origin == kPreConnectClientCloseFromNext && box->failure_streak < kPreConnectClientFailureStreakCap)
+    /* Refusing the held backlog also means an unused spare was unusable.
+     * It must finish next, unlike a Finish received from next itself. */
+    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseHeldOverflow) &&
+        box->failure_streak < kPreConnectClientFailureStreakCap)
     {
         box->failure_streak++;
     }
@@ -181,10 +183,22 @@ void preconnectclientOnUnusedSpareExpire(idle_item_t *item)
     assert(spare->phase != kPreConnectClientSpareActive);
 
     spare->idle_handle = NULL;
-    /* A spare that never reached Est is a failed open; an established one simply aged out. */
-    if (spare->phase == kPreConnectClientSpareConnecting && box->failure_streak < kPreConnectClientFailureStreakCap)
+    /* A spare that never reached Est is a failed open. A normal ready
+     * retirement, rather than Est alone, is evidence of a usable spare. */
+    if (spare->phase == kPreConnectClientSpareConnecting)
     {
-        box->failure_streak++;
+        if (box->failure_streak < kPreConnectClientFailureStreakCap)
+        {
+            box->failure_streak++;
+        }
+    }
+    else
+    {
+        preconnectclient_tstate_t *ts = tunnelGetState(spare->t);
+        if (! atomicLoadRelaxed(&ts->stopping))
+        {
+            box->failure_streak = 0;
+        }
     }
     preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
 }
@@ -198,7 +212,8 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
     box->connecting_count--;
     spare->phase = kPreConnectClientSpareReady;
     preconnectclientReadyPushBack(spare);
-    box->failure_streak = 0;
+    /* Est may be followed immediately by Finish or held-data refusal.
+     * Do not forgive previous failures just for completing a handshake. */
 
     LOGD("PreConnectClient: spare established, wid: %d ready: %u connecting: %u",
          (int) lineGetWID(spare->u),
@@ -209,7 +224,9 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
 
 void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d)
 {
-    tunnel_t *t = spare->t;
+    tunnel_t                      *t   = spare->t;
+    const wid_t                    wid = lineGetWID(d);
+    preconnectclient_thread_box_t *box = preconnectclientSpareBox(spare);
     assert(spare->phase == kPreConnectClientSpareReady);
     assert(lineGetWID(d) == lineGetWID(spare->u));
 
@@ -219,20 +236,19 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d)
     spare->d           = d;
     spare->handing_off = true;
     preconnectclientLinestateInitialize(lineGetState(d, t), spare);
-    preconnectclientRefill(t, lineGetWID(d));
 
     /* The spare's transport is already established: report it, then replay
      * what next sent while the spare waited, in the order it happened. */
     if (! lineCallWithRef(d, tunnelPrevDownStreamEst, t) || ! preconnectclientSpareStillHandedTo(t, d, spare))
     {
-        return;
+        goto refill;
     }
     if (spare->held_pause)
     {
         spare->held_pause = false;
         if (! lineCallWithRef(d, tunnelPrevDownStreamPause, t) || ! preconnectclientSpareStillHandedTo(t, d, spare))
         {
-            return;
+            goto refill;
         }
     }
     while (bufferqueueGetEntryCount(&spare->held) != 0)
@@ -241,10 +257,16 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d)
         if (! lineCallWithRefWithBuf(d, tunnelPrevDownStreamPayload, t, buf) ||
             ! preconnectclientSpareStillHandedTo(t, d, spare))
         {
-            return;
+            goto refill;
         }
     }
     spare->handing_off = false;
+    /* Only a completed handoff clears backoff, not an Est that immediately
+     * closes the pair. A closed handoff still owes the pool a replacement. */
+    box->failure_streak = 0;
+
+refill:
+    preconnectclientRefill(t, wid);
 }
 
 static void preconnectclientOpenSpareMessageCleanup(void *arg1, void *arg2, void *arg3,
