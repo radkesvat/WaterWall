@@ -7,14 +7,15 @@
  * testLinesAreWrittenDirectlyWhenTheWriterCannotStart, testFatalDiagnosticSurvivesImmediateAbort,
  * testErrorDiagnosticRemainsAsynchronous, testDirectFatalSurvivesImmediateAbort,
  * testSharedWriterAndRingOrder, testWorkerRingSaturation, testDisabledAndReconfiguredFile,
- * testConcurrentFileReconfiguration
+ * testConcurrentFileReconfiguration, testDeferredClockAndCalendarRotation,
+ * testCalendarRetentionAcrossDST
  * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
  * lines reached the file out of order; written plus dropped lines do not add up;
  * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
  * a FATAL line was dropped because the queue was full;
  * a line was lost when the writer thread could not start
- * Limits: Linux only (POSIX FIFOs, -Wl,--wrap=pthread_create). Does not measure disk throughput or console
- * output. The kStillBlockedMs waits can only make a case miss a regression on a very slow host, never fail a
+ * Limits: Linux only (POSIX FIFOs and linker wrappers for thread and clock calls). Does not measure disk throughput or
+ * console output. The kStillBlockedMs waits can only make a case miss a regression on a very slow host, never fail a
  * correct build.
  * CTest: waterwall.wlog_file_queue_unit
  */
@@ -37,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -84,6 +86,62 @@ static log_file_fixture_t *active_fixture = NULL;
 
 // pthread_create is wrapped at link time so a case can make the logger's writer thread fail to start
 static bool fail_thread_create = false;
+
+/* Fake wall clock only for focused calendar tests. Count calls on the current
+ * producer/consumer independently so unrelated threads cannot affect checks. */
+static atomic_bool               fake_clock_enabled;
+static atomic_ullong             fake_clock_us;
+static thread_local unsigned int clock_reads;
+static thread_local unsigned int calendar_reads;
+
+int        __real_gettimeofday(struct timeval *tv, void *tz);
+int        __wrap_gettimeofday(struct timeval *tv, void *tz);
+struct tm *__real_localtime_r(const time_t *seconds, struct tm *result);
+struct tm *__wrap_localtime_r(const time_t *seconds, struct tm *result);
+
+int __wrap_gettimeofday(struct timeval *tv, void *tz)
+{
+    if (! atomic_load(&fake_clock_enabled))
+    {
+        return __real_gettimeofday(tv, tz);
+    }
+    ++clock_reads;
+    const unsigned long long us = atomic_load(&fake_clock_us);
+    tv->tv_sec                  = (time_t) (us / 1000000ULL);
+    tv->tv_usec                 = (suseconds_t) (us % 1000000ULL);
+    return 0;
+}
+
+struct tm *__wrap_localtime_r(const time_t *seconds, struct tm *result)
+{
+    if (atomic_load(&fake_clock_enabled))
+    {
+        ++calendar_reads;
+    }
+    return __real_localtime_r(seconds, result);
+}
+
+static void setFakeLocalTime(int year, int month, int day, int hour, int minute, int second, int usec)
+{
+    struct tm    tm      = {.tm_year  = year - 1900,
+                            .tm_mon   = month - 1,
+                            .tm_mday  = day,
+                            .tm_hour  = hour,
+                            .tm_min   = minute,
+                            .tm_sec   = second,
+                            .tm_isdst = -1};
+    const time_t seconds = mktime(&tm);
+    require(seconds != (time_t) -1, "could not construct fake local clock");
+    atomic_store(&fake_clock_us, (unsigned long long) seconds * 1000000ULL + (unsigned int) usec);
+    atomic_store(&fake_clock_enabled, true);
+}
+
+static void resetClockCounts(void)
+{
+    clock_reads    = 0;
+    calendar_reads = 0;
+}
+
 static atomic_uint thread_create_attempts;
 static atomic_bool observe_next_writer;
 static atomic_bool writer_entered_unbound;
@@ -768,6 +826,7 @@ static void *ringOrderProducer(void *userdata)
     {
         loggerBindProducer(producer->id);
     }
+    resetClockCounts();
     for (unsigned int i = 0; i < kRingRoundRecords; ++i)
     {
         for (unsigned int d = 0; d < kRingDestinations; ++d)
@@ -775,6 +834,7 @@ static void *ringOrderProducer(void *userdata)
             loggerPrint(producer->destinations[d], LOG_LEVEL_INFO, "%u %u", producer->id, producer->first + i);
         }
     }
+    require(clock_reads == 0 && calendar_reads == 0, "concurrent file-only producer performed clock work");
     loggerUnbindProducer();
     return NULL;
 }
@@ -789,8 +849,10 @@ static void verifyRingOrder(const char *path, bool extra_main_record)
     {
         unsigned int producer, sequence;
         char         extra;
-        require(sscanf(line, "%u %u %c", &producer, &sequence, &extra) == 2 && producer <= kRingProducers,
-                "shared writer corrupted or unexpectedly dropped a record");
+        require(strlen(line) >= 24 && line[4] == '-' && line[7] == '-' && line[10] == ' ' &&
+                    memcmp(line + 11, "12:34:56.789 ", 13) == 0 &&
+                    sscanf(line + 24, "%u %u %c", &producer, &sequence, &extra) == 2 && producer <= kRingProducers,
+                "shared writer corrupted a wrapped timestamp record or unexpectedly dropped it");
         require(sequence == counts[producer]++, "shared writer reordered or duplicated a producer's record");
     }
     require(! ferror(fp), "could not read shared writer output");
@@ -820,8 +882,12 @@ static void testSharedWriterAndRingOrder(void)
     for (unsigned int d = 0; d < kRingDestinations; ++d)
     {
         require(loggers[d] != NULL, "could not create built-in file logger");
-        loggerSetFormat(loggers[d], "%s");
+        loggerSetFormat(loggers[d], "%y-%m-%d %H:%M:%S.%z %s");
     }
+    time_t    today = time(NULL);
+    struct tm local;
+    localtime_r(&today, &local);
+    setFakeLocalTime(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, 12, 34, 56, 789123);
     require(atomic_load(&thread_create_attempts) == before, "creating loggers started a writer eagerly");
 
     atomic_store(&writer_entered_unbound, false);
@@ -869,6 +935,7 @@ static void testSharedWriterAndRingOrder(void)
     dnsloggerDestroy();
     internaloggerDestroy();
     require(atomic_load(&writer_exited_unbound), "the last logger did not join an unregistered writer");
+    atomic_store(&fake_clock_enabled, false);
     for (unsigned int d = 0; d < kRingDestinations; ++d)
     {
         verifyRingOrder(fixtures[d].file, d != 0);
@@ -1180,10 +1247,218 @@ static void testConcurrentFileReconfiguration(void)
     fixtureRemove(&b);
 }
 
+static void calendarFixturePath(const log_file_fixture_t *fixture, int date, char *path, size_t capacity)
+{
+    const int len = snprintf(path, capacity, "%s.%08d.log", fixture->base, date);
+    require(len > 0 && (size_t) len < capacity, "calendar fixture path was truncated");
+}
+
+static char s_captured_line[256];
+static int  s_captured_length;
+
+static void captureFormattedLine(int level, const char *buf, int len)
+{
+    discard level;
+    require(len >= 0 && (size_t) len < sizeof(s_captured_line), "captured log line too long");
+    memoryCopy(s_captured_line, buf, (size_t) len);
+    s_captured_line[len] = '\0';
+    s_captured_length    = len;
+}
+
+/* Freeze the private writer and let the caller become the consumer during
+ * loggerSyncFile. This makes the exact number of clock reads, the midnight
+ * transition, and the lifetime of the original message deterministic. */
+static void testDeferredClockAndCalendarRotation(void)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    char old_path[192], new_path[192], fatal_path[192], console_base[192], console_path[224];
+    snprintf(console_base, sizeof(console_base), "%s-console", fixture.base);
+    snprintf(console_path, sizeof(console_path), "%s.20240229.log", console_base);
+    calendarFixturePath(&fixture, 20240228, old_path, sizeof(old_path));
+    calendarFixturePath(&fixture, 20240229, new_path, sizeof(new_path));
+    calendarFixturePath(&fixture, 20240301, fatal_path, sizeof(fatal_path));
+
+    pid_t child = fork();
+    require(child >= 0, "could not fork the deferred-clock test");
+    if (child == 0)
+    {
+        hold_child_writer = true;
+        require(setenv("TZ", "IST-5:30", 1) == 0, "could not configure fractional timezone");
+        tzset();
+        setFakeLocalTime(2024, 2, 28, 23, 59, 59, 123456);
+        logger_t *logger = createNetworkLogger(fixture.base, false);
+        require(logger != NULL, "could not create deferred timestamp logger");
+        loggerSetRemainDays(logger, -1);
+
+        loggerBindProducer(7);
+        resetClockCounts();
+        static const char old_line[] = "2024-02-28 23:59:59.123 INFO  first\n";
+        require(loggerPrint(logger, LOG_LEVEL_INFO, "first") == (int) sizeof(old_line) - 1,
+                "deferred default timestamp changed the return length");
+        require(clock_reads == 0 && calendar_reads == 0, "ordinary producer read the wall clock");
+        loggerSyncFile(logger);
+        require(clock_reads == 1 && calendar_reads == 1, "one record did not use one consumer clock sample");
+        requireFileContents(old_path, old_line);
+
+        // Every timestamp token, repeated body, literal percent, and immutable
+        // format/argument snapshots. The configuration changes before drain.
+        loggerSetFormat(logger, "%s|%y/%m/%d %H:%M:%S.%Z %z %l %L %% %s");
+        char              message[]   = "original";
+        static const char formatted[] = "original|2024/02/29 00:00:01.987654 987 I INFO  % original\n";
+        resetClockCounts();
+        require(loggerPrint(logger, LOG_LEVEL_INFO, "%s", message) == (int) sizeof(formatted) - 1,
+                "custom timestamp layout changed the return length");
+        memset(message, 'x', sizeof(message) - 1);
+
+        // Verify partial timestamp fields at the old truncation limit.
+        loggerSetFormat(logger, "X%y/%m-%d");
+        loggerSetMaxBufSIze(logger, 9);
+        require(loggerPrint(logger, LOG_LEVEL_INFO, "unused") == 8, "truncated timestamp changed length");
+        loggerSetMaxBufSIze(logger, DEFAULT_LOG_MAX_BUFSIZE);
+        loggerSetFormat(logger, NULL);
+        loggerEnableColor(logger, 1);
+        require(loggerPrint(logger, LOG_LEVEL_INFO, "colored") > 0, "could not queue colored timestamp");
+        loggerEnableColor(logger, 0);
+
+        // Queue enough records to force three bounded samples in one drain.
+        for (unsigned int i = 0; i < 130; ++i)
+        {
+            loggerPrint(logger, LOG_LEVEL_INFO, "batch %03u", i);
+        }
+        require(clock_reads == 0 && calendar_reads == 0,
+                "file-only producers performed clock work before the consumer ran");
+
+        setFakeLocalTime(2024, 2, 29, 0, 0, 1, 987654);
+        loggerSyncFile(logger);
+        require(clock_reads == 3 && calendar_reads == 3, "133 records did not share three clock samples");
+
+        FILE *fp = fopen(new_path, "r");
+        require(fp != NULL, "fractional-timezone midnight did not rotate the file");
+        char line[256];
+        require(fgets(line, sizeof(line), fp) != NULL && strcmp(line, formatted) == 0,
+                "deferred fields, original message, or captured format were incorrect");
+        require(fgets(line, sizeof(line), fp) != NULL &&
+                    strcmp(line, "X2024/02" CLR_GREEN "2024-02-29 00:00:01.987 INFO  colored" CLR_CLR "\n") == 0,
+                "truncated/color/default format was not preserved");
+        for (unsigned int i = 0; i < 130; ++i)
+        {
+            char expected[96];
+            snprintf(expected, sizeof(expected), "2024-02-29 00:00:01.987 INFO  batch %03u\n", i);
+            require(fgets(line, sizeof(line), fp) != NULL && strcmp(line, expected) == 0,
+                    "batched timestamp record was missing or incorrectly rendered");
+        }
+        require(fgetc(fp) == EOF, "unexpected records in the new date's file");
+        fclose(fp);
+
+        // A real custom handler must receive complete caller-time bytes, not
+        // placeholders. The same caller-time semantics apply to console sinks.
+        logger_t *custom = loggerCreate();
+        require(custom != NULL, "could not create custom clock logger");
+        loggerSetHandler(custom, captureFormattedLine);
+        loggerSetFormat(custom, "%H:%M:%S.%Z %s");
+        resetClockCounts();
+        const int result = loggerPrint(custom, LOG_LEVEL_INFO, "custom");
+        require(result == s_captured_length && strcmp(s_captured_line, "00:00:01.987654 custom\n") == 0 &&
+                    clock_reads == 1 && calendar_reads == 1,
+                "custom handler lost caller-time formatting");
+        loggerDestroy(custom);
+
+        // File+console loggers retain identical caller-time bytes in both
+        // destinations even when the consumer runs at a different time.
+        logger_t *console = createCoreLogger(console_base, true);
+        require(console != NULL, "could not create file-plus-console clock logger");
+        loggerSetRemainDays(console, -1);
+        loggerSetFormat(console, "%H:%M:%S.%Z %s");
+        int capture[2];
+        require(pipe(capture) == 0, "could not capture console log");
+        const int saved_stdout = dup(STDOUT_FILENO);
+        require(saved_stdout >= 0 && dup2(capture[1], STDOUT_FILENO) >= 0, "could not redirect stdout");
+        close(capture[1]);
+        resetClockCounts();
+        loggerPrint(console, LOG_LEVEL_INFO, "console");
+        require(dup2(saved_stdout, STDOUT_FILENO) >= 0, "could not restore stdout");
+        close(saved_stdout);
+        const ssize_t n = read(capture[0], line, sizeof(line) - 1);
+        close(capture[0]);
+        require(n > 0, "console did not receive the line synchronously");
+        line[n] = '\0';
+        require(strcmp(line, "00:00:01.987654 console\n") == 0 && clock_reads == 1 && calendar_reads == 1,
+                "console did not retain caller-time formatting");
+        setFakeLocalTime(2024, 2, 29, 0, 0, 2, 111111);
+        loggerSyncFile(console);
+        requireFileContents(console_path, "00:00:01.987654 console\n");
+        coreloggerDestroy();
+
+        // Urgent logging is itself a consumer operation, using a fresh clock
+        // and forcing stdio flush even with ordinary flushing disabled.
+        loggerEnableFileSync(logger, 0);
+        setFakeLocalTime(2024, 3, 1, 0, 0, 0, 654321);
+        resetClockCounts();
+        loggerPrint(logger, LOG_LEVEL_FATAL, "fatal");
+        require(clock_reads == 1 && calendar_reads == 1, "FATAL did not use a fresh consumer clock");
+        abortProgramNow(7);
+    }
+
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+            "deferred-clock child failed");
+    requireFileContents(old_path, "2024-02-28 23:59:59.123 INFO  first\n");
+    requireFileContents(fatal_path, "2024-03-01 00:00:00.654 FATAL fatal\n");
+    unlink(old_path);
+    unlink(new_path);
+    unlink(fatal_path);
+    unlink(console_path);
+    fixtureRemove(&fixture);
+}
+
+/* Spring-forward day is 23 hours long. At 00:30 on the next day, subtracting
+ * 86400 seconds points two calendar dates back, not to yesterday. */
+static void testCalendarRetentionAcrossDST(void)
+{
+    log_file_fixture_t fixture;
+    fixtureCreate(&fixture);
+    char old_path[192], new_path[192];
+    calendarFixturePath(&fixture, 20240310, old_path, sizeof(old_path));
+    calendarFixturePath(&fixture, 20240311, new_path, sizeof(new_path));
+
+    pid_t child = fork();
+    require(child >= 0, "could not fork the DST rotation test");
+    if (child == 0)
+    {
+        require(setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1) == 0, "could not configure DST timezone");
+        tzset();
+        setFakeLocalTime(2024, 3, 10, 0, 30, 0, 0);
+        logger_t *logger = createNetworkLogger(fixture.base, false);
+        require(logger != NULL, "could not create DST logger");
+        loggerSetRemainDays(logger, 1);
+        fail_thread_create = true;
+        resetClockCounts();
+        loggerPrint(logger, LOG_LEVEL_INFO, "fallback before DST");
+        fail_thread_create = false;
+        require(clock_reads == 1 && calendar_reads == 1, "synchronous fallback failed to render deferred timestamp");
+        requireFileContents(old_path, "2024-03-10 00:30:00.000 INFO  fallback before DST\n");
+        setFakeLocalTime(2024, 3, 11, 0, 30, 0, 0);
+        loggerPrint(logger, LOG_LEVEL_FATAL, "after DST");
+        require(access(old_path, F_OK) != 0 && errno == ENOENT, "retention did not expire yesterday's civil date");
+        loggerDestroy(logger);
+        abortProgramNow(7);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 7,
+            "DST rotation child failed");
+    requireFileContents(new_path, "2024-03-11 00:30:00.000 FATAL after DST\n");
+    unlink(old_path);
+    unlink(new_path);
+    fixtureRemove(&fixture);
+}
+
 int main(void)
 {
     testCaseSet("wlog_file_queue_test");
     atexit(fixtureRemoveAtExit);
+    testDeferredClockAndCalendarRotation();
+    testCalendarRetentionAcrossDST();
     // The same hard-abort contract must hold with or without ordinary flushing.
     for (unsigned int sync = 0; sync < 2; ++sync)
     {
