@@ -6,8 +6,8 @@
  * explicitly to exercise cancellation and delivery ordering without threads.
  * Cases: worker-zero fallback and two queues, batched reads/verdicts, short sends,
  * bounded readiness/prepared storage, verdict EAGAIN/EINTR, stop-to-ACCEPT,
- * capacity resume, mixed malformed/truncated input, startup refusal, watcher
- * failure, stale tokens, delayed settlement after destruction, and coordinator
+ * capacity resume, mixed malformed/truncated input, stale verdict replies,
+ * startup refusal, watcher failure, stale tokens, delayed settlement after destruction, and coordinator
  * command-time service.
  * Limits: This fixture does not prove kernel NFQUEUE setup or firewall steering.
  * CTest: waterwall.capture_linux_reader_unit
@@ -1031,6 +1031,68 @@ static void testMixedReceiveBatch(bool cumulative)
     fixtureTeardown();
 }
 
+/* Inject a realistic capped negative acknowledgement on the mock kernel socket. */
+static void sendStaleVerdict(unsigned queue, bool cumulative)
+{
+    _Alignas(ww_max_align_t) uint8_t message[NLMSG_LENGTH(sizeof(struct nlmsgerr))] = {0};
+    struct nlmsghdr                 *header                                         = (struct nlmsghdr *) message;
+    header->nlmsg_type                                                              = NLMSG_ERROR;
+    header->nlmsg_len                                                               = sizeof(message);
+    header->nlmsg_flags                                                             = NLM_F_CAPPED;
+    header->nlmsg_seq                                                               = 123;
+    struct nlmsgerr *body                                                           = NLMSG_DATA(header);
+    body->error                                                                     = -ENOENT;
+    body->msg.nlmsg_type  = (NFNL_SUBSYS_QUEUE << 8) | (cumulative ? NFQNL_MSG_VERDICT_BATCH : NFQNL_MSG_VERDICT);
+    body->msg.nlmsg_flags = NLM_F_REQUEST;
+    body->msg.nlmsg_seq   = 123;
+    body->msg.nlmsg_len   = NLMSG_LENGTH(sizeof(struct nfgenmsg)) + NFA_LENGTH(sizeof(struct nfqnl_msg_verdict_hdr));
+    require(send(fixture.queues[queue].peer, message, sizeof(message), MSG_DONTWAIT) == sizeof(message),
+            "could not inject stale verdict");
+}
+
+static void testMixedStaleVerdicts(bool cumulative)
+{
+    fixtureSetup();
+    capture_device_t *device         = createReader(1, 512);
+    device->queues[0].batch_verdicts = cumulative;
+    sendStaleVerdict(0, cumulative);
+    sendPacket(0, 1, 0);
+    sendPacket(0, 2, 0);
+    sendStaleVerdict(0, ! cumulative);
+    sendPacket(0, 3, 0);
+    sendPacket(0, 4, 0);
+    sendStaleVerdict(0, cumulative);
+    require(startReader(device), "mixed stale reader activation failed");
+    runMessages();
+    require(fixture.queues[0].verdicts == 4 && fixture.deliveries[0] == 4 && fixture.shutdown_calls == 0 &&
+                fixture.queues[0].io->events == WW_READ,
+            "mixed stale replies interrupted packet delivery or left a verdict pending");
+    for (unsigned id = 1; id <= 4; ++id)
+        require(fixture.verdicts[id] == NF_DROP && fixture.delivery_ids[0][id - 1] == id,
+                "stale error changed packet verdict or order");
+    sendStaleVerdict(0, false);
+    sendStaleVerdict(0, true);
+    runReady(0);
+    require(fixture.queues[0].verdicts == 4 && fixture.deliveries[0] == 4 && fixture.queues[0].io->events == WW_READ &&
+                fixture.shutdown_calls == 0,
+            "all-stale batch manufactured a packet or failed capture");
+    sendPacket(0, 5, 0);
+    runReady(0);
+    require(fixture.verdicts[5] == NF_DROP && fixture.deliveries[0] == 5,
+            "all-stale batch prevented subsequent capture");
+    stopReader(device);
+    sendStaleVerdict(0, false);
+    sendPacket(0, 6, 0);
+    sendStaleVerdict(0, true);
+    fixture.coordinator = true;
+    require(captureReaderDrain(device), "stale errors prevented detached coordinator drain");
+    fixture.coordinator = false;
+    require(fixture.verdicts[6] == NF_ACCEPT && fixture.deliveries[0] == 5 && fixture.shutdown_calls == 0,
+            "coordinator failed to accept real packet alongside stale verdict errors");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
 static void invokeStoredReady(void *context)
 {
     queue_probe_t *queue = context;
@@ -1632,6 +1694,8 @@ int main(void)
     testInterruptedBatch(false, true);
     testMixedReceiveBatch(false);
     testMixedReceiveBatch(true);
+    testMixedStaleVerdicts(false);
+    testMixedStaleVerdicts(true);
     testUnrecoverableReceiveBatch();
     testCumulativeVerdictBatch(false);
     testCumulativeVerdictBatch(true);

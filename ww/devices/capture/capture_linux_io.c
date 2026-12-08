@@ -196,7 +196,7 @@ static void captureReaderDiscard(capture_worker_reader_t *lane, const netfilter_
 
 /* The kernel rejected a verdict because the packet id was no longer queued
  * (it already settled the packet, e.g. when a netfilter hook was removed).
- * Nothing is lost on our side, so report it and keep reading. */
+ * The reply owes no new verdict. Count rejected messages, not lost packets. */
 static void captureReaderNoteStaleVerdict(capture_worker_reader_t *lane)
 {
     const log_rate_limiter_report_t report =
@@ -309,7 +309,12 @@ static netfilter_packet_result_t captureReaderReceive(capture_worker_reader_t *l
         if (captureReaderRecordNeedsVerdict(record))
             lane->record_count = 1;
         else if (result == kNetfilterPacketStaleVerdict)
+        {
+            // Count consumed control datagrams against the coordinator's
+            // residual drain budget, just as the batch receive path does.
+            ++lane->received;
             captureReaderNoteStaleVerdict(lane);
+        }
     }
     if (lane->record_count != 0)
     {
