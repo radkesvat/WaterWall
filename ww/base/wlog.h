@@ -227,6 +227,11 @@ WW_EXPORT void loggerEnableColor(logger_t *logger, int on);
 /**
  * @brief Print a formatted log message with a `va_list`.
  *
+ * Built-in file-only loggers render timestamp fields at consumption time,
+ * using a shared clock sample for a bounded batch. Message arguments and the
+ * format configuration are captured on the caller. Console and custom
+ * handlers still receive fully formatted caller-time messages.
+ *
  * @param logger Logger instance.
  * @param level Message level.
  * @param fmt Format string.

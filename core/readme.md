@@ -245,8 +245,13 @@ bounded by the worker limit (at most about 16 MiB of ring storage). A disk
 stall delays all file sinks, not ordinary
 network-worker file submissions. Full rings drop records, with counts reported
 in the corresponding file. Records keep their order within each producer and
-destination, not necessarily across workers. Files rotate by the time the
-writer processes a record. Changing a file path drains accepted records and
+destination, not necessarily across workers. Built-in file-only loggers format
+message arguments on the producer, but fill timestamp fields on the consumer.
+The consumer shares a local-clock sample across up to 64 records, using the same
+calendar date for timestamps and daily rotation. A stalled sink can delay
+timestamps beyond the original event time. Console and custom handlers retain
+caller-time timestamps, and already-formatted file writes retain their bytes.
+Changing a file path drains accepted records and
 temporarily refuses submissions to that destination.
 
 Console output remains synchronous. FATAL messages drain pending records and

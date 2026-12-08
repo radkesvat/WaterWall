@@ -7,10 +7,7 @@
 #include "wmutex.h"
 #include "wthread.h"
 
-// #include "wtime.h"
-#define SECONDS_PER_HOUR 3600
-#define SECONDS_PER_DAY  86400  // 24*3600
-#define SECONDS_PER_WEEK 604800 // 7*24*3600;
+#include "wtime.h"
 
 #if defined(va_copy)
 #define LOGGER_VA_COPY(dst, src) va_copy(dst, src)
@@ -69,9 +66,8 @@ struct logger_s
     int                enable_fsync;
     FILE              *fp_;
     char               cur_logfile[256];
-    time_t             last_logfile_ts;
+    int64_t            last_logfile_day;
     int                can_write_cnt;
-    int                gmtoff;
 
     wmutex_t mutex_;         // protects handler + format (level/color/bufsize are lock-free atomics)
     wmutex_t handler_mutex_; // serializes sink/handler calls without blocking config or formatting
@@ -91,11 +87,60 @@ typedef struct log_ring_s
     atomic_ptr_t storage; // lazily allocated; retained until the last logger
 } log_ring_t;
 
+/* A producer renders all bytes except the timestamp digits. This preserves
+ * the exact format snapshot, truncation, repeated %s, and return length
+ * without retaining a va_list or referenced caller storage. The default
+ * date/time prefix needs just one fixup. */
+typedef enum logger_time_field_e
+{
+    kLogTimeYear,
+    kLogTimeMonth,
+    kLogTimeDay,
+    kLogTimeHour,
+    kLogTimeMinute,
+    kLogTimeSecond,
+    kLogTimeMillis,
+    kLogTimeMicros,
+    kLogTimeDefaultPrefix
+} logger_time_field_t;
+
+enum
+{
+    kLogMaxTimePatches = 32, // at most 31 two-character fields in format[64]
+    kLogClockBatchSize = 64
+};
+
+typedef struct logger_time_patch_s
+{
+    uint32_t offset;
+    uint8_t  field;
+} logger_time_patch_t;
+
+typedef struct logger_time_patches_s
+{
+    unsigned int        count;
+    logger_time_patch_t fields[kLogMaxTimePatches];
+} logger_time_patches_t;
+
+typedef struct logger_clock_s
+{
+    datetime_t date;
+    int64_t    day_number; // Gregorian local calendar day, independent of UTC offset
+    char       text[26];   // yyyy-mm-dd HH:MM:SS.uuuuuu, no terminating NUL
+} logger_clock_t;
+
+typedef struct logger_batch_clock_s
+{
+    logger_clock_t sample;
+    unsigned int   remaining;
+} logger_batch_clock_t;
+
 typedef struct log_record_s
 {
     logger_t *destination;
     uint64_t  sequence;
     uint32_t  length;
+    uint8_t   patch_count;
 } log_record_t;
 
 _Static_assert((DEFAULT_LOG_FILE_QUEUE_SIZE & (DEFAULT_LOG_FILE_QUEUE_SIZE - 1)) == 0,
@@ -203,7 +248,7 @@ static bool initLogger(logger_t *logger)
     logger->enable_fsync    = 1;
     logger->filepath[0]     = '\0';
     logger->cur_logfile[0]  = '\0';
-    logger->last_logfile_ts = 0;
+    logger->last_logfile_day = 0;
     logger->can_write_cnt   = -1;
     if (UNLIKELY(! mutexTryInit(&logger->mutex_)))
     {
@@ -242,19 +287,7 @@ static bool initLogger(logger_t *logger)
 
 logger_t *loggerCreate(void)
 {
-    time_t    ts = time(NULL);
-    struct tm local_tm;
-    struct tm gmt_tm;
-#ifdef OS_UNIX
-    localtime_r(&ts, &local_tm);
-    gmtime_r(&ts, &gmt_tm);
-#else
-    localtime_s(&local_tm, &ts);
-    gmtime_s(&gmt_tm, &ts);
-#endif
     logger_t *logger = (logger_t *) memoryAllocate(sizeof(logger_t));
-    // Keep the existing rotation policy, but avoid shared mutable timezone state.
-    logger->gmtoff = (local_tm.tm_hour - gmt_tm.tm_hour) * SECONDS_PER_HOUR;
     if (UNLIKELY(! initLogger(logger)))
     {
         memoryFree(logger);
@@ -453,7 +486,7 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
         }
         logger->filepath[0]     = 0X0;
         logger->cur_logfile[0]  = '\0';
-        logger->last_logfile_ts = 0;
+        logger->last_logfile_day = 0;
         logger->can_write_cnt   = -1;
         mutexUnlock(&logger->write_mutex_);
         atomicStore(&logger->file_admission, kLoggerFileDisabled);
@@ -476,7 +509,7 @@ bool loggerSetFile(logger_t *logger, const char *filepath)
         *suffix = '\0';
     }
     logger->cur_logfile[0]  = '\0';
-    logger->last_logfile_ts = 0;
+    logger->last_logfile_day = 0;
     logger->can_write_cnt   = -1;
     mutexUnlock(&logger->write_mutex_);
     atomicStore(&logger->file_admission, kLoggerFileEnabled);
@@ -579,28 +612,130 @@ const char *loggerSetCurrentFile(logger_t *logger)
     return snapshot;
 }
 
+/**
+ * @brief Convert integer to zero-padded decimal text.
+ *
+ * @param i Value to convert.
+ * @param buf Output buffer.
+ * @param len Fixed output width.
+ * @return Number of written chars.
+ */
+static int i2a(int i, char *buf, int len)
+{
+    for (int l = len - 1; l >= 0; --l)
+    {
+        if (i == 0)
+        {
+            buf[l] = '0';
+        }
+        else
+        {
+            buf[l] = (char) (i % 10) + '0';
+            i /= 10;
+        }
+    }
+    return len;
+}
+
+/* Same local calendar date drives both the rendered timestamp and rotation.
+ * Use a civil-day ordinal instead of dividing a UTC timestamp by 86400. */
+static int64_t loggerCalendarDay(const datetime_t *date)
+{
+    static const int month_days[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    const int64_t    y            = (int64_t) date->year - 1;
+    return y * 365 + y / 4 - y / 100 + y / 400 + month_days[date->month - 1] + date->day +
+           (date->month > 2 && IS_LEAP_YEAR(date->year));
+}
+
+static void loggerSampleClock(logger_clock_t *clock)
+{
+    int usec;
+#ifdef OS_WIN
+    SYSTEMTIME tm;
+    GetLocalTime(&tm);
+    clock->date = (datetime_t) {.year  = tm.wYear,
+                                .month = tm.wMonth,
+                                .day   = tm.wDay,
+                                .hour  = tm.wHour,
+                                .min   = tm.wMinute,
+                                .sec   = tm.wSecond,
+                                .ms    = tm.wMilliseconds};
+    usec        = tm.wMilliseconds * 1000;
+#else
+    struct timeval tv = {0};
+    struct tm      tm = {0};
+    getTimeOfDay(&tv, NULL);
+    time_t seconds = tv.tv_sec;
+    localtime_r(&seconds, &tm);
+    clock->date = (datetime_t) {.year  = tm.tm_year + 1900,
+                                .month = tm.tm_mon + 1,
+                                .day   = tm.tm_mday,
+                                .hour  = tm.tm_hour,
+                                .min   = tm.tm_min,
+                                .sec   = tm.tm_sec,
+                                .ms    = (int) tv.tv_usec / 1000};
+    usec        = (int) tv.tv_usec;
+#endif
+    clock->day_number = loggerCalendarDay(&clock->date);
+    memoryCopy(clock->text, "0000-00-00 00:00:00.000000", sizeof(clock->text));
+    i2a(clock->date.year, clock->text, 4);
+    i2a(clock->date.month, clock->text + 5, 2);
+    i2a(clock->date.day, clock->text + 8, 2);
+    i2a(clock->date.hour, clock->text + 11, 2);
+    i2a(clock->date.min, clock->text + 14, 2);
+    i2a(clock->date.sec, clock->text + 17, 2);
+    i2a(usec, clock->text + 20, 6);
+}
+
+static const logger_clock_t *loggerBatchTime(logger_batch_clock_t *batch)
+{
+    if (batch->remaining == 0)
+    {
+        loggerSampleClock(&batch->sample);
+        batch->remaining = kLogClockBatchSize;
+    }
+    --batch->remaining;
+    return &batch->sample;
+}
+
+static unsigned int loggerTimeFieldOffset(logger_time_field_t field)
+{
+    static const uint8_t offsets[] = {0, 5, 8, 11, 14, 17, 20, 20, 0};
+    return offsets[field];
+}
+
+static unsigned int loggerTimeFieldWidth(logger_time_field_t field)
+{
+    static const uint8_t widths[] = {4, 2, 2, 2, 2, 2, 3, 6, 23};
+    return widths[field];
+}
+
+static unsigned int loggerPatchWidth(const logger_time_patch_t *patch, size_t len)
+{
+    return (unsigned int) min((size_t) loggerTimeFieldWidth((logger_time_field_t) patch->field), len - patch->offset);
+}
+
+static void loggerFillTimePatches(char *buf, size_t len, const logger_time_patch_t *patches, unsigned int count,
+                                  const logger_clock_t *clock)
+{
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        const logger_time_patch_t *patch = &patches[i];
+        memoryCopy(buf + patch->offset,
+                   clock->text + loggerTimeFieldOffset((logger_time_field_t) patch->field),
+                   loggerPatchWidth(patch, len));
+    }
+}
+
 #if defined(__GNUC__) && ! defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 #endif
 
-/**
- * @brief Build daily rotated logfile name from base path and timestamp.
- *
- * @param filepath Base file path.
- * @param ts Timestamp used for date suffix.
- * @param buf Output buffer.
- * @param len Output buffer size.
- */
-static void logfile_name(const char *filepath, time_t ts, char *buf, int len)
+/* Build a daily name directly from local calendar fields. */
+static void logfile_name(const char *filepath, const datetime_t *date, char *buf, int len)
 {
-    static thread_local struct tm tm;
-#ifdef OS_UNIX
-    localtime_r(&ts, &tm);
-#else
-    localtime_s(&tm, &ts);
-#endif
-    snprintf(buf, (size_t) len, "%s.%04d%02d%02d.log", filepath, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    snprintf(buf, (size_t) len, "%s.%04d%02d%02d.log", filepath, date->year, date->month, date->day);
 }
 #if defined(__GNUC__) && ! defined(__clang__)
 #pragma GCC diagnostic pop
@@ -612,22 +747,17 @@ static void logfile_name(const char *filepath, time_t ts, char *buf, int len)
  * @param logger Logger instance.
  * @return Writable FILE handle, or NULL on failure.
  */
-static FILE *shiftLogFile(logger_t *logger)
+static FILE *shiftLogFile(logger_t *logger, const logger_clock_t *clock)
 {
     if (logger->filepath[0] == '\0')
     {
         return NULL;
     }
 
-    time_t ts_now = time(NULL);
-    int    interval_days = logger->last_logfile_ts == 0
-                               ? 0
-                               : (int) ((ts_now + logger->gmtoff) / SECONDS_PER_DAY -
-                                     (logger->last_logfile_ts + logger->gmtoff) / SECONDS_PER_DAY);
-    if (logger->fp_ == NULL || interval_days > 0)
+    if (logger->fp_ == NULL || clock->day_number != logger->last_logfile_day)
     {
-        // close old logfile
-        if (logger->fp_)
+        int64_t interval_days = clock->day_number - logger->last_logfile_day;
+        if (logger->fp_ != NULL)
         {
             fclose(logger->fp_);
             logger->fp_ = NULL;
@@ -639,23 +769,20 @@ static FILE *shiftLogFile(logger_t *logger)
 
         if (logger->remain_days >= 0)
         {
-            char rm_logfile[256] = {0};
-            if (interval_days >= logger->remain_days)
+            // Step through civil dates, not 24-hour intervals (DST days can
+            // have 23 or 25 hours). Preserve the existing retention window.
+            datetime_t date = clock->date;
+            datetimePast(&date, logger->remain_days);
+            const int64_t last = max(interval_days, (int64_t) logger->remain_days);
+            char          rm_logfile[256];
+            for (int64_t i = logger->remain_days; i <= last; ++i)
             {
-                // remove [today-interval_days, today-remain_days] logfile
-                for (int i = interval_days; i >= logger->remain_days; --i)
-                {
-                    time_t ts_rm = ts_now - i * SECONDS_PER_DAY;
-                    logfile_name(logger->filepath, ts_rm, rm_logfile, sizeof(rm_logfile));
-                    remove(rm_logfile);
-                }
-            }
-            else
-            {
-                // remove today-remain_days logfile
-                time_t ts_rm = ts_now - logger->remain_days * SECONDS_PER_DAY;
-                logfile_name(logger->filepath, ts_rm, rm_logfile, sizeof(rm_logfile));
+                logfile_name(logger->filepath, &date, rm_logfile, sizeof(rm_logfile));
                 remove(rm_logfile);
+                if (i != last)
+                {
+                    datetimePast(&date, 1);
+                }
             }
         }
     }
@@ -663,14 +790,14 @@ static FILE *shiftLogFile(logger_t *logger)
     // open today logfile
     if (logger->fp_ == NULL)
     {
-        logfile_name(logger->filepath, ts_now, logger->cur_logfile, sizeof(logger->cur_logfile));
+        logfile_name(logger->filepath, &clock->date, logger->cur_logfile, sizeof(logger->cur_logfile));
 
 #if defined(OS_UNIX)
         logger->fp_ = fopen(logger->cur_logfile, "a");
 #else
         fopen_s(&(logger->fp_), logger->cur_logfile, "a");
 #endif
-        logger->last_logfile_ts = ts_now;
+        logger->last_logfile_day = clock->day_number;
     }
 
     // NOTE: estimate can_write_cnt to avoid frequent fseek/ftell
@@ -724,9 +851,9 @@ static FILE *shiftLogFile(logger_t *logger)
 /* Write a single record (possibly wrapped in its ring). Keep rotation and
  * flushing at record granularity. Caller holds the destination write mutex. */
 static void loggerWriteFilePartsLocked(logger_t *logger, const char *first, size_t first_len, const char *second,
-                                       size_t second_len, bool force_flush)
+                                       size_t second_len, bool force_flush, const logger_clock_t *clock)
 {
-    FILE *fp = shiftLogFile(logger);
+    FILE *fp = shiftLogFile(logger, clock);
     if (fp != NULL)
     {
         fwrite(first, 1, first_len, fp);
@@ -741,9 +868,10 @@ static void loggerWriteFilePartsLocked(logger_t *logger, const char *first, size
     }
 }
 
-static void loggerWriteFileLocked(logger_t *logger, const char *buf, size_t len, bool force_flush)
+static void loggerWriteFileLocked(logger_t *logger, const char *buf, size_t len, bool force_flush,
+                                  const logger_clock_t *clock)
 {
-    loggerWriteFilePartsLocked(logger, buf, len, NULL, 0, force_flush);
+    loggerWriteFilePartsLocked(logger, buf, len, NULL, 0, force_flush, clock);
 }
 
 static void loggerWriterNotify(void)
@@ -793,7 +921,7 @@ static void loggerRingCopyOut(const char *storage, uint32_t capacity, uint32_t p
     }
 }
 
-static void loggerReportDropsLocked(logger_t *logger, uint64_t count)
+static void loggerReportDropsLocked(logger_t *logger, uint64_t count, logger_batch_clock_t *batch)
 {
     if (count != 0)
     {
@@ -804,7 +932,7 @@ static void loggerReportDropsLocked(logger_t *logger, uint64_t count)
                                  (unsigned long long) count);
         if (len > 0)
         {
-            loggerWriteFileLocked(logger, note, min((size_t) len, sizeof(note) - 1), false);
+            loggerWriteFileLocked(logger, note, min((size_t) len, sizeof(note) - 1), false, loggerBatchTime(batch));
         }
     }
 }
@@ -814,10 +942,10 @@ static void loggerReportDropsLocked(logger_t *logger, uint64_t count)
  * Snapshot attempts BEFORE the tail: a published attempt for an accepted
  * record always follows its tail publication. Hence any missing sequence up
  * to that snapshot is a real drop, not an accepted but unconsumed record. */
-static void loggerDrainRingLocked(unsigned int slot)
+static void loggerDrainRingLocked(unsigned int slot, logger_batch_clock_t *batch)
 {
     log_ring_t *ring    = &s_writer.rings[slot];
-    const char *storage = atomicLoadPtrExplicit(&ring->storage, memory_order_acquire);
+    char       *storage = atomicLoadPtrExplicit(&ring->storage, memory_order_acquire);
     if (storage == NULL)
     {
         return;
@@ -836,14 +964,33 @@ static void loggerDrainRingLocked(unsigned int slot)
         log_record_t record;
         loggerRingCopyOut(storage, capacity, pos, &record, sizeof(record));
         pos += (uint32_t) sizeof(record);
+        logger_time_patch_t patches[kLogMaxTimePatches];
+        const size_t        patch_bytes = (size_t) record.patch_count * sizeof(patches[0]);
+        if (patch_bytes != 0)
+        {
+            loggerRingCopyOut(storage, capacity, pos, patches, patch_bytes);
+            pos += (uint32_t) patch_bytes;
+        }
         logger_t          *logger = record.destination;
         logger_sequence_t *seq    = &logger->sequence[slot];
         const size_t       offset = pos & (capacity - 1U);
         const size_t       first  = min((size_t) record.length, (size_t) capacity - offset);
 
         mutexLock(&logger->write_mutex_);
-        loggerReportDropsLocked(logger, record.sequence - seq->consumed - 1U);
-        loggerWriteFilePartsLocked(logger, storage + offset, first, storage, (size_t) record.length - first, false);
+        loggerReportDropsLocked(logger, record.sequence - seq->consumed - 1U, batch);
+        const logger_clock_t *clock = loggerBatchTime(batch);
+        // Only the consumer owns these bytes until it advances read_pos.
+        for (unsigned int i = 0; i < record.patch_count; ++i)
+        {
+            const logger_time_patch_t *patch = &patches[i];
+            loggerRingCopyIn(storage,
+                             capacity,
+                             pos + patch->offset,
+                             clock->text + loggerTimeFieldOffset((logger_time_field_t) patch->field),
+                             loggerPatchWidth(patch, record.length));
+        }
+        loggerWriteFilePartsLocked(
+            logger, storage + offset, first, storage, (size_t) record.length - first, false, clock);
         mutexUnlock(&logger->write_mutex_);
         seq->consumed = record.sequence;
 
@@ -857,7 +1004,7 @@ static void loggerDrainRingLocked(unsigned int slot)
         if (seq->snapshot > seq->consumed)
         {
             mutexLock(&logger->write_mutex_);
-            loggerReportDropsLocked(logger, seq->snapshot - seq->consumed);
+            loggerReportDropsLocked(logger, seq->snapshot - seq->consumed, batch);
             mutexUnlock(&logger->write_mutex_);
             seq->consumed = seq->snapshot;
         }
@@ -866,9 +1013,12 @@ static void loggerDrainRingLocked(unsigned int slot)
 
 static void loggerDrainRingsLocked(void)
 {
+    // No clock read when idle. Refresh at most every bounded group of
+    // records, even if a large number of producer rings are ready.
+    logger_batch_clock_t batch = {0};
     for (unsigned int slot = 0; slot < kLogProducerSlots; ++slot)
     {
-        loggerDrainRingLocked(slot);
+        loggerDrainRingLocked(slot, &batch);
     }
 }
 
@@ -1044,20 +1194,30 @@ static void loggerWriterUnregister(logger_t *logger)
     loggerLifecycleUnlock();
 }
 
-static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len, bool force_flush)
+static void loggerWriteFileNow(logger_t *logger, const char *buf, size_t len, bool force_flush,
+                               const logger_time_patches_t *patches)
 {
     mutexLock(&s_writer.consumer_mutex);
     if (atomicLoadRelaxed(&logger->file_admission) == kLoggerFileEnabled)
     {
         loggerDrainRingsLocked();
         mutexLock(&logger->write_mutex_);
-        loggerWriteFileLocked(logger, buf, len, force_flush);
+        logger_clock_t clock;
+        loggerSampleClock(&clock);
+        if (patches != NULL)
+        {
+            // Deferred records originate only from loggerPrintVA's writable
+            // private render buffer. Raw loggerWrite/fileLogger bytes have no fixups.
+            loggerFillTimePatches((char *) buf, len, patches->fields, patches->count, &clock);
+        }
+        loggerWriteFileLocked(logger, buf, len, force_flush, &clock);
         mutexUnlock(&logger->write_mutex_);
     }
     mutexUnlock(&s_writer.consumer_mutex);
 }
 
-static void loggerSubmitRecord(logger_t *logger, unsigned int slot, const char *buf, uint32_t len)
+static void loggerSubmitRecord(logger_t *logger, unsigned int slot, const char *buf, uint32_t len,
+                               const logger_time_patches_t *patches)
 {
     logger_sequence_t *seq = &logger->sequence[slot];
     atomicStore(&seq->submitting, true);
@@ -1074,12 +1234,21 @@ static void loggerSubmitRecord(logger_t *logger, unsigned int slot, const char *
         const uint64_t sequence = atomicLoadU64Relaxed(&seq->published) + 1U;
         const uint32_t tail     = atomicLoadU32Relaxed(&ring->write_pos);
         const uint32_t head     = atomicLoadU32Explicit(&ring->read_pos, memory_order_acquire);
-        const size_t   need     = sizeof(log_record_t) + (size_t) len;
+        const unsigned int patch_count = patches == NULL ? 0 : patches->count;
+        const size_t       patch_bytes = patch_count * sizeof(logger_time_patch_t);
+        const size_t       need        = sizeof(log_record_t) + patch_bytes + (size_t) len;
         if (need <= (size_t) capacity - (tail - head))
         {
-            const log_record_t record = {.destination = logger, .sequence = sequence, .length = len};
+            const log_record_t record = {
+                .destination = logger, .sequence = sequence, .length = len, .patch_count = (uint8_t) patch_count};
             loggerRingCopyIn(storage, capacity, tail, &record, sizeof(record));
-            loggerRingCopyIn(storage, capacity, tail + (uint32_t) sizeof(record), buf, len);
+            uint32_t pos = tail + (uint32_t) sizeof(record);
+            if (patch_count != 0)
+            {
+                loggerRingCopyIn(storage, capacity, pos, patches->fields, patch_bytes);
+                pos += (uint32_t) patch_bytes;
+            }
+            loggerRingCopyIn(storage, capacity, pos, buf, len);
             atomicStoreU32Explicit(&ring->write_pos, tail + (uint32_t) need, memory_order_release);
         }
         // A full ring drops the record but publishes its sequence. The writer
@@ -1090,7 +1259,8 @@ static void loggerSubmitRecord(logger_t *logger, unsigned int slot, const char *
     atomicStore(&seq->submitting, false);
 }
 
-static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool write_through)
+static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool write_through,
+                            const logger_time_patches_t *patches)
 {
     if (logger == NULL || buf == NULL || len <= 0)
     {
@@ -1104,7 +1274,7 @@ static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool wri
         if (admission != kLoggerFileDisabled)
         {
             // FATAL must leave stdio buffering behind even when normal flushing is disabled.
-            loggerWriteFileNow(logger, buf, (size_t) len, true);
+            loggerWriteFileNow(logger, buf, (size_t) len, true, patches);
         }
         return;
     }
@@ -1115,7 +1285,7 @@ static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool wri
     if (UNLIKELY(! loggerWriterEnsureStarted()))
     {
         // Keep the existing thread-creation-failure contract.
-        loggerWriteFileNow(logger, buf, (size_t) len, false);
+        loggerWriteFileNow(logger, buf, (size_t) len, false, patches);
         return;
     }
 
@@ -1125,43 +1295,18 @@ static void loggerWriteImpl(logger_t *logger, const char *buf, int len, bool wri
         // Foreign callers are serialized only against other foreign producers,
         // never the consumer or a worker-owned ring.
         mutexLock(&s_writer.foreign_mutex);
-        loggerSubmitRecord(logger, slot, buf, (uint32_t) len);
+        loggerSubmitRecord(logger, slot, buf, (uint32_t) len, patches);
         mutexUnlock(&s_writer.foreign_mutex);
     }
     else
     {
-        loggerSubmitRecord(logger, slot, buf, (uint32_t) len);
+        loggerSubmitRecord(logger, slot, buf, (uint32_t) len, patches);
     }
 }
 
 void loggerWrite(logger_t *logger, const char *buf, int len)
 {
-    loggerWriteImpl(logger, buf, len, s_write_through);
-}
-
-/**
- * @brief Convert integer to zero-padded decimal text.
- *
- * @param i Value to convert.
- * @param buf Output buffer.
- * @param len Fixed output width.
- * @return Number of written chars.
- */
-static int i2a(int i, char *buf, int len)
-{
-    for (int l = len - 1; l >= 0; --l)
-    {
-        if (i == 0)
-        {
-            buf[l] = '0';
-        }
-        else
-        {
-            buf[l] = (char) (i % 10) + '0';
-            i /= 10;
-        }
-    }
-    return len;
+    loggerWriteImpl(logger, buf, len, s_write_through, NULL);
 }
 
 /**
@@ -1180,24 +1325,27 @@ static inline void loggerAppendChar(char *buf, int bufsize, int *len, char c)
     }
 }
 
-/**
- * @brief Append fixed-width zero-padded integer.
- *
- * @param buf Output buffer.
- * @param bufsize Buffer capacity.
- * @param len Current length (in/out).
- * @param value Integer value.
- * @param width Printed width.
- */
-static inline void loggerAppendFixedInt(char *buf, int bufsize, int *len, int value, int width)
+/* Reserve exactly the old field width on a producer, or render the sampled
+ * digits immediately for synchronous console/custom handlers. */
+static inline void loggerAppendTimeField(char *buf, int bufsize, int *len, logger_time_field_t field,
+                                         const logger_clock_t *clock, logger_time_patches_t *patches)
 {
-    char num_buf[8] = {0};
-    i2a(value, num_buf, width);
-
-    for (int i = 0; i < width; ++i)
+    const int width = min((int) loggerTimeFieldWidth(field), bufsize - 1 - *len);
+    if (width <= 0)
     {
-        loggerAppendChar(buf, bufsize, len, num_buf[i]);
+        return;
     }
+    if (patches != NULL)
+    {
+        assert(patches->count < kLogMaxTimePatches);
+        patches->fields[patches->count++] = (logger_time_patch_t) {.offset = (uint32_t) *len, .field = (uint8_t) field};
+        memset(buf + *len, '0', (size_t) width);
+    }
+    else
+    {
+        memoryCopy(buf + *len, clock->text + loggerTimeFieldOffset(field), (size_t) width);
+    }
+    *len += width;
 }
 
 /**
@@ -1313,31 +1461,16 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
     char *heap_buf = NULL;
     char *buf      = loggerAcquireRenderBuffer(stack_buf, bufsize, &heap_buf);
 
-    int year, month, day, hour, min, sec, us;
-#ifdef _WIN32
-    SYSTEMTIME tm;
-    GetLocalTime(&tm);
-    year  = tm.wYear;
-    month = tm.wMonth;
-    day   = tm.wDay;
-    hour  = tm.wHour;
-    min   = tm.wMinute;
-    sec   = tm.wSecond;
-    us    = tm.wMilliseconds * 1000;
-#else
-    struct timeval                tv;
-    static thread_local struct tm tm;
-    getTimeOfDay(&tv, NULL);
-    time_t tt = tv.tv_sec;
-    localtime_r(&tt, &tm);
-    year  = tm.tm_year + 1900;
-    month = tm.tm_mon + 1;
-    day   = tm.tm_mday;
-    hour  = tm.tm_hour;
-    min   = tm.tm_min;
-    sec   = tm.tm_sec;
-    us    = (int) tv.tv_usec;
-#endif
+    // File-only built-ins leave timestamp rendering to the consumer (also
+    // for FATAL, where the caller becomes the consumer under its mutex).
+    // Console/custom handlers retain caller-time formatting.
+    logger_time_patches_t  deferred = {.count = 0};
+    logger_time_patches_t *patches  = handler_mode == kLoggerBuiltinFileHandler ? &deferred : NULL;
+    logger_clock_t         clock;
+    if (patches == NULL)
+    {
+        loggerSampleClock(&clock);
+    }
 
     const char *pcolor = "";
     const char *plevel = "UNKWN";
@@ -1368,90 +1501,81 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
         loggerAppendFormat(buf, bufsize, &len, "%s", pcolor);
     }
 
-    const char *p = format;
-    if (*p)
+    const char *p = *format ? format : DEFAULT_LOG_FORMAT;
+    while (*p)
     {
-        while (*p)
+        if (*p == '%')
         {
-            if (*p == '%')
+            static const char timestamp_prefix[] = "%y-%m-%d %H:%M:%S.%z";
+            if (strncmp(p, timestamp_prefix, sizeof(timestamp_prefix) - 1) == 0)
             {
-                ++p;
-                if (*p == '\0')
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeDefaultPrefix, &clock, patches);
+                p += sizeof(timestamp_prefix) - 1;
+                if (len >= bufsize - 1)
                 {
                     break;
                 }
-
-                switch (*p)
-                {
-                case 'y':
-                    loggerAppendFixedInt(buf, bufsize, &len, year, 4);
-                    break;
-                case 'm':
-                    loggerAppendFixedInt(buf, bufsize, &len, month, 2);
-                    break;
-                case 'd':
-                    loggerAppendFixedInt(buf, bufsize, &len, day, 2);
-                    break;
-                case 'H':
-                    loggerAppendFixedInt(buf, bufsize, &len, hour, 2);
-                    break;
-                case 'M':
-                    loggerAppendFixedInt(buf, bufsize, &len, min, 2);
-                    break;
-                case 'S':
-                    loggerAppendFixedInt(buf, bufsize, &len, sec, 2);
-                    break;
-                case 'z':
-                    loggerAppendFixedInt(buf, bufsize, &len, us / 1000, 3);
-                    break;
-                case 'Z':
-                    loggerAppendFixedInt(buf, bufsize, &len, us, 6);
-                    break;
-                case 'l':
-                    loggerAppendChar(buf, bufsize, &len, *plevel);
-                    break;
-                case 'L':
-                    for (int i = 0; i < 5; ++i)
-                    {
-                        loggerAppendChar(buf, bufsize, &len, plevel[i]);
-                    }
-                    break;
-                case 's': {
-                    loggerAppendMessageFormat(buf, bufsize, &len, fmt, ap);
-                }
-                break;
-                case '%':
-                    loggerAppendChar(buf, bufsize, &len, '%');
-                    break;
-                default:
-                    break;
-                }
-            }
-            else
-            {
-                loggerAppendChar(buf, bufsize, &len, *p);
+                continue;
             }
             ++p;
-            if (len >= bufsize - 1)
+            if (*p == '\0')
+            {
                 break;
-        }
-    }
-    else
-    {
-        loggerAppendFormat(buf,
-                           bufsize,
-                           &len,
-                           "%04d-%02d-%02d %02d:%02d:%02d.%03d %s ",
-                           year,
-                           month,
-                           day,
-                           hour,
-                           min,
-                           sec,
-                           us / 1000,
-                           plevel);
+            }
 
-        loggerAppendMessageFormat(buf, bufsize, &len, fmt, ap);
+            switch (*p)
+            {
+            case 'y':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeYear, &clock, patches);
+                break;
+            case 'm':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeMonth, &clock, patches);
+                break;
+            case 'd':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeDay, &clock, patches);
+                break;
+            case 'H':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeHour, &clock, patches);
+                break;
+            case 'M':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeMinute, &clock, patches);
+                break;
+            case 'S':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeSecond, &clock, patches);
+                break;
+            case 'z':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeMillis, &clock, patches);
+                break;
+            case 'Z':
+                loggerAppendTimeField(buf, bufsize, &len, kLogTimeMicros, &clock, patches);
+                break;
+            case 'l':
+                loggerAppendChar(buf, bufsize, &len, *plevel);
+                break;
+            case 'L':
+                for (int i = 0; i < 5; ++i)
+                {
+                    loggerAppendChar(buf, bufsize, &len, plevel[i]);
+                }
+                break;
+            case 's': {
+                loggerAppendMessageFormat(buf, bufsize, &len, fmt, ap);
+            }
+            break;
+            case '%':
+                loggerAppendChar(buf, bufsize, &len, '%');
+                break;
+            default:
+                break;
+            }
+        }
+        else
+        {
+            loggerAppendChar(buf, bufsize, &len, *p);
+        }
+        ++p;
+        if (len >= bufsize - 1)
+            break;
     }
 
     if (enable_color && len < bufsize)
@@ -1478,7 +1602,7 @@ int loggerPrintVA(logger_t *logger, int level, const char *fmt, va_list ap)
             }
             mutexUnlock(&logger->handler_mutex_);
         }
-        loggerWriteImpl(logger, buf, len, level == LOG_LEVEL_FATAL);
+        loggerWriteImpl(logger, buf, len, level == LOG_LEVEL_FATAL, patches);
     }
     else if (handler)
     {
@@ -1523,5 +1647,5 @@ void stderrLogger(int loglevel, const char *buf, int len)
 
 void fileLogger(int loglevel, const char *buf, int len)
 {
-    loggerWriteImpl(loggerGetDefaultLogger(), buf, len, loglevel == LOG_LEVEL_FATAL || s_write_through);
+    loggerWriteImpl(loggerGetDefaultLogger(), buf, len, loglevel == LOG_LEVEL_FATAL || s_write_through, NULL);
 }
