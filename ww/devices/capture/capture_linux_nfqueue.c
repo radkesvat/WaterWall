@@ -803,6 +803,75 @@ netfilter_verdict_result_t netfilterTrySendVerdictBatch(int netfilter_socket, ui
     return kNetfilterVerdictYield;
 }
 
+/* A negative ACK may echo the failed request's payload, omit it when
+ * NLM_F_CAPPED is set, and carry aligned extended-ACK attributes. Validate
+ * the whole control envelope before treating ENOENT as recoverable. The
+ * queue receive path consumes one Netlink message per datagram. */
+static bool netfilterReadErrorEnvelope(const struct nlmsghdr *header, const struct msghdr *msg, size_t datagram_length,
+                                       struct nlmsgerr *error)
+{
+    const struct sockaddr_nl *address = msg->msg_name;
+    const size_t              minimum = NLMSG_LENGTH(sizeof(*error));
+    if ((msg->msg_flags & MSG_TRUNC) != 0 || datagram_length > (size_t) kNetfilterReadBufferSize ||
+        address->nl_family != AF_NETLINK || address->nl_groups != 0 || header->nlmsg_len < minimum ||
+        header->nlmsg_len > datagram_length || (header->nlmsg_flags & NLM_F_MULTI) != 0 ||
+        (header->nlmsg_len != datagram_length && NLMSG_ALIGN(header->nlmsg_len) != datagram_length))
+    {
+        return false;
+    }
+
+    memoryCopy(error, NLMSG_DATA(header), sizeof(*error));
+    if (error->error >= 0 || error->error < -4095 || error->msg.nlmsg_len < (uint32_t) NLMSG_HDRLEN ||
+        error->msg.nlmsg_seq != header->nlmsg_seq)
+    {
+        return false;
+    }
+
+    size_t content_end = minimum;
+    if ((header->nlmsg_flags & NLM_F_CAPPED) == 0)
+    {
+        const size_t echoed_payload = (size_t) error->msg.nlmsg_len - (size_t) NLMSG_HDRLEN;
+        if (echoed_payload > (size_t) header->nlmsg_len - content_end)
+        {
+            return false;
+        }
+        content_end += echoed_payload;
+    }
+    if ((header->nlmsg_flags & NLM_F_ACK_TLVS) == 0)
+    {
+        return content_end == header->nlmsg_len;
+    }
+
+    // Extended ACKs are optional. Check attribute boundaries without
+    // interpreting diagnostic attributes or rejecting unknown future types.
+    size_t offset = NLMSG_ALIGN(content_end);
+    if (offset >= header->nlmsg_len)
+    {
+        return false;
+    }
+    while (offset < header->nlmsg_len)
+    {
+        const size_t  remaining = (size_t) header->nlmsg_len - offset;
+        struct nlattr attr;
+        if (remaining < sizeof(attr))
+        {
+            return false;
+        }
+        memoryCopy(&attr, (const uint8_t *) header + offset, sizeof(attr));
+        if (attr.nla_len < NLA_HDRLEN || attr.nla_len > remaining)
+        {
+            return false;
+        }
+        const size_t aligned = NLA_ALIGN((size_t) attr.nla_len);
+        if (aligned > remaining && attr.nla_len != remaining)
+        {
+            return false;
+        }
+        offset += min(aligned, remaining);
+    }
+    return true;
+}
+
 static netfilter_packet_result_t netfilterDecodeDatagram(sbuf_t *buff, const struct msghdr *msg, size_t datagram_length,
                                                          uint32_t *packet_id, netfilter_packet_record_t *record)
 {
@@ -827,22 +896,33 @@ static netfilter_packet_result_t netfilterDecodeDatagram(sbuf_t *buff, const str
     }
 
     size_t copied_len = min(datagram_length, (size_t) kNetfilterReadBufferSize);
-    if (copied_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr)) && ((struct nlmsghdr *) message)->nlmsg_type == NLMSG_ERROR)
+    if (copied_len >= sizeof(struct nlmsghdr) && ((const struct nlmsghdr *) message)->nlmsg_type == NLMSG_ERROR)
     {
+        struct nlmsgerr nl_err;
+        if (! netfilterReadErrorEnvelope((const struct nlmsghdr *) message, msg, datagram_length, &nl_err))
+        {
+            errno = EBADMSG;
+            return kNetfilterPacketError;
+        }
+
         /* Verdicts carry no ACK request, so the kernel reports only failures.
          * ENOENT means the packet id is no longer queued: the kernel already
          * settled it, e.g. by flushing the queue when a netfilter hook was
          * unregistered. Nothing remains to decide for that packet. */
-        struct nlmsgerr nl_err;
-        memoryCopy(&nl_err, message + NLMSG_HDRLEN, sizeof(nl_err));
         if (nl_err.error == -ENOENT && NFNL_SUBSYS_ID(nl_err.msg.nlmsg_type) == NFNL_SUBSYS_QUEUE &&
             (NFNL_MSG_TYPE(nl_err.msg.nlmsg_type) == NFQNL_MSG_VERDICT ||
              NFNL_MSG_TYPE(nl_err.msg.nlmsg_type) == NFQNL_MSG_VERDICT_BATCH))
         {
+            // Even a capped reply must describe a possible verdict request.
+            if (nl_err.msg.nlmsg_len < NETFILTER_MESSAGE_BUFFER_SIZE || (nl_err.msg.nlmsg_flags & NLM_F_REQUEST) == 0)
+            {
+                errno = EBADMSG;
+                return kNetfilterPacketError;
+            }
             return kNetfilterPacketStaleVerdict;
         }
         /* Any other kernel error stays fatal, but reports the kernel's errno. */
-        errno = nl_err.error < 0 && nl_err.error > -4096 ? -nl_err.error : EBADMSG;
+        errno = -nl_err.error;
         return kNetfilterPacketError;
     }
     if ((msg->msg_flags & MSG_TRUNC) != 0 || datagram_length > (size_t) kNetfilterReadBufferSize)

@@ -48,8 +48,10 @@ void                         netfilterBatchWorkspaceDestroy(netfilter_batch_work
  * records[i].buffer must provide kNetfilterReadBufferSize writable bytes. Ready
  * means received contains the consumed datagram count; inspect every record's
  * result/error, including after a malformed datagram. Every Ready, Discarded or
- * MalformedDiscarded record owes its packet_id a verdict; Error/Eof do not.
- * Other aggregate results consume no datagrams and set received to zero. The
+ * MalformedDiscarded record owes its packet_id a verdict; Error, Eof and
+ * StaleVerdict do not. StaleVerdict is a validated kernel error reply, not a
+ * captured packet. Other aggregate results consume no datagrams and set
+ * received to zero. The
  * caller retains all buffers on every result. */
 netfilter_packet_result_t netfilterReceiveBatch(int netfilter_socket, netfilter_batch_workspace_t *workspace,
                                                 netfilter_packet_record_t *records, uint16_t capacity,
@@ -78,8 +80,10 @@ netfilter_verdict_result_t netfilterTrySendCumulativeVerdict(int netfilter_socke
 /* Both operations are nonblocking, retain caller ownership of buf and never
  * poll. Ready/Discarded/MalformedDiscarded mean one packet was consumed and
  * packet_id receives its network-order id: the caller owes a verdict even for
- * discarded input. Ready exposes the validated IP packet in buf. Other results
- * leave packet_id unchanged and owe no verdict. Yield bounds interrupted
+ * discarded input. Ready exposes the validated IP packet in buf. StaleVerdict
+ * consumes a validated kernel error reply, leaves packet_id unchanged and owes
+ * no verdict. Other results also leave packet_id unchanged and owe no verdict.
+ * Yield bounds interrupted
  * syscalls and requires an explicit continuation, without a readiness edge.
  *
  * Keep the packet, id and selected host-order verdict until Sent; no packet may

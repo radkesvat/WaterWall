@@ -2,7 +2,8 @@
  * Covers: Verifies the Linux NFQUEUE netlink parser with synthetic messages, including capture-length
  * byte order, malformed attributes, payload cursor exposure, truncated-prefix packet-id recovery,
  * scalar/batched nonblocking receive/verdict ownership across syscall refusal and interruption, and
- * kernel ENOENT replies to already settled verdicts (stale, not fatal).
+ * validated kernel ENOENT replies to already settled verdicts (stale, not fatal),
+ * including capped/uncapped error envelopes and malformed control messages.
  * Setup: The included implementation/API and the deterministic inputs shown below; no integration
  * topology is implied.
  * Cases: testValidPayload, testExposePayloadView, testCaptureLengthDiscard,
@@ -66,6 +67,8 @@ typedef struct nfqueue_io_fixture_s
     bool                         probe;
     bool                         short_verdict;
     bool                         batch_keep_message;
+    bool                         force_truncated;
+    bool                         invalid_error_sender;
     struct nfqnl_msg_verdict_hdr last_verdict;
     uint16_t                     last_queue;
 } nfqueue_io_fixture_t;
@@ -85,9 +88,14 @@ static void copyReceivedMessage(struct msghdr *message)
     require(message->msg_namelen == sizeof(struct sockaddr_nl), "receive did not provide Netlink address storage");
     struct sockaddr_nl *address = message->msg_name;
     *address                    = (struct sockaddr_nl) {.nl_family = AF_NETLINK};
-    const size_t copied         = min(io_fixture.message_length, message->msg_iov[0].iov_len);
+    if (io_fixture.invalid_error_sender)
+    {
+        address->nl_groups = 1;
+    }
+    const size_t copied = min(io_fixture.message_length, message->msg_iov[0].iov_len);
     memoryCopy(message->msg_iov[0].iov_base, io_fixture.message, copied);
-    message->msg_flags = io_fixture.datagram_length > message->msg_iov[0].iov_len ? MSG_TRUNC : 0;
+    message->msg_flags =
+        io_fixture.force_truncated || io_fixture.datagram_length > message->msg_iov[0].iov_len ? MSG_TRUNC : 0;
 }
 
 static bool refuseReceive(int fd, int flags)
@@ -1107,16 +1115,51 @@ static void testCumulativeVerdictBoundaryAndInterruption(void)
             "short cumulative Netlink send was accepted as committed");
 }
 
-static void prepareKernelError(int error, uint16_t failed_type)
+/* Model a kernel negative ACK, not just an nlmsgerr-sized byte prefix.
+ * Uncapped replies echo the original request payload; capped ones retain
+ * only its header. Optional extended ACK attributes follow the echo. */
+static void prepareKernelError(int error, uint16_t failed_type, bool capped, bool extended)
 {
     memoryZero(&io_fixture, sizeof(io_fixture));
-    struct nlmsghdr *header    = (struct nlmsghdr *) io_fixture.message;
-    header->nlmsg_len          = NLMSG_LENGTH(sizeof(struct nlmsgerr));
-    header->nlmsg_type         = NLMSG_ERROR;
-    struct nlmsgerr *body      = NLMSG_DATA(header);
-    body->error                = error;
-    body->msg.nlmsg_len        = NLMSG_LENGTH(sizeof(struct nfgenmsg));
-    body->msg.nlmsg_type       = failed_type;
+    struct nlmsghdr *header  = (struct nlmsghdr *) io_fixture.message;
+    header->nlmsg_len        = NLMSG_LENGTH(sizeof(struct nlmsgerr));
+    header->nlmsg_type       = NLMSG_ERROR;
+    header->nlmsg_flags      = capped ? NLM_F_CAPPED : 0;
+    header->nlmsg_seq        = 123;
+    struct nlmsgerr *body    = NLMSG_DATA(header);
+    body->error              = error;
+    body->msg.nlmsg_type     = failed_type;
+    body->msg.nlmsg_flags    = NLM_F_REQUEST;
+    body->msg.nlmsg_seq      = header->nlmsg_seq;
+    const bool   config      = failed_type == ((NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG);
+    const size_t attr_length = config ? sizeof(struct nfqnl_msg_config_cmd) : sizeof(struct nfqnl_msg_verdict_hdr);
+    body->msg.nlmsg_len      = NLMSG_LENGTH(sizeof(struct nfgenmsg)) + NFA_ALIGN(NFA_LENGTH(attr_length));
+    if (! capped)
+    {
+        struct nfgenmsg *generic = NLMSG_DATA(&body->msg);
+        generic->version         = NFNETLINK_V0;
+        generic->nfgen_family    = AF_UNSPEC;
+        generic->res_id          = htons(kTestQueue);
+        struct nfattr *attr      = NFM_NFA(generic);
+        attr->nfa_type           = config ? NFQA_CFG_CMD : NFQA_VERDICT_HDR;
+        attr->nfa_len            = NFA_LENGTH(attr_length);
+        if (! config)
+        {
+            const struct nfqnl_msg_verdict_hdr verdict = {.verdict = htonl(NF_DROP), .id = htonl(kTestPacketId)};
+            memoryCopy(NFA_DATA(attr), &verdict, sizeof(verdict));
+        }
+        header->nlmsg_len += body->msg.nlmsg_len - NLMSG_HDRLEN;
+    }
+    if (extended)
+    {
+        header->nlmsg_flags |= NLM_F_ACK_TLVS;
+        struct nlattr    *attr     = (struct nlattr *) (void *) (io_fixture.message + NLMSG_ALIGN(header->nlmsg_len));
+        static const char detail[] = "packet not queued";
+        attr->nla_type             = NLMSGERR_ATTR_MSG;
+        attr->nla_len              = NLA_HDRLEN + sizeof(detail);
+        memoryCopy((uint8_t *) attr + NLA_HDRLEN, detail, sizeof(detail));
+        header->nlmsg_len = NLMSG_ALIGN(header->nlmsg_len) + NLA_ALIGN(attr->nla_len);
+    }
     io_fixture.message_length  = header->nlmsg_len;
     io_fixture.datagram_length = header->nlmsg_len;
 }
@@ -1129,35 +1172,51 @@ static void testStaleVerdictErrorIsNotFatal(void)
                                          (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT_BATCH};
     for (size_t i = 0; i < ARRAY_SIZE(types); ++i)
     {
-        prepareKernelError(-ENOENT, types[i]);
-        sbufReset(buffer);
-        require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketStaleVerdict,
-                "kernel ENOENT for an already settled verdict was not reported as stale");
-        require(record.packet_id == 77, "stale verdict error fabricated a verdict id");
-        require(io_fixture.verdict_calls == 0 && io_fixture.poll_calls == 0,
-                "stale verdict error sent a verdict or waited for I/O");
+        for (unsigned capped = 0; capped < 2; ++capped)
+        {
+            for (unsigned extended = 0; extended < 2; ++extended)
+            {
+                prepareKernelError(-ENOENT, types[i], capped != 0, extended != 0);
+                sbufReset(buffer);
+                require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketStaleVerdict,
+                        "valid kernel ENOENT verdict reply was not reported as stale");
+                require(record.packet_id == 77 && sbufGetLength(buffer) == 0,
+                        "stale verdict error fabricated a packet or verdict id");
+                require(io_fixture.verdict_calls == 0 && io_fixture.poll_calls == 0,
+                        "stale verdict error sent a verdict or waited for I/O");
+            }
+        }
     }
 
-    /* Other kernel errors stay fatal and keep the kernel errno. */
-    prepareKernelError(-ENOBUFS, (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT);
-    sbufReset(buffer);
-    errno = 0;
-    require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketError && errno == ENOBUFS,
-            "non-ENOENT verdict error was not fatal with the kernel errno");
+    /* Other valid kernel errors stay fatal and keep the kernel errno. */
+    const int errors[] = {ENOBUFS, ENODEV, EPERM, EINVAL};
+    for (size_t i = 0; i < ARRAY_SIZE(errors); ++i)
+    {
+        prepareKernelError(-errors[i], types[0], false, false);
+        sbufReset(buffer);
+        errno = 0;
+        require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketError && errno == errors[i],
+                "non-ENOENT verdict error was not fatal with the kernel errno");
+    }
 
-    /* ENOENT is stale only for verdict messages. */
-    prepareKernelError(-ENOENT, (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG);
-    sbufReset(buffer);
-    errno = 0;
-    require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketError && errno == ENOENT,
-            "ENOENT for a non-verdict message was treated as stale");
+    /* ENOENT is stale only for NFQUEUE verdict messages. */
+    const uint16_t non_verdict_types[] = {(NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG,
+                                          (NFNL_SUBSYS_CTNETLINK << 8) | NFQNL_MSG_VERDICT};
+    for (size_t i = 0; i < ARRAY_SIZE(non_verdict_types); ++i)
+    {
+        prepareKernelError(-ENOENT, non_verdict_types[i], true, false);
+        sbufReset(buffer);
+        errno = 0;
+        require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketError && errno == ENOENT,
+                "ENOENT for a non-verdict message was treated as stale");
+    }
     sbufDestroy(buffer);
 
-    /* Batch receive: a stale error between packets needs no verdict and does not end the batch. */
+    /* An all-stale receive batch carries no verdict obligations. */
     netfilter_packet_record_t    records[2];
     netfilter_batch_workspace_t *workspace = netfilterBatchWorkspaceCreate(2);
     makeBatchRecords(records, 2);
-    prepareKernelError(-ENOENT, (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT_BATCH);
+    prepareKernelError(-ENOENT, types[1], false, false);
     io_fixture.batch_receive_count = 2;
     io_fixture.batch_keep_message  = true;
     uint16_t received              = 0;
@@ -1166,10 +1225,146 @@ static void testStaleVerdictErrorIsNotFatal(void)
             "batch receive failed on stale verdict errors");
     for (uint16_t i = 0; i < received; ++i)
     {
-        require(records[i].result == kNetfilterPacketStaleVerdict && records[i].error == 0,
-                "batch receive turned a stale verdict error into a fatal record");
+        require(records[i].result == kNetfilterPacketStaleVerdict && records[i].error == 0 &&
+                    sbufGetLength(records[i].buffer) == 0,
+                "batch receive turned a stale verdict error into a packet or fatal record");
     }
     require(io_fixture.verdict_calls == 0, "batch receive sent verdicts for stale errors");
+    destroyBatchRecords(records, 2);
+    netfilterBatchWorkspaceDestroy(workspace);
+}
+
+static void testMalformedStaleError(void)
+{
+    sbuf_t                   *buffer  = sbufCreate(kCaptureLinuxNetfilterReadBufferSize);
+    netfilter_packet_record_t record  = {.buffer = buffer, .packet_id = 77};
+    const uint16_t            verdict = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT;
+    enum
+    {
+        kMalformedShortHeader,
+        kMalformedOversizeHeader,
+        kMalformedShortBody,
+        kMalformedTruncatedDatagram,
+        kMalformedTruncationFlag,
+        kMalformedMultipart,
+        kMalformedEmbeddedLength,
+        kMalformedShortVerdict,
+        kMalformedMissingEcho,
+        kMalformedTrailingMessage,
+        kMalformedCappedEcho,
+        kMalformedSequence,
+        kMalformedRequestFlag,
+        kMalformedSender,
+        kMalformedZeroError,
+        kMalformedPositiveError,
+        kMalformedOutOfRangeError,
+        kMalformedMissingTlvs,
+        kMalformedTlvLength,
+        kMalformedCount
+    };
+    for (unsigned i = 0; i < kMalformedCount; ++i)
+    {
+        prepareKernelError(-ENOENT, verdict, true, false);
+        struct nlmsghdr *header = (struct nlmsghdr *) io_fixture.message;
+        struct nlmsgerr *body   = NLMSG_DATA(header);
+        switch (i)
+        {
+        case kMalformedShortHeader:
+            header->nlmsg_len = NLMSG_HDRLEN;
+            break;
+        case kMalformedOversizeHeader:
+            header->nlmsg_len += 4;
+            break;
+        case kMalformedShortBody:
+            --header->nlmsg_len;
+            --io_fixture.message_length;
+            --io_fixture.datagram_length;
+            break;
+        case kMalformedTruncatedDatagram:
+            io_fixture.datagram_length = kCaptureLinuxNetfilterReadBufferSize + 1;
+            break;
+        case kMalformedTruncationFlag:
+            io_fixture.force_truncated = true;
+            break;
+        case kMalformedMultipart:
+            header->nlmsg_flags |= NLM_F_MULTI;
+            break;
+        case kMalformedEmbeddedLength:
+            body->msg.nlmsg_len = 0;
+            break;
+        case kMalformedShortVerdict:
+            body->msg.nlmsg_len = NLMSG_LENGTH(sizeof(struct nfgenmsg));
+            break;
+        case kMalformedMissingEcho:
+            header->nlmsg_flags &= (uint16_t) ~NLM_F_CAPPED;
+            break;
+        case kMalformedTrailingMessage:
+            io_fixture.message_length += NLMSG_HDRLEN;
+            io_fixture.datagram_length += NLMSG_HDRLEN;
+            break;
+        case kMalformedCappedEcho:
+            header->nlmsg_len += 4;
+            io_fixture.message_length += 4;
+            io_fixture.datagram_length += 4;
+            break;
+        case kMalformedSequence:
+            ++body->msg.nlmsg_seq;
+            break;
+        case kMalformedRequestFlag:
+            body->msg.nlmsg_flags = 0;
+            break;
+        case kMalformedSender:
+            io_fixture.invalid_error_sender = true;
+            break;
+        case kMalformedZeroError:
+            body->error = 0;
+            break;
+        case kMalformedPositiveError:
+            body->error = ENOENT;
+            break;
+        case kMalformedOutOfRangeError:
+            body->error = INT_MIN;
+            break;
+        case kMalformedMissingTlvs:
+            header->nlmsg_flags |= NLM_F_ACK_TLVS;
+            break;
+        case kMalformedTlvLength:
+            prepareKernelError(-ENOENT, verdict, true, true);
+            ((struct nlattr *) (void *) (io_fixture.message + NLMSG_LENGTH(sizeof(struct nlmsgerr))))->nla_len = 0;
+            break;
+        default:
+            require(false, "invalid malformed error fixture");
+            break;
+        }
+
+        sbufReset(buffer);
+        errno = 0;
+        require(netfilterReceivePacketRecord(kTestSocket, &record) == kNetfilterPacketError && errno == EBADMSG,
+                "malformed kernel error was not rejected with EBADMSG");
+        require(record.packet_id == 77 && sbufGetLength(buffer) == 0 && io_fixture.verdict_calls == 0 &&
+                    io_fixture.poll_calls == 0,
+                "malformed error fabricated a packet, sent a verdict or waited for I/O");
+    }
+    sbufDestroy(buffer);
+
+    // Batched decoding must retain the same fatal classification and errno.
+    netfilter_packet_record_t    records[2];
+    netfilter_batch_workspace_t *workspace = netfilterBatchWorkspaceCreate(2);
+    makeBatchRecords(records, 2);
+    prepareKernelError(-ENOENT, verdict, false, false);
+    ((struct nlmsghdr *) io_fixture.message)->nlmsg_len = NLMSG_HDRLEN;
+    io_fixture.batch_receive_count                      = 2;
+    io_fixture.batch_keep_message                       = true;
+    uint16_t received                                   = 0;
+    require(netfilterReceiveBatch(kTestSocket, workspace, records, 2, &received) == kNetfilterPacketReady &&
+                received == 2,
+            "batch receive lost malformed error records");
+    for (uint16_t i = 0; i < received; ++i)
+    {
+        require(records[i].result == kNetfilterPacketError && records[i].error == EBADMSG,
+                "batch receive tolerated a malformed error envelope");
+    }
+    require(io_fixture.verdict_calls == 0, "batch receive sent verdicts for malformed errors");
     destroyBatchRecords(records, 2);
     netfilterBatchWorkspaceDestroy(workspace);
 }
@@ -1205,6 +1400,7 @@ int main(void)
     testVerdictBatchCapabilityProbe();
     testCumulativeVerdictBoundaryAndInterruption();
     testStaleVerdictErrorIsNotFatal();
+    testMalformedStaleError();
 
     return 0;
 }
