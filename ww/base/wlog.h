@@ -97,6 +97,8 @@ typedef struct logger_s logger_t;
  * Pending lines can be lost on a crash or immediate exit. FATAL write-through
  * drains queued records before writing and flushing the destination on the
  * calling thread, even when normal flushing is disabled.
+ * File output failures are reported directly to stderr (rate limited for
+ * ordinary errors); a failed FATAL write also attempts its message on stderr.
  *
  * @param logger Logger instance.
  * @param buf Log bytes to write.

@@ -230,7 +230,9 @@
   if(LINUX)
     waterwall_add_native_executable(wlog_file_queue_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/wlog_file_queue_test.c)
     target_link_libraries(wlog_file_queue_test PRIVATE ww_test_support)
-    target_link_options(wlog_file_queue_test PRIVATE "-Wl,--wrap=pthread_create" "-Wl,--wrap=gettimeofday" "-Wl,--wrap=localtime_r")
+    target_link_options(wlog_file_queue_test PRIVATE
+      "-Wl,--wrap=pthread_create" "-Wl,--wrap=gettimeofday" "-Wl,--wrap=localtime_r"
+      "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=fwrite")
     target_link_libraries(wlog_file_queue_test PRIVATE ww)
     add_dependencies(waterwall_unit_tests wlog_file_queue_test)
 
