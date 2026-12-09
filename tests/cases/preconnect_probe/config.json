@@ -34,6 +34,23 @@
       "name": "destination",
       "type": "TcpConnector",
       "settings": { "address": "127.0.0.1", "port": 27113, "nodelay": true, "fastopen": false }
+    },
+    {
+      "name": "cold-application",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27114, "nodelay": true },
+      "next": "cold-pool"
+    },
+    {
+      "name": "cold-pool",
+      "type": "PreConnectClient",
+      "settings": { "minimum-unused": 1, "unused-timeout-ms": 30000 },
+      "next": "cold-out"
+    },
+    {
+      "name": "cold-out",
+      "type": "TcpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27115, "nodelay": true, "fastopen": false }
     }
   ]
 }

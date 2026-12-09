@@ -1,0 +1,258 @@
+/*
+ * Covers: first-payload admission at the exact monotonic deadline, timer
+ * expiry, successful opening/bypass, and owner-ordered shutdown.
+ * CTest: waterwall.preconnectserver_deadline_unit
+ */
+#include "PreConnectServer/structure.h"
+#include "fixtures/worker_lines.h"
+#include "test_assert.h"
+
+#define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
+
+static unsigned long long fake_now_us;
+unsigned long long        __real_getHRTimeUs(void);
+unsigned long long        __wrap_getHRTimeUs(void);
+unsigned long long        __wrap_getHRTimeUs(void)
+{
+    return fake_now_us != 0 ? fake_now_us : __real_getHRTimeUs();
+}
+
+typedef struct deadline_fixture_s
+{
+    twf_worker_env_t env;
+    tunnel_t        *prev, *server, *next;
+    tunnel_chain_t  *chain;
+    line_t          *line;
+    unsigned         next_init, next_payload, next_finish, prev_finish;
+} deadline_fixture_t;
+
+static deadline_fixture_t *fixture;
+
+static void nextInit(tunnel_t *t, line_t *l)
+{
+    discard t;
+    require(l == fixture->line, "wrong backend line");
+    ++fixture->next_init;
+}
+
+static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard t;
+    require(fixture->next_init == 1 && l == fixture->line, "payload before backend Init");
+    fixture->next_payload += sbufGetLength(buf);
+    lineReuseBuffer(l, buf);
+}
+
+static void nextFinish(tunnel_t *t, line_t *l)
+{
+    discard t;
+    require(fixture->next_init == 1 && l == fixture->line, "Finish before backend Init");
+    ++fixture->next_finish;
+}
+
+static void prevFinish(tunnel_t *t, line_t *l)
+{
+    discard t;
+    require(l == fixture->line && fixture->prev_finish == 0, "duplicate or wrong frontend Finish");
+    ++fixture->prev_finish;
+    lineDestroy(l);
+}
+
+static preconnectserver_tstate_t *state(void)
+{
+    return tunnelGetState(fixture->server);
+}
+
+static preconnectserver_lstate_t *lineState(void)
+{
+    return lineGetState(fixture->line, fixture->server);
+}
+
+static void setupLine(deadline_fixture_t *f, bool initialize)
+{
+    memoryZero(f, sizeof(*f));
+    twfWorkerEnvSetup(&f->env, 65536, 0);
+    fixture   = f;
+    f->prev   = tunnelCreate(NULL, 0, 0);
+    f->server = tunnelCreate(
+        NULL, sizeof(preconnectserver_tstate_t) + sizeof(local_idle_table_t *), sizeof(preconnectserver_lstate_t));
+    f->next = tunnelCreate(NULL, 0, 0);
+    require(f->prev != NULL && f->server != NULL && f->next != NULL, "failed to create test tunnels");
+    f->prev->fnFinD       = prevFinish;
+    f->server->fnInitU    = preconnectserverTunnelUpStreamInit;
+    f->server->fnFinU     = preconnectserverTunnelUpStreamFinish;
+    f->server->fnPayloadU = preconnectserverTunnelUpStreamPayload;
+    f->next->fnInitU      = nextInit;
+    f->next->fnPayloadU   = nextPayload;
+    f->next->fnFinU       = nextFinish;
+    tunnelBind(f->prev, f->server);
+    tunnelBind(f->server, f->next);
+    f->prev->chain_index          = 0;
+    f->server->chain_index        = 1;
+    f->next->chain_index          = 2;
+    f->chain                      = tunnelchainCreate(1);
+    f->chain->sum_line_state_size = f->server->lstate_size;
+    f->prev->chain = f->server->chain = f->next->chain = f->chain;
+    tunnelchainFinalize(f->chain);
+    state()->initial_idle_timeout_ms = 30000;
+    f->line                          = lineCreate(tunnelchainGetLinePools(f->chain), 0);
+    lineRef(f->line);
+    if (! initialize)
+        return;
+    tunnelNextUpStreamInit(f->prev, f->line);
+    require(lineIsAlive(f->line) && lineState()->phase == kPreConnectServerPhaseWaiting &&
+                lineState()->idle_handle != NULL && f->next_init == 0,
+            "server did not install its first-payload deadline");
+}
+
+static void setup(deadline_fixture_t *f)
+{
+    setupLine(f, true);
+}
+
+static void sendFirst(void)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(fixture->line));
+    sbufSetLength(buf, 4);
+    memorySet(sbufGetMutablePtr(buf), 'x', 4);
+    tunnelNextUpStreamPayload(fixture->prev, fixture->line, buf);
+}
+
+static void ownerClose(void)
+{
+    tunnelNextUpStreamFinish(fixture->prev, fixture->line);
+    lineDestroy(fixture->line);
+}
+
+static void teardown(void)
+{
+    deadline_fixture_t           *f       = fixture;
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    discard                       wloopCloseNormalAdmission(f->env.loop);
+    preconnectserverTunnelOnWorkerQuiesce(f->server, 0, context);
+    if (lineIsAlive(f->line))
+        ownerClose();
+    wloopQuiesceNormalWork(f->env.loop);
+    preconnectserverTunnelOnWorkerStop(f->server, 0, context);
+    require(state()->waiting_lines[0] == NULL && lineState()->phase == kPreConnectServerPhaseNone &&
+                ! lineIsAlive(f->line),
+            "server retained its waiting deadline or borrowed state");
+    lineUnref(f->line);
+    require(masterpoolGetCheckedOut(f->chain->masterpool_line_pool) == 0, "server leaked a line reference");
+    preconnectserverTunnelOnStop(f->server, context);
+    tunnelchainDestroy(f->chain);
+    preconnectserverTunnelDestroy(f->server, context);
+    tunnelDestroy(f->prev);
+    tunnelDestroy(f->next);
+    fixture = NULL;
+    twfWorkerEnvTeardown(&f->env);
+}
+
+static void testFirstPayload(bool late)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    const uint64_t deadline = lineState()->idle_handle->expire_at_ms;
+    fake_now_us             = (deadline - (late ? 0U : 1U)) * 1000U;
+    sendFirst();
+    fake_now_us = 0;
+    require(localidletableGetItemCount(state()->waiting_lines[0]) == 0, "first payload retained its deadline");
+    if (late)
+        require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && f.next_payload == 0 &&
+                    f.next_finish == 0,
+                "late first payload opened the backend before the sweep");
+    else
+        require(lineIsAlive(f.line) && f.next_init == 1 && f.next_payload == 4 &&
+                    ! tunnelIsActiveForLine(f.server, f.line),
+                "on-time first payload did not open and bypass");
+    teardown();
+}
+
+static void testNaturalExpiry(void)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    local_idle_table_t *table = state()->waiting_lines[0];
+    localidletableTestSetNowMS(table, lineState()->idle_handle->expire_at_ms);
+    localidletableTestRunExpiry(table);
+    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && localidletableGetItemCount(table) == 0,
+            "natural expiry did not settle the waiting line");
+    teardown();
+}
+
+static void testServerDrainsBeforeOwner(void)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    require(wloopCloseNormalAdmission(f.env.loop), "could not close server admission");
+    preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+    require(localidletableTestIsQuiesced(state()->waiting_lines[0]), "waiting timer survived quiescence");
+    preconnectserverTunnelOnWorkerStop(f.server, 0, context);
+    require(lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
+                f.prev_finish == 0 && f.next_init == 0,
+            "server drain destroyed a borrowed waiting line or retained its timer");
+    ownerClose();
+    teardown();
+}
+
+static void testLateInit(bool have_table)
+{
+    deadline_fixture_t f;
+    setupLine(&f, have_table);
+    if (have_table)
+    {
+        ownerClose();
+        lineUnref(f.line);
+        f.line = lineCreate(tunnelchainGetLinePools(f.chain), 0);
+        lineRef(f.line);
+    }
+    require(wloopCloseNormalAdmission(f.env.loop), "could not close Init admission");
+    tunnelNextUpStreamInit(f.prev, f.line);
+    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 &&
+                lineState()->phase == kPreConnectServerPhaseNone && (state()->waiting_lines[0] != NULL) == have_table,
+            "late Init armed a waiting line or recreated its table");
+    if (have_table)
+        require(localidletableGetItemCount(state()->waiting_lines[0]) == 0,
+                "late Init inserted a deadline after admission closed");
+    teardown();
+}
+
+static void testLateFirstPayload(bool after_drain)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    require(wloopCloseNormalAdmission(f.env.loop), "could not close payload admission");
+    if (after_drain)
+    {
+        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+        preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+        preconnectserverTunnelOnWorkerStop(f.server, 0, context);
+        require(lineIsAlive(f.line) && lineState()->idle_handle == NULL,
+                "worker drain retired the borrowed owner line");
+    }
+    /* A final upstream payload can be delivered synchronously during drain.
+     * The deadline has not expired, but opening a backend is forbidden. */
+    sendFirst();
+    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && f.next_payload == 0 &&
+                f.next_finish == 0,
+            "first payload during shutdown opened a backend");
+    teardown();
+}
+
+int main(void)
+{
+    testCaseSet("preconnectserver_deadline_test");
+
+    testFirstPayload(false);
+    testFirstPayload(true);
+    testNaturalExpiry();
+    testServerDrainsBeforeOwner();
+    testLateInit(false);
+    testLateInit(true);
+    testLateFirstPayload(false);
+    testLateFirstPayload(true);
+
+    puts("PreConnectServer deadline tests passed");
+    return 0;
+}

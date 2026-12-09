@@ -29,29 +29,44 @@ TcpListener -> PreConnectClient -> ConnectionToPackets -> ...
 TcpListener -> PreConnectClient -> TlsClient -> TcpConnector
 ```
 
-A spare is opened before any user line exists, so every node after
-`PreConnectClient` must be able to open a line **without per-line context**:
+A spare is opened before any user line exists, so the upstream path that
+opens its carrier must be able to operate **without per-line context**:
 
-- a fixed destination address and port (no `dest_context->address` /
-  `dest_context->port`);
+- a context-independent destination address and port (no source or
+  destination context selectors);
 - no routing, authentication or limits that read the incoming line's
   destination, source, user or line mark.
 
 Spares carry an empty context with TCP as the destination protocol. A line
 served from a spare reaches the nodes after `PreConnectClient` on that spare,
-not with its own context. Startup does not check this rule; it is a chain-design
-requirement.
+not with its own context.
+
+Startup rejects known incompatible nodes on the upstream path (Router,
+SniffRouter, SoftIpLimiter and UserController), context-dependent address/port
+selectors in TcpConnector (including weighted destinations) and the SOCKS5,
+Trojan, Vless and Vmess clients, and missing or context-dependent targets in
+ConnectionToPackets. The check stops at TcpConnector or ConnectionToPackets;
+packet-side routing beyond ConnectionToPackets is not the application-line
+path. This is not a complete compatibility proof for arbitrary other nodes
+or branches; the context-independent placement requirement still applies.
+Perform application-specific routing, authentication and limits before the pool.
+Incoming lines with a pinned destination or no TCP transport offer bypass the
+pool and open normally, preserving their own context.
 
 ## Behavior
 
 - **Per worker.** Each worker owns its own spares; a line only takes a spare
   from its own worker.
-- **Ready means established.** A spare counts as ready after `next` reports
-  `Est` on it. A taken spare reports `Est` to the new line at once.
-- **Take or open, never wait.** A line takes the oldest ready spare. If none is
-  ready, the line bypasses `PreConnectClient` and opens normally.
-- **Refill.** The pool is topped up after every take, close and miss, keeping
-  `ready + opening` at `minimum-unused` per worker. After an unused spare is
+- **Ready means established and unexpired.** A spare counts as ready after
+  `next` reports `Est` before its opening deadline. A taken spare reports
+  `Est` to the new line at once.
+- **Take or open, never wait.** A line takes the oldest eligible ready spare.
+  Expired spares are skipped and retired even if their timer has not run.
+  If none is eligible, the line bypasses `PreConnectClient` and opens normally.
+- **Refill.** The pool is topped up after every take, close and miss, toward
+  `ready + opening = minimum-unused` per worker. Healthy refill permits at
+  most four queued or connecting background opens per worker, replenishing
+  that window as they settle. After an unused spare is
   lost to the far side, never reaches `Est`, or exceeds its held-data budget,
   background refills use a jittered exponential delay (0.5 s doubling up to
   30 s before jitter). During recovery, already-connecting spares settle
@@ -61,8 +76,10 @@ requirement.
   does not reset the failure streak: a completed take or normal expiry of a
   ready spare does. Either cancels any pending retry and resumes healthy
   filling. Actual incoming lines still open immediately on a pool miss.
-- **Expiry.** An unused spare is closed and replaced after
-  `unused-timeout-ms` (minus up to 1/8 random jitter). Set it below every idle
+- **Expiry.** Each worker maintains its own expiry table. Unused spares
+  have a monotonic deadline at `unused-timeout-ms` (minus up to 1/8 random
+  jitter), including their opening time. Timer delivery can occur later;
+  a late `Est` or take cannot admit an expired spare. Set it below every idle
   timeout that applies to a line that has sent no bytes on the far side
   (`TcpListener` `initial-idle-timeout-ms`, `PreConnectServer`
   `initial-idle-timeout-ms`, a backend's handshake timeout).
@@ -75,8 +92,10 @@ requirement.
 
 ## Settings
 
-- `minimum-unused` `(positive integer)`
-  Spares kept ready or opening on each worker.
+- `minimum-unused` `(integer, 1..64)`
+  Target number of spares ready or opening on each worker. At most four
+  background opens are outstanding on a healthy worker, one recovery trial
+  during backoff. These bounds do not limit ordinary application connections.
   Default: `4`
 
 - `unused-timeout-ms` `(positive integer, milliseconds)`

@@ -9,16 +9,16 @@ void preconnectserverDetachIdleItem(preconnectserver_lstate_t *ls)
         return;
     }
 
-    preconnectserver_tstate_t *ts = tunnelGetState(ls->t);
-    ls->idle_handle               = NULL;
-    if (! idletableRemoveIdleItemByHash(lineGetWID(ls->l), ts->waiting_lines, (hash_t) (uintptr_t) ls->l))
+    local_idle_item_t *item = ls->idle_handle;
+    ls->idle_handle         = NULL;
+    if (! localidletableRemoveIdleItem(item->table, item))
     {
         LOGF("PreConnectServer: failed to detach a waiting line from the idle table");
         abortProgramNow(1);
     }
 }
 
-void preconnectserverOnWaitExpire(idle_item_t *item)
+void preconnectserverOnWaitExpire(local_idle_item_t *item)
 {
     preconnectserver_lstate_t *ls = item->userdata;
     tunnel_t                  *t  = ls->t;
@@ -28,7 +28,7 @@ void preconnectserverOnWaitExpire(idle_item_t *item)
     assert(ls->phase == kPreConnectServerPhaseWaiting);
 
     ls->idle_handle = NULL;
-    if (atomicLoadRelaxed(&ts->stopping))
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
     {
         /* Worker drain: the deadline goes away and the line's owner closes it. */
         return;
