@@ -53,6 +53,7 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
 
     t->onStart          = &preconnectclientTunnelOnStart;
     t->onQuiesceRequest = &preconnectclientTunnelOnQuiesceRequest;
+    t->onWorkerQuiesce  = &preconnectclientTunnelOnWorkerQuiesce;
     t->onWorkerStop     = &preconnectclientTunnelOnWorkerStop;
     t->onStop           = &preconnectclientTunnelOnStop;
     t->onDestroy        = &preconnectclientTunnelDestroy;

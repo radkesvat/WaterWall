@@ -11,7 +11,9 @@ typedef struct preconnectclient_thread_box_s
     /* Established spares not yet taken, oldest first. */
     preconnectclient_spare_t *ready_head;
     preconnectclient_spare_t *ready_tail;
-    /* Opens reserved on this worker: queued or delayed messages plus spares waiting for Est. */
+    /* One owner-worker monotonic deadline for a delayed recovery trial. */
+    wtimer_t *retry_timer;
+    /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
     uint32_t connecting_count;
     uint32_t ready_count;
     /* Failed unused spares since the last successful handoff or ready expiry. */
@@ -84,6 +86,7 @@ WW_EXPORT tunnel_t *preconnectclientTunnelCreate(node_t *node);
 
 void preconnectclientTunnelOnStart(tunnel_t *t);
 void preconnectclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
+void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
@@ -102,6 +105,7 @@ void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
 void preconnectclientLinestateDestroy(preconnectclient_lstate_t *ls);
 
+void preconnectclientCancelRetry(preconnectclient_thread_box_t *box);
 void preconnectclientRefill(tunnel_t *t, wid_t wid);
 void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
 void preconnectclientMarkReady(preconnectclient_spare_t *spare);

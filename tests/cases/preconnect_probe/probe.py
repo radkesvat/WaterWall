@@ -150,8 +150,15 @@ def main():
         threading.Thread(target=service_loop, args=(service,), daemon=True).start()
 
         # 1. Spares open without any client, and the server side does not dial the destination for them.
-        wait_for_idle_carriers(MINIMUM_UNUSED, 15)
+        # The pool is per worker. In particular, if some initial opens fail
+        # before the relay is listening, one worker may recover later than
+        # another. Wait for all pools before requiring the next client to hit.
+        workers_file = Path("workers.txt")
+        worker_count = int(workers_file.read_text().strip()) if workers_file.exists() else 1
+        warm_target = MINIMUM_UNUSED * worker_count
+        wait_for_idle_carriers(warm_target, 15)
         time.sleep(0.5)
+        wait_for_idle_carriers(warm_target, 10)
         if service_accepts[0] != 0:
             raise AssertionError(f"destination dialed for idle spares: {service_accepts[0]} accepts")
         print("idle spares: passed", flush=True)

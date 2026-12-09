@@ -54,9 +54,13 @@ requirement.
   `ready + opening` at `minimum-unused` per worker. After an unused spare is
   lost to the far side, never reaches `Est`, or exceeds its held-data budget,
   background refills use a jittered exponential delay (0.5 s doubling up to
-  30 s before jitter). A transport `Est` alone does not reset the failure
-  streak: a completed take or normal expiry of a ready spare does. Actual
-  incoming lines still open immediately on a pool miss.
+  30 s before jitter). During recovery, already-connecting spares settle
+  normally, queued healthy opens are retired, and each worker has at most
+  one delayed trial or one trial waiting for `Est`. Extra refill requests
+  neither duplicate nor restart the deadline. A transport `Est` alone
+  does not reset the failure streak: a completed take or normal expiry of a
+  ready spare does. Either cancels any pending retry and resumes healthy
+  filling. Actual incoming lines still open immediately on a pool miss.
 - **Expiry.** An unused spare is closed and replaced after
   `unused-timeout-ms` (minus up to 1/8 random jitter). Set it below every idle
   timeout that applies to a line that has sent no bytes on the far side
