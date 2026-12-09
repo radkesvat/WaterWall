@@ -9,6 +9,14 @@ void preconnectclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_cont
     atomicStoreRelaxed(&ts->stopping, true);
 }
 
+void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+{
+    discard context;
+    assert(currentThreadOwnsWorker(wid));
+    preconnectclient_tstate_t *ts = tunnelGetState(t);
+    preconnectclientCancelRetry(&ts->threadlocal_pool[wid]);
+}
+
 void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard context;
@@ -25,12 +33,13 @@ void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
     {
         preconnectclientCloseSpare(box->owned_spares, kPreConnectClientCloseInternal);
     }
-    if (UNLIKELY(box->connecting_count != 0 || box->ready_count != 0))
+    if (UNLIKELY(box->retry_timer != NULL || box->connecting_count != 0 || box->ready_count != 0))
     {
-        LOGF("PreConnectClient: worker %d stopped with %u connecting and %u ready spare reservation(s)",
+        LOGF("PreConnectClient: worker %d stopped with %u connecting, %u ready and retry_pending=%d",
              (int) wid,
              (unsigned int) box->connecting_count,
-             (unsigned int) box->ready_count);
+             (unsigned int) box->ready_count,
+             (int) (box->retry_timer != NULL));
         abortProgramNow(1);
     }
 }

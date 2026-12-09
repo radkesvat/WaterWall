@@ -8,6 +8,24 @@ static preconnectclient_thread_box_t *preconnectclientSpareBox(preconnectclient_
     return &ts->threadlocal_pool[lineGetWID(spare->u)];
 }
 
+/* Owner-worker only. Clear the slot before suppressing a pending callback. */
+void preconnectclientCancelRetry(preconnectclient_thread_box_t *box)
+{
+    wtimer_t *timer = box->retry_timer;
+    if (timer != NULL)
+    {
+        box->retry_timer = NULL;
+        weventSetUserData(timer, NULL);
+        wtimerDelete(timer);
+    }
+}
+
+static void preconnectclientResetRecovery(preconnectclient_thread_box_t *box)
+{
+    box->failure_streak = 0;
+    preconnectclientCancelRetry(box);
+}
+
 static void preconnectclientRegisterSpare(preconnectclient_spare_t *spare)
 {
     preconnectclient_thread_box_t *box = preconnectclientSpareBox(spare);
@@ -197,7 +215,7 @@ void preconnectclientOnUnusedSpareExpire(idle_item_t *item)
         preconnectclient_tstate_t *ts = tunnelGetState(spare->t);
         if (! atomicLoadRelaxed(&ts->stopping))
         {
-            box->failure_streak = 0;
+            preconnectclientResetRecovery(box);
         }
     }
     preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
@@ -263,7 +281,7 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d)
     spare->handing_off = false;
     /* Only a completed handoff clears backoff, not an Est that immediately
      * closes the pair. A closed handoff still owes the pool a replacement. */
-    box->failure_streak = 0;
+    preconnectclientResetRecovery(box);
 
 refill:
     preconnectclientRefill(t, wid);
@@ -284,22 +302,12 @@ static void preconnectclientOpenSpareMessageCleanup(void *arg1, void *arg2, void
     }
 }
 
-static void preconnectclientOpenSpareMessageReceived(worker_t *worker, void *arg1, void *arg2, void *arg3)
+/* The caller transfers one connecting reservation before Init can reenter. */
+static void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
 {
-    discard arg2;
-    discard arg3;
-
-    tunnel_t                      *t   = arg1;
-    preconnectclient_tstate_t     *ts  = tunnelGetState(t);
-    const wid_t                    wid = worker->wid;
-    preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
-
-    if (atomicLoadRelaxed(&ts->stopping))
-    {
-        assert(box->connecting_count > 0);
-        box->connecting_count--;
-        return;
-    }
+    preconnectclient_tstate_t *ts = tunnelGetState(t);
+    assert(currentThreadOwnsWorker(wid));
+    assert(ts->threadlocal_pool[wid].connecting_count > 0);
 
     preconnectclient_spare_t *spare = memoryAllocateZero(sizeof(*spare));
     line_t                   *u     = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
@@ -333,6 +341,29 @@ static void preconnectclientOpenSpareMessageReceived(worker_t *worker, void *arg
     tunnelNextUpStreamInit(t, u);
 }
 
+static void preconnectclientOpenSpareMessageReceived(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard arg2;
+    discard arg3;
+
+    tunnel_t                      *t   = arg1;
+    preconnectclient_tstate_t     *ts  = tunnelGetState(t);
+    const wid_t                    wid = worker->wid;
+    preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
+
+    /* A healthy open may have been queued before a different spare failed.
+     * Return its reservation instead of starting another connection during
+     * recovery. Already-initialized connections settle normally. */
+    if (atomicLoadRelaxed(&ts->stopping) || box->failure_streak != 0)
+    {
+        assert(box->connecting_count > 0);
+        box->connecting_count--;
+        preconnectclientRefill(t, wid);
+        return;
+    }
+    preconnectclientOpenSpare(t, wid);
+}
+
 static uint32_t preconnectclientRetryDelayMs(const preconnectclient_thread_box_t *box)
 {
     if (box->failure_streak == 0)
@@ -350,52 +381,90 @@ static uint32_t preconnectclientRetryDelayMs(const preconnectclient_thread_box_t
     return fastRandJittered32(delay, delay / 4U);
 }
 
-/* Runs on the owner worker of @p wid. Keeps ready + connecting at the configured
- * minimum; after a failed open, it reopens one spare at a time, with backoff. */
+static void preconnectclientRetryTimerFired(wtimer_t *timer)
+{
+    tunnel_t *t = weventGetUserdata(timer);
+    if (t == NULL)
+    {
+        return;
+    }
+
+    preconnectclient_tstate_t     *ts  = tunnelGetState(t);
+    const wid_t                    wid = getCurrentWorkerWID();
+    preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
+    assert(box->retry_timer == timer);
+    /* A due one-shot is reclaimed by the loop. Retire our handle before
+     * opening a spare, since Init may synchronously fail or report Est. */
+    box->retry_timer = NULL;
+    weventSetUserData(timer, NULL);
+
+    if (atomicLoadRelaxed(&ts->stopping))
+    {
+        return;
+    }
+    if (box->failure_streak == 0 || box->connecting_count != 0 || box->ready_count >= ts->minimum_unused)
+    {
+        preconnectclientRefill(t, wid);
+        return;
+    }
+
+    box->connecting_count++;
+    preconnectclientOpenSpare(t, wid);
+}
+
+/* Healthy workers reserve all missing opens as before. Recovery waits for
+ * existing connecting reservations to settle, then owns either one delayed
+ * trial or one connecting trial. Repeated refill requests cannot add timers. */
 void preconnectclientRefill(tunnel_t *t, wid_t wid)
 {
     preconnectclient_tstate_t     *ts  = tunnelGetState(t);
     preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
+    assert(currentThreadOwnsWorker(wid));
 
+    if (atomicLoadRelaxed(&ts->stopping))
+    {
+        return;
+    }
+
+    if (box->failure_streak != 0)
+    {
+        if (box->retry_timer != NULL || box->connecting_count != 0 || box->ready_count >= ts->minimum_unused)
+        {
+            return;
+        }
+        /* The exact deadline is monotonic and is never reset by pool misses. */
+        box->retry_timer =
+            wtimerAddDeadline(getWorkerLoop(wid), preconnectclientRetryTimerFired, preconnectclientRetryDelayMs(box));
+        if (UNLIKELY(box->retry_timer == NULL))
+        {
+            if (! atomicLoadRelaxed(&ts->stopping))
+            {
+                LOGW("PreConnectClient: could not schedule a spare retry on worker %u", (unsigned int) wid);
+            }
+            return;
+        }
+        weventSetUserData(box->retry_timer, t);
+        return;
+    }
+
+    assert(box->retry_timer == NULL);
     while (! atomicLoadRelaxed(&ts->stopping) && box->ready_count + box->connecting_count < ts->minimum_unused)
     {
-        const uint32_t delay_ms = preconnectclientRetryDelayMs(box);
         box->connecting_count++;
-
-        worker_message_submit_result_e result;
-        if (delay_ms == 0)
-        {
-            result =
+        if (UNLIKELY(
                 sendWorkerMessageForceQueueWithCleanup(wid,
                                                        (WorkerMessageCallback) preconnectclientOpenSpareMessageReceived,
                                                        preconnectclientOpenSpareMessageCleanup,
                                                        t,
                                                        (void *) (uintptr_t) wid,
-                                                       NULL);
-        }
-        else
+                                                       NULL) != kWorkerMessageSubmitAccepted))
         {
-            result = sendWorkerMessageTimedWithCleanup(wid,
-                                                       (WorkerMessageCallback) preconnectclientOpenSpareMessageReceived,
-                                                       preconnectclientOpenSpareMessageCleanup,
-                                                       delay_ms,
-                                                       t,
-                                                       (void *) (uintptr_t) wid,
-                                                       NULL);
-        }
-
-        if (UNLIKELY(result != kWorkerMessageSubmitAccepted))
-        {
-            /* The cleanup already returned the reservation. Lines arriving with no
-             * ready spare request a refill, so the pool recovers without a timer. */
+            /* The cleanup already returned the reservation. Lines arriving
+             * with no ready spare request a refill. */
             if (! atomicLoadRelaxed(&ts->stopping))
             {
                 LOGW("PreConnectClient: could not schedule a spare open on worker %u", (unsigned int) wid);
             }
-            return;
-        }
-        if (delay_ms != 0)
-        {
             return;
         }
     }
