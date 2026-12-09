@@ -148,7 +148,7 @@ static void testDeferredReclamation(void)
     wtimer_t *heap    = addTimer(loop);
     wtimerTestMakePendingOneShot(pending);
     /* This isolated loop has no poller or concurrent producers to wake. */
-    atomicStoreExplicit(&loop->normal_admission_open, false, memory_order_release);
+    atomicStoreExplicit(&loop->stop_requested, true, memory_order_relaxed);
     wloopQuiesceNormalWork(loop);
     require(pending->quiesced && heap->quiesced && masterpoolGetCheckedOut(master) == 2,
             "quiescence recycled timers before owner drain");

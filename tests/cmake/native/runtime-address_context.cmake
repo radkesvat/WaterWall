@@ -604,7 +604,9 @@
 
     waterwall_add_native_executable(wloop_stop_request_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/event/wloop_stop_request_test.c)
   target_link_libraries(wloop_stop_request_test PRIVATE ww_test_support)
-    target_link_options(wloop_stop_request_test PRIVATE "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=send" "-Wl,--wrap=wloopInvokeWriteCallback")
+    target_link_options(wloop_stop_request_test PRIVATE
+      "-Wl,--wrap=connect" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=eventfd" "-Wl,--wrap=eventloopZalloc" "-Wl,--wrap=getHRTimeUs"
+      "-Wl,--wrap=send" "-Wl,--wrap=write" "-Wl,--wrap=wloopInvokeWriteCallback")
     target_link_libraries(wloop_stop_request_test PRIVATE ww)
     add_dependencies(waterwall_unit_tests wloop_stop_request_test)
 
@@ -649,6 +651,8 @@
   target_link_libraries(shutdown_manager_test PRIVATE ww_test_support)
       target_compile_definitions(ww PUBLIC APPLICATION_SHUTDOWN_TEST_HOOKS=1)
       target_compile_definitions(shutdown_manager_test PRIVATE APPLICATION_SHUTDOWN_TEST_HOOKS=1)
+      target_link_options(shutdown_manager_test PRIVATE
+        "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=close")
       target_link_libraries(shutdown_manager_test PRIVATE ww)
       add_dependencies(waterwall_unit_tests shutdown_manager_test)
 

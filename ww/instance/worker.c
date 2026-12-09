@@ -137,6 +137,8 @@ static worker_quiesce_request_result_e workerRequestQuiesceInternal(worker_t    
     }
     workerPublishLifecycleLocked(worker, kWorkerLifecycleQuiesceRequested);
     workerMessagesCloseAdmissionLocked(worker);
+    /* The loop stop bit orders shared event posts under custom_events_mutex.
+     * The owner settles admitted local work before acknowledging quiescence. */
     const bool woken = wloopRequestQuiesce(worker->loop);
     mutexUnlock(&worker->control_mutex);
     if (already_requested)
@@ -266,6 +268,7 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     asyncdnsCleanup(&worker->dns_resolver);
     workerMessagesCleanupPending(worker);
     wloopQuiesceNormalWork(worker->loop);
+    /* Both worker entry paths reach here after normal dispatch has returned. */
     workerPublishLifecycle(worker, kWorkerLifecycleQuiesced);
 }
 

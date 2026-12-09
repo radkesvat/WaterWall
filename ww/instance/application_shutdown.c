@@ -175,8 +175,9 @@ static application_shutdown_request_result_e applicationShutdownRequestInternal(
 
     const ww_lifecycle_context_t *context =
         controller->runtime_committed ? wwLifecycleProcessShutdown() : wwLifecycleStartupRollback();
-    /* Controller-to-worker is the shutdown lock order. Worker failure paths
-     * release control_mutex before publishing into this controller. */
+    /* Shutdown lock order is controller, worker control_mutex, then loop
+     * custom_events_mutex. Worker failure paths release control_mutex before
+     * reporting into this controller. */
     const worker_quiesce_request_result_e worker_result = workerInstallApplicationQuiesceRequest(&WORKERS[0], context);
     if (worker_result == kWorkerQuiesceRequestUnavailable)
     {

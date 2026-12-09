@@ -374,10 +374,8 @@ static void closeAdmission(unsigned mode)
     else
     {
         assert(mode == 2);
-        /* Exercise the stop predicate independently of normal admission. */
+        /* Inject the stop bit without creating or writing a wake channel. */
         atomicStoreExplicit(&f.env.loop->stop_requested, true, memory_order_relaxed);
-        twfRequire(atomicLoadExplicit(&f.env.loop->normal_admission_open, memory_order_relaxed),
-                   "stop fixture also closed normal admission");
     }
     twfRequire(! wloopNormalDispatchAllowed(f.env.loop), "fixture did not close normal dispatch");
 }
@@ -1415,7 +1413,7 @@ static void testInitAdmission(void)
             for (unsigned admission = 1; admission <= 2; ++admission)
             {
                 twfSetCase(admission == 1 ? "TrojanClient Init refuses closed normal admission before next Init"
-                                          : "TrojanClient Init refuses stop_requested before next Init");
+                                          : "TrojanClient Init refuses a stop without a wake before next Init");
                 beginWithOptions(udp, "127.0.0.1", 128, 0, true, admission, 400);
                 twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.inits == 0 && f.carrier == NULL &&
                                f.transport_finishes == 0 && f.requests == 0 && wloopNTimers(f.env.loop) == 0,

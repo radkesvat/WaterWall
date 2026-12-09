@@ -2,7 +2,8 @@
  * Covers: shutdown manager; the explicit inputs, callbacks and expected results below define this suite.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testHandoffFailure, testDurableDegradedRequestAndFinalization
+ * Cases: process shutdown scenarios, admission while owners are publishing,
+ * wake registration rollback, and durable degraded requests and finalization.
  * Checks: Assertion labels include: not every shutdown requester entered its callback; worker request with
  * a non-zero status was not accepted; worker request was not accepted while holding the probe mutex; the
  * first duplicate request was not accepted
@@ -38,6 +39,8 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "wwapi.h"
 
+#include <fcntl.h>
+#include <sys/epoll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -75,7 +78,8 @@ typedef enum
     kScenarioProbeMutex,
     kScenarioWorkerZero,
     kScenarioDuplicateRequests,
-    kScenarioSpontaneousWorkerFailure
+    kScenarioSpontaneousWorkerFailure,
+    kScenarioAdmittedTimers
 } scenario_t;
 
 
@@ -95,6 +99,22 @@ static uint8_t     probe_mutex_acquired;
 static uint8_t     unwind_target;
 static wthread_t   poster_thread;
 static bool        poster_thread_valid;
+
+typedef struct paused_timer_install_s
+{
+    atomic_bool entered;
+    atomic_bool release;
+    wtimer_t   *timer;
+} paused_timer_install_t;
+
+/* Indexed by the checked owner WID. The requester only accesses the latches. */
+static paused_timer_install_t               timer_installs[2];
+static thread_local paused_timer_install_t *clock_pause;
+static unsigned int                         wake_registrations;
+static bool                                 fail_second_wake_registration;
+static int                                  wake_fds[2];
+static int                                  wake_poller_fds[2];
+static unsigned int                         wake_closes[2];
 
 static bool waitForBool(atomic_bool *flag, unsigned int timeout_ms)
 {
@@ -120,6 +140,63 @@ static bool waitForCount(atomic_int *counter, uint8_t target, unsigned int timeo
         wwSleepMS(5);
     }
     return atomicLoadExplicit(counter, memory_order_acquire) >= (w_atomic_int_value_t) target;
+}
+
+unsigned long long __real_getHRTimeUs(void);
+unsigned long long __wrap_getHRTimeUs(void);
+
+unsigned long long __wrap_getHRTimeUs(void)
+{
+    paused_timer_install_t *install = clock_pause;
+    if (install != NULL)
+    {
+        /* wtimerAddDeadline has accepted the operation and is stamping the
+         * deadline before linking the timer into the owner's heap. */
+        clock_pause = NULL;
+        atomicStoreExplicit(&install->entered, true, memory_order_release);
+        require(waitForBool(&install->release, kWaitTimeoutMs),
+                "admitted timer publication was not released after the stop request");
+    }
+    return __real_getHRTimeUs();
+}
+
+int __real_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+
+int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+    if (fail_second_wake_registration && op == EPOLL_CTL_ADD)
+    {
+        require(wake_registrations < ARRAY_SIZE(wake_fds), "startup continued past the wake registration failure");
+        require(getWorkerLoop((wid_t) wake_registrations)->eventfds[0] == fd,
+                "the startup registration was not the expected worker wake read");
+        wake_fds[wake_registrations]        = fd;
+        wake_poller_fds[wake_registrations] = epfd;
+        if (++wake_registrations == ARRAY_SIZE(wake_fds))
+        {
+            errno = ENOSPC;
+            return -1;
+        }
+    }
+    return __real_epoll_ctl(epfd, op, fd, event);
+}
+
+int __real_close(int fd);
+int __wrap_close(int fd);
+
+int __wrap_close(int fd)
+{
+    if (fail_second_wake_registration)
+    {
+        for (unsigned int i = 0; i < wake_registrations; ++i)
+        {
+            if (fd == wake_fds[i])
+            {
+                ++wake_closes[i];
+            }
+        }
+    }
+    return __real_close(fd);
 }
 
 /* Late non-owning observer; all component and worker shutdown has completed. */
@@ -184,6 +261,11 @@ static void reportingExitCallback(void *userdata, int signum)
             (uint8_t) ! atomicLoadRelaxed(&failed_worker->message_admission_open);
         report.spontaneous_failure_reason =
             (uint8_t) (applicationShutdownGetReason() == kApplicationShutdownReasonWorkerFailure);
+    }
+    if (child_scenario == kScenarioAdmittedTimers)
+    {
+        require(timer_installs[0].timer == NULL && timer_installs[1].timer == NULL,
+                "admitted timers were not reclaimed before worker teardown");
     }
 
     ssize_t written = write(child_report_fd, &report, sizeof(report));
@@ -303,6 +385,80 @@ static void spontaneousWorkerFailureEventCB(wevent_t *ev)
     noteUnwound();
 }
 
+static paused_timer_install_t *currentTimerInstall(void)
+{
+    const wid_t wid = getCurrentWorkerWID();
+    require(wid < ARRAY_SIZE(timer_installs), "admitted timer installed on an unexpected worker");
+    return &timer_installs[wid];
+}
+
+static void unexpectedTimerCB(wtimer_t *timer)
+{
+    discard timer;
+    require(false, "an admitted timer callback ran after the worker observed stop");
+}
+
+static void reclaimAdmittedTimerCB(wevent_t *ev)
+{
+    wloop_t *loop = ev->loop;
+    require(workerGetLifecycle(getCurrentWorker()) == kWorkerLifecycleQuiesceRequested &&
+                ! wloopCurrentThreadInNormalCallback(loop),
+            "timer cleanup did not run as control work before the quiescence acknowledgement");
+    paused_timer_install_t *install = currentTimerInstall();
+    require(install->timer != NULL, "admitted timer handle was missing or reclaimed twice");
+    wtimerDeleteAndClear(&install->timer);
+}
+
+static void installAdmittedTimerCB(wevent_t *ev)
+{
+    wloop_t                *loop        = ev->loop;
+    paused_timer_install_t *install     = currentTimerInstall();
+    const uint32_t          timer_count = wloopNTimers(loop);
+    clock_pause                         = install;
+    install->timer                      = wtimerAddDeadline(loop, unexpectedTimerCB, 1);
+    require(clock_pause == NULL && install->timer != NULL && wloopNTimers(loop) == timer_count + 1U,
+            "admitted timer did not publish its handle and count after closure");
+    require(! wloopNormalDispatchAllowed(loop), "admitted timer returned before observing the stop request");
+    require(wtimerAddDeadline(loop, unexpectedTimerCB, 1) == NULL && wloopNTimers(loop) == timer_count + 1U,
+            "stop admitted another timer or changed the existing timer count");
+
+    wevent_t cleanup = {.cb = reclaimAdmittedTimerCB};
+    require(wloopPostControlEvent(loop, &cleanup), "closed normal admission rejected owner timer cleanup");
+}
+
+static void requireWorkerStillPublishing(worker_t *worker)
+{
+    mutexLock(&worker->control_mutex);
+    const bool stopped = wloopQuiesceRequested(worker->loop);
+    mutexUnlock(&worker->control_mutex);
+    require(workerGetLifecycle(worker) == kWorkerLifecycleQuiesceRequested && stopped,
+            "worker did not remain at QuiesceRequested while its operation was paused");
+    require(! workerRequestDrain(worker) && ! workerRequestTeardown(worker),
+            "a paused owner allowed drain or teardown before quiescence");
+}
+
+static void requestShutdownDuringAdmittedTimers(void)
+{
+    require(waitForBool(&timer_installs[0].entered, kWaitTimeoutMs) &&
+                waitForBool(&timer_installs[1].entered, kWaitTimeoutMs),
+            "both owners did not reach timer publication");
+    require(requestProgramShutdown(0), "shutdown was rejected while worker 0 was publishing a timer");
+    require(applicationShutdownGetPhase() == kApplicationShutdownRequested,
+            "the controller did not publish its request while worker 0 was paused");
+    requireWorkerStillPublishing(getWorker(0));
+    atomicStoreExplicit(&timer_installs[0].release, true, memory_order_release);
+
+    /* Quiescing worker 0 follows the coordinator's request to every worker.
+     * Worker 1 stays paused while the real coordinator waits for its ack. */
+    require(workerWaitForPhase(getWorker(0), kWorkerLifecycleQuiesced, kWaitTimeoutMs),
+            "the coordinator could not request worker 1 quiescence while its timer publication was paused");
+    require(applicationShutdownGetPhase() == kApplicationShutdownQuiescingWorkers,
+            "the coordinator advanced before worker 1 acknowledged quiescence");
+    requireWorkerStillPublishing(getWorker(1));
+    noteUnwound();
+    atomicStoreExplicit(&timer_installs[1].release, true, memory_order_release);
+}
+
 typedef struct
 {
     wid_t     wid;
@@ -322,9 +478,8 @@ static bool postRequestWhenWorkerLoopRuns(const post_request_t *post)
         bool posted    = false;
 
         /*
-         * loop is detached and destroyed under control_mutex. A foreign
-         * poster must retain that lifetime lock through wloopPostEvent(), not
-         * merely sample the worker's non-owning loop shortcut before teardown.
+         * Teardown detaches the loop under control_mutex. A foreign poster
+         * holds that lifetime lock through wloopPostEvent().
          */
         mutexLock(&worker->control_mutex);
         wloop_t *loop = worker->loop;
@@ -357,9 +512,8 @@ static bool postRequestWhenWorkerLoopRuns(const post_request_t *post)
 }
 
 /*
- * Helper thread: waits until the target loops are actually running, then posts
- * the request callbacks. Posting after wloopRun() started means the loops own
- * their wakeup descriptors, so nothing is created cross-thread here.
+ * Helper thread: waits until the target loops are running, then posts the
+ * callbacks using the wake channels prepared at runtime construction.
  */
 static WTHREAD_ROUTINE(requestPosterMain) // NOLINT
 {
@@ -376,9 +530,15 @@ static WTHREAD_ROUTINE(requestPosterMain) // NOLINT
         }
     }
 
-    // Every request callback is queued now; release them together so the
-    // concurrent scenarios really do overlap.
-    atomicStoreExplicit(&requesters_released, true, memory_order_release);
+    if (child_scenario == kScenarioAdmittedTimers)
+    {
+        requestShutdownDuringAdmittedTimers();
+    }
+    else
+    {
+        // Release queued requests together so the concurrent scenarios overlap.
+        atomicStoreExplicit(&requesters_released, true, memory_order_release);
+    }
     return 0;
 }
 
@@ -391,13 +551,9 @@ static void joinPosterThread(void)
     }
 }
 
-static char child_log_level[] = "FATAL";
-
-_Noreturn static void runChild(scenario_t scenario, int report_fd)
+static ww_construction_data_t childConstructionData(void)
 {
-    child_scenario  = scenario;
-    child_report_fd = report_fd;
-    mutexInit(&probe_mutex);
+    static char child_log_level[] = "FATAL";
 
     ww_construction_data_t init_data = {0};
     init_data.workers_count          = kTestWorkerCount;
@@ -409,8 +565,17 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
     init_data.core_logger_data.log_level     = child_log_level;
     init_data.network_logger_data.log_level  = child_log_level;
     init_data.dns_logger_data.log_level      = child_log_level;
+    return init_data;
+}
 
-    require(wwStartupSucceeded(createGlobalState(init_data)), "failed to create shutdown-manager fixture");
+_Noreturn static void runChild(scenario_t scenario, int report_fd)
+{
+    child_scenario  = scenario;
+    child_report_fd = report_fd;
+    mutexInit(&probe_mutex);
+
+    require(wwStartupSucceeded(createGlobalState(childConstructionData())),
+            "failed to create shutdown-manager fixture");
 
     // Exit observers are late and non-owning; the coordinator runs them after
     // worker/lwIP shutdown and before destroying process-lifetime state.
@@ -443,6 +608,15 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
         posts_count   = 1;
         posts[0].wid  = 1;
         posts[0].cb   = spontaneousWorkerFailureEventCB;
+        break;
+
+    case kScenarioAdmittedTimers:
+        unwind_target = 1;
+        posts_count   = ARRAY_SIZE(timer_installs);
+        for (wid_t wid = 0; wid < posts_count; ++wid)
+        {
+            posts[wid] = (post_request_t) {.wid = wid, .cb = installAdmittedTimerCB};
+        }
         break;
 
     default:
@@ -554,6 +728,34 @@ static void expectExitStatus(const scenario_result_t *result, int expected, cons
     char message[256];
     snprintf(message, sizeof(message), "%s: exit status was %d instead of %d", label, result->exit_status, expected);
     require(result->exit_status == expected, message);
+}
+
+static void testWorkerWakeRegistrationRollback(void)
+{
+    pid_t child = fork();
+    require(child >= 0, "failed to fork wake registration rollback fixture");
+    if (child == 0)
+    {
+        fail_second_wake_registration = true;
+        require(createGlobalState(childConstructionData()).exit_code == 1,
+                "the required worker wake registration failure did not fail startup");
+        require(wake_registrations == ARRAY_SIZE(wake_fds), "startup did not exercise both worker wake registrations");
+        for (size_t i = 0; i < ARRAY_SIZE(wake_fds); ++i)
+        {
+            require(wake_closes[i] == 1 && fcntl(wake_fds[i], F_GETFD) == -1 && errno == EBADF,
+                    "rollback did not close the worker wake read descriptor exactly once");
+            require(fcntl(wake_poller_fds[i], F_GETFD) == -1 && errno == EBADF,
+                    "rollback left a worker poller descriptor open");
+        }
+        require(! GSTATE.flag_initialized && GSTATE.workers == NULL && GSTATE.shortcut_loops == NULL &&
+                    ! currentThreadIsWorker(),
+                "worker wake registration failure left runtime state published");
+        _Exit(0);
+    }
+
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "worker wake registration rollback did not finish cleanly");
 }
 
 /* Runs a child with no worker-0 handoff available and returns its exit status. */
@@ -734,9 +936,7 @@ static void testDurableDegradedRequestAndFinalization(void)
     atomic_init(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomic_init(&workers[0].message_admission_open, true);
 
-    mutexInit(&loop.normal_admission_mutex);
     mutexInit(&loop.custom_events_mutex);
-    atomic_init(&loop.normal_admission_open, true);
     atomic_init(&loop.stop_requested, false);
     loop.eventfds[0] = -2;
     loop.eventfds[1] = -2;
@@ -803,7 +1003,6 @@ static void testDurableDegradedRequestAndFinalization(void)
     atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomicStoreRelaxed(&workers[0].message_admission_open, true);
     workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.normal_admission_open, true);
     atomicStoreRelaxed(&loop.stop_requested, false);
     loop.wakeup_pending         = false;
     GSTATE.application_shutdown = applicationShutdownCreate();
@@ -820,7 +1019,6 @@ static void testDurableDegradedRequestAndFinalization(void)
     atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomicStoreRelaxed(&workers[0].message_admission_open, true);
     workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.normal_admission_open, true);
     atomicStoreRelaxed(&loop.stop_requested, false);
     loop.wakeup_pending         = false;
     GSTATE.application_shutdown = applicationShutdownCreate();
@@ -857,7 +1055,6 @@ static void testDurableDegradedRequestAndFinalization(void)
     atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomicStoreRelaxed(&workers[0].message_admission_open, true);
     workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.normal_admission_open, true);
     atomicStoreRelaxed(&loop.stop_requested, false);
     loop.wakeup_pending         = false;
     GSTATE.application_shutdown = applicationShutdownCreate();
@@ -900,7 +1097,6 @@ static void testDurableDegradedRequestAndFinalization(void)
     atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomicStoreRelaxed(&workers[0].message_admission_open, true);
     workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.normal_admission_open, true);
     atomicStoreRelaxed(&loop.stop_requested, false);
     loop.wakeup_pending         = false;
     GSTATE.application_shutdown = applicationShutdownCreate();
@@ -937,7 +1133,6 @@ static void testDurableDegradedRequestAndFinalization(void)
     contvarDestroy(&workers[0].control_condition);
     condmutexDestroy(&workers[0].control_condition_mutex);
     mutexDestroy(&workers[0].control_mutex);
-    mutexDestroy(&loop.normal_admission_mutex);
     mutexDestroy(&loop.custom_events_mutex);
     GSTATE = (ww_global_state_t) {0};
 }
@@ -1004,6 +1199,12 @@ int main(void)
     require(result.first.spontaneous_failure_admission_closed, "spontaneous worker failure retained message admission");
     require(result.first.spontaneous_failure_reason, "spontaneous worker failure did not select WorkerFailure origin");
     expectExitStatus(&result, 1, "spontaneous worker failure");
+
+    result = runScenario(kScenarioAdmittedTimers);
+    checkCommonInvariants(&result, "admitted timer publication while stopping");
+    expectExitStatus(&result, 0, "admitted timer publication while stopping");
+
+    testWorkerWakeRegistrationRollback();
 
     // Handoff failure before worker 0 is available.
     testHandoffFailure();

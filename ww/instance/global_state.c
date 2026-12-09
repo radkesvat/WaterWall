@@ -13,6 +13,7 @@
 #include "managers/signal_manager.h"
 #include "managers/socket_manager.h"
 #include "objects/user_handle.h"
+#include "wloop_internal.h"
 
 #if defined(OS_WIN)
 #include "devices/tun/tun.h"
@@ -305,12 +306,6 @@ static void globalstateRollbackConstruction(wid_t constructed_workers, bool ares
         workerUnbindCurrentThread();
     }
 
-    memoryFree((void *) GSTATE.shortcut_loops);
-    GSTATE.shortcut_loops         = NULL;
-    GSTATE.shortcut_buffer_pools  = NULL;
-    GSTATE.shortcut_wios_pools    = NULL;
-    GSTATE.shortcut_context_pools = NULL;
-
     for (wid_t wid = 0; wid < constructed_workers; ++wid)
     {
         worker_t *worker     = getWorker(wid);
@@ -323,6 +318,13 @@ static void globalstateRollbackConstruction(wid_t constructed_workers, bool ares
         condmutexDestroy(&worker->control_condition_mutex);
         mutexDestroy(&worker->control_mutex);
     }
+
+    /* Prepared wake WIOs use the shortcut registry through final retirement. */
+    memoryFree((void *) GSTATE.shortcut_loops);
+    GSTATE.shortcut_loops         = NULL;
+    GSTATE.shortcut_buffer_pools  = NULL;
+    GSTATE.shortcut_wios_pools    = NULL;
+    GSTATE.shortcut_context_pools = NULL;
 
     memoryFree(WORKERS);
     WORKERS              = NULL;
@@ -582,6 +584,18 @@ ww_startup_result_t createGlobalState(const ww_construction_data_t init_data)
             LOGF("GlobalState: failed to allocate worker shortcut registry");
             startupFailureRecord(1);
             goto rollback;
+        }
+
+        /* Startup still owns every loop exclusively. Once published, foreign
+         * producers only use the wake transport and the custom-event queue. */
+        for (wid_t wid = 0; wid < constructed_workers; ++wid)
+        {
+            if (UNLIKELY(! wloopPrepareWakeup(getWorkerLoop(wid))))
+            {
+                LOGF("GlobalState: failed to prepare wake transport for worker %u", (unsigned int) wid);
+                startupFailureRecord(1);
+                goto rollback;
+            }
         }
 
         system_load_state_t *system_load = memoryAllocateZero(sizeof(*system_load));

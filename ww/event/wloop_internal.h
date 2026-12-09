@@ -15,17 +15,19 @@ enum
 bool wloopPostEvent(wloop_t *loop, wevent_t *ev);
 /* Cleanup roots accepted here are drained before the worker publishes Quiesced. */
 bool wloopPostControlEvent(wloop_t *loop, wevent_t *ev);
+/* Prepare the control wake transport under exclusive startup ownership, with
+ * the loop's worker pools available and before dispatch or producer handoff. */
+bool wloopPrepareWakeup(wloop_t *loop);
+/* Owner-side dispatch after consuming the control wake transport. */
+void wloopDispatchWakeup(wloop_t *loop);
 
 /* Deferred socket operations resolve their original descriptor slot and WIO ID on dispatch. */
 wevent_t wioMakeDeferredEvent(const wio_t *io, wevent_cb cb);
 wio_t   *wioResolveDeferredEvent(const wevent_t *ev);
 
-/* Both require a live, non-NULL loop. Begin returns true with the admission
- * mutex held; only a successful Begin may be paired with End. */
-bool wloopNormalAdmissionBegin(wloop_t *loop);
-void wloopNormalAdmissionEnd(wloop_t *loop);
 /* The wake transport is control infrastructure and remains admissible while normal work closes. */
 bool wloopIOIsControl(const wio_t *io);
+/* Publish interest required to settle an already-admitted owner write. */
 int  wioAddAlreadyAdmitted(wio_t *io, wio_cb cb, int events);
 
 typedef void (*wloop_callback_root_cb)(void *context);

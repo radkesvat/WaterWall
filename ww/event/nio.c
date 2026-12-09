@@ -842,12 +842,11 @@ int wioAccept(wio_t *io)
 
 int wioConnect(wio_t *io)
 {
-    if (! wloopNormalAdmissionBegin(io->loop))
+    if (! wloopNormalDispatchAllowed(io->loop))
     {
         return -1;
     }
     int ret = connect(wioGetFD(io), io->peeraddr, SOCKADDR_LEN(io->peeraddr));
-    wloopNormalAdmissionEnd(io->loop);
 #ifdef OS_WIN
     if (ret < 0 && socketERRNO() != WSAEWOULDBLOCK)
     {
@@ -959,7 +958,7 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     assert(write_queue_empty(&io->write_queue));
 
     const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalAdmissionBegin(io->loop))
+    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
@@ -969,8 +968,6 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         io->error = EINVAL;
-        if (! nested_callback)
-            wloopNormalAdmissionEnd(io->loop);
         return -1;
     }
     int len = (int) sbufGetLength(buf);
@@ -993,8 +990,6 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     {
         io->error = result.error;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (! nested_callback)
-            wloopNormalAdmissionEnd(io->loop);
         wioClose(io);
         return -1;
     }
@@ -1006,27 +1001,15 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
             // Drop-on-pressure policy: no logging here, the pressure path must
             // not amplify overload.
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
-            if (! nested_callback)
-            {
-                wloopNormalAdmissionEnd(io->loop);
-            }
             return 0;
         }
         io->error = err;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         return -1;
     }
     // Datagram sends are atomic: the kernel accepts the whole payload or fails.
     assert(nwrite == len);
     bufferpoolReuseBuffer(io->loop->bufpool, buf);
-    if (! nested_callback)
-    {
-        wloopNormalAdmissionEnd(io->loop);
-    }
     // The callback helper admits independent roots and preserves already-admitted nested callbacks.
     __write_cb(io);
     return nwrite;
@@ -1069,7 +1052,7 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
     int        nwrite = 0, err = 0, add_error = 0;
     int        len             = (int) sbufGetLength(buf);
     const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalAdmissionBegin(io->loop))
+    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
@@ -1117,6 +1100,8 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
             goto write_done;
         }
     enqueue:
+        // A send may already have consumed bytes. Publish its remainder even
+        // if stop was requested during the admitted write.
         add_error = wioAddAlreadyAdmitted(io, wio_handle_events, WW_WRITE);
         if (UNLIKELY(add_error != 0))
         {
@@ -1167,16 +1152,7 @@ write_done:
         {
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
         }
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         __write_cb(io);
-        return nwrite;
-    }
-    if (! nested_callback)
-    {
-        wloopNormalAdmissionEnd(io->loop);
     }
     return nwrite;
 write_error:
@@ -1188,10 +1164,6 @@ disconnect:
      * But if wioCloseAsync, we do not have to worry about this.
      */
     bufferpoolReuseBuffer(io->loop->bufpool, buf);
-    if (! nested_callback)
-    {
-        wloopNormalAdmissionEnd(io->loop);
-    }
     if (io->io_type & WIO_TYPE_SOCK_STREAM)
     {
         wioCloseAsync(io);

@@ -6,8 +6,8 @@
  * Cases: testDirectWriteCallbackAdmission, testCrossLoopCallbackCannotBorrowAdmission,
  * testAcceptedCrossLoopWriteBindsTargetAuthority, testCustomEventAuthorityUsesDestinationLoop,
  * testWakeControlCallbackClearsNormalAuthority, testClosedAdmissionRejectsExistingQueueWrite,
- * testAdmittedPartialWritePublishesBeforeClosure, testStopWakesBlockedLoop; the driver lists the
- * remaining cases
+ * admitted writes, timers, idles, watchers and connect settlement after a racing stop,
+ * shared queue closure ordering and wake preparation; the driver lists the remaining cases
  * Checks: Assertion labels include: unsupported buffer-cache warm count; write callback lacks target-loop
  * authority; direct write missed the callback admission boundary; callback admission changed
  * completed-send ownership or closed the socket
@@ -41,10 +41,14 @@
 #include "wloop_internal.h"
 #include "wwapi.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #if defined(OS_LINUX) && defined(EVENT_EPOLL)
 #include <sys/epoll.h>
+#endif
+#if HAVE_EVENTFD
+#include <sys/eventfd.h>
 #endif
 
 /*
@@ -219,6 +223,62 @@ static bool waitForFlag(atomic_bool *flag, unsigned int timeout_ms)
     return atomicLoadExplicit(flag, memory_order_acquire);
 }
 
+static bool waitForSemaphore(wsem_t *semaphore)
+{
+    struct timespec deadline;
+    timespec_after(&deadline, 2000);
+    int result;
+    do
+    {
+        result = sem_timedwait(semaphore, &deadline);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+
+typedef struct admission_race_s
+{
+    wloop_t  *loop;
+    wthread_t closer;
+    wsem_t    operation_entered;
+    wsem_t    closure_finished;
+    bool      close_result;
+    bool      closed_during_operation;
+} admission_race_t;
+
+static WTHREAD_ROUTINE(admissionCloserMain) // NOLINT
+{
+    admission_race_t *race = userdata;
+    require(waitForSemaphore(&race->operation_entered), "the owner did not reach the injected boundary");
+    race->close_result = wloopCloseNormalAdmission(race->loop);
+    semaphorePost(&race->closure_finished);
+    return 0;
+}
+
+static void admissionRaceStart(admission_race_t *race, wloop_t *loop)
+{
+    race->loop = loop;
+    semaphoreInit(&race->operation_entered, 0);
+    semaphoreInit(&race->closure_finished, 0);
+    require(threadCreate(&race->closer, admissionCloserMain, race) == kWThreadErrorNone,
+            "failed to start the admission closer");
+}
+
+static void waitForClosureDuringOperation(admission_race_t *race)
+{
+    semaphorePost(&race->operation_entered);
+    /* On timeout, finish the operation and join so the old mutex implementation fails without a deadlock. */
+    race->closed_during_operation = waitForSemaphore(&race->closure_finished);
+}
+
+static void admissionRaceJoin(admission_race_t *race)
+{
+    threadJoin(race->closer);
+    semaphoreDestroy(&race->closure_finished);
+    semaphoreDestroy(&race->operation_entered);
+    require(race->closed_during_operation && race->close_result && ! wloopNormalDispatchAllowed(race->loop),
+            "admission closure did not return while owner publication was paused");
+}
+
 static uint32_t largeBufferCacheCount(buffer_pool_t *pool)
 {
     uint32_t large_count = 0;
@@ -290,18 +350,33 @@ static wio_t *createSocketPairIO(wloop_t *loop, int *peer_fd)
 }
 
 #if defined(OS_LINUX) && defined(EVENT_EPOLL)
-static int fail_upgrade_fd = -1;
+static int                            fail_upgrade_fd = -1;
+static thread_local int               registering_fd  = -1;
+static thread_local admission_race_t *registration_race;
+static thread_local bool              fail_next_registration;
 
 int __real_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
 int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
 int __wrap_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 {
+    if (op == EPOLL_CTL_ADD && fail_next_registration)
+    {
+        fail_next_registration = false;
+        errno                  = ENOSPC;
+        return -1;
+    }
     if (op == EPOLL_CTL_MOD && fd == fail_upgrade_fd)
     {
         errno = ENOSPC;
         return -1;
     }
-    return __real_epoll_ctl(epfd, op, fd, event);
+    int result = __real_epoll_ctl(epfd, op, fd, event);
+    if (registration_race != NULL && op == EPOLL_CTL_ADD && fd == registering_fd)
+    {
+        require(result == 0, "native watcher registration failed before the injected boundary");
+        waitForClosureDuringOperation(registration_race);
+    }
+    return result;
 }
 
 static void registrationWriteReady(wio_t *io)
@@ -324,7 +399,7 @@ static void registrationReadReady(wio_t *io)
 static void testRejectedRegistrationPreservesLoopAccounting(env_t *env)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
-    require(loop != NULL, "failed to create the rejected-registration loop");
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the rejected-registration loop");
     const uint32_t initial_ios     = loop->nios;
     const uint32_t initial_actives = loop->nactives;
 
@@ -375,6 +450,44 @@ static void testRejectedRegistrationPreservesLoopAccounting(env_t *env)
 
     wioClose(unsupported);
     wioClose(accepted);
+    close(peer_fd);
+    wloopDestroy(&loop);
+}
+
+static void testAdmittedRegistrationPublishesAfterClosure(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the watcher race loop");
+    const uint32_t initial_ios     = loop->nios;
+    const uint32_t initial_actives = loop->nactives;
+    unsigned int   callbacks       = 0;
+    int            peer_fd         = -1;
+    wio_t         *io              = createSocketPairIO(loop, &peer_fd);
+    weventSetUserData(io, &callbacks);
+
+    admission_race_t race = {0};
+    admissionRaceStart(&race, loop);
+    registration_race = &race;
+    registering_fd    = wioGetFD(io);
+    int result        = wioAdd(io, registrationReadReady, WW_READ);
+    registering_fd    = -1;
+    registration_race = NULL;
+    admissionRaceJoin(&race);
+    require(result == 0 && io->active && io->events == WW_READ && loop->nios == initial_ios + 1 &&
+                loop->nactives == initial_actives + 1,
+            "the admitted watcher failed to publish exact interest and accounting");
+
+    require(wioAdd(io, registrationWriteReady, WW_RDWR) < 0 && io->events == WW_READ &&
+                weventGetCallBack(io) == (wevent_cb) registrationReadReady && loop->nios == initial_ios + 1 &&
+                loop->nactives == initial_actives + 1,
+            "a close-first watcher upgrade changed interest, callback or loop accounting");
+    require(write(peer_fd, "r", 1) == 1, "failed to signal the admitted watcher");
+    discard wloopProcessEvents(loop, 0);
+    wloopQuiesceNormalWork(loop);
+    require(callbacks == 0 && ! io->pending, "quiescence dispatched or retained normal readiness");
+
+    require(wioClose(io) == 0 && loop->nios == initial_ios && loop->nactives == initial_actives,
+            "watcher owner cleanup did not restore accounting");
     close(peer_fd);
     wloopDestroy(&loop);
 }
@@ -693,81 +806,251 @@ static void testClosedAdmissionRejectsExistingQueueWrite(env_t *env)
     wloopDestroy(&loop);
 }
 
-typedef struct partial_write_race_s
-{
-    wloop_t    *loop;
-    wthread_t   closer;
-    atomic_bool send_entered;
-    atomic_bool closer_entered;
-    bool        close_result;
-} partial_write_race_t;
-
-static partial_write_race_t *partial_write_race;
-static bool                  force_partial_send;
+static thread_local admission_race_t *partial_write_race;
+static thread_local int               partial_write_fd = -1;
 
 ssize_t __real_send(int socket, const void *buffer, size_t length, int flags);
 ssize_t __wrap_send(int socket, const void *buffer, size_t length, int flags);
 
 ssize_t __wrap_send(int socket, const void *buffer, size_t length, int flags)
 {
-    if (! force_partial_send)
+    if (partial_write_race == NULL || socket != partial_write_fd)
     {
         return __real_send(socket, buffer, length, flags);
     }
-    discard socket;
-    discard buffer;
-    discard flags;
     require(length > 1, "the partial-send fixture received an undersized write");
-    atomicStoreExplicit(&partial_write_race->send_entered, true, memory_order_release);
-    require(waitForFlag(&partial_write_race->closer_entered, 2000), "the admission closer did not enter");
-    return 1;
+    ssize_t result = __real_send(socket, buffer, 1, flags);
+    require(result == 1, "the partial-send fixture did not send one byte");
+    waitForClosureDuringOperation(partial_write_race);
+    return result;
 }
 
-static WTHREAD_ROUTINE(partialWriteCloserMain) // NOLINT
-{
-    partial_write_race_t *race = userdata;
-    require(waitForFlag(&race->send_entered, 2000), "the partial send did not reach the injected boundary");
-    atomicStoreExplicit(&race->closer_entered, true, memory_order_release);
-    race->close_result = wloopCloseNormalAdmission(race->loop);
-    return 0;
-}
-
-static void testAdmittedPartialWritePublishesBeforeClosure(env_t *env)
+static void testAdmittedPartialWritePublishesAfterClosure(env_t *env)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
-    require(loop != NULL, "failed to create the partial-write loop");
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the partial-write loop");
+    const uint32_t           initial_ios = loop->nios;
     int    peer_fd = -1;
     wio_t *io      = createSocketPairIO(loop, &peer_fd);
-
-    partial_write_race_t race;
-    memoryZero(&race, sizeof(race));
-    race.loop = loop;
-    atomic_init(&race.send_entered, false);
-    atomic_init(&race.closer_entered, false);
-    partial_write_race = &race;
+    cross_loop_write_probe_t probe       = {.target = io};
+    weventSetUserData(io, &probe);
+    wioSetCallBackWrite(io, crossLoopWriteCallback);
 
     warmLargeBufferCache(env->buffer_pool, 1);
     const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
-    require(threadCreate(&race.closer, partialWriteCloserMain, &race) == kWThreadErrorNone,
-            "failed to start the partial-write admission closer");
-    force_partial_send = true;
-    require(wioWrite(io, makeWriteBuffer(env->buffer_pool, 4)) == 1, "the injected partial write returned incorrectly");
-    force_partial_send = false;
-    threadJoin(race.closer);
+    admission_race_t race          = {0};
+    admissionRaceStart(&race, loop);
+    partial_write_race = &race;
+    partial_write_fd   = wioGetFD(io);
+    int result         = wioWrite(io, makeWriteBuffer(env->buffer_pool, 4));
+    partial_write_fd   = -1;
     partial_write_race = NULL;
+    admissionRaceJoin(&race);
 
-    require(race.close_result && ! wloopNormalDispatchAllowed(loop),
-            "the racing admission closure did not complete after write publication");
-    require(! write_queue_empty(&io->write_queue) && io->write_bufsize == 3,
-            "an admitted partial write lost its queued remainder during closure");
-    require(largeBufferCacheCount(env->buffer_pool) == cached_before - 1U,
-            "the admitted partial write settled its queued buffer incorrectly");
+    require(result == 1 && probe.write_callbacks == 0 && ! wioIsClosed(io),
+            "the admitted partial send changed its result, ran an independent callback or closed its socket");
+    require(io->write_queue.size == 1 && io->write_bufsize == 3 && io->active && io->events == WW_WRITE &&
+                loop->nios == initial_ios + 1,
+            "the partial send failed to publish its exact queue or watcher accounting");
+    const sbuf_t *remainder = *write_queue_front(&io->write_queue);
+    require(sbufGetLength(remainder) == 3 && memcmp(sbufGetRawPtr(remainder), "www", 3) == 0 &&
+                largeBufferCacheCount(env->buffer_pool) == cached_before - 1U,
+            "the admitted partial write changed or prematurely recycled the queued remainder");
+    char byte = 0;
+    require(recv(peer_fd, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'w' && recv(peer_fd, &byte, 1, MSG_DONTWAIT) == -1 &&
+                errno == EAGAIN,
+            "the native write sent a different byte count than it reported");
 
     wioDone(io);
-    require(largeBufferCacheCount(env->buffer_pool) == cached_before,
-            "partial-write cleanup did not reclaim the queued remainder exactly once");
+    require(largeBufferCacheCount(env->buffer_pool) == cached_before && loop->nios == initial_ios,
+            "partial-write cleanup did not reclaim the queued remainder and watcher exactly once");
     wioClose(io);
     close(peer_fd);
+    wloopDestroy(&loop);
+}
+
+static thread_local admission_race_t *timer_race;
+static thread_local admission_race_t *idle_race;
+
+unsigned long long __real_getHRTimeUs(void);
+unsigned long long __wrap_getHRTimeUs(void);
+void              *__real_eventloopZalloc(size_t size);
+void              *__wrap_eventloopZalloc(size_t size);
+
+unsigned long long __wrap_getHRTimeUs(void)
+{
+    if (timer_race != NULL)
+    {
+        waitForClosureDuringOperation(timer_race);
+    }
+    return __real_getHRTimeUs();
+}
+
+void *__wrap_eventloopZalloc(size_t size)
+{
+    if (idle_race != NULL && size == sizeof(widle_t))
+    {
+        waitForClosureDuringOperation(idle_race);
+    }
+    return __real_eventloopZalloc(size);
+}
+
+static void unexpectedTimerCallback(wtimer_t *timer)
+{
+    discard timer;
+    require(false, "dispatched an ordinary timer callback after closure");
+}
+
+static void testAdmittedTimerPublishesAfterClosure(env_t *env, bool reset)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the timer race loop");
+    const uint32_t initial_actives = loop->nactives;
+    wtimer_t      *timer           = reset ? wtimerAddDeadline(loop, unexpectedTimerCallback, 700) : NULL;
+    require(! reset || timer != NULL, "failed to install the timer to be reset");
+
+    admission_race_t race = {0};
+    admissionRaceStart(&race, loop);
+    timer_race        = &race;
+    bool reset_result = false;
+    if (reset)
+    {
+        reset_result = wtimerReset(timer, 1);
+    }
+    else
+    {
+        timer = wtimerAddDeadline(loop, unexpectedTimerCallback, 1);
+    }
+    timer_race = NULL;
+    admissionRaceJoin(&race);
+    require((! reset || reset_result) && timer != NULL && timer->active && timer->loop == loop &&
+                loop->timers.root == &timer->node && loop->ntimers == 1 && loop->nactives == initial_actives + 1,
+            "an admitted timer installation or reset did not publish its live handle");
+    const uint64_t deadline = loop->cur_hrtime + 1000;
+    require(timer->next_timeout == deadline && ! wtimerReset(timer, 500) && timer->next_timeout == deadline &&
+                wtimerAdd(loop, unexpectedTimerCallback, 1, 1) == NULL &&
+                wtimerAddPeriod(loop, unexpectedTimerCallback, 0, -1, -1, -1, -1, 1) == NULL &&
+                loop->timers.root == &timer->node && loop->realtimers.root == NULL && loop->ntimers == 1,
+            "a close-first timer operation changed the deadline, heap or accounting");
+
+    discard wloopProcessEvents(loop, 0);
+    wloopQuiesceNormalWork(loop);
+    require(timer->quiesced && ! timer->active && ! timer->pending && loop->timers.root == NULL && loop->ntimers == 0 &&
+                loop->nactives == initial_actives,
+            "quiescence failed to detach the admitted timer while retaining its owner handle");
+    wtimerDeleteAndClear(&timer);
+    require(timer == NULL && list_empty(&loop->quiesced_timers), "owner cleanup did not retire the timer once");
+    wloopDestroy(&loop);
+}
+
+static void unexpectedIdleCallback(widle_t *idle)
+{
+    discard idle;
+    require(false, "dispatched an ordinary idle callback after closure");
+}
+
+static void testAdmittedIdlePublishesAfterClosure(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the idle race loop");
+    const uint32_t initial_actives = loop->nactives;
+
+    admission_race_t race = {0};
+    admissionRaceStart(&race, loop);
+    idle_race     = &race;
+    widle_t *idle = widleAdd(loop, unexpectedIdleCallback, INFINITE);
+    idle_race     = NULL;
+    admissionRaceJoin(&race);
+    require(idle != NULL && idle->active && idle->loop == loop && loop->idles.next == &idle->node &&
+                loop->nidles == 1 && loop->nactives == initial_actives + 1,
+            "the admitted idle failed to publish a live handle and accounting");
+    require(widleAdd(loop, unexpectedIdleCallback, 1) == NULL && loop->idles.next == &idle->node && loop->nidles == 1,
+            "a close-first idle installation changed the idle list");
+
+    discard wloopProcessEvents(loop, 0);
+    wloopQuiesceNormalWork(loop);
+    require(list_empty(&loop->idles) && loop->nidles == 0 && loop->nactives == initial_actives,
+            "quiescence failed to retire the admitted idle");
+    wloopDestroy(&loop);
+}
+
+typedef struct connect_race_s
+{
+    admission_race_t admission;
+    int              fd;
+    int              native_result;
+    unsigned int     close_callbacks;
+} connect_race_t;
+
+static thread_local connect_race_t *connect_race;
+
+int __real_connect(int socket, const struct sockaddr *address, socklen_t address_length);
+int __wrap_connect(int socket, const struct sockaddr *address, socklen_t address_length);
+
+int __wrap_connect(int socket, const struct sockaddr *address, socklen_t address_length)
+{
+    int result = __real_connect(socket, address, address_length);
+    if (connect_race != NULL && connect_race->fd == socket)
+    {
+        int error = errno;
+        require(result == 0 || (result == -1 && error == EINPROGRESS), "native loopback connect was not admitted");
+        connect_race->native_result = result;
+        waitForClosureDuringOperation(&connect_race->admission);
+        errno = error;
+    }
+    return result;
+}
+
+static void unexpectedConnectCallback(wio_t *io)
+{
+    discard io;
+    require(false, "ran a refused connect callback");
+}
+
+static void connectRaceCloseCallback(wio_t *io)
+{
+    connect_race_t *race = weventGetUserdata(io);
+    ++race->close_callbacks;
+}
+
+static void testAdmittedNativeConnectSettlesAfterClosure(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare the connect race loop");
+    const uint32_t initial_ios     = loop->nios;
+    const uint32_t initial_actives = loop->nactives;
+
+    sockaddr_u address;
+    require(sockaddrSetIpAddressPort(&address, "127.0.0.1", 0) == 0, "failed to create the loopback address");
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    require(listener >= 0 && bind(listener, &address.sa, sockaddrLen(&address)) == 0 && listen(listener, 1) == 0,
+            "failed to create the connect race listener");
+    socklen_t address_length = sizeof(address);
+    require(getsockname(listener, &address.sa, &address_length) == 0, "failed to get the connect race address");
+
+    connect_race_t race = {.fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), .native_result = -2};
+    require(race.fd >= 0, "failed to create the connect race socket");
+    wio_t *io = wioGet(loop, race.fd);
+    require(io != NULL, "failed to create the connect race WIO");
+    wioSetPeerAddr(io, &address.sa, (int) address_length);
+    wioSetCallBackConnect(io, unexpectedConnectCallback);
+    wioSetCallBackClose(io, connectRaceCloseCallback);
+    weventSetUserData(io, &race);
+
+    admissionRaceStart(&race.admission, loop);
+    connect_race = &race;
+    int result   = wioConnect(io);
+    connect_race = NULL;
+    admissionRaceJoin(&race.admission);
+    require(race.native_result >= -1 && result == -1 && wioIsClosed(io) && ! io->connect && io->connect_timer == NULL &&
+                race.close_callbacks == 1 && loop->custom_events.size == 0 && loop->nios == initial_ios &&
+                loop->nactives == initial_actives,
+            "refused follow-up work failed to settle the admitted native connect exactly once");
+    require(fcntl(race.fd, F_GETFD) == -1 && errno == EBADF, "connect refusal retained its native descriptor");
+
+    wloopQuiesceNormalWork(loop);
+    require(race.close_callbacks == 1, "quiescence repeated native connect cleanup");
+    close(listener);
     wloopDestroy(&loop);
 }
 
@@ -1356,6 +1639,211 @@ static void testControlCleanupDrainsAfterNormalAdmissionCloses(env_t *env)
     runnerDestroy(&runner);
 }
 
+#if HAVE_EVENTFD
+static thread_local bool fail_next_eventfd;
+
+typedef struct wake_startup_race_s
+{
+    wloop_t *loop;
+    wsem_t   allocating;
+    wsem_t   stop_entered;
+    int      allocated_fd;
+    bool     stopped;
+} wake_startup_race_t;
+
+static thread_local wake_startup_race_t *wake_startup_race;
+
+int __real_eventfd(unsigned int value, int flags);
+int __wrap_eventfd(unsigned int value, int flags);
+
+int __wrap_eventfd(unsigned int value, int flags)
+{
+    if (fail_next_eventfd)
+    {
+        fail_next_eventfd = false;
+        errno             = EMFILE;
+        return -1;
+    }
+    int fd = __real_eventfd(value, flags);
+    if (wake_startup_race != NULL)
+    {
+        require(fd >= 0, "wake startup could not allocate its native descriptor");
+        wake_startup_race->allocated_fd = fd;
+        semaphorePost(&wake_startup_race->allocating);
+        require(waitForSemaphore(&wake_startup_race->stop_entered), "the first stop requester did not start");
+    }
+    return fd;
+}
+
+static WTHREAD_ROUTINE(firstStopDuringWakeStartupMain) // NOLINT
+{
+    wake_startup_race_t *race = userdata;
+    require(waitForSemaphore(&race->allocating), "the owner did not reach native wake construction");
+    require(! mutexTryLock(&race->loop->custom_events_mutex), "owner wake construction did not hold the queue mutex");
+    semaphorePost(&race->stop_entered);
+    race->stopped = wloopRequestQuiesce(race->loop);
+    return 0;
+}
+
+static void testFirstStopUsesOwnerStartupWake(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL, "failed to create the wake startup race loop");
+
+    wake_startup_race_t race = {.loop = loop, .allocated_fd = -1};
+    semaphoreInit(&race.allocating, 0);
+    semaphoreInit(&race.stop_entered, 0);
+    wthread_t requester;
+    require(threadCreate(&requester, firstStopDuringWakeStartupMain, &race) == kWThreadErrorNone,
+            "failed to start the wake startup requester");
+    wake_startup_race         = &race;
+    wloop_run_result_e result = wloopRun(loop);
+    wake_startup_race         = NULL;
+    threadJoin(requester);
+    semaphoreDestroy(&race.stop_entered);
+    semaphoreDestroy(&race.allocating);
+
+    require(race.stopped && result == kWLoopRunQuiesced && race.allocated_fd >= 0 &&
+                loop->eventfds[0] == race.allocated_fd && loop->eventfds[1] == race.allocated_fd && loop->nios == 1,
+            "the first stop did not use the single owner-prepared wake channel");
+    wloopQuiesceNormalWork(loop);
+    wloopDestroy(&loop);
+}
+
+static void testOwnerWakePreparationHandlesNativeFailure(env_t *env)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL, "failed to create the native wake preparation fixture");
+
+    fail_next_eventfd = true;
+    require(! wloopPrepareWakeup(loop) && ! fail_next_eventfd && loop->eventfds[0] == -1 && loop->eventfds[1] == -1 &&
+                loop->intern_nevents == 0 && loop->nios == 0 && loop->nactives == 0,
+            "a failed eventfd allocation published a wake endpoint or watcher");
+#if defined(OS_LINUX) && defined(EVENT_EPOLL)
+    fail_next_registration = true;
+    require(! wloopPrepareWakeup(loop) && ! fail_next_registration && loop->eventfds[0] == -1 &&
+                loop->eventfds[1] == -1 && loop->intern_nevents == 0 && loop->nios == 0 && loop->nactives == 0,
+            "a failed native poller registration published a wake endpoint or watcher");
+#endif
+    require(wloopPrepareWakeup(loop) && loop->eventfds[0] >= 0 && loop->eventfds[0] == loop->eventfds[1] &&
+                loop->intern_nevents == 1 && loop->nios == 1 && loop->nactives == 1,
+            "exclusive owner preparation did not recover from failed native setup");
+    const int wake_fd = loop->eventfds[0];
+    wloopDestroy(&loop);
+    require(fcntl(wake_fd, F_GETFD) == -1 && errno == EBADF, "wake teardown retained its native eventfd");
+}
+
+typedef struct post_close_race_s
+{
+    wloop_t *loop;
+    wsem_t   wake_entered;
+    wsem_t   release_wake;
+    wsem_t   contender_entered;
+    bool     post_wins;
+    bool     post_result;
+    bool     close_result;
+} post_close_race_t;
+
+static thread_local post_close_race_t *wake_writer_race;
+
+ssize_t __real_write(int fd, const void *buffer, size_t count);
+ssize_t __wrap_write(int fd, const void *buffer, size_t count);
+
+ssize_t __wrap_write(int fd, const void *buffer, size_t count)
+{
+    if (wake_writer_race != NULL && fd == wake_writer_race->loop->eventfds[1])
+    {
+        semaphorePost(&wake_writer_race->wake_entered);
+        require(waitForSemaphore(&wake_writer_race->release_wake), "the wake writer was not released");
+    }
+    return __real_write(fd, buffer, count);
+}
+
+static void unexpectedNormalQueueCallback(wevent_t *event)
+{
+    discard event;
+    require(false, "dispatched a queued normal callback after closure");
+}
+
+static void rawNormalPost(post_close_race_t *race)
+{
+    wevent_t event    = {.cb = unexpectedNormalQueueCallback};
+    race->post_result = wloopPostEvent(race->loop, &event);
+}
+
+static WTHREAD_ROUTINE(firstQueueTransactionMain) // NOLINT
+{
+    post_close_race_t *race = userdata;
+    wake_writer_race        = race;
+    if (race->post_wins)
+    {
+        rawNormalPost(race);
+    }
+    else
+    {
+        race->close_result = wloopCloseNormalAdmission(race->loop);
+    }
+    wake_writer_race = NULL;
+    return 0;
+}
+
+static WTHREAD_ROUTINE(secondQueueTransactionMain) // NOLINT
+{
+    post_close_race_t *race = userdata;
+    semaphorePost(&race->contender_entered);
+    if (race->post_wins)
+    {
+        race->close_result = wloopCloseNormalAdmission(race->loop);
+    }
+    else
+    {
+        rawNormalPost(race);
+    }
+    return 0;
+}
+
+static void testNormalPostOrderedWithClosure(env_t *env, bool post_wins)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    require(wloopPrepareWakeup(runner.loop), "failed to prepare the raw queue race loop");
+
+    post_close_race_t race = {.loop = runner.loop, .post_wins = post_wins};
+    semaphoreInit(&race.wake_entered, 0);
+    semaphoreInit(&race.release_wake, 0);
+    semaphoreInit(&race.contender_entered, 0);
+    wthread_t first;
+    require(threadCreate(&first, firstQueueTransactionMain, &race) == kWThreadErrorNone,
+            "failed to start the first raw queue transaction");
+    require(waitForSemaphore(&race.wake_entered), "the first queue transaction did not reach the wake write");
+    require(! mutexTryLock(&runner.loop->custom_events_mutex) && wloopNormalDispatchAllowed(runner.loop) == post_wins,
+            "wake arming and stop publication did not share the queue mutex");
+
+    wthread_t second;
+    require(threadCreate(&second, secondQueueTransactionMain, &race) == kWThreadErrorNone,
+            "failed to start the second raw queue transaction");
+    require(waitForSemaphore(&race.contender_entered), "the second raw queue transaction did not start");
+    semaphorePost(&race.release_wake);
+    threadJoin(first);
+    threadJoin(second);
+    semaphoreDestroy(&race.contender_entered);
+    semaphoreDestroy(&race.release_wake);
+    semaphoreDestroy(&race.wake_entered);
+
+    require(race.post_result == post_wins && race.close_result && runner.loop->wakeup_pending &&
+                runner.loop->custom_events.size == (post_wins ? 1U : 0U),
+            "normal queue insertion did not respect closure ordering");
+    runnerStart(&runner);
+    require(waitForFlag(&runner.finished, 2000), "the queue race lost its stop wake");
+    runnerJoin(&runner);
+    require(runner.result == kWLoopRunQuiesced, "the loop did not honor the stop published by the queue race");
+    wloopQuiesceNormalWork(runner.loop);
+    require(event_queue_empty(&runner.loop->custom_events) && ! runner.loop->wakeup_pending,
+            "quiescence left normal custom work or an armed wake behind");
+    runnerDestroy(&runner);
+}
+#endif
+
 int main(void)
 {
     testCaseSet("wloop_stop_request_test");
@@ -1364,6 +1852,7 @@ int main(void)
 
 #if defined(OS_LINUX) && defined(EVENT_EPOLL)
     testRejectedRegistrationPreservesLoopAccounting(&env);
+    testAdmittedRegistrationPublishesAfterClosure(&env);
 #endif
     testDirectWriteCallbackAdmission(&env);
     testCrossLoopCallbackCannotBorrowAdmission(&env);
@@ -1371,9 +1860,19 @@ int main(void)
     testCustomEventAuthorityUsesDestinationLoop(&env);
     testWakeControlCallbackClearsNormalAuthority(&env);
     testClosedAdmissionRejectsExistingQueueWrite(&env);
-    testAdmittedPartialWritePublishesBeforeClosure(&env);
+    testAdmittedPartialWritePublishesAfterClosure(&env);
+    testAdmittedTimerPublishesAfterClosure(&env, false);
+    testAdmittedTimerPublishesAfterClosure(&env, true);
+    testAdmittedIdlePublishesAfterClosure(&env);
+    testAdmittedNativeConnectSettlesAfterClosure(&env);
 
     testNullLoop();
+#if HAVE_EVENTFD
+    testOwnerWakePreparationHandlesNativeFailure(&env);
+    testFirstStopUsesOwnerStartupWake(&env);
+    testNormalPostOrderedWithClosure(&env, true);
+    testNormalPostOrderedWithClosure(&env, false);
+#endif
     testCapturedCustomEventBatchStopsAtQuiescence(&env);
     testChunkedCustomEventsKeepControlFirstAndFIFO(&env);
     testChunkedCustomEventsStopAtSeveralCopiedPositions(&env);

@@ -97,7 +97,7 @@ typedef struct fixture_s
     wloop_t                   *loop;
 } fixture_t;
 
-static void fixtureInit(fixture_t *fix)
+static void fixtureInit(fixture_t *fix, bool with_io)
 {
     memoryZero(fix, sizeof(*fix));
     clock_us      = __real_getHRTimeUs();
@@ -118,7 +118,8 @@ static void fixtureInit(fixture_t *fix)
         fix->masters[0], fix->masters[1], fix->masters[2], 64, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, 8192, 8192);
     fix->wio_pools[0] = threadsafegenericpoolCreateWithDefaultAllocatorAndCapacity(fix->masters[3], sizeof(wio_t), 64);
     GSTATE.shortcut_wios_pools = fix->wio_pools;
-    fix->loop                  = wloopCreate(0, fix->buffers, 0);
+    fix->loop                  = wloopCreate(0, with_io ? fix->buffers : NULL, 0);
+    require(! with_io || wloopPrepareWakeup(fix->loop), "failed to prepare the fairness wake channel");
     /* Exact calendar deadlines must not race a real wall-clock second boundary. */
     fix->loop->start_ms = (uint64_t) clock_seconds * 1000U;
     wloopUpdateTime(fix->loop);
@@ -135,7 +136,9 @@ static void fixtureInit(fixture_t *fix)
 static void fixtureCleanup(fixture_t *fix)
 {
     workerMessagesCloseAdmission(fix->worker);
-    require(wloopCloseNormalAdmission(fix->loop), "failed to close loop admission");
+    const bool woken = wloopCloseNormalAdmission(fix->loop);
+    require(wloopQuiesceRequested(fix->loop) && woken == (fix->loop->bufpool != NULL),
+            "loop admission closure did not match wake channel availability");
     workerMessagesCleanupPending(fix->worker);
     wloopQuiesceNormalWork(fix->loop);
     workerMessagesDestroy(fix->worker);
@@ -268,7 +271,7 @@ static void setDeadline(wloop_t *loop, wtimer_t *timer, int64_t offset_us)
 static void testOverdueProgress(bool quiesce)
 {
     fixture_t fix;
-    fixtureInit(&fix);
+    fixtureInit(&fix, true);
     progress_t progress = {.overrun = true, .quiesce = quiesce};
     int        peer     = registerSocket(&fix, &progress);
     wtimer_t  *timer    = wtimerAdd(fix.loop, timerCallback, 1, INFINITE);
@@ -299,7 +302,7 @@ static void testOverdueProgress(bool quiesce)
 static void testWaitSelection(bool realtime, bool with_io, int64_t offset_us, int expected_ms)
 {
     fixture_t fix;
-    fixtureInit(&fix);
+    fixtureInit(&fix, with_io);
     progress_t progress = {.expected_timers = offset_us <= 0 ? 1U : 0U};
     int        peer     = with_io ? registerSocket(&fix, &progress) : -1;
     wtimer_t  *timer    = realtime ? wtimerAddPeriod(fix.loop, timerCallback, -1, -1, -1, -1, -1, INFINITE)
@@ -331,7 +334,7 @@ static void testWaitSelection(bool realtime, bool with_io, int64_t offset_us, in
 static void testOverdueBackendError(void)
 {
     fixture_t fix;
-    fixtureInit(&fix);
+    fixtureInit(&fix, true);
     progress_t progress = {0};
     int        peer     = registerSocket(&fix, &progress);
     wtimer_t  *timer    = wtimerAdd(fix.loop, timerCallback, 1, INFINITE);

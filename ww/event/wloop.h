@@ -130,6 +130,8 @@ WW_EXPORT wloop_t *wloopCreate(int flags DEFAULT(WLOOP_FLAG_AUTO_FREE), buffer_p
 // WARN: Forbid to call wloopDestroy if WLOOP_FLAG_AUTO_FREE set.
 WW_EXPORT void wloopDestroy(wloop_t **pp);
 
+/* Single-step dispatch requires exclusive ownership. A loop with a buffer pool
+ * prepares its wake watcher before the first step if startup has not done so. */
 WW_EXPORT int wloopProcessEvents(wloop_t *loop, int timeout_ms DEFAULT(0));
 
 // NOTE: when no active events, loop will quit if WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS set.
@@ -147,15 +149,16 @@ WW_EXPORT wloop_status_e wloopStatus(wloop_t *loop);
  * @brief Dedicated shutdown-control stop request. Thread-safe.
  *
  * Closes normal admission and publishes the level-triggered stop request while
- * holding the admission lock, then ensures that the poller has a pending
+ * holding the custom-event lock, then ensures that the poller has a pending
  * eventfd/pipe/socketpair wake. Repeated requests coalesce without writing
  * additional wake tokens.
  *
- * The control lock, not the relaxed atomic flag, linearizes shutdown against
- * creation of new normal roots. A request issued before wloopRun() starts is
- * still observed, and repeated requests are idempotent.
+ * The queue lock orders normal posts with closure. An owner-local operation
+ * admitted by a positive observation may finish synchronous publication after
+ * this call returns. A pre-run request remains set until dispatch observes it.
+ * The caller must keep the loop alive through the request.
  *
- * @return false only when the immediate wake could not be armed. The atomic
+ * @return false for NULL or when the immediate wake could not be armed. The atomic
  * stop condition remains published and is still observed by the loop's bounded
  * polling/check path.
  */
@@ -166,10 +169,10 @@ WW_EXPORT bool wloopRequestQuiesce(wloop_t *loop);
  */
 WW_EXPORT bool wloopQuiesceRequested(wloop_t *loop);
 
-/** Close normal event/timer/idle admission without waiting. */
+/** Publish the same stop request as wloopRequestQuiesce(). */
 WW_EXPORT bool wloopCloseNormalAdmission(wloop_t *loop);
 
-/** Whether another normal callback root may begin on this loop.
+/** Sample whether independent normal work may begin on this loop.
  * The caller must provide a non-NULL loop whose lifetime remains valid.
  * This is a snapshot, not an admission lease.
  */

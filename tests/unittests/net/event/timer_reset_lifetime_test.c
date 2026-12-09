@@ -1371,7 +1371,7 @@ static void testShutdownQuiesceThenOwnerDelete(test_mode_t mode)
         require(masterpoolGetCheckedOut(fix.master) == 2, "2 timers checked out");
     }
 
-    atomicStoreExplicit(&fix.loop->normal_admission_open, false, memory_order_release);
+    atomicStoreExplicit(&fix.loop->stop_requested, true, memory_order_relaxed);
     wloopQuiesceNormalWork(fix.loop);
 
     require(s_unexpected_calls == 0, "no callbacks may run during quiesce");
@@ -1413,7 +1413,7 @@ static void testShutdownQuiesceThenLoopDelete(test_mode_t mode)
     bool reset_ok = wtimerReset(timer, 40000);
     require(reset_ok, "reset of pending timer must succeed");
 
-    atomicStoreExplicit(&fix.loop->normal_admission_open, false, memory_order_release);
+    atomicStoreExplicit(&fix.loop->stop_requested, true, memory_order_relaxed);
     wloopQuiesceNormalWork(fix.loop);
 
     require(s_unexpected_calls == 0, "no callbacks may run during quiesce");
@@ -1456,7 +1456,7 @@ static void testShutdownResetDeleteBeforeCleanupQuiesce(test_mode_t mode)
     wtimerDelete(timer);
     /* Handle deleted: do not access timer handle afterward */
 
-    atomicStoreExplicit(&fix.loop->normal_admission_open, false, memory_order_release);
+    atomicStoreExplicit(&fix.loop->stop_requested, true, memory_order_relaxed);
     wloopQuiesceNormalWork(fix.loop);
 
     require(s_unexpected_calls == 0, "no callbacks ran");

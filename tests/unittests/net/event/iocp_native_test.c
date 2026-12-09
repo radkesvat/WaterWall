@@ -92,7 +92,8 @@ enum
 {
     kTestSmallBufferSize  = 128,
     kTestMediumBufferSize = 512,
-    kTestLargeBufferSize  = 8192
+    kTestLargeBufferSize  = 8192,
+    kWakeOperationCount   = 1
 };
 
 static void envSetup(env_t *env)
@@ -147,24 +148,136 @@ static wloop_t *createRunningTestLoop(env_t *env, long wid)
 {
     wloop_t *loop = wloopCreate(0, env->buffer_pool, wid);
     require(loop != NULL, "test loop create failed");
+    require(wloopPrepareWakeup(loop), "failed to prepare the owner wake channel");
     // These tests drive individual event turns instead of entering wloopRun().
     // Publish the same running state so timer callbacks are eligible to run.
     atomicStoreExplicit(&loop->status, WLOOP_STATUS_RUNNING, memory_order_release);
     return loop;
 }
 
-// Drive the loop until loop-wide live operations settle to `target` (or give up).
-static bool pumpUntilLiveOperations(wloop_t *loop, uint32_t target, int max_iterations)
+// Drive the loop until all user I/O records have retired. The owner wake read remains posted.
+static bool pumpUntilOnlyWakeOperationRemains(wloop_t *loop, int max_iterations)
 {
     for (int i = 0; i < max_iterations; ++i)
     {
-        if (wloopGetIocpLiveOperations(loop) == target)
+        if (wloopGetIocpLiveOperations(loop) == kWakeOperationCount)
         {
             return true;
         }
         wloopProcessEvents(loop, 10);
     }
-    return wloopGetIocpLiveOperations(loop) == target;
+    return wloopGetIocpLiveOperations(loop) == kWakeOperationCount;
+}
+
+static void runWakeProducer(unsigned(__stdcall *produce)(void *), void *context)
+{
+    HANDLE producer = (HANDLE) _beginthreadex(NULL, 0, produce, context, 0, NULL);
+    require(producer != NULL, "failed to start the foreign wake producer");
+    require(WaitForSingleObject(producer, 5000) == WAIT_OBJECT_0, "foreign wake producer did not finish");
+    DWORD exit_code = 1;
+    require(GetExitCodeThread(producer, &exit_code) && exit_code == 0, "foreign wake producer failed");
+    CloseHandle(producer);
+}
+
+typedef struct pre_run_wake_state_s
+{
+    wloop_t     *loop;
+    unsigned int deliveries;
+} pre_run_wake_state_t;
+
+static void deliverPreRunWake(wevent_t *event)
+{
+    pre_run_wake_state_t *state = weventGetUserdata(event);
+    require(weventGetLoop(event) == state->loop && currentThreadOwnsWorker(0),
+            "pre-run wake did not dispatch on its owner loop");
+    state->deliveries++;
+}
+
+static unsigned __stdcall postBeforeWakeDispatch(void *arg)
+{
+    pre_run_wake_state_t *state = arg;
+    wevent_t              event = {.cb = deliverPreRunWake, .userdata = state};
+    require(! currentThreadIsWorker(), "pre-run wake producer unexpectedly owned a worker");
+    require(wloopPostEvent(state->loop, &event), "foreign pre-run post was refused");
+    return 0;
+}
+
+static void testPreRunPostDefersNativeWakeRead(env_t *env, bool run_owner)
+{
+    wloop_t *loop = wloopCreate(WLOOP_FLAG_RUN_ONCE, env->buffer_pool, 0);
+    require(loop != NULL, "pre-run wake loop create failed");
+
+    pre_run_wake_state_t state = {.loop = loop};
+    runWakeProducer(postBeforeWakeDispatch, &state);
+    require(loop->eventfds[0] >= 0 && loop->eventfds[1] >= 0 && loop->wakeup_pending && loop->custom_events.size == 1,
+            "foreign pre-run post did not leave its queued event and wake token");
+    require(loop->ios.maxsize == 0 && loop->iowatcher == NULL && wloopGetIocpLiveOperations(loop) == 0 &&
+                wloopGetIocpPostedOperations(loop) == 0,
+            "foreign pre-run producer created a WIO or native wake receive before exiting");
+
+    const int descriptors[] = {loop->eventfds[0], loop->eventfds[1]};
+    if (run_owner)
+    {
+        for (int i = 0; i < 20 && state.deliveries == 0; ++i)
+        {
+            require(wloopRun(loop) == kWLoopRunNoEvents, "owner run failed to take over the pre-run wake");
+        }
+        require(state.deliveries == 1 && event_queue_empty(&loop->custom_events) && ! loop->wakeup_pending &&
+                    wloopGetIocpLiveOperations(loop) == kWakeOperationCount &&
+                    wloopGetIocpPostedOperations(loop) == kWakeOperationCount,
+                "owner did not deliver the accepted event and maintain its native wake read");
+    }
+
+    wloopDestroy(&loop);
+    require(loop == NULL && state.deliveries == (unsigned int) run_owner, "pre-run wake did not settle at teardown");
+    for (size_t i = 0; i < ARRAY_SIZE(descriptors); ++i)
+    {
+        int type;
+        int type_length = sizeof(type);
+        require(getsockopt(descriptors[i], SOL_SOCKET, SO_TYPE, (char *) &type, &type_length) == SOCKET_ERROR &&
+                    socketERRNO() == WSAENOTSOCK,
+                "pre-run wake leaked a socket at teardown");
+    }
+}
+
+static unsigned __stdcall postToClosedWakeReader(void *arg)
+{
+    wloop_t *loop  = arg;
+    wevent_t event = {0};
+    require(! wloopPostEvent(loop, &event), "foreign normal post accepted without a wake reader");
+    require(! wloopPostControlEvent(loop, &event), "foreign control post accepted without a wake reader");
+    require(! wloopRequestQuiesce(loop) && wloopQuiesceRequested(loop), "unavailable wake did not settle stop");
+    require(wloopRequestQuiesce(loop), "repeat of the accepted stop request did not coalesce");
+    return 0;
+}
+
+static void testClosedWakeReaderRejectsForeignPosts(env_t *env)
+{
+    wloop_t *loop = createRunningTestLoop(env, 0);
+    require(wloopProcessEvents(loop, 0) >= 0, "loop did not begin single-step dispatch");
+
+    require(loop->eventfds[0] >= 0 && loop->eventfds[1] >= 0, "wake transport was missing at dispatch handoff");
+    wio_t *reader = loop->ios.ptr[loop->eventfds[0]];
+    require(wloopIOIsControl(reader) && wioGetIocpLiveRecords(reader) == 1,
+            "wake transport did not own a native receive");
+    require(wioClose(reader) == 0 && wioGetIocpLiveRecords(reader) == 1,
+            "wake reader close did not retain the canceled native receive");
+
+    runWakeProducer(postToClosedWakeReader, loop);
+
+    require(loop->eventfds[0] == -1 && loop->eventfds[1] == -1 && ! loop->wakeup_pending && loop->intern_nevents == 0 &&
+                event_queue_empty(&loop->custom_events) && event_queue_empty(&loop->control_events),
+            "closing the reader did not revoke the wake transport without queue publication");
+    for (int i = 0; i < 200 && wioGetIocpLiveRecords(reader) != 0; ++i)
+    {
+        require(iowatcherPollEvents(loop, 10) >= 0, "poll failed while retiring the canceled wake receive");
+    }
+    require(wioGetIocpLiveRecords(reader) == 0 && wloopGetIocpLiveOperations(loop) == 0 &&
+                wloopGetIocpPostedOperations(loop) == 0,
+            "the canceled wake receive did not retire exactly once");
+
+    wloopQuiesceNormalWork(loop);
+    wloopDestroy(&loop);
 }
 
 static uint16_t boundPort(wio_t *server)
@@ -248,10 +361,13 @@ static uint32_t liveUncancelledReceives(const wio_t *io)
 
 typedef struct direct_write_state_s
 {
-    wio_t *conn;
-    int    hook_calls;
-    int    write_callbacks;
-    int    close_callbacks;
+    wio_t   *conn;
+    wloop_t *loop;
+    HANDLE   start_closure;
+    HANDLE   closer;
+    int      hook_calls;
+    int      write_callbacks;
+    int      close_callbacks;
 } direct_write_state_t;
 
 static void closeAdmissionAfterDirectSend(wio_t *io)
@@ -872,8 +988,9 @@ static void testEchoRoundTrip(env_t *env)
 
     // Close the listener and drain its outstanding AcceptEx cancellations.
     wioClose(server);
-    require(pumpUntilLiveOperations(loop, 0, 500), "loop-wide live operations did not drain to zero");
-    require(wloopGetIocpPostedOperations(loop) == 0, "posted operations did not drain to zero");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "live operations did not settle to the wake baseline");
+    require(wloopGetIocpPostedOperations(loop) == kWakeOperationCount,
+            "posted operations did not settle to the wake baseline");
 
     wloopDestroy(&loop);
 }
@@ -913,7 +1030,7 @@ static void testCloseListenerFromAccept(env_t *env)
     uint16_t port   = boundPort(server);
     SOCKET   client = connectClient(port);
 
-    require(pumpUntilLiveOperations(loop, 0, 500),
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500),
             "closing the listener from accept_cb did not drain all AcceptEx records");
     require(st.accepted == 1, "accept callback ran more than once after listener close");
     require(wioGetIocpLiveRecords(server) == 0, "listener still holds live records after drain");
@@ -977,7 +1094,7 @@ static void testReadCallbackCloses(env_t *env)
     require(st.closed == 1, "connection was not closed exactly once from read_cb");
 
     wioClose(server);
-    require(pumpUntilLiveOperations(loop, 0, 500), "live operations did not drain after read-close");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "live operations did not drain after read-close");
 
     closesocket(client);
     wloopDestroy(&loop);
@@ -1066,7 +1183,7 @@ static void testReadStopAfterDequeue(env_t *env)
     wioClose(st.conn);
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "read-stop test operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "read-stop test operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -1133,7 +1250,7 @@ static void testTcpReadPause(env_t *env, bool close_while_paused)
     }
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "TCP Pause left live IOCP operations");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "TCP Pause left live IOCP operations");
     wloopDestroy(&loop);
 }
 
@@ -1299,7 +1416,7 @@ static bool testConnectFreeFamily(env_t *env, const char *host, bool optional)
     require(st.descriptor_reused, "could not exercise numeric descriptor reuse");
 
     wioClose(server);
-    require(pumpUntilLiveOperations(loop, 0, 500), "ConnectEx test operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "ConnectEx test operations did not drain");
     wloopDestroy(&loop);
     return true;
 }
@@ -1391,7 +1508,7 @@ static void testConnectWithPreBoundSocket(env_t *env)
     wioClose(client);
     wioClose(server);
     require(st.closed == 1, "pre-bound ConnectEx client did not close exactly once");
-    require(pumpUntilLiveOperations(loop, 0, 500), "pre-bound ConnectEx operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "pre-bound ConnectEx operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -2103,6 +2220,102 @@ static void testPartialSendPublishesBeforeAdmissionClosure(env_t *env)
     closesocket(client);
 }
 
+static unsigned __stdcall closeDuringPartialSend(void *arg)
+{
+    direct_write_state_t *state = arg;
+    if (WaitForSingleObject(state->start_closure, 5000) != WAIT_OBJECT_0)
+    {
+        return 2;
+    }
+    return wloopCloseNormalAdmission(state->loop) ? 0 : 1;
+}
+
+static int sendPrefixThenWaitForClosure(wio_t *io, const char *data, int length)
+{
+    direct_write_state_t *state = weventGetUserdata(io);
+    require(length == 4, "partial-send fixture did not receive its full payload");
+    const int written = send(wioGetFD(io), data, 1, 0);
+    require(written == 1, "partial-send fixture did not send its one-byte prefix");
+    state->hook_calls++;
+
+    require(SetEvent(state->start_closure), "failed to release the admission closer");
+    require(WaitForSingleObject(state->closer, 5000) == WAIT_OBJECT_0,
+            "admission closure waited for publication of an admitted partial send");
+    DWORD close_result = 1;
+    require(GetExitCodeThread(state->closer, &close_result) && close_result == 0,
+            "the admission closer did not publish and wake the stop request");
+    require(! wloopNormalDispatchAllowed(io->loop) && io->iocp_send_active == NULL && io->write_bufsize == 0,
+            "admission closure did not precede partial-send publication");
+    return written;
+}
+
+static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
+{
+    wloop_t *loop = createRunningTestLoop(env, 0);
+
+    direct_write_state_t state  = {.loop = loop};
+    wio_t               *server = wloopCreateTcpServer(loop, "127.0.0.1", 0, directWriteAccept);
+    require(server != NULL, "partial-send race server create failed");
+    weventSetUserData(server, &state);
+
+    SOCKET client = connectClient(boundPort(server));
+    for (int i = 0; i < 200 && state.conn == NULL; ++i)
+    {
+        wloopProcessEvents(loop, 10);
+    }
+    require(state.conn != NULL, "partial-send race connection was not accepted");
+    wioSetCallBackWrite(state.conn, directWriteCallback);
+    wioSetCallBackClose(state.conn, directWriteCloseCallback);
+
+    state.start_closure = CreateEventW(NULL, FALSE, FALSE, NULL);
+    require(state.start_closure != NULL, "failed to create the partial-send rendezvous");
+    state.closer = (HANDLE) _beginthreadex(NULL, 0, closeDuringPartialSend, &state, 0, NULL);
+    require(state.closer != NULL, "failed to start the partial-send admission closer");
+
+    warmLargeBufferCache(env->buffer_pool);
+    const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
+    const uint32_t posted_before = wloopGetIocpPostedOperations(loop);
+    const uint32_t live_before   = wloopGetIocpLiveOperations(loop);
+    sbuf_t        *buf           = makeFilledBuffer(env->buffer_pool, 'a', 4);
+    memoryCopy(sbufGetMutablePtr(buf), "abcd", 4);
+
+    wioIocpTestSetDirectStreamSendHook(sendPrefixThenWaitForClosure);
+    const int written = wioWrite(state.conn, buf);
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    CloseHandle(state.closer);
+    CloseHandle(state.start_closure);
+
+    require(written == 1 && state.hook_calls == 1, "the admitted send did not preserve its one-byte result");
+    const woverlapped_t *record = state.conn->iocp_send_active;
+    require(record != NULL && record->kind == WOVERLAPPED_SEND && record->posted && record->buf.len == 3 &&
+                memcmp(record->buf.buf, "bcd", 3) == 0,
+            "the admitted send did not post the exact remainder after stop");
+    require(state.conn->write_bufsize == 3 && write_queue_empty(&state.conn->write_queue) &&
+                (state.conn->events & WW_WRITE) != 0 && wioGetIocpLiveRecords(state.conn) == 1 &&
+                wloopGetIocpPostedOperations(loop) == posted_before + 1 &&
+                wloopGetIocpLiveOperations(loop) == live_before + 1,
+            "the post-stop native submission was missing watcher or record accounting");
+    require(largeBufferCacheCount(env->buffer_pool) == cached_before && state.write_callbacks == 0 &&
+                state.close_callbacks == 0,
+            "partial send failed to settle its buffer or dispatched a late callback");
+
+    wloopQuiesceNormalWork(loop);
+    require(wioClose(state.conn) == 0 && state.close_callbacks == 1 && wioGetIocpLiveRecords(state.conn) == 1 &&
+                record->cancel_reason == WOVERLAPPED_CANCEL_CLOSE,
+            "owner close did not retain the admitted native record for canceled completion");
+    for (int i = 0; i < 200 && wioGetIocpLiveRecords(state.conn) != 0; ++i)
+    {
+        require(iowatcherPollEvents(loop, 10) >= 0, "poll failed while retiring the admitted send");
+    }
+    require(wioGetIocpLiveRecords(state.conn) == 0 && state.conn->iocp_send_active == NULL &&
+                state.conn->write_bufsize == 0 && state.write_callbacks == 0 && state.close_callbacks == 1 &&
+                largeBufferCacheCount(env->buffer_pool) == cached_before,
+            "completion did not retire the admitted send exactly once without a callback");
+
+    wloopDestroy(&loop);
+    closesocket(client);
+}
+
 static void testClosedAdmissionRejectsExistingActiveQueue(env_t *env)
 {
     wloop_t *loop = createRunningTestLoop(env, 0);
@@ -2210,7 +2423,7 @@ static void testSerializedSendQueue(env_t *env)
     wioClose(st.conn);
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "send-queue test operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "send-queue test operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -2352,7 +2565,7 @@ static void testCloseDrainsWriteQueue(env_t *env)
 
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "close-drain operations did not return to baseline");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "close-drain operations did not return to baseline");
     wloopDestroy(&loop);
 }
 
@@ -2397,7 +2610,7 @@ static void testCloseTimeoutForcesClose(env_t *env)
 
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "close-timeout operations did not return to baseline");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "close-timeout operations did not return to baseline");
     wloopDestroy(&loop);
 }
 
@@ -2479,7 +2692,7 @@ static void testCloseDeletesTimers(env_t *env)
 
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "timer-close operations did not return to baseline");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "timer-close operations did not return to baseline");
     wloopDestroy(&loop);
 }
 
@@ -2522,7 +2735,7 @@ static void testFreeDuringDeferredClose(env_t *env)
 
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "deferred-free operations did not return to baseline");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "deferred-free operations did not return to baseline");
     wloopDestroy(&loop);
 }
 
@@ -2605,7 +2818,7 @@ static void testWriteCallbackFree(env_t *env)
 
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "send-free test operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "send-free test operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -2703,7 +2916,7 @@ static void testConnectTimerLifecycle(env_t *env)
     require(loop->ntimers == 0, "wioFree left the connect timer armed");
 
     wioClose(server);
-    require(pumpUntilLiveOperations(loop, 0, 500), "connect-timer operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "connect-timer operations did not drain");
     require(loop->ntimers == 0, "connect-timer test leaked a timer");
     wloopDestroy(&loop);
 }
@@ -2827,7 +3040,7 @@ static void testReadRestartFromCallback(env_t *env)
     wioClose(st.conn);
     wioClose(server);
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "read-restart operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "read-restart operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -2910,7 +3123,7 @@ static void testAcceptExSlotRecovery(env_t *env)
     closesocket(client);
     closesocket(second);
     wioClose(server);
-    require(pumpUntilLiveOperations(loop, 0, 500), "accept-recovery operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "accept-recovery operations did not drain");
     require(server->iocp_accept_records == 0, "accept records leaked after the listener closed");
     wloopDestroy(&loop);
 }
@@ -2946,7 +3159,7 @@ static void testAcceptExRetryCancellation(env_t *env)
     require(loop->ntimers == 0, "closing the listener left its retry timer in the loop timer heap");
 
     closesocket(client);
-    require(pumpUntilLiveOperations(loop, 0, 500), "retry-cancel operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "retry-cancel operations did not drain");
     require(server->iocp_accept_records == 0, "retry-cancel leaked live accept records");
 
     // Well past the retry delay: a stale callback or a re-armed timer would show
@@ -3006,7 +3219,7 @@ static void testAcceptExPersistentFailureCloses(env_t *env)
     {
         closesocket(clients[i]);
     }
-    require(pumpUntilLiveOperations(loop, 0, 500), "zero-slot operations did not drain");
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "zero-slot operations did not drain");
     wloopDestroy(&loop);
 }
 
@@ -3076,6 +3289,9 @@ int main(int argc, char **argv)
     require(_wspawnl(_P_WAIT, executable, L"iocp_native_test", L"--detach-associated", (wchar_t *) NULL) == 1,
             "handoff accepted a socket already associated with the source completion port");
 
+    testPreRunPostDefersNativeWakeRead(&env, true);
+    testPreRunPostDefersNativeWakeRead(&env, false);
+    testClosedWakeReaderRejectsForeignPosts(&env);
     testDirectStreamWriteAdmission(&env);
     testDirectDatagramWriteAdmission(&env);
     testTrackedUdpTruncation(&env);
@@ -3097,6 +3313,7 @@ int main(int argc, char **argv)
     testAsyncDnsTcpConnectWaitsForReadiness(&env);
     testAsyncDnsPollsEveryWatchedSocket(&env);
     testPartialSendPublishesBeforeAdmissionClosure(&env);
+    testPartialSendPublishesAfterAdmissionClosure(&env);
     testClosedAdmissionRejectsExistingActiveQueue(&env);
     testSerializedSendQueue(&env);
     testCloseDrainsWriteQueue(&env);

@@ -21,7 +21,13 @@
 #define ACCEPTEX_NUM 10
 
 #if defined(WATERWALL_IOCP_TEST_HOOKS)
+static int (*direct_stream_send_hook)(wio_t *io, const char *data, int length);
 static void (*after_direct_send_hook)(wio_t *io);
+
+void wioIocpTestSetDirectStreamSendHook(int (*hook)(wio_t *io, const char *data, int length))
+{
+    direct_stream_send_hook = hook;
+}
 
 void wioIocpTestSetAfterDirectSendHook(void (*hook)(wio_t *io))
 {
@@ -35,8 +41,18 @@ static void runAfterDirectSendHook(wio_t *io)
         after_direct_send_hook(io);
     }
 }
+
+static int sendDirectStream(wio_t *io, const char *data, int length)
+{
+    if (direct_stream_send_hook != NULL)
+    {
+        return direct_stream_send_hook(io, data, length);
+    }
+    return send(wioGetFD(io), data, length, 0);
+}
 #else
-#define runAfterDirectSendHook(io) discard(io)
+#define runAfterDirectSendHook(io)         discard(io)
+#define sendDirectStream(io, data, length) send(wioGetFD(io), data, length, 0)
 #endif
 
 // AcceptEx replenishment policy. A transient immediate submission failure (for
@@ -327,34 +343,34 @@ static int post_recv(wio_t *io, woverlapped_t *record)
     }
     if (control_io)
     {
-        // The loop wake transport carries one byte per armed wake and must not
-        // reserve a full network payload buffer for its lifetime.
-        record->sbuf = bufferpoolGetBestFit(io->loop->bufpool, 1, 0);
-    }
-    else if (io->io_type == WIO_TYPE_UDP)
-    {
-        record->sbuf = bufferpoolGetLargeBuffer(io->loop->bufpool);
-    }
-    else if (io->io_type == WIO_TYPE_IP)
-    {
-        record->sbuf = bufferpoolGetSmallBuffer(io->loop->bufpool);
-    }
-    else if (io->io_type == WIO_TYPE_TCP)
-    {
-        record->sbuf = wioGetTcpReadBuffer(io);
+        // Wake setup can post the first read before the worker takes ownership.
+        // Keep the byte in the record for its full native completion lifetime.
+        record->buf.len = sizeof(record->wake_byte);
+        record->buf.buf = &record->wake_byte;
     }
     else
     {
-        record->sbuf = bufferpoolGetLargeBuffer(io->loop->bufpool);
+        if (io->io_type == WIO_TYPE_IP)
+        {
+            record->sbuf = bufferpoolGetSmallBuffer(io->loop->bufpool);
+        }
+        else if (io->io_type == WIO_TYPE_TCP)
+        {
+            record->sbuf = wioGetTcpReadBuffer(io);
+        }
+        else
+        {
+            record->sbuf = bufferpoolGetLargeBuffer(io->loop->bufpool);
+        }
+        record->buf.len = sbufGetWritableCapacity(record->sbuf);
+        record->buf.buf = (CHAR *) sbufGetMutablePtr(record->sbuf);
     }
-    record->buf.len = sbufGetWritableCapacity(record->sbuf);
-    record->buf.buf = (CHAR *) sbufGetMutablePtr(record->sbuf);
 
     DWORD dwbytes = 0;
     DWORD flags   = 0;
     int   ret     = 0;
 
-    if (! control_io && ! wloopNormalAdmissionBegin(io->loop))
+    if (! control_io && ! wloopNormalDispatchAllowed(io->loop))
     {
         recordRetire(record);
         return WSA_OPERATION_ABORTED;
@@ -398,8 +414,6 @@ static int post_recv(wio_t *io, woverlapped_t *record)
         record->udp_receive->message.dwFlags |= MSG_TRUNC;
         err = wioIocpRequeueReceive(record);
     }
-    if (! control_io)
-        wloopNormalAdmissionEnd(io->loop);
     if (err != 0 && err != ERROR_IO_PENDING)
     {
         printError("WSARecv error: %d\n", err);
@@ -535,7 +549,7 @@ static int post_acceptex(wio_t *listenio, woverlapped_t *record)
     record->completed     = false;
     record->fd            = connfd; // provisional accepted socket
 
-    if (! wloopNormalAdmissionBegin(listenio->loop))
+    if (! wloopNormalDispatchAllowed(listenio->loop))
     {
         recordRetire(record);
         return WSA_OPERATION_ABORTED;
@@ -548,7 +562,6 @@ static int post_acceptex(wio_t *listenio, woverlapped_t *record)
         // Same unpost/retire path as a real immediate AcceptEx failure, without
         // having to exhaust real Windows socket resources in a unit test.
         printError("AcceptEx error (injected): %d\n", forced_error);
-        wloopNormalAdmissionEnd(listenio->loop);
         recordUnpost(record);
         recordRetire(record); // closes connfd, frees buffer, drops live ref
         return forced_error;
@@ -562,7 +575,6 @@ static int post_acceptex(wio_t *listenio, woverlapped_t *record)
                                           record->accept_address_length,
                                           &dwbytes,
                                           &record->ovlp);
-    wloopNormalAdmissionEnd(listenio->loop);
     if (accepted_posted != TRUE)
     {
         int err = WSAGetLastError();
@@ -753,16 +765,12 @@ static int post_send(wio_t *io, woverlapped_t *record, bool already_admitted)
     record->completed     = false;
 
     DWORD dwbytes = 0;
-    if (! already_admitted && ! wloopNormalAdmissionBegin(io->loop))
+    if (! already_admitted && ! wloopNormalDispatchAllowed(io->loop))
     {
         return WSA_OPERATION_ABORTED;
     }
     recordMarkPosted(record);
     int ret = WSASend(wioGetFD(io), &record->buf, 1, &dwbytes, 0, &record->ovlp, NULL);
-    if (! already_admitted)
-    {
-        wloopNormalAdmissionEnd(io->loop);
-    }
     if (ret != 0)
     {
         int err = WSAGetLastError();
@@ -873,39 +881,46 @@ static void dispatch_recv(wio_t *io, woverlapped_t *record)
         return;
     }
 
-    if (io->io_type == WIO_TYPE_TCP && ! wloopIOIsControl(io))
-        wioUpdateTcpReadCapacity(io, record->bytes, record->buf.len);
-
-    // Detach the buffer: read_cb owns it, the record no longer points at it.
-    sbuf_t *buf  = record->sbuf;
-    record->sbuf = NULL;
-
-    if (io->io_type == WIO_TYPE_UDP || io->io_type == WIO_TYPE_IP)
+    if (wloopIOIsControl(io))
     {
-        if (record->udp_receive != NULL && ! drop_datagram)
-        {
-            udpWinReadLocalAddress(io, record->udp_receive);
-            record->addrlen = record->udp_receive->message.namelen;
-            drop_datagram   = io->udp_local_address.sa.sa_family == AF_UNSPEC;
-        }
-        if (! drop_datagram && record->addr != NULL && record->addrlen > 0)
-        {
-            wioSetPeerAddr(io, record->addr, record->addrlen);
-        }
-    }
-
-    if (io->read_cb != NULL && ! drop_datagram)
-    {
-        sbufSetLength(buf, record->bytes);
+        assert(record->sbuf == NULL && record->bytes == sizeof(record->wake_byte));
         io->last_read_hrtime = io->loop->cur_hrtime;
-        // Common read path so WIO_READ_ONCE and related semantics still apply.
-        wioHandleRead(io, buf);
-        buf = NULL; // callback owns it now; never touch again
+        wloopDispatchWakeup(io->loop);
     }
     else
     {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        buf = NULL;
+        if (io->io_type == WIO_TYPE_TCP)
+            wioUpdateTcpReadCapacity(io, record->bytes, record->buf.len);
+
+        // Detach the buffer: read_cb owns it, the record no longer points at it.
+        sbuf_t *buf  = record->sbuf;
+        record->sbuf = NULL;
+
+        if (io->io_type == WIO_TYPE_UDP || io->io_type == WIO_TYPE_IP)
+        {
+            if (record->udp_receive != NULL && ! drop_datagram)
+            {
+                udpWinReadLocalAddress(io, record->udp_receive);
+                record->addrlen = record->udp_receive->message.namelen;
+                drop_datagram   = io->udp_local_address.sa.sa_family == AF_UNSPEC;
+            }
+            if (! drop_datagram && record->addr != NULL && record->addrlen > 0)
+            {
+                wioSetPeerAddr(io, record->addr, record->addrlen);
+            }
+        }
+
+        if (io->read_cb != NULL && ! drop_datagram)
+        {
+            sbufSetLength(buf, record->bytes);
+            io->last_read_hrtime = io->loop->cur_hrtime;
+            // Common read path so WIO_READ_ONCE and related semantics still apply.
+            wioHandleRead(io, buf);
+        }
+        else
+        {
+            bufferpoolReuseBuffer(io->loop->bufpool, buf);
+        }
     }
 
     // Repost only if still open, same generation, and read is still enabled.
@@ -1476,7 +1491,7 @@ int wioConnect(wio_t *io)
     recordAttach(io, record, WOVERLAPPED_CONNECT);
     record->fd = wioGetFD(io);
 
-    if (! wloopNormalAdmissionBegin(io->loop))
+    if (! wloopNormalDispatchAllowed(io->loop))
     {
         recordRetire(record);
         connect_error = WSA_OPERATION_ABORTED;
@@ -1485,7 +1500,6 @@ int wioConnect(wio_t *io)
     recordMarkPosted(record);
     const BOOL connect_posted =
         ConnectEx(wioGetFD(io), io->peeraddr, (int) SOCKADDR_LEN(io->peeraddr), NULL, 0, &dwbytes, &record->ovlp);
-    wloopNormalAdmissionEnd(io->loop);
     if (connect_posted != TRUE)
     {
         int err = WSAGetLastError();
@@ -1604,7 +1618,7 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     // cannot be sent immediately is dropped and recycled; no overlapped retry is
     // created and io->peeraddr is not read or written.
     const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalAdmissionBegin(io->loop))
+    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
@@ -1617,10 +1631,6 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
             : sendto(wioGetFD(io), (const char *) sbufGetRawPtr(buf), len, 0, &peer_addr->sa, SOCKADDR_LEN(peer_addr));
     int err = nwrite < 0 ? socketERRNO() : 0;
     bufferpoolReuseBuffer(io->loop->bufpool, buf);
-    if (! nested_callback)
-    {
-        wloopNormalAdmissionEnd(io->loop);
-    }
     runAfterDirectSendHook(io);
     if (nwrite < 0)
     {
@@ -1633,19 +1643,14 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
         io->error = err;
         return -1;
     }
-    if (io->write_cb != NULL && (nested_callback || LIKELY(wloopNormalDispatchAllowed(io->loop))))
-    {
-        discard wloopInvokeWriteCallback(io, io->write_cb);
-    }
+    discard wloopInvokeWriteCallback(io, io->write_cb);
     return nwrite;
 }
 
 static bool wioSettleWriteClose(wio_t *io, bool target_callback)
 {
-    /* Exact-loop callback authority is logical, not physical: a synchronous
-     * cross-loop write callback temporarily receives the target loop's
-     * authority while it is still executing on the source worker. Only close
-     * inline when both kinds of ownership agree. */
+    /* Exact-loop callback authority can differ from worker identity.
+     * Close inline only from a target callback on the owning worker. */
     if (target_callback && currentThreadOwnsWorker((wid_t) wloopGetWID(io->loop)))
     {
         wioClose(io);
@@ -1683,7 +1688,7 @@ int wioWrite(wio_t *io, sbuf_t *buf)
     }
 
     const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalAdmissionBegin(io->loop))
+    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
@@ -1693,10 +1698,6 @@ int wioWrite(wio_t *io, sbuf_t *buf)
     if (len == 0)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         return wioSettleWriteClose(io, nested_callback) ? 0 : -1;
     }
 
@@ -1709,18 +1710,10 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         {
             io->error = add_error < 0 ? -add_error : add_error;
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
-            if (! nested_callback)
-            {
-                wloopNormalAdmissionEnd(io->loop);
-            }
             return wioSettleWriteClose(io, nested_callback) ? add_error : -1;
         }
         if (UNLIKELY(enqueue_send(io, buf) != 0))
         {
-            if (! nested_callback)
-            {
-                wloopNormalAdmissionEnd(io->loop);
-            }
             discard wioSettleWriteClose(io, nested_callback);
             return -1;
         }
@@ -1728,22 +1721,14 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         if (UNLIKELY(send_error != 0))
         {
             io->error = send_error;
-            if (! nested_callback)
-            {
-                wloopNormalAdmissionEnd(io->loop);
-            }
             discard wioSettleWriteClose(io, nested_callback);
             return -1;
-        }
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
         }
         return 0;
     }
 
     bool send_blocked = false;
-    int  nwrite       = send(wioGetFD(io), (const char *) sbufGetRawPtr(buf), len, 0);
+    int  nwrite       = sendDirectStream(io, (const char *) sbufGetRawPtr(buf), len);
     if (nwrite < 0)
     {
         int err = socketERRNO();
@@ -1757,10 +1742,6 @@ int wioWrite(wio_t *io, sbuf_t *buf)
             printError("write");
             io->error = err;
             bufferpoolReuseBuffer(io->loop->bufpool, buf);
-            if (! nested_callback)
-            {
-                wloopNormalAdmissionEnd(io->loop);
-            }
             runAfterDirectSendHook(io);
             discard wioSettleWriteClose(io, nested_callback);
             return -1;
@@ -1769,10 +1750,6 @@ int wioWrite(wio_t *io, sbuf_t *buf)
     if (nwrite == 0 && ! send_blocked)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         runAfterDirectSendHook(io);
         return wioSettleWriteClose(io, nested_callback) ? 0 : -1;
     }
@@ -1785,15 +1762,8 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         wwrite_cb      cb     = io->write_cb;
         io->last_write_hrtime = io->loop->cur_hrtime;
         bufferpoolReuseBuffer(pool, buf);
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         runAfterDirectSendHook(io);
-        if (cb != NULL && (nested_callback || LIKELY(wloopNormalDispatchAllowed(io->loop))))
-        {
-            discard wloopInvokeWriteCallback(io, cb);
-        }
+        discard wloopInvokeWriteCallback(io, cb);
         return nwrite;
     }
 
@@ -1802,24 +1772,18 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         sbufShiftRight(buf, nwrite);
     }
 
+    // The send has been admitted. In particular, a partial send must publish
+    // its exact remainder even if stop arrives before the WSASend submission.
     int add_error = wioAddAlreadyAdmitted(io, wio_handle_events, WW_WRITE);
     if (UNLIKELY(add_error != 0))
     {
         io->error = add_error < 0 ? -add_error : add_error;
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         runAfterDirectSendHook(io);
         return wioSettleWriteClose(io, nested_callback) ? add_error : -1;
     }
     if (UNLIKELY(enqueue_send(io, buf) != 0))
     {
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         runAfterDirectSendHook(io);
         discard wioSettleWriteClose(io, nested_callback);
         return -1;
@@ -1828,19 +1792,11 @@ int wioWrite(wio_t *io, sbuf_t *buf)
     if (UNLIKELY(send_error != 0))
     {
         io->error = send_error;
-        if (! nested_callback)
-        {
-            wloopNormalAdmissionEnd(io->loop);
-        }
         runAfterDirectSendHook(io);
         discard wioSettleWriteClose(io, nested_callback);
         return -1;
     }
 
-    if (! nested_callback)
-    {
-        wloopNormalAdmissionEnd(io->loop);
-    }
     runAfterDirectSendHook(io);
 
     if (nwrite > 0)
@@ -1848,10 +1804,7 @@ int wioWrite(wio_t *io, sbuf_t *buf)
         // The active record holds io alive through a callback-driven wioFree().
         wwrite_cb cb          = io->write_cb;
         io->last_write_hrtime = io->loop->cur_hrtime;
-        if (cb != NULL && (nested_callback || LIKELY(wloopNormalDispatchAllowed(io->loop))))
-        {
-            discard wloopInvokeWriteCallback(io, cb);
-        }
+        discard wloopInvokeWriteCallback(io, cb);
     }
     return nwrite;
 }

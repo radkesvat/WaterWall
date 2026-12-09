@@ -675,9 +675,8 @@ static worker_message_submit_result_e sendWorkerMessageForceQueueTransactional(w
 #endif
 
     /* control_mutex protects queue/loop lifetime, admission, mutation, and
-     * wake publication as one transaction. It is intentionally retained over
-     * wloopPostEvent(), whose lock order continues normal-admission then
-     * custom-events. */
+     * wake publication as one transaction. wloopPostEvent() takes
+     * custom_events_mutex inside this lifetime lock. */
     mutexLock(&worker->control_mutex);
     worker_message_queue_t *queue = worker->message_queue;
     wloop_t                *loop  = worker->loop;

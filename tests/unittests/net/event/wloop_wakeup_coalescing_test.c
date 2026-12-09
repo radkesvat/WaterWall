@@ -5,7 +5,8 @@
  * topology is implied.
  * Cases: testDescriptorConfigurationAndCoalescing, testWakeWriteErrors,
  * testDescriptorConfigurationFailure, testDescriptorRegistrationRejection,
- * testStopPublicationAfterWakeFailure, testManyPostsBeforeRun, testChunkedControlBeforeNormalFIFO,
+ * testStopPublicationAfterWakeFailure, owner preparation and startup failure, testManyPostsBeforeRun,
+ * testChunkedControlBeforeNormalFIFO,
  * testChunkedNormalClosure; the driver lists the remaining cases
  * Checks: Assertion labels include: custom event post was rejected; test did not select the pipe wake
  * backend; test did not select the socketpair wake backend; wake descriptors were not created
@@ -305,6 +306,129 @@ static void testDescriptorRegistrationRejection(env_t *env)
 
     postEvent(runner.loop, NULL, NULL, 0);
     runnerDestroy(&runner);
+}
+
+static void testOwnerPreparesWakeWithoutPosting(env_t *env)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    const int descriptors_before = countOpenDescriptors();
+
+    wloopTestSetNextWakeConfigError(EIO);
+    require(! wloopPrepareWakeup(runner.loop), "owner preparation accepted a wake configuration failure");
+    wloopTestRejectNextWakeRegistration();
+    require(! wloopPrepareWakeup(runner.loop), "owner preparation accepted a wake registration refusal");
+    require(runner.loop->eventfds[0] == -1 && runner.loop->eventfds[1] == -1 &&
+                countOpenDescriptors() == descriptors_before && runner.loop->intern_nevents == 0,
+            "failed owner preparation retained a descriptor or internal watcher");
+
+    const uint64_t writes_before = wloopTestWakeWriteAttempts();
+    require(wloopPrepareWakeup(runner.loop), "owner wake preparation could not retry before startup");
+    const int read_fd  = runner.loop->eventfds[0];
+    const int write_fd = runner.loop->eventfds[1];
+    require(read_fd >= 0 && write_fd >= 0 && wloopPrepareWakeup(runner.loop) && runner.loop->eventfds[0] == read_fd &&
+                runner.loop->eventfds[1] == write_fd && runner.loop->intern_nevents == 1 &&
+                runner.loop->custom_events.size == 0 && ! wloopTestWakeupPending(runner.loop) &&
+                wloopTestWakeWriteAttempts() == writes_before,
+            "owner preparation duplicated its watcher or published a wake or event");
+
+    require(wloopRequestQuiesce(runner.loop), "pre-run stop could not use the prepared channel");
+    runnerStart(&runner);
+    require(waitForFlag(&runner.finished, 2000), "the owner did not honor a stop sent on the prepared channel");
+    runnerJoin(&runner);
+    require(runner.result == kWLoopRunQuiesced && runner.loop->eventfds[0] == read_fd &&
+                runner.loop->eventfds[1] == write_fd,
+            "the loop recreated the prepared wake channel during startup");
+    runnerDestroy(&runner);
+    require(countOpenDescriptors() == descriptors_before, "prepared wake channel leaked descriptors at teardown");
+}
+
+static void testPostingCannotPrepareWakeAfterRunFailure(env_t *env)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+
+    const int descriptors_before = countOpenDescriptors();
+    wloopTestRejectNextWakeRegistration();
+    runnerStart(&runner);
+    require(waitForFlag(&runner.finished, 2000), "the owner did not return after wake preparation failed");
+    runnerJoin(&runner);
+    require(runner.result == kWLoopRunErrorWakeupInit, "wake registration failure did not reach the loop runner");
+
+    wevent_t event = {0};
+    require(! wloopPostEvent(runner.loop, &event) && ! wloopPostControlEvent(runner.loop, &event),
+            "a producer recreated a missing wake channel after dispatch startup");
+    require(! wloopRequestQuiesce(runner.loop) && wloopQuiesceRequested(runner.loop) &&
+                wloopRequestQuiesce(runner.loop),
+            "a missing wake channel did not preserve degraded and repeated request semantics");
+    require(runner.loop->eventfds[0] == -1 && runner.loop->eventfds[1] == -1 &&
+                countOpenDescriptors() == descriptors_before && runner.loop->intern_nevents == 0 &&
+                runner.loop->custom_events.size == 0 && runner.loop->control_events.size == 0 &&
+                ! wloopTestWakeupPending(runner.loop),
+            "a failed dispatch startup or producer retry published descriptors, watchers, a wake, or queued work");
+    wloopQuiesceNormalWork(runner.loop);
+    runnerDestroy(&runner);
+}
+
+static void testOwnerCanRetryDirectStepWakePreparation(env_t *env)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    const int descriptors_before = countOpenDescriptors();
+
+    wloopTestRejectNextWakeRegistration();
+    require(wloopProcessEvents(runner.loop, 0) == kWLoopRunErrorWakeupInit,
+            "direct dispatch did not report its initial wake registration failure");
+    wevent_t event = {0};
+    require(! wloopPostEvent(runner.loop, &event) && countOpenDescriptors() == descriptors_before,
+            "posting reopened the missing channel after direct dispatch began");
+
+    require(wloopProcessEvents(runner.loop, 0) == 0 && runner.loop->eventfds[0] >= 0 && runner.loop->eventfds[1] >= 0 &&
+                runner.loop->intern_nevents == 1,
+            "a later owner dispatch step did not prepare a single wake channel");
+    require(wloopPostEvent(runner.loop, &event) && wloopRequestQuiesce(runner.loop),
+            "owner wake retry did not restore posting and stop progress");
+    wloopQuiesceNormalWork(runner.loop);
+    runnerDestroy(&runner);
+    require(countOpenDescriptors() == descriptors_before, "retried wake preparation leaked descriptors");
+}
+
+static void closeWakeReaderDuringDispatch(wevent_t *event)
+{
+    wloop_t *loop = event->loop;
+    postEvent(loop, NULL, NULL, 0);
+    wio_t *reader = wioGet(loop, loop->eventfds[0]);
+    require(reader != NULL && wioClose(reader) == 0, "could not close the live wake reader");
+}
+
+static void testClosingWakeReaderInvalidatesWriter(env_t *env)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    const int descriptors_before = countOpenDescriptors();
+    require(wloopPrepareWakeup(runner.loop), "could not prepare wake dispatch");
+    const int read_fd  = runner.loop->eventfds[0];
+    const int write_fd = runner.loop->eventfds[1];
+    postEvent(runner.loop, closeWakeReaderDuringDispatch, NULL, 0);
+    runnerStart(&runner);
+    require(waitForFlag(&runner.finished, 2000), "the owner kept polling after losing the wake reader");
+    runnerJoin(&runner);
+    require(runner.result == kWLoopRunErrorBackend, "permanent wake loss did not report a backend failure");
+    require(fcntl(read_fd, F_GETFD) == -1 && errno == EBADF && fcntl(write_fd, F_GETFD) == -1 && errno == EBADF,
+            "closing the wake reader retained a descriptor");
+    require(runner.loop->eventfds[0] == -1 && runner.loop->eventfds[1] == -1 && runner.loop->nios == 0 &&
+                ! wloopTestWakeupPending(runner.loop),
+            "closing the wake reader retained published wake state");
+
+    wevent_t event = {0};
+    require(! wloopPostEvent(runner.loop, &event) && ! wloopPostControlEvent(runner.loop, &event) &&
+                runner.loop->custom_events.size == 1 && runner.loop->control_events.size == 0,
+            "a producer accepted new work without a wake reader");
+    require(! wloopRequestQuiesce(runner.loop) && wloopQuiesceRequested(runner.loop),
+            "missing wake did not preserve the stop request");
+    wloopQuiesceNormalWork(runner.loop);
+    runnerDestroy(&runner);
+    require(countOpenDescriptors() == descriptors_before, "wake reader close leaked descriptors");
 }
 
 static void testStopPublicationAfterWakeFailure(env_t *env)
@@ -707,6 +831,10 @@ int main(void)
     testWakeWriteErrors(&env);
     testDescriptorConfigurationFailure(&env);
     testDescriptorRegistrationRejection(&env);
+    testOwnerPreparesWakeWithoutPosting(&env);
+    testPostingCannotPrepareWakeAfterRunFailure(&env);
+    testOwnerCanRetryDirectStepWakePreparation(&env);
+    testClosingWakeReaderInvalidatesWriter(&env);
     testStopPublicationAfterWakeFailure(&env);
     testManyPostsBeforeRun(&env);
     testChunkedControlBeforeNormalFIFO(&env);

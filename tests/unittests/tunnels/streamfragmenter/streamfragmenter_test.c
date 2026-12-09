@@ -860,7 +860,7 @@ static void shutdownCleanup(void)
     sendBytes(hello_wire, 8);
     require(length > 8 && state()->timer_kind == kStreamFragmenterTimerAssembly,
             "assembly timer missing before quiescence");
-    atomicStoreExplicit(&loop->normal_admission_open, false, memory_order_release);
+    atomicStoreExplicit(&loop->stop_requested, true, memory_order_relaxed);
     wloopQuiesceNormalWork(loop);
     require(state()->timer->quiesced && ! writes, "quiescence failed to detach assembly timer");
     closeLine();

@@ -25,6 +25,7 @@
 #include "splice_buffer.h"
 #include "threadsafe_generic_pool.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 
 #include <fcntl.h>
 #include <netinet/tcp.h>
@@ -578,6 +579,7 @@ static void testPendingDescriptorReuse(void)
     // the source loop finishes its stale pending entry, without a timing race.
     wloop_t *destination = wloopCreate(WLOOP_FLAG_RUN_ONCE, env.buffers, 0);
     require(destination != NULL, "failed to create the destination loop");
+    require(wloopPrepareWakeup(env.loop) && wloopPrepareWakeup(destination), "could not prepare both loop wakes");
     const size_t baseline = masterpoolGetCheckedOut(env.masters[3]);
     int          sockets[2], replacement[2];
     wio_t       *old = socketIO(&env, sockets);
@@ -1937,6 +1939,7 @@ static void testSpliceWrite(splice_write_case_t kind)
 {
     test_env_t env;
     setup(&env);
+    require(wloopPrepareWakeup(env.loop), "could not prepare the wake before allocating the test sockets");
     bufferpoolUpdateAllocationPaddings(env.buffers, 64, 64, 64, 64);
     int    source_fds[2], destination_fds[2];
     wio_t *source      = socketIO(&env, source_fds);

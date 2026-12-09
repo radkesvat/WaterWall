@@ -49,9 +49,10 @@ typedef struct woverlapped_s
 
     bool posted;    // currently owned by the kernel (in io->iocp_posted_*)
     bool completed; // dequeued from the kernel (in io->iocp_completed_*)
+    char wake_byte; // control receive, also used before the worker takes ownership
 
     int     fd;          // provisional accepted socket (accept), else the owning io fd
-    WSABUF  buf;         // recv: points into sbuf; send/accept: record-owned raw buffer
+    WSABUF  buf;         // recv: sbuf or wake_byte; send/accept: record-owned raw buffer
     sbuf_t *sbuf;        // recv only: detached to read_cb on a successful receive
     char   *send_buffer; // send only: allocation base (buf.buf advances on partial completion)
     DWORD   bytes;
@@ -106,6 +107,8 @@ void wioIocpFinalizeDeferred(wio_t *io);
 // are real. Never compiled into production builds.
 void     wioIocpTestForceAcceptExFailures(uint32_t count, int error);
 uint32_t wioIocpTestPendingAcceptExFailures(void);
+// Test-only direct stream syscall wrapper and a post-settlement callback seam.
+void     wioIocpTestSetDirectStreamSendHook(int (*hook)(wio_t *io, const char *data, int length));
 void     wioIocpTestSetAfterDirectSendHook(void (*hook)(wio_t *io));
 #endif
 

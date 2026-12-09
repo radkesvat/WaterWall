@@ -61,10 +61,9 @@ struct wloop_s
 {
     uint32_t   flags;
     atomic_int status;
-    // Shutdown-control level trigger. The worker control mutex publishes the
-    // lifecycle context; the wake descriptor supplies progress only.
+    // Monotonic shutdown request and owner-local admission indicator. The
+    // worker control mutex publishes the lifecycle context separately.
     atomic_bool stop_requested;
-    atomic_bool normal_admission_open;
     uint64_t    start_ms;     // ms
     uint64_t    start_hrtime; // us
     uint64_t    end_hrtime;
@@ -107,18 +106,18 @@ struct wloop_s
     uint32_t iocp_posted_operations; // records currently posted to the kernel
 #endif
     // custom_events
-    // custom_events_mutex protects eventfds, both custom event queues,
-    // control_admission_open, wakeup_pending, and wake-channel initialization.
+    // custom_events_mutex serializes normal posts with stop publication and
+    // protects both queues, wake state, and the dispatch handoff. After the
+    // handoff, producers cannot modify the owner-local wake watcher.
     // wakeup_pending means that one readiness notification is armed for the
     // loop; it is not a count of queued events.
     int         eventfds[2];
     bool        wakeup_pending;
+    bool        wake_reader_registered;
     bool        control_admission_open;
+    bool        dispatch_started;
     event_queue custom_events;
     event_queue control_events;
-    // Serializes the final positive decision for every normal asynchronous
-    // root with admission closure.
-    wmutex_t normal_admission_mutex;
     wmutex_t custom_events_mutex;
 };
 

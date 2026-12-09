@@ -32,6 +32,14 @@ FIXTURE_EXPORT unsigned int rejectedNodeGetGetterCalls(void);
 #define FIXTURE_ABI_VERSION WW_EXTERNAL_NODE_ABI_FOR_ATOMICS(1)
 #endif
 
+#ifdef FIXTURE_PREVIOUS_REVISION
+#ifdef OS_WIN
+#define FIXTURE_ABI_VERSION (FIXTURE_PREVIOUS_REVISION | (WW_HAVE_C11_ATOMICS ? 0x10000u : 0x20000u))
+#else
+#define FIXTURE_ABI_VERSION FIXTURE_PREVIOUS_REVISION
+#endif
+#endif
+
 #ifdef FIXTURE_ABI_VERSION
 FIXTURE_EXPORT uint32_t waterwallNodeLifecycleAbiVersion(void);
 

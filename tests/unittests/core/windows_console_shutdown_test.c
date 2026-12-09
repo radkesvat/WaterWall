@@ -36,9 +36,7 @@ static void fixtureCreate(worker_t workers[2], wloop_t *loop)
     atomic_init(&workers[0].lifecycle, kWorkerLifecycleInitialized);
     atomic_init(&workers[0].message_admission_open, true);
 
-    mutexInit(&loop->normal_admission_mutex);
     mutexInit(&loop->custom_events_mutex);
-    atomic_init(&loop->normal_admission_open, true);
     atomic_init(&loop->stop_requested, false);
     loop->wakeup_pending = true;
 
@@ -59,7 +57,6 @@ static void fixtureDestroy(worker_t workers[2], wloop_t *loop)
     contvarDestroy(&workers[0].control_condition);
     condmutexDestroy(&workers[0].control_condition_mutex);
     mutexDestroy(&workers[0].control_mutex);
-    mutexDestroy(&loop->normal_admission_mutex);
     mutexDestroy(&loop->custom_events_mutex);
     GSTATE = (ww_global_state_t) {0};
 }
