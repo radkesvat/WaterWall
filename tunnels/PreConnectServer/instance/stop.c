@@ -2,24 +2,30 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    discard                    context;
+    discard context;
+    assert(currentThreadOwnsWorker(wid));
     preconnectserver_tstate_t *ts = tunnelGetState(t);
-    atomicStoreRelaxed(&ts->stopping, true);
+    if (ts->waiting_lines[wid] != NULL)
+    {
+        localidletableQuiesce(ts->waiting_lines[wid]);
+    }
 }
 
 void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-
-    /* Waiting lines are borrowed: drop only their deadlines here and leave the
-     * lines to their owners' drains. */
-    preconnectserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->waiting_lines != NULL)
+    preconnectserver_tstate_t *ts    = tunnelGetState(t);
+    local_idle_table_t        *table = ts->waiting_lines[wid];
+    if (table != NULL)
     {
-        idletableDrainWorkerItems(ts->waiting_lines, wid);
+        /* Waiting lines are borrowed. Detach their deadlines and let the
+         * owners' normal drains close them, regardless of drain order. */
+        localidletableDrainItems(table);
+        localidletableDestroy(table);
+        ts->waiting_lines[wid] = NULL;
     }
 }
 
@@ -27,9 +33,12 @@ void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *con
 {
     discard                    context;
     preconnectserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->waiting_lines != NULL)
+    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        idletableDestroy(ts->waiting_lines);
-        ts->waiting_lines = NULL;
+        if (UNLIKELY(ts->waiting_lines[wid] != NULL))
+        {
+            LOGF("PreConnectServer: stop observed an undrained waiting table on worker %d", (int) wid);
+            abortProgramNow(1);
+        }
     }
 }

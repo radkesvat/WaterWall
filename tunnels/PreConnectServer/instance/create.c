@@ -4,7 +4,9 @@
 
 tunnel_t *preconnectserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(preconnectserver_tstate_t), sizeof(preconnectserver_lstate_t));
+    tunnel_t *t = tunnelCreate(node,
+                               sizeof(preconnectserver_tstate_t) + getWorkersCount() * sizeof(local_idle_table_t *),
+                               sizeof(preconnectserver_lstate_t));
     if (! t)
     {
         return NULL;
@@ -22,14 +24,13 @@ tunnel_t *preconnectserverTunnelCreate(node_t *node)
     t->fnPauseD   = &preconnectserverTunnelDownStreamPause;
     t->fnResumeD  = &preconnectserverTunnelDownStreamResume;
 
-    t->onQuiesceRequest = &preconnectserverTunnelOnQuiesceRequest;
-    t->onWorkerStop     = &preconnectserverTunnelOnWorkerStop;
-    t->onStop           = &preconnectserverTunnelOnStop;
-    t->onDestroy        = &preconnectserverTunnelDestroy;
+    t->onWorkerQuiesce = &preconnectserverTunnelOnWorkerQuiesce;
+    t->onWorkerStop    = &preconnectserverTunnelOnWorkerStop;
+    t->onStop          = &preconnectserverTunnelOnStop;
+    t->onDestroy       = &preconnectserverTunnelDestroy;
 
     preconnectserver_tstate_t *ts       = tunnelGetState(t);
     const cJSON               *settings = node->node_settings_json;
-    atomic_init(&ts->stopping, false);
 
     if (settings != NULL && ! cJSON_IsObject(settings))
     {
@@ -48,15 +49,6 @@ tunnel_t *preconnectserverTunnelCreate(node_t *node)
     }
     ts->initial_idle_timeout_ms = (uint32_t) timeout_ms;
 
-    /* Same ownership as ReverseClient's table: the sweep timer belongs to worker 0
-     * and each expiry is posted to the waiting line's own worker. */
-    if (UNLIKELY(! currentThreadOwnsWorker(0)))
-    {
-        LOGF("PreConnectServer: node creation must run on worker 0, caller worker: %d", workerWIDForLog(getWID()));
-        tunnelDestroy(t);
-        return NULL;
-    }
-
-    ts->waiting_lines = idleTableCreate(getWorkerLoop(0));
+    /* A worker-local expiry table is created on first waiting line. */
     return t;
 }

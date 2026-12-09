@@ -6,6 +6,7 @@ private Linux network namespace and owns the runtime.
 
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
@@ -22,11 +23,13 @@ APPLICATION_PORT = 27110
 RELAY_PORT = 27111
 CARRIER_IN_PORT = 27112
 SERVICE_PORT = 27113
+COLD_APPLICATION_PORT = 27114
+COLD_SERVICE_PORT = 27115
 MINIMUM_UNUSED = 2
 UNUSED_TIMEOUT = 2.0
 SERVER_IDLE_TIMEOUT = 4.0
 REQUEST = b"bytes-for-a-pre-opened-carrier"
-PARALLEL_CLIENTS = 5
+PARALLEL_CLIENTS = 8
 
 lock = threading.Lock()
 carriers = []
@@ -106,14 +109,15 @@ def echo(peer):
             return
 
 
-def service_loop(service):
+def service_loop(service, count=True):
     while True:
         try:
             peer, _ = service.accept()
         except OSError:
             return
-        with lock:
-            service_accepts[0] += 1
+        if count:
+            with lock:
+                service_accepts[0] += 1
         threading.Thread(target=echo, args=(peer,), daemon=True).start()
 
 
@@ -139,9 +143,55 @@ def exchange(payload):
             raise AssertionError("echo changed")
 
 
+def runtime_log():
+    return Path("stdout.log").read_text(errors="replace")
+
+
+def wait_for_cold_recovery(worker_count):
+    deadline = time.monotonic() + 12
+    pattern = re.compile(r"PreConnectClient \(cold-pool\): worker (\d+) retry scheduled in (\d+) ms")
+    while time.monotonic() < deadline:
+        latest = {int(wid): int(delay) for wid, delay in pattern.findall(runtime_log())}
+        if len(latest) == worker_count and min(latest.values()) >= 1500:
+            return
+        time.sleep(0.01)
+    raise AssertionError("cold pool did not enter the expected retry backoff")
+
+
+def run_burst(port, client_count):
+    errors = []
+    connected = threading.Barrier(client_count)
+
+    def parallel(index):
+        try:
+            with connect_retry(port) as client:
+                # Keep every accepted application open before any closes.
+                connected.wait(timeout=10)
+                payload = REQUEST + str(index).encode()
+                client.sendall(payload)
+                if exact(client, len(payload)) != payload:
+                    raise AssertionError("parallel echo changed")
+        except Exception as error:
+            with lock:
+                errors.append(error)
+            connected.abort()
+
+    workers = [threading.Thread(target=parallel, args=(i,)) for i in range(client_count)]
+    for worker in workers:
+        worker.start()
+    join_deadline = time.monotonic() + 20
+    for worker in workers:
+        worker.join(max(0, join_deadline - time.monotonic()))
+    if any(worker.is_alive() for worker in workers):
+        raise AssertionError("parallel exchange threads did not terminate")
+    if errors:
+        raise AssertionError(f"parallel exchanges failed: {errors}")
+
+
 def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
-            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as service:
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as service, \
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as cold_peer:
         for sock, port in ((listener, RELAY_PORT), (service, SERVICE_PORT)):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((HOST, port))
@@ -174,24 +224,27 @@ def main():
             raise AssertionError(f"expected one destination dial, saw {service_accepts[0]}")
         print("take: passed", flush=True)
 
-        # 3. More clients than spares at once: misses open normally and every exchange completes.
-        wait_for_idle_carriers(MINIMUM_UNUSED, 10)
-        errors = []
+        # 3. Overlapping applications complete even when a fast loopback
+        # transport fills the healthy pool between accepts.
+        wait_for_idle_carriers(warm_target, 10)
+        run_burst(APPLICATION_PORT, max(PARALLEL_CLIENTS, 4 * worker_count))
+        print("warm burst: passed", flush=True)
 
-        def parallel(index):
-            try:
-                exchange(REQUEST + str(index).encode())
-            except Exception as error:  # reported below
-                errors.append(error)
-
-        workers = [threading.Thread(target=parallel, args=(i,)) for i in range(PARALLEL_CLIENTS)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(20)
-        if errors:
-            raise AssertionError(f"parallel exchanges failed: {errors}")
-        print("burst: passed", flush=True)
+        # A separate pool has had no listening peer since startup. Wait for
+        # an observed recovery deadline long enough to make the cold branch
+        # deterministic, then allow real connections while it is backing off.
+        wait_for_cold_recovery(worker_count)
+        cold_peer.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        cold_peer.bind((HOST, COLD_SERVICE_PORT))
+        cold_peer.listen(64)
+        threading.Thread(target=service_loop, args=(cold_peer, False), daemon=True).start()
+        marker = "PreConnectClient (cold-pool): pool miss, opening application line normally"
+        before = runtime_log().count(marker)
+        run_burst(COLD_APPLICATION_PORT, max(PARALLEL_CLIENTS, 4 * worker_count))
+        misses = runtime_log().count(marker) - before
+        if misses <= 0:
+            raise AssertionError("cold burst did not exercise the normal pool-miss path")
+        print(f"cold burst: passed ({misses} actual pool misses)", flush=True)
 
         # 4. Unused spares expire and are replaced, still without dialing the destination.
         accepts_before = service_accepts[0]

@@ -12,9 +12,8 @@ typedef enum preconnectserver_phase_e
 
 typedef struct preconnectserver_tstate_s
 {
-    idle_table_t *waiting_lines;
-    atomic_bool   stopping;
-    uint32_t      initial_idle_timeout_ms;
+    uint32_t            initial_idle_timeout_ms;
+    local_idle_table_t *waiting_lines[];
 } preconnectserver_tstate_t;
 
 typedef struct preconnectserver_lstate_s
@@ -22,7 +21,7 @@ typedef struct preconnectserver_lstate_s
     next_init_gate_t         gate;
     tunnel_t                *t;
     line_t                  *l;
-    idle_item_t             *idle_handle;
+    local_idle_item_t       *idle_handle;
     preconnectserver_phase_e phase;
 } preconnectserver_lstate_t;
 
@@ -38,7 +37,7 @@ enum
 WW_EXPORT void      preconnectserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t *preconnectserverTunnelCreate(node_t *node);
 
-void preconnectserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
+void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
@@ -58,7 +57,7 @@ void preconnectserverLinestateInitialize(preconnectserver_lstate_t *ls, tunnel_t
 void preconnectserverLinestateDestroy(preconnectserver_lstate_t *ls);
 
 void preconnectserverDetachIdleItem(preconnectserver_lstate_t *ls);
-void preconnectserverOnWaitExpire(idle_item_t *item);
+void preconnectserverOnWaitExpire(local_idle_item_t *item);
 void preconnectserverCloseLineFromUpstream(tunnel_t *t, line_t *l);
 void preconnectserverCloseLineFromDownstream(tunnel_t *t, line_t *l);
 void preconnectserverCloseLineFromRefusal(tunnel_t *t, line_t *l);

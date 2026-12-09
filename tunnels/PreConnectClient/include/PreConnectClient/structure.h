@@ -12,7 +12,8 @@ typedef struct preconnectclient_thread_box_s
     preconnectclient_spare_t *ready_head;
     preconnectclient_spare_t *ready_tail;
     /* One owner-worker monotonic deadline for a delayed recovery trial. */
-    wtimer_t *retry_timer;
+    wtimer_t           *retry_timer;
+    local_idle_table_t *unused_spares;
     /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
     uint32_t connecting_count;
     uint32_t ready_count;
@@ -22,10 +23,8 @@ typedef struct preconnectclient_thread_box_s
 
 typedef struct preconnectclient_tstate_s
 {
-    idle_table_t *unused_spares;
-    atomic_bool   stopping;
-    uint32_t      minimum_unused;
-    uint32_t      unused_timeout_ms;
+    uint32_t minimum_unused;
+    uint32_t unused_timeout_ms;
 
     MSVC_ATTR_ALIGNED_16 preconnectclient_thread_box_t threadlocal_pool[] GNU_ATTR_ALIGNED_16;
 } preconnectclient_tstate_t;
@@ -43,7 +42,7 @@ struct preconnectclient_spare_s
     preconnectclient_spare_t      *prev;
     preconnectclient_spare_t      *ready_next;
     preconnectclient_spare_t      *ready_prev;
-    idle_item_t                   *idle_handle;
+    local_idle_item_t             *idle_handle;
     tunnel_t                      *t;
     line_t                        *u; /* owned, toward next */
     line_t                        *d; /* borrowed from prev once taken */
@@ -73,6 +72,8 @@ enum
     kTunnelStateSize                      = sizeof(preconnectclient_tstate_t),
     kLineStateSize                        = sizeof(preconnectclient_lstate_t),
     kPreConnectClientDefaultMinimumUnused = 4,
+    kPreConnectClientMaxMinimumUnused     = 64,
+    kPreConnectClientMaxOpening           = 4,
     kPreConnectClientDefaultUnusedTimeout = 30 * 1000,
     kPreConnectClientHeldBytes            = 64 * 1024,
     kPreConnectClientHeldCharge           = 256 * 1024,
@@ -85,7 +86,6 @@ WW_EXPORT void      preconnectclientTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t *preconnectclientTunnelCreate(node_t *node);
 
 void preconnectclientTunnelOnStart(tunnel_t *t);
-void preconnectclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -111,4 +111,5 @@ void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
 void preconnectclientMarkReady(preconnectclient_spare_t *spare);
 void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d);
 void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclient_close_origin_e origin);
-void preconnectclientOnUnusedSpareExpire(idle_item_t *item);
+void preconnectclientOnUnusedSpareExpire(local_idle_item_t *item);
+void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare);

@@ -35,8 +35,11 @@ once.
   that arrived meanwhile, in order.
 - `Pause` / `Resume` from the previous node before that point are kept and the
   latest one is replayed after `next` opens.
-- A line that sends no payload within `initial-idle-timeout-ms` is closed.
-  `next` never sees it.
+- A line that sends no payload before its monotonic
+  `initial-idle-timeout-ms` deadline is closed. Each worker maintains its own
+  waiting-line expiry table. If the expiry callback has not run yet, a first
+  payload at or after the deadline is still refused. `next` never sees that
+  line.
 
 ## Limits
 

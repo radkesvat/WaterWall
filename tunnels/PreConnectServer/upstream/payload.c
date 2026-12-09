@@ -43,6 +43,16 @@ void preconnectserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    /* Waiting state owns its deadline until expiry or worker drain.
+     * Check admission first: drain may already have detached that handle.
+     * Reject a late first payload even if the expiry timer has not run. */
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))) ||
+        getHRTimeUs() / 1000U >= ls->idle_handle->expire_at_ms)
+    {
+        lineReuseBuffer(l, buf);
+        preconnectserverCloseLineFromRefusal(t, l);
+        return;
+    }
     preconnectserverDetachIdleItem(ls);
     ls->phase = kPreConnectServerPhaseOpening;
     if (nextinitgateOpen(&ls->gate, t, l, buf, preconnectserverStillOpening) == kNextInitGateReady)
