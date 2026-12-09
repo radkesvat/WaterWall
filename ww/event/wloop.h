@@ -169,7 +169,10 @@ WW_EXPORT bool wloopQuiesceRequested(wloop_t *loop);
 /** Close normal event/timer/idle admission without waiting. */
 WW_EXPORT bool wloopCloseNormalAdmission(wloop_t *loop);
 
-/** Whether another normal callback root may begin on this loop. */
+/** Whether another normal callback root may begin on this loop.
+ * The caller must provide a non-NULL loop whose lifetime remains valid.
+ * This is a snapshot, not an admission lease.
+ */
 WW_EXPORT bool wloopNormalDispatchAllowed(wloop_t *loop);
 
 /** Settle loop-owned pending normal work after dispatch has returned. */

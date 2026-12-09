@@ -58,10 +58,7 @@ bool wloopCurrentThreadInNormalCallback(wloop_t *loop)
 
 bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
 {
-    if (loop == NULL || cb == NULL)
-    {
-        return false;
-    }
+    assert(loop != NULL && cb != NULL);
 
     const bool inherited = normal_callback_loop == loop;
     if (! inherited)
@@ -82,10 +79,8 @@ bool wloopInvokeNormalCallback(wloop_t *loop, wloop_callback_root_cb cb, void *c
 
 void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *context)
 {
-    if (loop == NULL || cb == NULL)
-    {
-        return;
-    }
+    assert(loop != NULL && cb != NULL);
+    discard loop;
 
     wloop_t *previous_loop = normal_callback_loop;
     normal_callback_loop   = NULL;
@@ -125,7 +120,8 @@ static void wloopWriteCallbackRoot(void *context)
 
 bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb)
 {
-    if (io == NULL || cb == NULL)
+    assert(io != NULL);
+    if (cb == NULL)
     {
         return false;
     }
@@ -136,16 +132,14 @@ bool wloopInvokeWriteCallback(wio_t *io, wwrite_cb cb)
 
 bool wloopNormalDispatchAllowed(wloop_t *loop)
 {
-    return loop != NULL && atomicLoadExplicit(&loop->normal_admission_open, memory_order_relaxed) &&
-           ! atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed);
+    assert(loop != NULL);
+    return LIKELY(atomicLoadExplicit(&loop->normal_admission_open, memory_order_relaxed) &&
+                  ! atomicLoadExplicit(&loop->stop_requested, memory_order_relaxed));
 }
 
 bool wloopNormalAdmissionBegin(wloop_t *loop)
 {
-    if (loop == NULL)
-    {
-        return false;
-    }
+    assert(loop != NULL);
 
     mutexLock(&loop->normal_admission_mutex);
     if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
@@ -158,6 +152,7 @@ bool wloopNormalAdmissionBegin(wloop_t *loop)
 
 void wloopNormalAdmissionEnd(wloop_t *loop)
 {
+    assert(loop != NULL);
     mutexUnlock(&loop->normal_admission_mutex);
 }
 
