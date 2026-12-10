@@ -60,13 +60,18 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32
     const idle_timer_stop_e stage = g_idle_timer_stop;
     g_idle_timer_stop             = kIdleTimerStopNone;
     if (stage == kIdleTimerStopBeforeAdd)
-        twfRequire(wloopNormalDispatchAllowed(loop) && wloopCloseNormalAdmission(loop),
-                   "failed to race idle timer add");
+    {
+        twfRequire(! wloopIsQuiescing(loop), "timer refusal fixture already quiesced");
+        wloopBeginQuiesce(loop);
+    }
     wtimer_t *timer = __real_wtimerAdd(loop, cb, timeout, repeat);
     if (stage == kIdleTimerStopBeforeAdd)
-        twfRequire(timer == NULL, "timer admission stayed open after refusal checkpoint");
+        twfRequire(timer == NULL, "quiescing owner admitted a timer");
     if (stage == kIdleTimerStopAfterAdd)
-        twfRequire(timer != NULL && wloopCloseNormalAdmission(loop), "failed to race idle table publication");
+    {
+        twfRequire(timer != NULL, "failed to create timer before exclusive quiescence");
+        wloopBeginQuiesce(loop);
+    }
     return timer;
 }
 
@@ -567,6 +572,8 @@ static void testInitAdmissionSettlement(void)
             twfRequire(lineIsAlive(existing) && old_table != NULL && pool->active_bindings_count == 1 &&
                            fixture.est_calls == 1 && wloopCloseNormalAdmission(fixture.env.loop),
                        "existing-table fixture did not establish its first borrowed line");
+            wloopBeginQuiesce(fixture.env.loop);
+            udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, wwLifecycleOwnedChildStop());
         }
         g_idle_timer_stop   = stage == 1   ? kIdleTimerStopBeforeAdd
                               : stage == 2 ? kIdleTimerStopAfterAdd
@@ -628,7 +635,7 @@ static void sendFinalPacketsAcrossStop(void *context)
 
 static void testFinalPacketBindingAdmission(void)
 {
-    twfSetCase("UDP final packet forwards on its existing binding and refuses a new peer");
+    twfSetCase("UDP final admitted packet callback finishes existing and new peer sends");
     test_fixture_t fixture;
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
     line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
@@ -645,11 +652,12 @@ static void testFinalPacketBindingAdmission(void)
     twfRequire(wloopInvokeNormalCallback(fixture.env.loop, sendFinalPacketsAcrossStop, &test),
                "failed to start final packet callback before stop");
     g_capture_wio_write = false;
-    twfRequire(g_captured_wio_write_calls == 1 && g_captured_wio_write_result == sizeof("existing binding") - 1 &&
-                   g_captured_wio_write_io == initial->socket->io && ls->bindings_head == initial &&
-                   ls->bindings_count == 1 && ts->worker_pools[0].active_bindings_count == 1 &&
-                   countOpenFileDescriptors() == fds,
-               "final payload lost its admitted binding or created a new binding");
+    twfRequire(g_captured_wio_write_calls == 2 && g_captured_wio_write_result == sizeof("no binding yet") - 1 &&
+                   g_captured_wio_write_io == initial->socket->io && ls->bindings_count == 2 &&
+                   ts->worker_pools[0].active_bindings_count == 2 && countOpenFileDescriptors() == fds &&
+                   ! wloopIsQuiescing(fixture.env.loop),
+               "stop request revoked part of the final packet callback");
+    wloopBeginQuiesce(fixture.env.loop);
     udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, wwLifecycleOwnedChildStop());
     wloopQuiesceNormalWork(fixture.env.loop);
     udpconnectorTunnelOnWorkerStop(fixture.connector, 0, wwLifecycleOwnedChildStop());

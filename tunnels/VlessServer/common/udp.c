@@ -20,10 +20,6 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
         return client_ls->udp_remote_line;
     }
 
-    /* Existing backends may receive final bytes; shutdown must not recreate them. */
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(client_l)))))
-        return NULL;
-
     assert(addresscontextHasPort(&client_ls->udp_target));
 
     line_t               *remote_l  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));

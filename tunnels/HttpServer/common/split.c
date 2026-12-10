@@ -648,13 +648,10 @@ static void splitCloseMain(tunnel_t *t, line_t *main_line, bool send_next_finish
     lineUnref(main_line);
 }
 
-static void splitRunPendingClose(struct list_head *pending, wloop_t *loop)
+static void splitRunPendingClose(struct list_head *pending)
 {
     while (! list_empty(pending))
     {
-        if (loop != NULL && UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-            break;
-
         httpserver_lstate_t *ls = list_first_entry(pending, httpserver_lstate_t, split_entry);
         tunnel_t            *t  = ls->tunnel;
         line_t              *l  = ls->line;
@@ -713,9 +710,7 @@ static void splitCloseDeferred(void *userdata)
     struct list_head           pending;
     list_init(&pending);
     list_splice_init(&worker->pending_close, &pending);
-    splitRunPendingClose(&pending, getCurrentWorkerLoop());
-    /* Stop must see older entries before any appended during this drain. */
-    list_splice_init(&pending, &worker->pending_close);
+    splitRunPendingClose(&pending);
 }
 
 void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
@@ -796,7 +791,7 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
         httpserverQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
         httpserverQueueClose(t, ls->line, kHttpServerSplitCloseFinish);
     }
-    splitRunPendingClose(&worker->pending_close, NULL);
+    splitRunPendingClose(&worker->pending_close);
 }
 
 static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
@@ -807,7 +802,7 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
     httpserver_tstate_t *ts  = tunnelGetState(t);
     assert(lineIsOnCurrentWorker(upload_line) && lineGetWID(download_line) == wid && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];
-    if (worker->stopping || ! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (worker->stopping)
     {
         return false;
     }

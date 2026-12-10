@@ -112,7 +112,7 @@ void workerMessageTimedDispatchTestSeam(worker_t *worker)
         return;
     }
 
-    require(wloopRequestQuiesce(worker->loop), "timed dispatch seam could not close normal admission");
+    require(wloopRequestQuiesce(worker->loop), "timed dispatch seam could not request quiescence");
 }
 
 static void workerLoopNestedCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)

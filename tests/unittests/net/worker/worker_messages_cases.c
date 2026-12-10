@@ -159,7 +159,7 @@ void testWorkerMessagePoolCrossWorkerReturn(void)
 }
 
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
-static void testTimedDispatchQuiescenceCleansExactlyOnce(void)
+static void testTimedDispatchRequestFinishesTurn(void)
 {
     probeReset();
     const uint32_t timers_before = getWorkerLoop(0)->ntimers;
@@ -170,25 +170,27 @@ static void testTimedDispatchQuiescenceCleansExactlyOnce(void)
             "failed to arm the timed dispatch quiescence fixture");
 
     wwSleepMS(2);
-    for (uint32_t attempt = 0; attempt < 100U && atomicLoadRelaxed(&g_probe.cleaned) == 0; ++attempt)
+    for (uint32_t attempt = 0; attempt < 100U && atomicLoadRelaxed(&g_probe.ran) == 0; ++attempt)
     {
         discard wloopProcessEvents(getWorkerLoop(0), 0);
     }
 
-    require(atomicLoadRelaxed(&g_probe.ran) == 0, "quiescence ran the timed task");
-    require(atomicLoadRelaxed(&g_probe.cleaned) == 1, "quiescence did not clean the timed task exactly once");
-    require(getWorkerLoop(0)->ntimers == timers_before, "quiescence retained the executing one-shot timer");
+    require(atomicLoadRelaxed(&g_probe.ran) == 1, "stop request interrupted the admitted timed task");
+    require(atomicLoadRelaxed(&g_probe.cleaned) == 0, "completed timed task also ran cancellation cleanup");
+    require(getWorkerLoop(0)->ntimers == timers_before, "final-turn timed task retained its one-shot timer");
+    discard wloopProcessEvents(getWorkerLoop(0), 0);
+    require(wloopIsQuiescing(getWorkerLoop(0)), "next owner checkpoint did not observe the timed-task stop request");
 }
 
 #if defined(HAS_UNIX_FORK)
-void testTimedDispatchQuiescenceInIsolatedProcess(void)
+void testTimedDispatchRequestInIsolatedProcess(void)
 {
     pid_t pid = fork();
     require(pid >= 0, "fork failed for timed dispatch quiescence case");
     if (pid == 0)
     {
         initTestGlobalState();
-        testTimedDispatchQuiescenceCleansExactlyOnce();
+        testTimedDispatchRequestFinishesTurn();
         shutdownTestGlobalState();
         _Exit(0);
     }
@@ -471,9 +473,14 @@ void testWorkerMessageHardSuccessorWakeFallback(void)
     worker_message_full_batch_probe_t probe;
     workerMessageFullBatchPrepare(&probe);
 
-    /* The blocker already owns the current drain root. Subsequent queue records
-     * therefore need a successor wake; force that publication to fail and
-     * prove the admitted root synchronously settles every remaining record. */
+    wevent_t unrelated;
+    memoryZero(&unrelated, sizeof(unrelated));
+    unrelated.cb       = workerMessageFullBatchUnrelatedEvent;
+    unrelated.userdata = &probe;
+    require(wloopPostEvent(getWorkerLoop(1), &unrelated), "failed to post the wake-fallback fairness event");
+
+    /* A failed successor wake preserves the backlog through a deferred
+     * next-turn continuation, giving unrelated work and stop checks a turn. */
     atomicStoreExplicit(&g_fail_wakeup_post, true, memory_order_release);
     atomicStoreExplicit(&probe.release_blocker, true, memory_order_release);
     waitForAtomicBool(&probe.complete, "hard successor-wake fallback did not settle all accepted messages");
@@ -483,16 +490,152 @@ void testWorkerMessageHardSuccessorWakeFallback(void)
             "hard successor-wake fallback changed worker-message FIFO order");
     require(atomicLoadExplicit(&probe.callbacks, memory_order_acquire) == probe.total,
             "hard successor-wake fallback lost or duplicated an accepted record");
+    require(atomicLoadExplicit(&probe.unrelated_after, memory_order_acquire) == kWorkerMessageDrainBatchSize,
+            "hard successor-wake fallback continued draining without yielding its bounded batch");
 }
 #endif
 
 #if defined(HAS_UNIX_FORK)
+typedef struct checkpoint_refusal_probe_s
+{
+    worker_message_submit_result_e result;
+    worker_message_cancel_reason_e reason;
+    unsigned int                   callbacks;
+    unsigned int                   cleanups;
+    bool                           timed;
+    bool                           retain;
+} checkpoint_refusal_probe_t;
+
+static void checkpointRefusalCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    checkpoint_refusal_probe_t *probe = arg1;
+    discard                     worker;
+    discard                     arg2;
+    discard                     arg3;
+    ++probe->callbacks;
+}
+
+static void checkpointRefusalCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    checkpoint_refusal_probe_t *probe = arg1;
+    discard                     arg2;
+    discard                     arg3;
+    probe->reason = reason;
+    ++probe->cleanups;
+}
+
+static WTHREAD_ROUTINE(checkpointRefusalPoster)
+{
+    checkpoint_refusal_probe_t *probes = userdata;
+    require(getWID() == kInvalidWID, "checkpoint poster inherited an owner-worker identity");
+    for (size_t i = 0; i < 4; ++i)
+    {
+        checkpoint_refusal_probe_t *probe = &probes[i];
+        if (probe->timed)
+        {
+            probe->result =
+                probe->retain ? sendWorkerMessageTimedRetainOnRefusal(0,
+                                                                      (WorkerMessageCallback) checkpointRefusalCallback,
+                                                                      checkpointRefusalCleanup,
+                                                                      60000,
+                                                                      probe,
+                                                                      NULL,
+                                                                      NULL)
+                              : sendWorkerMessageTimedWithCleanup(0,
+                                                                  (WorkerMessageCallback) checkpointRefusalCallback,
+                                                                  checkpointRefusalCleanup,
+                                                                  60000,
+                                                                  probe,
+                                                                  NULL,
+                                                                  NULL);
+        }
+        else
+        {
+            probe->result =
+                probe->retain
+                    ? sendWorkerMessageForceQueueRetainOnRefusal(0,
+                                                                 (WorkerMessageCallback) checkpointRefusalCallback,
+                                                                 checkpointRefusalCleanup,
+                                                                 probe,
+                                                                 NULL,
+                                                                 NULL)
+                    : sendWorkerMessageForceQueueWithCleanup(0,
+                                                             (WorkerMessageCallback) checkpointRefusalCallback,
+                                                             checkpointRefusalCleanup,
+                                                             probe,
+                                                             NULL,
+                                                             NULL);
+        }
+    }
+    return 0;
+}
+
+static void testCheckpointClosesMessageAdmission(void)
+{
+    worker_t *worker = getWorker(0);
+    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+            "checkpoint fixture could not publish its worker quiesce request");
+    require(atomicLoadRelaxed(&worker->message_admission_open),
+            "publishing the request closed message admission before the owner checkpoint");
+    require(! wloopIsQuiescing(worker->loop), "publishing the request changed the owner phase");
+
+    // Stop at the checkpoint itself, before workerPerformQuiesce closes resources.
+    // The empty worker queue forces any incorrectly admitted post to arm a wake.
+    discard wloopProcessEvents(worker->loop, 0);
+    require(wloopIsQuiescing(worker->loop), "checkpoint did not close the owner phase");
+    require(workerGetLifecycle(worker) == kWorkerLifecycleQuiesceRequested,
+            "checkpoint fixture advanced past the message-admission boundary");
+
+    checkpoint_refusal_probe_t probes[4] = {
+        {.timed = false, .retain = false},
+        {.timed = false, .retain = true},
+        {.timed = true, .retain = false},
+        {.timed = true, .retain = true},
+    };
+    wthread_t poster;
+    require(threadCreate(&poster, checkpointRefusalPoster, probes) == kWThreadErrorNone,
+            "failed to create the foreign checkpoint poster");
+    require(threadJoin(poster) == 0, "failed to join the foreign checkpoint poster");
+    for (size_t i = 0; i < ARRAY_SIZE(probes); ++i)
+    {
+        const checkpoint_refusal_probe_t *probe = &probes[i];
+        require(probe->callbacks == 0, "a message ran after the owner checkpoint");
+        require(probe->result == (probe->retain ? kWorkerMessageSubmitRejectedCallerRetains
+                                                : kWorkerMessageSubmitRejectedCleanupRan),
+                "checkpoint refusal reported the wrong ownership result");
+        require(probe->cleanups == (probe->retain ? 0U : 1U),
+                "checkpoint refusal violated exactly-once ownership settlement");
+        if (! probe->retain)
+            require(probe->reason == kWorkerMessageCancelAdmissionClosed,
+                    "effective quiescence was misreported as a hard enqueue failure");
+    }
+    require(! atomicLoadRelaxed(&worker->message_admission_open),
+            "normal phase closed while the worker-message gate remained open");
+}
+
+void testCheckpointClosesMessageAdmissionInIsolatedProcess(void)
+{
+    pid_t pid = fork();
+    require(pid >= 0, "fork failed for checkpoint message-admission case");
+    if (pid == 0)
+    {
+        initTestGlobalState();
+        testCheckpointClosesMessageAdmission();
+        shutdownTestGlobalState();
+        _Exit(0);
+    }
+
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "waitpid failed for checkpoint message-admission case");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "checkpoint message-admission child failed");
+}
+
 typedef struct local_batch_cleanup_probe_s
 {
     worker_t    *worker;
     unsigned int stopper_runs;
-    unsigned int victim_runs;
-    unsigned int victim_cleanups;
+    unsigned int final_batch_runs;
+    unsigned int pending_cleanups;
     unsigned int nested_runs;
     unsigned int nested_cleanups;
     bool         cleanup_saw_normal_authority;
@@ -513,8 +656,43 @@ static void localBatchNestedCleanup(void *arg1, void *arg2, void *arg3, worker_m
     discard                      arg2;
     discard                      arg3;
     require(reason == kWorkerMessageCancelAdmissionClosed,
-            "local-batch cleanup re-entry used the wrong cancellation reason");
+            "pending cleanup re-entry used the wrong cancellation reason");
     ++probe->nested_cleanups;
+}
+
+static void localBatchFinalCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    local_batch_cleanup_probe_t *probe = arg1;
+    discard                      worker;
+    discard                      arg2;
+    discard                      arg3;
+    ++probe->final_batch_runs;
+}
+
+static void localBatchPendingCallback(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard worker;
+    discard arg1;
+    discard arg2;
+    discard arg3;
+    require(false, "work queued during the final turn ran past the next stop checkpoint");
+}
+
+static void localBatchPendingCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    local_batch_cleanup_probe_t *probe = arg1;
+    discard                      arg2;
+    discard                      arg3;
+
+    require(reason == kWorkerMessageCancelQuiesced, "pending final-turn work used the wrong cancellation reason");
+    ++probe->pending_cleanups;
+    probe->cleanup_saw_normal_authority |= wloopCurrentThreadInNormalCallback(probe->worker->loop);
+    sendWorkerMessageWithCleanup(probe->worker->wid,
+                                 (WorkerMessageCallback) localBatchNestedCallback,
+                                 localBatchNestedCleanup,
+                                 probe,
+                                 NULL,
+                                 NULL);
 }
 
 static void localBatchStopper(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -524,72 +702,74 @@ static void localBatchStopper(worker_t *worker, void *arg1, void *arg2, void *ar
     discard                      arg3;
 
     ++probe->stopper_runs;
-    workerMessagesCloseAdmission(worker);
-    require(wloopCloseNormalAdmission(worker->loop), "local-batch stopper could not close normal admission");
+    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+            "final-batch stopper could not request worker quiescence");
+    require(! wloopIsQuiescing(worker->loop), "stop request closed the currently admitted turn");
+    require(sendWorkerMessageForceQueueWithCleanup(worker->wid,
+                                                   (WorkerMessageCallback) localBatchPendingCallback,
+                                                   localBatchPendingCleanup,
+                                                   probe,
+                                                   NULL,
+                                                   NULL) == kWorkerMessageSubmitAccepted,
+            "final turn refused a queued submission after requesting stop");
+    require(sendWorkerMessageTimedWithCleanup(worker->wid,
+                                              (WorkerMessageCallback) localBatchPendingCallback,
+                                              localBatchPendingCleanup,
+                                              60000U,
+                                              probe,
+                                              NULL,
+                                              NULL) == kWorkerMessageSubmitAccepted,
+            "final turn refused a timed submission after requesting stop");
 }
 
-static void localBatchVictim(worker_t *worker, void *arg1, void *arg2, void *arg3)
-{
-    local_batch_cleanup_probe_t *probe = arg1;
-    discard                      worker;
-    discard                      arg2;
-    discard                      arg3;
-    ++probe->victim_runs;
-}
-
-static void localBatchVictimCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
-{
-    local_batch_cleanup_probe_t *probe = arg1;
-    discard                      arg2;
-    discard                      arg3;
-
-    require(reason == kWorkerMessageCancelQuiesced, "local-batch victim used the wrong cancellation reason");
-    ++probe->victim_cleanups;
-    probe->cleanup_saw_normal_authority = wloopCurrentThreadInNormalCallback(probe->worker->loop);
-    sendWorkerMessageWithCleanup(probe->worker->wid,
-                                 (WorkerMessageCallback) localBatchNestedCallback,
-                                 localBatchNestedCleanup,
-                                 probe,
-                                 NULL,
-                                 NULL);
-}
-
-static void testLocalBatchCleanupCannotReadmitMessages(void)
+static void testFinalBatchAndPendingCleanup(void)
 {
     local_batch_cleanup_probe_t probe = {.worker = getWorker(0)};
 
     require(sendWorkerMessageForceQueueWithCleanup(
                 0, (WorkerMessageCallback) localBatchStopper, NULL, &probe, NULL, NULL) == kWorkerMessageSubmitAccepted,
-            "failed to queue the local-batch stopper");
+            "failed to queue the final-batch stopper");
     require(sendWorkerMessageForceQueueWithCleanup(
-                0, (WorkerMessageCallback) localBatchVictim, localBatchVictimCleanup, &probe, NULL, NULL) ==
+                0, (WorkerMessageCallback) localBatchFinalCallback, NULL, &probe, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
-            "failed to queue the local-batch victim");
+            "failed to queue the final-batch continuation");
+#ifdef WW_WORKER_MESSAGE_LINK_WRAP
+    /* Force the final-turn backlog onto the deferred retry path. Quiescence
+     * must cancel the retry before freeing its embedded queue record. */
+    atomicStoreExplicit(&g_fail_wakeup_post, true, memory_order_release);
+#endif
+    discard wloopProcessEvents(probe.worker->loop, 0);
+    require(probe.stopper_runs == 1 && probe.final_batch_runs == 1,
+            "stop request interrupted callbacks in the admitted worker-message batch");
+    require(probe.pending_cleanups == 0, "pending work was canceled before the turn finished");
 
     discard wloopProcessEvents(probe.worker->loop, 0);
-    require(probe.stopper_runs == 1, "local-batch stopper did not run exactly once");
-    require(probe.victim_runs == 0, "local-batch victim ran after quiescence");
-    require(probe.victim_cleanups == 1, "local-batch victim cleanup did not run exactly once");
-    require(! probe.cleanup_saw_normal_authority, "local-batch cancellation inherited normal callback authority");
-    require(probe.nested_runs == 0, "local-batch cancellation re-admitted a same-worker callback inline");
-    require(probe.nested_cleanups == 1, "local-batch cancellation re-entry was not refused and cleaned exactly once");
+    require(wloopIsQuiescing(probe.worker->loop), "the next owner checkpoint did not enter quiescence");
+    workerPerformQuiesce(probe.worker, testShutdownContext());
+#ifdef WW_WORKER_MESSAGE_LINK_WRAP
+    atomicStoreExplicit(&g_fail_wakeup_post, false, memory_order_release);
+#endif
+    require(probe.pending_cleanups == 2, "queued and timed final-turn work did not each cancel exactly once");
+    require(! probe.cleanup_saw_normal_authority, "pending cancellation inherited normal callback authority");
+    require(probe.nested_runs == 0 && probe.nested_cleanups == 2,
+            "cancellation re-entry was not refused and settled after the effective closure");
 }
 
-void testLocalBatchCleanupCannotReadmitInIsolatedProcess(void)
+void testFinalBatchAndPendingCleanupInIsolatedProcess(void)
 {
     pid_t pid = fork();
-    require(pid >= 0, "fork failed for local-batch cancellation authority case");
+    require(pid >= 0, "fork failed for final-batch cancellation case");
     if (pid == 0)
     {
         initTestGlobalState();
-        testLocalBatchCleanupCannotReadmitMessages();
+        testFinalBatchAndPendingCleanup();
         shutdownTestGlobalState();
         _Exit(0);
     }
 
     int status = 0;
-    require(waitpid(pid, &status, 0) == pid, "waitpid failed for local-batch cancellation authority case");
-    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "local-batch cancellation authority child failed");
+    require(waitpid(pid, &status, 0) == pid, "waitpid failed for final-batch cancellation case");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "final-batch cancellation child failed");
 }
 
 enum
@@ -615,8 +795,7 @@ static void localBatchPositionCallback(worker_t *worker, void *arg1, void *arg2,
     ++probe->started;
     if (position == probe->stopper_position)
     {
-        workerMessagesCloseAdmission(worker);
-        require(wloopCloseNormalAdmission(worker->loop), "local-batch position stopper could not close admission");
+        require(wloopRequestQuiesce(worker->loop), "local-batch position stopper could not request quiescence");
     }
 }
 
@@ -650,10 +829,11 @@ static void testLocalBatchQuiescencePosition(uint32_t stopper_position)
     }
     discard wloopProcessEvents(probe.worker->loop, 0);
 
-    require(probe.started == stopper_position + 1U,
-            "local-batch quiescence started a callback after its configured closure position");
-    require(probe.cleanups == kLocalBatchPositionRecords - probe.started,
-            "local-batch quiescence did not clean the exact unstarted suffix");
+    require(probe.started == kLocalBatchPositionRecords,
+            "stop request interrupted the admitted batch at its configured request position");
+    require(probe.cleanups == 0, "completed final-batch records also ran cancellation cleanup");
+    discard wloopProcessEvents(probe.worker->loop, 0);
+    require(wloopIsQuiescing(probe.worker->loop), "next checkpoint did not observe the final-batch stop request");
 }
 
 void testLocalBatchQuiescencePositionsInIsolatedProcess(void)

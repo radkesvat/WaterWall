@@ -908,7 +908,10 @@ static void caseServerSiblingFinish(server_sibling_mode_t mode)
     f.original_server_close = f.lanes[1].server;
     f.server_close_active   = true;
     if (mode == kSiblingAdmissionClosed)
+    {
         discard wloopRequestQuiesce(f.env.loop);
+        wloopBeginQuiesce(f.env.loop);
+    }
     tunnelNextUpStreamFinish(f.server_middle, f.original_server_close);
     twfRequire(lineIsAlive(f.original_server_close), "server Stripe destroyed its borrowed original transport");
     tunnelPrevDownStreamFinish(f.server_middle, f.original_server_close);
@@ -1392,19 +1395,21 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
 
 static void caseStripeTimerAdmission(bool client)
 {
-    twfSetCase(client ? "quiescence during the first Stripe client timer registration"
-                      : "quiescence during the first Stripe server timer registration");
+    twfSetCase(client ? "stop request during the first Stripe client timer registration"
+                      : "stop request during the first Stripe server timer registration");
     setup(1);
     /* Client Init registers its timer first, then initializes the server carrier. */
     timers_until_quiesce = client ? 1 : 2;
     tunnelNextUpStreamInit(f.application, f.client_main);
-    twfRequire(timers_until_quiesce == 0 && ! wloopNormalDispatchAllowed(f.env.loop),
-               "fixture did not close admission during the selected timer registration");
-    pump(SIZE_MAX);
-    twfRequire(f.lane_count == (client ? 0U : 1U) && f.backend_inits == 0 && f.app_finishes == 1 &&
-                   ! lineIsAlive(f.client_main),
-               "first timer admission refusal left a group alive or opened the backend");
+    twfRequire(timers_until_quiesce == 0 && wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+               "selected timer registration did not leave a pending request in the active owner phase");
+    twfRequire(f.lane_count == 1 && f.backend_inits == 0 && f.app_finishes == 0 && lineIsAlive(f.client_main) &&
+                   wloopNTimers(f.env.loop) != 0,
+               "stop request interrupted the admitted Stripe Init or its timer publication");
+    wloopQuiesceNormalWork(f.env.loop);
     teardown();
+    twfRequire(f.app_finishes == 1 && f.backend_inits == 0,
+               "worker Stop failed to settle the final-turn Stripe group before backend admission");
 }
 
 static void caseStripePreReadyFinish(void)

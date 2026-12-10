@@ -715,7 +715,10 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
     split_close_capture_t               capture = {0};
     line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
     if (timer_refused || server_stops_first)
-        twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
+    {
+        twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not request test-loop quiescence");
+        wloopBeginQuiesce(fixture.env.loop);
+    }
     if (! server_stops_first)
     {
         capture.originating_close = true;

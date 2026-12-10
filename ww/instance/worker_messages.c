@@ -49,6 +49,8 @@ struct worker_message_queue_s
 {
     worker_msg_deque_t queued;
     struct list_head   timed;
+    /* Owner-local continuation used when the successor wake cannot be posted. */
+    wloop_deferred_t drain_retry;
     /* Protected by worker_t::control_mutex. True while a drain root is queued
      * or executing; this is distinct from wloop_t::wakeup_pending. */
     bool wakeup_pending;
@@ -58,7 +60,7 @@ static void workerMessageReceived(wevent_t *ev);
 
 #ifdef WW_WORKER_MESSAGE_TEST_SEAM
 static worker_message_enqueue_test_failure_e g_worker_message_enqueue_failure;
-static atomic_bool                           g_worker_message_close_timer_install_admission;
+static atomic_bool                           g_worker_message_request_timer_install_quiesce;
 
 size_t workerMessagesTestQueueCapacity(worker_t *worker)
 {
@@ -75,9 +77,9 @@ void workerMessagesEnqueueTestSetFailure(worker_message_enqueue_test_failure_e f
     g_worker_message_enqueue_failure = failure;
 }
 
-void workerMessagesTimerInstallTestCloseAdmission(void)
+void workerMessagesTimerInstallTestRequestQuiesce(void)
 {
-    atomicStoreExplicit(&g_worker_message_close_timer_install_admission, true, memory_order_release);
+    atomicStoreExplicit(&g_worker_message_request_timer_install_quiesce, true, memory_order_release);
 }
 
 static bool workerMessagesEnqueueTestRefuse(worker_message_enqueue_test_failure_e failure)
@@ -90,9 +92,9 @@ static bool workerMessagesEnqueueTestRefuse(worker_message_enqueue_test_failure_
     return true;
 }
 
-static bool workerMessagesTimerInstallTestShouldCloseAdmission(void)
+static bool workerMessagesTimerInstallTestShouldRequestQuiesce(void)
 {
-    return atomicExchangeExplicit(&g_worker_message_close_timer_install_admission, false, memory_order_acq_rel);
+    return atomicExchangeExplicit(&g_worker_message_request_timer_install_quiesce, false, memory_order_acq_rel);
 }
 #else
 static bool workerMessagesEnqueueTestRefuse(int failure)
@@ -244,134 +246,82 @@ static bool workerMessagePostWakeup(worker_t *worker, wloop_t *loop)
     return wloopPostEvent(loop, &ev);
 }
 
-typedef struct worker_message_cleanup_batch_context_s
-{
-    queued_worker_msg_t           *batch;
-    size_t                         first;
-    size_t                         count;
-    worker_message_cancel_reason_e reason;
-} worker_message_cleanup_batch_context_t;
+static void workerMessageDrainQueue(worker_t *worker);
 
-static void workerMessageCleanupLocalBatchRoot(void *context)
+static void workerMessageDrainRetry(void *context)
 {
-    worker_message_cleanup_batch_context_t *cleanup_context = context;
-
-    for (size_t i = cleanup_context->first; i < cleanup_context->count; ++i)
-    {
-        runQueuedWorkerMessageCleanup(&cleanup_context->batch[i], cleanup_context->reason);
-    }
+    workerMessageDrainQueue(context);
 }
 
-static void workerMessageCleanupLocalBatch(wloop_t *loop, queued_worker_msg_t *batch, size_t first, size_t count,
-                                           worker_message_cancel_reason_e reason)
+static void workerMessageCancelDrainRetry(worker_message_queue_t *queue)
 {
-    worker_message_cleanup_batch_context_t context = {
-        .batch  = batch,
-        .first  = first,
-        .count  = count,
-        .reason = reason,
-    };
-
-    /* A drain callback carries normal authority for already-admitted work.
-     * Cancellation cleanup does not: clear that inherited authority so cleanup
-     * cannot execute a same-worker submission inline after quiescence. */
-    wloopInvokeControlCallback(loop, workerMessageCleanupLocalBatchRoot, &context);
+    if (queue->drain_retry.loop != NULL)
+    {
+        const bool canceled = wloopDeferCancel(queue->drain_retry.loop, &queue->drain_retry);
+        assert(canceled);
+        discard canceled;
+    }
 }
 
 static void workerMessageDrainQueue(worker_t *worker)
 {
-    /* Queued callbacks are written assuming they run on their target worker. */
     assert(currentThreadOwnsWorker(worker->wid));
 
-    for (;;)
+    queued_worker_msg_t batch[kWorkerMessageDrainBatchSize];
+    size_t              batch_count = 0;
+
+    mutexLock(&worker->control_mutex);
+    worker_message_queue_t *queue = worker->message_queue;
+    wloop_t                *loop  = worker->loop;
+    if (UNLIKELY(queue == NULL || loop == NULL))
     {
-        queued_worker_msg_t batch[kWorkerMessageDrainBatchSize];
-        size_t              batch_count = 0;
-
-        mutexLock(&worker->control_mutex);
-        worker_message_queue_t *queue = worker->message_queue;
-        wloop_t                *loop  = worker->loop;
-        if (UNLIKELY(queue == NULL || loop == NULL))
-        {
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-        if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-        {
-            queue->wakeup_pending = false;
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-
-        while (batch_count < ARRAY_SIZE(batch) && ! worker_msg_deque_t_is_empty(&queue->queued))
-        {
-            batch[batch_count++] = worker_msg_deque_t_pull_front(&queue->queued);
-        }
-        if (batch_count == 0)
-        {
-            queue->wakeup_pending = false;
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-        /* Keep wakeup_pending set while this local snapshot executes. A
-         * producer therefore cannot create a second concurrent drain root. */
         mutexUnlock(&worker->control_mutex);
-
-        size_t i = 0;
-        for (; i < batch_count; ++i)
-        {
-            /* The drain root itself may have been admitted before closure, but
-             * later records in its snapshot are independent callback roots. */
-            if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-            {
-                workerMessageCleanupLocalBatch(loop, batch, i, batch_count, kWorkerMessageCancelQuiesced);
-                break;
-            }
-
-            batch[i].base.callback(worker, batch[i].base.arg1, batch[i].base.arg2, batch[i].base.arg3);
-            batch[i].cleanup = NULL;
-        }
-
-        mutexLock(&worker->control_mutex);
-        if (UNLIKELY(worker->message_queue != queue || worker->loop != loop))
-        {
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-        if (worker_msg_deque_t_is_empty(&queue->queued))
-        {
-            queue->wakeup_pending = false;
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-        if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-        {
-            queue->wakeup_pending = false;
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-
-        /* A successor is deliberately appended at the loop tail. That gives
-         * ready I/O, timers, control work, and existing custom events a turn
-         * between bounded worker-message snapshots. */
-        if (LIKELY(workerMessagePostWakeup(worker, loop)))
-        {
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-
-        if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-        {
-            queue->wakeup_pending = false;
-            mutexUnlock(&worker->control_mutex);
-            return;
-        }
-
-        /* A hard wake failure cannot revoke already accepted work. Preserve
-         * ownership and make progress from the admitted current callback; this
-         * rare fallback intentionally trades fairness for settlement. */
-        mutexUnlock(&worker->control_mutex);
+        return;
     }
+    while (batch_count < ARRAY_SIZE(batch) && ! worker_msg_deque_t_is_empty(&queue->queued))
+    {
+        batch[batch_count++] = worker_msg_deque_t_pull_front(&queue->queued);
+    }
+    if (batch_count == 0)
+    {
+        queue->wakeup_pending = false;
+        mutexUnlock(&worker->control_mutex);
+        return;
+    }
+    /* Keep wakeup_pending set until this bounded snapshot finishes. New
+     * submissions belong to a successor turn and cannot extend this batch. */
+    mutexUnlock(&worker->control_mutex);
+
+    for (size_t i = 0; i < batch_count; ++i)
+    {
+        batch[i].base.callback(worker, batch[i].base.arg1, batch[i].base.arg2, batch[i].base.arg3);
+        batch[i].cleanup = NULL;
+    }
+
+    mutexLock(&worker->control_mutex);
+    if (UNLIKELY(worker->message_queue != queue || worker->loop != loop))
+    {
+        mutexUnlock(&worker->control_mutex);
+        return;
+    }
+    if (worker_msg_deque_t_is_empty(&queue->queued))
+    {
+        queue->wakeup_pending = false;
+        mutexUnlock(&worker->control_mutex);
+        return;
+    }
+
+    /* The successor normally joins the loop's custom-event tail. A failed
+     * wake uses an owner-local next-turn continuation, so accepted ownership
+     * remains in the queue without preventing the next stop checkpoint. */
+    if (! workerMessagePostWakeup(worker, loop) &&
+        UNLIKELY(! wloopDefer(loop, &queue->drain_retry, workerMessageDrainRetry, worker)))
+    {
+        mutexUnlock(&worker->control_mutex);
+        LOGF("worker message drain could not preserve its next-turn continuation");
+        abortProgramNow(1);
+    }
+    mutexUnlock(&worker->control_mutex);
 }
 
 void workerMessagesCloseAdmissionLocked(worker_t *worker)
@@ -466,6 +416,8 @@ bool workerMessagesOpenAdmission(worker_t *worker)
 
     mutexLock(&worker->control_mutex);
     const bool ready = worker->loop != NULL && worker->message_queue != NULL &&
+                       (worker->loop->message_owner == NULL || worker->loop->message_owner == worker) &&
+                       ! wloopIsQuiescing(worker->loop) &&
                        ! atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed) &&
                        atomicLoadExplicit(&worker->lifecycle, memory_order_relaxed) ==
                            (w_atomic_int_value_t) kWorkerLifecycleInitialized &&
@@ -475,6 +427,7 @@ bool workerMessagesOpenAdmission(worker_t *worker)
         mutexUnlock(&worker->control_mutex);
         return false;
     }
+    worker->loop->message_owner = worker;
     atomicStoreExplicit(&worker->message_admission_open, true, memory_order_relaxed);
     mutexUnlock(&worker->control_mutex);
     return true;
@@ -488,8 +441,14 @@ void workerMessagesCloseAdmissionAndDetach(worker_t *worker, wloop_t **loop, wor
 
     mutexLock(&worker->control_mutex);
     workerMessagesCloseAdmissionLocked(worker);
-    *loop                 = worker->loop;
-    *queue                = worker->message_queue;
+    if (worker->message_queue != NULL)
+    {
+        workerMessageCancelDrainRetry(worker->message_queue);
+    }
+    *loop  = worker->loop;
+    *queue = worker->message_queue;
+    if (*loop != NULL)
+        (*loop)->message_owner = NULL;
     worker->loop          = NULL;
     worker->message_queue = NULL;
     mutexUnlock(&worker->control_mutex);
@@ -502,6 +461,7 @@ static void workerMessagesTakePending(worker_message_queue_t *queue, worker_msg_
     assert(queued != NULL);
     assert(timed != NULL);
 
+    workerMessageCancelDrainRetry(queue);
     *queued = worker_msg_deque_t_move(&queue->queued);
     list_splice_init(&queue->timed, timed);
     for (struct list_node *node = timed->next; node != timed; node = node->next)
@@ -783,14 +743,6 @@ static void runTimedTask(wtimer_t *timer)
     workerTimedMessageUnlinkLocked(queue, timed_msg);
     mutexUnlock(&worker->control_mutex);
 
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-    {
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
-        cleanupTimedWorkerMessage(timed_msg, kWorkerMessageCancelQuiesced);
-        return;
-    }
-
     WorkerMessageCallback cb = timed_msg->task.base.callback;
     cb(worker, timed_msg->task.base.arg1, timed_msg->task.base.arg2, timed_msg->task.base.arg3);
 
@@ -814,7 +766,7 @@ static bool setupTimedTaskChecked(worker_t *worker, void *arg1, void *arg2, void
     worker_message_queue_t *queue = worker->message_queue;
     wloop_t                *loop  = worker->loop;
     if (UNLIKELY(! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed) || loop == NULL ||
-                 queue == NULL || ! wloopNormalDispatchAllowed(loop)))
+                 queue == NULL))
     {
         mutexUnlock(&worker->control_mutex);
         if (retain_on_refusal)
@@ -829,9 +781,9 @@ static bool setupTimedTaskChecked(worker_t *worker, void *arg1, void *arg2, void
     }
 
 #ifdef WW_WORKER_MESSAGE_TEST_SEAM
-    if (workerMessagesTimerInstallTestShouldCloseAdmission())
+    if (workerMessagesTimerInstallTestShouldRequestQuiesce())
     {
-        discard wloopCloseNormalAdmission(loop);
+        discard wloopRequestQuiesce(loop);
     }
 #endif
 

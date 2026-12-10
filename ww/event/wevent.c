@@ -254,17 +254,9 @@ void wioFree(wio_t *io)
     if (io == NULL || io->destroy)
         return;
 #ifdef EVENT_IOCP
-    if (io->loop != NULL && io->io_slot >= 0 && io->io_slot < (int) io->loop->ios.maxsize &&
-        io->loop->ios.ptr[io->io_slot] == io)
-    {
-        io->loop->ios.ptr[io->io_slot] = NULL;
-    }
-    /*
-     * A pending-list node, a dequeued completion, or wioClose itself may still
-     * hold this address even when no operation record is live. Detach first so
-     * descriptor reuse cannot discover the same object, then route every native
-     * IOCP free through the common finalization predicate.
-     */
+    /* Keep descriptor lookup attached through the close callback. The common
+     * retire path detaches only after native descriptor release, then waits for
+     * pending dispatch and operation records before returning io to the pool. */
     io->destroy                = 1;
     io->iocp_deferred_finalize = 1;
     wioClose(io);

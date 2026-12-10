@@ -62,7 +62,7 @@ static fixture_t                 *active;
 static uint64_t                   now_us;
 static unsigned                   timer_add_calls, timer_reset_calls;
 static uint32_t                   timer_reset_ms;
-static bool                       close_admission_before_timer_add, refuse_timer_reset;
+static bool                       request_stop_before_timer_add, refuse_timer_reset;
 static nghttp2_session_callbacks *published_callbacks;
 
 /* Session creation may read the published node table, but must never rewrite it.
@@ -97,9 +97,9 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_ms, uint32_t repeat)
 {
     ++timer_add_calls;
-    if (close_admission_before_timer_add)
+    if (request_stop_before_timer_add)
     {
-        twfRequire(wloopNormalDispatchAllowed(loop), "timer seam must run after the positive close admission check");
+        twfRequire(! wloopIsQuiescing(loop), "timer seam must run within the active owner phase");
         wloopCloseNormalAdmission(loop);
     }
     return __real_wtimerAdd(loop, callback, timeout_ms, repeat);
@@ -278,7 +278,7 @@ static void setupFixture(fixture_t *f, const char *json)
     published_callbacks = NULL;
     now_us              = UINT64_C(1000123456);
     timer_add_calls = timer_reset_calls = 0;
-    close_admission_before_timer_add = refuse_timer_reset = false;
+    request_stop_before_timer_add = refuse_timer_reset = false;
     twfWorkerEnvSetup(&f->env, 65536, 96);
     f->context_master = masterpoolCreateWithCapacity(8);
     f->contexts       = genericpoolCreateWithDefaultAllocatorAndCapacity(f->context_master, sizeof(context_t), 8);
@@ -372,15 +372,17 @@ static void teardown(fixture_t *f)
     active = NULL;
 }
 
-static void caseOwnedTransportInitAfterAdmissionCloses(bool split)
+static void caseOwnedTransportInitAfterWorkerStop(bool split)
 {
-    twfSetCase(split ? "HttpClient refuses split creation after owner admission closes"
-                     : "HttpClient refuses HTTP/2 carrier creation after owner admission closes");
+    twfSetCase(split ? "HttpClient refuses split creation after component WorkerStop"
+                     : "HttpClient refuses HTTP/2 carrier creation after component WorkerStop");
     fixture_t f;
     setupFixture(&f,
                  split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
                        : "{\"host\":\"unit.test\",\"http-version\":2}");
     wloopCloseNormalAdmission(f.env.loop);
+    wloopBeginQuiesce(f.env.loop);
+    f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     httpclientTunnelUpStreamInit(f.http, f.line);
     httpclient_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(! lineIsAlive(f.line) && f.carrier == NULL && f.trace.next_init == 0 && f.trace.next_finish == 0 &&
@@ -1123,12 +1125,12 @@ static void caseHttp2DeadlineDuringSynchronousOutput(void)
 
 static void caseHttp2DrainTimerFailure(unsigned failure)
 {
-    twfSetCase(failure == 0   ? "HttpClient timer admission refusal closes a blocked upload"
+    twfSetCase(failure == 0   ? "HttpClient pending stop allows the final-turn drain timer to arm"
                : failure == 1 ? "HttpClient early timer preserves the original upload deadline"
                               : "HttpClient early timer reset refusal closes a blocked upload");
     fixture_t f;
     setupBlockedUpload(&f);
-    close_admission_before_timer_add = failure == 0;
+    request_stop_before_timer_add = failure == 0;
     finishApplication(&f);
     if (failure != 0)
     {
@@ -1147,14 +1149,17 @@ static void caseHttp2DrainTimerFailure(unsigned failure)
             advanceClock(&f, deadline * 1000 + 1000);
         }
     }
-    requireCarrierClosed(&f, 1);
     if (failure == 0)
     {
-        twfRequire(timer_add_calls == 1 && f.trace.prev_finish == 0,
-                   "refused close deadline did not settle the detached application exactly once");
+        httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+        twfRequire(timer_add_calls == 1 && f.trace.prev_finish == 0 && lineIsAlive(f.carrier) &&
+                       ls->close_drain_timer != NULL && wloopQuiesceRequested(f.env.loop) &&
+                       ! wloopIsQuiescing(f.env.loop),
+                   "pending stop request interrupted publication of the final-turn drain timer");
         wloopQuiesceNormalWork(f.env.loop);
         f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     }
+    requireCarrierClosed(&f, 1);
     teardown(&f);
 }
 
@@ -1465,8 +1470,8 @@ int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "fixture random initialization failed");
     frandInit();
-    caseOwnedTransportInitAfterAdmissionCloses(false);
-    caseOwnedTransportInitAfterAdmissionCloses(true);
+    caseOwnedTransportInitAfterWorkerStop(false);
+    caseOwnedTransportInitAfterWorkerStop(true);
     const uint32_t sizes[] = {0, 5, kH1BodyLimit, kH1BodyLimit + 1, kLargeBody};
     for (size_t i = 0; i < ARRAY_SIZE(sizes); ++i)
     {

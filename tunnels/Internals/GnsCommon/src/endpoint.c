@@ -69,8 +69,7 @@ static void endpointSignal(tunnel_t *t, line_t *line, TunnelFlowRoutineEst signa
 
 static bool endpointAdmissionOpen(const gns_endpoint_tstate_t *ts, wid_t wid)
 {
-    return quiescenceGateIsActive(&ts->port_admission) && ! ts->workers[wid].quiescing &&
-           wloopNormalDispatchAllowed(getWorkerLoop(wid));
+    return quiescenceGateIsActive(&ts->port_admission) && ! ts->workers[wid].quiescing;
 }
 
 /* Session callbacks. They run after the GNS call has returned. */

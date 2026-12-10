@@ -67,8 +67,7 @@ static void endpointSignal(tunnel_t *t, line_t *line, TunnelFlowRoutineEst signa
 
 static bool endpointAdmissionOpen(const enet_endpoint_tstate_t *ts, wid_t wid)
 {
-    return ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[wid].quiescing &&
-           wloopNormalDispatchAllowed(getWorkerLoop(wid));
+    return ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[wid].quiescing;
 }
 
 /* Session callbacks. They run after the ENet call has returned. */

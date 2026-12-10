@@ -38,7 +38,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessServer)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(vmess_runtime_test VmessServer)
   target_link_options(vmess_runtime_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=gettimeofday"
-    "-Wl,--wrap=vmessAuthIdCheck")
+    "-Wl,--wrap=vmessAuthIdCheck" "-Wl,--wrap=wloopPostEvent")
   target_link_libraries(vmess_runtime_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests vmess_runtime_test)
   add_waterwall_unit_test(waterwall.vmess_runtime_unit vmess_runtime_test

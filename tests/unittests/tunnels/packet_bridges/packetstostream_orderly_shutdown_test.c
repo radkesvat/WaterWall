@@ -26,7 +26,7 @@
 // ---------------------------------------------------------------------------
 
 static bool         g_timer_fails                  = false;
-static bool         g_timer_reset_closes_admission = false;
+static bool         g_timer_reset_requests_stop    = false;
 static bool         g_timer_reset_was_pending;
 static unsigned int g_recreate_refusals;
 static unsigned int g_recreate_submissions;
@@ -74,10 +74,10 @@ unsigned long long __wrap_getHRTimeUs(void)
 bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 {
     g_timer_reset_was_pending = timer->pending;
-    if (g_timer_reset_closes_admission)
+    if (g_timer_reset_requests_stop)
     {
-        g_timer_reset_closes_admission = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to close admission before timer reset");
+        g_timer_reset_requests_stop = false;
+        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -778,9 +778,9 @@ static void caseTimeoutTimerFailure(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseTimeoutTimerReuseFailure(void)
+static void caseTimeoutTimerReuseAfterStopRequest(void)
 {
-    twfSetCase("packetstostream sensitive timeout timer reuse failure");
+    twfSetCase("packetstostream final admitted heartbeat reuses its timer after a stop request");
     tosResetProcessApi(true);
 
     packetstostream_fixture_t fixture;
@@ -788,28 +788,28 @@ static void caseTimeoutTimerReuseFailure(void)
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
     deliverPong(&fixture, fixture.stream_line);
-    twfRequire(fixture.timeout_timer_slot[0] != NULL && ! ls->awaiting_pong,
-               "a completed heartbeat must leave a timer to reuse");
+    wtimer_t *timeout = fixture.timeout_timer_slot[0];
+    twfRequire(timeout != NULL && ! ls->awaiting_pong, "a completed heartbeat must leave a timer to reuse");
 
-    const uint32_t recycles_before = twfRecycleCount();
-    g_timer_reset_closes_admission = true;
+    g_timer_reset_requests_stop = true;
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
 
-    tosRequireAcceptedRequest(1);
-    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "a refused reset must recycle the unsent PING");
-    twfRequireEqualU32(fixture.trace.next_payload, 1, "a refused reset must not forward the second PING");
-    twfRequire(! ls->awaiting_pong && ls->ping_sent_at_us == 0 && ls->pong_deadline_us == 0,
-               "a refused reset must leave no published wait");
-    twfRequire(fixture.timeout_timer_slot[0] == NULL, "a refused reset must clear the unused timer slot");
+    tosRequireNoProcessApiCall();
+    twfRequire(! wloopIsQuiescing(fixture.env.loops[0]), "a stop request closed admission inside the heartbeat");
+    twfRequireEqualU32(fixture.trace.next_payload, 2, "the admitted heartbeat failed to forward its second PING");
+    twfRequire(ls->awaiting_pong && ls->ping_sent_at_us != 0 && ls->pong_deadline_us > ls->ping_sent_at_us,
+               "the admitted heartbeat did not publish its reply deadline");
+    twfRequire(fixture.timeout_timer_slot[0] == timeout, "the admitted heartbeat failed to reuse its timer");
     twfRequire(ls->line == fixture.stream_line && lineIsAlive(fixture.stream_line),
-               "a refused reset must leave the stream for worker shutdown");
+               "the admitted heartbeat lost its stream");
 
+    wloopBeginQuiesce(fixture.env.loops[0]);
     fixtureTeardown(&fixture);
 }
 
-static void caseDueTimeoutTimerRearmRefusalClearsSlot(void)
+static void caseDueTimeoutTimerRearmAfterStopRequest(void)
 {
-    twfSetCase("packetstostream due timeout timer rearm refusal");
+    twfSetCase("packetstostream final admitted timeout callback rearms after a stop request");
     tosResetProcessApi(true);
 
     packetstostream_fixture_t fixture;
@@ -828,18 +828,19 @@ static void caseDueTimeoutTimerRearmRefusalClearsSlot(void)
 
     const uint32_t timers_before   = wloopNTimers(loop);
     g_now_us                       = timer->next_timeout;
-    g_timer_reset_closes_admission = true;
+    g_timer_reset_requests_stop    = true;
     discard wloopProcessEvents(loop, 0);
 
     tosRequireNoProcessApiCall();
-    twfRequire(fixture.timeout_timer_slot[0] == NULL, "reset refusal retained the timeout timer slot");
-    twfRequire(! ls->awaiting_pong && ls->ping_sent_at_us == 0 && ls->pong_deadline_us == 0,
-               "reset refusal must settle the wait before the timer is reclaimed");
+    twfRequire(! wloopIsQuiescing(loop), "a stop request closed admission inside the timeout callback");
+    twfRequire(fixture.timeout_timer_slot[0] == timer, "the admitted reset lost its timeout timer slot");
+    twfRequire(ls->awaiting_pong && ls->ping_sent_at_us != 0 && ls->pong_deadline_us > ls->ping_sent_at_us,
+               "the admitted reset did not preserve the supervised reply wait");
     twfRequire(ls->line == fixture.stream_line && lineIsAlive(fixture.stream_line),
-               "reset refusal must leave the stream for worker shutdown");
-    twfRequireEqualU32(
-        wloopNTimers(loop), timers_before - 1U, "the event loop did not reclaim the due one-shot timer exactly once");
+               "the admitted reset lost its stream");
+    twfRequireEqualU32(wloopNTimers(loop), timers_before, "the admitted reset failed to retain the due timer");
 
+    wloopBeginQuiesce(loop);
     fixtureTeardown(&fixture);
 }
 
@@ -865,7 +866,8 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     if (stop_before_retry)
     {
         workerMessagesCloseAdmission(getWorker(0));
-        twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to close worker admission");
+        twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+        wloopBeginQuiesce(getWorkerLoop(0));
         workerMessagesCleanupPending(getWorker(0));
         packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
     }
@@ -924,7 +926,8 @@ static void caseShutdownRefusesReplacement(void)
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, true);
     workerMessagesCloseAdmission(getWorker(0));
-    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to close worker admission");
+    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+    wloopBeginQuiesce(getWorkerLoop(0));
 
     tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
     twfRequireEqualU32(fixture.trace.next_payload, 1, "drain must still allow final bytes on the attached stream");
@@ -1263,7 +1266,7 @@ int main(void)
 {
     if (getenv("WATERWALL_TSAN_POSITIVE_ONLY") != NULL)
     {
-        caseDueTimeoutTimerRearmRefusalClearsSlot();
+        caseDueTimeoutTimerRearmAfterStopRequest();
         puts("packetstostream_orderly_shutdown_test: TSAN-positive case passed");
         return 0;
     }
@@ -1280,8 +1283,8 @@ int main(void)
     caseSecondPingSupersedesPendingWake();
     caseHeartbeatHandoffMayReenter();
     caseTimeoutTimerFailure();
-    caseTimeoutTimerReuseFailure();
-    caseDueTimeoutTimerRearmRefusalClearsSlot();
+    caseTimeoutTimerReuseAfterStopRequest();
+    caseDueTimeoutTimerRearmAfterStopRequest();
     casePausedRecreationAfterRefusedPost(false);
     casePausedRecreationAfterRefusedPost(true);
     caseWorkerStopClosesOwnedOutputLine();

@@ -234,7 +234,8 @@ static void finish(wtimer_t *timer)
         probe->owner == 0 ? workerInstallApplicationQuiesceRequest(worker, wwLifecycleProcessShutdown())
                           : workerRequestQuiesceResult(worker);
     CHECK(result != kWorkerQuiesceRequestUnavailable);
-    CHECK(wwLwipRuntimeGet(probe->owner) == NULL);
+    CHECK(wloopQuiesceRequested(worker->loop) && ! wloopIsQuiescing(worker->loop));
+    CHECK(wwLwipRuntimeGet(probe->owner) == probe->engine);
 }
 static void setup(void *worker_ptr, void *argument, void *unused1, void *unused2)
 {
@@ -354,7 +355,10 @@ int main(void)
     }
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
+    CHECK(wloopIsQuiescing(getWorkerLoop(0)));
+    CHECK(wwLwipRuntimeGet(0) == NULL);
     workerPerformQuiesce(getWorker(0), wwLifecycleProcessShutdown());
+    CHECK(wwLwipRuntimeGet(0) == NULL);
     /* Owner cleanup may leave admitted loopback storage behind the closed
      * timer gate. Removing the netif must release it without dispatching it. */
     ww_lwip_engine_t *previous;

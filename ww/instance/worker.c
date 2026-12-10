@@ -136,9 +136,8 @@ static worker_quiesce_request_result_e workerRequestQuiesceInternal(worker_t    
         worker->lifecycle_context_set = true;
     }
     workerPublishLifecycleLocked(worker, kWorkerLifecycleQuiesceRequested);
-    workerMessagesCloseAdmissionLocked(worker);
-    /* The loop stop bit orders shared event posts under custom_events_mutex.
-     * The owner settles admitted local work before acknowledging quiescence. */
+    /* A request wakes the owner without interrupting its current turn. The
+     * owner closes message admission before entering quiescence. */
     const bool woken = wloopRequestQuiesce(worker->loop);
     mutexUnlock(&worker->control_mutex);
     if (already_requested)
@@ -256,6 +255,8 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     {
         return;
     }
+
+    wloopBeginQuiesce(worker->loop);
 
     if (worker->wid == 0)
     {
@@ -569,7 +570,7 @@ int workerResolveDomainServiceFamilyAsync(wid_t wid, const char *domain, const c
     }
 
     worker_t *worker = getWorker(wid);
-    if (UNLIKELY(worker->loop == NULL || ! wloopNormalDispatchAllowed(worker->loop)))
+    if (UNLIKELY(worker->loop == NULL || wloopIsQuiescing(worker->loop)))
     {
         // The worker is tearing down; its resolver was already cleaned up.
         return ARES_ECANCELLED;

@@ -53,7 +53,7 @@ static void caseStartRefusal(wid_t workers, bool refuse_timer)
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, workers, "");
     if (refuse_timer)
-        wloopCloseNormalAdmission(f.env.loops[0]);
+        wloopBeginQuiesce(f.env.loops[0]);
     else
         workerMessagesCloseAdmission(&f.env.workers[workers - 1]);
     twfRequire(! wwStartupSucceeded(wgServerFixtureStart(&f)), "closed worker admission did not refuse startup");

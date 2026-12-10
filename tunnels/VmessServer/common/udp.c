@@ -125,8 +125,8 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
             return NULL;
         }
     }
-    /* Existing backends may receive final bytes; shutdown never recreates them. */
-    if (client->phase == kVmessServerPhaseClosing || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(client_l))))
+    /* Closing this client must not recreate a backend from a nested callback. */
+    if (client->phase == kVmessServerPhaseClosing)
         return NULL;
     assert(addresscontextHasPort(target));
     line_t               *remote_l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));

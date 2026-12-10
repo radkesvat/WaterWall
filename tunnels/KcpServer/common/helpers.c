@@ -39,7 +39,7 @@ static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 {
     const kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
     return carrier->active && lineIsAlive(carrier->line) && ! atomicLoadRelaxed(&ts->stopping) &&
-           ! ts->workers[carrier->wid].quiescing && wloopNormalDispatchAllowed(getWorkerLoop(carrier->wid));
+           ! ts->workers[carrier->wid].quiescing;
 }
 
 static void retireService(kcpserver_session_t *session, bool notify_service)

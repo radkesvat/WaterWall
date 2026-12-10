@@ -102,13 +102,10 @@ static void httpclientSplitDestroyCreatedLine(tunnel_t *t, line_t *l, bool send_
     lineDestroy(l);
 }
 
-static void splitDrainCloses(struct list_head *pending, wloop_t *loop, bool graceful)
+static void splitDrainCloses(struct list_head *pending, bool graceful)
 {
     while (! list_empty(pending))
     {
-        if (loop != NULL && UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-            break;
-
         httpclient_lstate_t *ls = list_first_entry(pending, httpclient_lstate_t, split_close_node);
         list_del_init(&ls->split_close_node);
         tunnel_t *t = ls->tunnel;
@@ -124,7 +121,7 @@ static void splitDrainCloses(struct list_head *pending, wloop_t *loop, bool grac
 
 void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful)
 {
-    splitDrainCloses(&ws->split_closes, NULL, graceful);
+    splitDrainCloses(&ws->split_closes, graceful);
 }
 
 static void splitCloseDeferred(void *userdata)
@@ -133,9 +130,7 @@ static void splitCloseDeferred(void *userdata)
     struct list_head           pending;
     list_init(&pending);
     list_splice_init(&ws->split_closes, &pending);
-    splitDrainCloses(&pending, getCurrentWorkerLoop(), true);
-    /* Stop must see older entries before any appended during this drain. */
-    list_splice_init(&pending, &ws->split_closes);
+    splitDrainCloses(&pending, true);
 }
 
 static void splitQueueClose(tunnel_t *t, line_t *l, bool send_final_chunk)
@@ -219,7 +214,7 @@ static void splitCloseMain(tunnel_t *t, line_t *main, bool send_final_chunk)
 void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
 {
     httpclient_tstate_t *ts = tunnelGetState(t);
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ts->workers[lineGetWID(l)].split_stopping)
     {
         tunnelPrevDownStreamFinish(t, l);
         return;

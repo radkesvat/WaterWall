@@ -5,7 +5,7 @@
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseHealthyWorkerArmsTheTimer, caseDownstreamFinishCancelsPendingTimer,
  * caseReentrantFinishStopsReadyBatch, caseDeadlineTimerFailure,
- * caseDueDeadlineTimerRearmRefusalDuringQuiesce, caseRefusedHandoffAborts
+ * caseDueDeadlineTimerRearmAfterStopRequest, caseRefusedHandoffAborts
  * Checks: Assertion labels include: a healthy wait must arm the deadline timer; the deadline has not
  * arrived, so nothing may be sent; the pending packet must have armed its timer; the worker loop must
  * own the pending timer
@@ -32,7 +32,7 @@
 // ---------------------------------------------------------------------------
 
 static bool g_timer_fails                  = false;
-static bool g_timer_reset_closes_admission = false;
+static bool g_timer_reset_requests_stop    = false;
 
 wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
@@ -50,10 +50,10 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
 
 bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 {
-    if (g_timer_reset_closes_admission)
+    if (g_timer_reset_requests_stop)
     {
-        g_timer_reset_closes_admission = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to close admission before timer reset");
+        g_timer_reset_requests_stop = false;
+        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -292,9 +292,9 @@ static void caseDeadlineTimerFailure(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseDueDeadlineTimerRearmRefusalDuringQuiesce(void)
+static void caseDueDeadlineTimerRearmAfterStopRequest(void)
 {
-    twfSetCase("packetgenerator due deadline timer rearm refusal during quiesce");
+    twfSetCase("packetgenerator final admitted timer callback rearms after a stop request");
     tosResetProcessApi(true);
 
     packetgenerator_fixture_t fixture;
@@ -307,16 +307,20 @@ static void caseDueDeadlineTimerRearmRefusalDuringQuiesce(void)
     const uint32_t timers_before = fixture.env.loop->ntimers;
     timer->next_timeout          = 0;
 
-    g_timer_reset_closes_admission = true;
+    g_timer_reset_requests_stop = true;
     discard wloopProcessEvents(fixture.env.loop, 0);
 
     tosRequireNoProcessApiCall();
-    twfRequire(slot->timer == NULL, "reset refusal retained the PacketGenerator timer slot");
-    twfRequireEqualU32(fixture.trace.next_payload, 0, "reset refusal must not send the pending packet");
-    twfRequireEqualU32((uint32_t) fixture.env.loop->ntimers,
-                       timers_before - 1U,
-                       "the event loop did not reclaim the due one-shot timer exactly once");
+    twfRequire(! wloopIsQuiescing(fixture.env.loop), "a stop request closed admission inside the callback");
+    twfRequire(slot->timer == timer, "the admitted callback failed to retain its rearmed timer");
+    twfRequireEqualU32(fixture.trace.next_payload, 0, "rearming before the deadline must not send the pending packet");
+    twfRequireEqualU32((uint32_t) fixture.env.loop->ntimers, timers_before, "the admitted reset lost its timer");
 
+    wloopBeginQuiesce(fixture.env.loop);
+    packetgeneratorStopWorker(slot);
+    twfRequire(slot->timer == NULL, "worker Stop retained the rearmed timer slot");
+    twfRequireEqualU32(
+        (uint32_t) fixture.env.loop->ntimers, timers_before - 1U, "worker Stop did not reclaim the timer exactly once");
     fixtureTeardown(&fixture);
 }
 
@@ -349,7 +353,7 @@ int main(void)
 {
     if (getenv("WATERWALL_TSAN_POSITIVE_ONLY") != NULL)
     {
-        caseDueDeadlineTimerRearmRefusalDuringQuiesce();
+        caseDueDeadlineTimerRearmAfterStopRequest();
         puts("packetgenerator_orderly_shutdown_test: TSAN-positive case passed");
         return 0;
     }
@@ -358,7 +362,7 @@ int main(void)
     caseDownstreamFinishCancelsPendingTimer();
     caseReentrantFinishStopsReadyBatch();
     caseDeadlineTimerFailure();
-    caseDueDeadlineTimerRearmRefusalDuringQuiesce();
+    caseDueDeadlineTimerRearmAfterStopRequest();
     caseRefusedHandoffAborts();
 
     printf("packetgenerator_orderly_shutdown_test: all cases passed\n");

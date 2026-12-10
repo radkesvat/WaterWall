@@ -36,6 +36,7 @@ typedef struct worker_msg_s
 void workerMessagesInstallMasterPoolCallbacks(master_pool_t *pool);
 
 void workerMessagesInit(worker_t *worker);
+/* Bind before owner dispatch; effective quiescence permanently refuses reopening. */
 bool workerMessagesOpenAdmission(worker_t *worker);
 void workerMessagesCloseAdmission(worker_t *worker);
 void workerMessagesCloseAdmissionLocked(worker_t *worker);
@@ -65,9 +66,9 @@ typedef enum
 void workerMessageEnqueueTestSeam(worker_t *worker, worker_message_enqueue_test_stage_e stage);
 void workerMessageTimedDispatchTestSeam(worker_t *worker);
 void workerMessagesEnqueueTestSetFailure(worker_message_enqueue_test_failure_e failure);
-/* Close the target loop's normal admission immediately before the next timed
- * install attempt, after the worker-message precheck has passed. */
-void workerMessagesTimerInstallTestCloseAdmission(void);
+/* Request quiescence immediately before the next timed install attempt,
+ * after the worker-message precheck has passed. The owner turn can finish. */
+void workerMessagesTimerInstallTestRequestQuiesce(void);
 #endif
 
 void sendWorkerMessage(wid_t wid, WorkerMessageCallback cb, void *arg1, void *arg2, void *arg3);

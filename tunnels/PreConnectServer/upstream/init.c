@@ -13,17 +13,14 @@ void preconnectserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     const wid_t          wid   = lineGetWID(l);
     local_idle_table_t **table = &ts->waiting_lines[wid];
     wloop_t             *loop  = getWorkerLoop(wid);
-    if (wloopNormalDispatchAllowed(loop))
+    if (*table == NULL)
     {
-        if (*table == NULL)
-        {
-            *table = localIdleTableTryCreate(loop);
-        }
-        if (*table != NULL)
-        {
-            ls->idle_handle = localidletableCreateItem(
-                *table, (hash_t) (uintptr_t) l, ls, preconnectserverOnWaitExpire, ts->initial_idle_timeout_ms);
-        }
+        *table = localIdleTableTryCreate(loop);
+    }
+    if (*table != NULL)
+    {
+        ls->idle_handle = localidletableCreateItem(
+            *table, (hash_t) (uintptr_t) l, ls, preconnectserverOnWaitExpire, ts->initial_idle_timeout_ms);
     }
     if (UNLIKELY(ls->idle_handle == NULL))
     {

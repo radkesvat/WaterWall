@@ -205,15 +205,16 @@ static inline wid_t getWID(void)
 }
 
 /**
- * @brief Close normal admission and request worker quiescence.
+ * @brief Request owner-worker quiescence at its next event-loop checkpoint.
  *
  * Advances the lifecycle to kWorkerLifecycleQuiesceRequested and wakes the
  * worker's event loop through its lifecycle-control path. Safe before the loop starts
  * running, safe while it is blocked in the poller, safe when the worker already
  * exited, and safe to repeat.
  *
- * An admitted owner operation may still be publishing work when this returns.
- * Wait for kWorkerLifecycleQuiesced before releasing external producers.
+ * The current owner turn and message admission remain active until the owner
+ * enters quiescence. Wait for kWorkerLifecycleQuiesced before releasing external
+ * producers or reclaiming resources.
  *
  * @param worker Pointer to the worker structure.
  * The boolean wrappers return false only when the request is unavailable. Use

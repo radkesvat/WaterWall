@@ -49,10 +49,6 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
 
     if (! ts->packet_mode)
     {
-        if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
-        {
-            return;
-        }
         ls->request_ready = true;
         if (! ls->request_paused && ! testerclientScheduleRequestSend(t, l, ls))
         {

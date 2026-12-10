@@ -143,6 +143,7 @@ static void teardown(void)
     deadline_fixture_t           *f       = fixture;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     discard                       wloopCloseNormalAdmission(f->env.loop);
+    wloopBeginQuiesce(f->env.loop);
     preconnectserverTunnelOnWorkerQuiesce(f->server, 0, context);
     if (lineIsAlive(f->line))
         ownerClose();
@@ -199,14 +200,14 @@ static void testServerDrainsBeforeOwner(void)
     deadline_fixture_t f;
     setup(&f);
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    require(wloopCloseNormalAdmission(f.env.loop), "could not close server admission");
+    require(wloopCloseNormalAdmission(f.env.loop), "could not request server stop");
+    wloopBeginQuiesce(f.env.loop);
     preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
     require(localidletableTestIsQuiesced(state()->waiting_lines[0]), "waiting timer survived quiescence");
     preconnectserverTunnelOnWorkerStop(f.server, 0, context);
-    require(lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
-                f.prev_finish == 0 && f.next_init == 0,
-            "server drain destroyed a borrowed waiting line or retained its timer");
-    ownerClose();
+    require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
+                f.prev_finish == 1 && f.next_init == 0,
+            "server drain did not settle the waiting line through its owner");
     teardown();
 }
 
@@ -221,14 +222,12 @@ static void testLateInit(bool have_table)
         f.line = lineCreate(tunnelchainGetLinePools(f.chain), 0);
         lineRef(f.line);
     }
-    require(wloopCloseNormalAdmission(f.env.loop), "could not close Init admission");
+    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before Init");
     tunnelNextUpStreamInit(f.prev, f.line);
-    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 &&
-                lineState()->phase == kPreConnectServerPhaseNone && (state()->waiting_lines[0] != NULL) == have_table,
-            "late Init armed a waiting line or recreated its table");
-    if (have_table)
-        require(localidletableGetItemCount(state()->waiting_lines[0]) == 0,
-                "late Init inserted a deadline after admission closed");
+    require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 &&
+                lineState()->phase == kPreConnectServerPhaseWaiting && lineState()->idle_handle != NULL &&
+                ! wloopIsQuiescing(f.env.loop),
+            "stop request revoked a waiting Init before the owner quiesced");
     teardown();
 }
 
@@ -236,21 +235,22 @@ static void testLateFirstPayload(bool after_drain)
 {
     deadline_fixture_t f;
     setup(&f);
-    require(wloopCloseNormalAdmission(f.env.loop), "could not close payload admission");
+    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before payload");
     if (after_drain)
     {
         const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+        wloopBeginQuiesce(f.env.loop);
         preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
         preconnectserverTunnelOnWorkerStop(f.server, 0, context);
-        require(lineIsAlive(f.line) && lineState()->idle_handle == NULL,
-                "worker drain retired the borrowed owner line");
+        require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && f.prev_finish == 1 && f.next_init == 0,
+                "worker drain did not finish its waiting line through the owner");
     }
-    /* A final upstream payload can be delivered synchronously during drain.
-     * The deadline has not expired, but opening a backend is forbidden. */
-    sendFirst();
-    require(! lineIsAlive(f.line) && f.prev_finish == 1 && f.next_init == 0 && f.next_payload == 0 &&
-                f.next_finish == 0,
-            "first payload during shutdown opened a backend");
+    else
+    {
+        sendFirst();
+        require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 1 && f.next_payload == 4,
+                "stop request revoked the final normal turn's first payload");
+    }
     teardown();
 }
 

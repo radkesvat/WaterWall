@@ -195,18 +195,24 @@ void runEnqueueWinsRace(wid_t wid, race_post_kind_e kind)
             "failed to start enqueue-wins teardown");
     atomicStoreExplicit(&g_enqueue_seam_release, true, memory_order_release);
     require(workerWaitForPhase(worker, kWorkerLifecycleQuiesceRequested, 5000),
-            "enqueue-wins teardown did not close admission");
-    for (uint32_t attempt = 0; attempt < 5000U && wloopNormalDispatchAllowed(worker->loop); ++attempt)
+            "enqueue-wins teardown did not publish its quiesce request");
+    require(atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed),
+            "quiesce request closed message admission before the blocked owner turn finished");
+    worker_message_race_t after_request;
+    initializeRace(&after_request, wid, kind);
+    racePosterRoutine(&after_request);
+    if (kind != kRacePostNormal)
     {
-        wwSleepMS(1);
+        require(atomicLoadExplicit(&after_request.accepted, memory_order_acquire),
+                "foreign submission was refused while the requested worker still owned its final turn");
     }
-    require(! wloopNormalDispatchAllowed(worker->loop), "enqueue-wins teardown did not close normal dispatch");
     atomicStoreExplicit(&blocker.release, true, memory_order_release);
     require(threadJoin(poster) == 0, "failed to join enqueue-wins poster");
     require(threadJoin(teardown) == 0, "failed to join enqueue-wins teardown");
     waitForAtomicBool(&race.poster_done, "enqueue-wins poster did not finish");
     waitForAtomicBool(&race.teardown_done, "enqueue-wins teardown did not finish");
     requireRaceDisposition(&race, true);
+    requireRaceDisposition(&after_request, true);
     require(atomicLoadRelaxed(&blocker.nested_runs) == 1,
             "an admitted callback could not finish its synchronous nested call after closure");
     require(atomicLoadRelaxed(&blocker.nested_cleanups) == 0,

@@ -1,10 +1,42 @@
 /* CTest: waterwall.authenticationclient_progress_unit
  * Real worker queue, control lines, timers and parsing with a controlled clock. */
 #include "AuthenticationClient/structure.h"
+#include "application_shutdown.h"
+#define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#undef TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include <pthread.h>
+
+static bool    allow_controller_shutdown;
+_Noreturn void __wrap_abortProgramNow(int exit_code);
+bool           __real_requestProgramShutdown(int exit_code);
+bool           __wrap_requestProgramShutdown(int exit_code);
+
+_Noreturn void __wrap_abortProgramNow(int exit_code)
+{
+    fprintf(stderr, "FAIL [%s]: a line-local failure called abortProgramNow(%d)\n", testCaseName(), exit_code);
+    fflush(stderr);
+    _Exit(1);
+}
+
+bool __wrap_requestProgramShutdown(int exit_code)
+{
+    if (allow_controller_shutdown)
+        return __real_requestProgramShutdown(exit_code);
+    fprintf(stderr, "FAIL [%s]: a line-local failure called requestProgramShutdown(%d)\n", testCaseName(), exit_code);
+    fflush(stderr);
+    _Exit(1);
+}
+
+static bool refuse_message_wakeup;
+bool        __real_wloopPostEvent(wloop_t *loop, wevent_t *event);
+bool        __wrap_wloopPostEvent(wloop_t *loop, wevent_t *event);
+bool        __wrap_wloopPostEvent(wloop_t *loop, wevent_t *event)
+{
+    return ! refuse_message_wakeup && __real_wloopPostEvent(loop, event);
+}
 
 static uint32_t retry_random;
 uint32_t        __wrap_fastRand32(void);
@@ -263,6 +295,50 @@ static void *foreignRetry(void *unused)
         authenticationclientScheduleReconnect(client);
     return NULL;
 }
+static void *foreignRetryOnce(void *unused)
+{
+    discard unused;
+    authenticationclientScheduleReconnect(client);
+    return NULL;
+}
+
+static void testForeignReconnectRefusal(void)
+{
+    for (unsigned enqueue_failure = 0; enqueue_failure < 2; ++enqueue_failure)
+    {
+        authenticationclient_tstate_t *ts = setup();
+        condmutexInit(&env.worker.control_condition_mutex);
+        condvarInit(&env.worker.control_condition);
+        GSTATE.application_shutdown = applicationShutdownCreate();
+        allow_controller_shutdown   = true;
+        twfRequire(GSTATE.application_shutdown != NULL && requestProgramShutdown(0),
+                   "clean shutdown controller setup failed");
+        if (! enqueue_failure)
+        {
+            /* Pause the ordered checkpoint transition after message admission
+             * closes, before the owner publishes its effective loop phase. */
+            workerMessagesCloseAdmission(&env.worker);
+        }
+        twfRequire(! wloopIsQuiescing(env.loop) && ! ts->stopping,
+                   "refusal fixture must precede the loop phase and node hook");
+        refuse_message_wakeup = enqueue_failure != 0;
+        pthread_t thread;
+        twfRequire(pthread_create(&thread, NULL, foreignRetryOnce, NULL) == 0, "foreign retry thread failed");
+        twfRequire(pthread_join(thread, NULL) == 0, "foreign retry join failed");
+        refuse_message_wakeup = false;
+        twfRequire(applicationShutdownGetExitCode() == (enqueue_failure ? 1 : 0),
+                   "foreign retry confused admission closure with an enqueue failure");
+        twfRequire(! ts->reconnect_work_pending && ts->reconnect_timer == NULL && ts->control_line == NULL,
+                   "refused foreign retry retained work or touched owner resources");
+        allow_controller_shutdown = false;
+        applicationShutdownDestroy();
+        GSTATE.application_shutdown = NULL;
+        contvarDestroy(&env.worker.control_condition);
+        condmutexDestroy(&env.worker.control_condition_mutex);
+        teardown();
+    }
+}
+
 static void testRetryProgress(void)
 {
     authenticationclient_tstate_t *ts = setup();
@@ -702,7 +778,8 @@ static void testAdmissionClosesBeforeNodeQuiesce(void)
             twfRequire(reset_timer != NULL, "shutdown reset fixture");
         }
         workerMessagesCloseAdmission(&env.worker);
-        twfRequire(wloopRequestQuiesce(env.loop) && ! ts->stopping, "shutdown admission fixture");
+        twfRequire(wloopRequestQuiesce(env.loop) && ! ts->stopping, "shutdown request fixture");
+        wloopBeginQuiesce(env.loop);
         if (mode == 0)
             authenticationclientUpdateRequestTimer(client);
         else if (mode == 1 || mode == 2)
@@ -735,6 +812,7 @@ int main(void)
     testCredentialRejectionBackoff();
     testFirstUseWaitsForPendingCapacity();
     testAdmissionClosesBeforeNodeQuiesce();
+    testForeignReconnectRefusal();
     testRetryProgress();
     testDeadlinesAndMalformed();
     testPausedProgress();

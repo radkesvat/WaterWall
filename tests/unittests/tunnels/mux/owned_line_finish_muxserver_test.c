@@ -698,9 +698,10 @@ static void caseWorkerStopSettlesDeferredParentLoss(bool timer_refused)
 
     if (timer_refused)
     {
-        // Model shutdown closing admission after the parent callback was admitted.
+        // Model owner cleanup after the final normal turn has returned.
         discard wloopRequestQuiesce(fixture.env.loop);
-        twfRequire(! wloopNormalDispatchAllowed(fixture.env.loop), "fixture left normal timer admission open");
+        wloopBeginQuiesce(fixture.env.loop);
+        twfRequire(wloopIsQuiescing(fixture.env.loop), "fixture left normal timer admission open");
     }
 
     muxserverTunnelUpStreamFinish(fixture.mux, fixture.parent_l);

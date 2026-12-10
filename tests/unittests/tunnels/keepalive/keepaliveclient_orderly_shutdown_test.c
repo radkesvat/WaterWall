@@ -233,7 +233,7 @@ static void deliverEst(void *argument)
 
 static void caseIdleTableAdmissionClosed(void)
 {
-    twfSetCase("keepaliveclient idle timer admission closes during Est");
+    twfSetCase("keepaliveclient admitted Est finishes timer creation after a stop request");
     fixture_t fixture;
     fixtureSetup(&fixture);
     line_t                   *l       = fixtureCreateLine(&fixture, false);
@@ -245,14 +245,14 @@ static void caseIdleTableAdmissionClosed(void)
 
     g_quiescing_loop = loop;
     twfRequire(wloopInvokeNormalCallback(loop, deliverEst, &context), "normal Est callback was refused");
-    twfRequire(g_quiescing_loop == NULL && ! wloopNormalDispatchAllowed(loop),
-               "timer creation did not observe closed loop admission");
-    twfRequire(owner->est_count == 1 && lineIsAlive(l), "timer refusal did not preserve the admitted Est");
+    twfRequire(g_quiescing_loop == NULL && ! wloopIsQuiescing(loop), "stop request revoked the admitted Est callback");
+    twfRequire(owner->est_count == 1 && lineIsAlive(l), "admitted Est did not finish normally");
     twfRequire(! ts->worker_states[0].quiesced && ts->worker_states[0].active_lines == 1 &&
-                   ts->worker_states[0].idle_table == NULL && ls->ping_item == NULL && ls->pong_deadline_item == NULL &&
-                   wloopNTimers(loop) == 0,
-               "Est retained timer work or retired the borrowed line before the quiesce hook");
+                   ts->worker_states[0].idle_table != NULL && ls->ping_item != NULL && ls->pong_deadline_item == NULL &&
+                   wloopNTimers(loop) == 1,
+               "admitted Est did not publish its timer for owner cleanup");
 
+    wloopBeginQuiesce(loop);
     lineRef(l);
     keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
     tunnelNextUpStreamFinish(fixture.owner, l);

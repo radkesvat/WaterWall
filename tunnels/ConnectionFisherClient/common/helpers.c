@@ -95,9 +95,9 @@ void connectionfisherclientPumpClose(tunnel_t *t, line_t *child)
             connectionfisherclientCloseChildLine(t, child, false);
             break;
         }
-        if (closeDrainTimeRemaining(&ls->close_drain) == 0 || ! wloopNormalDispatchAllowed(loop))
+        if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            cancelCloseDrain(&ls->close_drain, "close drain deadline or worker admission ended");
+            cancelCloseDrain(&ls->close_drain, "close drain deadline ended");
             break;
         }
         if (ls->next_paused)

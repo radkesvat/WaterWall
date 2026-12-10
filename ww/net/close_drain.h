@@ -73,7 +73,7 @@ static inline void closeDrainTimerCallback(wtimer_t *timer)
 static inline bool closeDrainArm(close_drain_t *drain, wloop_t *loop)
 {
     const uint32_t remaining = closeDrainTimeRemaining(drain);
-    if (remaining == 0 || ! wloopNormalDispatchAllowed(loop))
+    if (remaining == 0 || wloopIsQuiescing(loop))
         return false;
     if (drain->timer != NULL)
         return true;

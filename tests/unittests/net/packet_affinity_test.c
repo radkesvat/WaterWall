@@ -417,13 +417,15 @@ static void caseQuiesceDuringDrain(void)
     affinity_fixture_t fixture;
     setup(&fixture, 4);
     fixture.close_after_first = true;
-    forwardPacket(fixture.affinity, fixture.lines[0], identifiedPacket(2, 1));
-    forwardPacket(fixture.affinity, fixture.lines[0], identifiedPacket(2, 2));
+    for (unsigned i = 0; i < 512; ++i)
+        forwardPacket(fixture.affinity, fixture.lines[0], identifiedPacket(2, (uint16_t) i));
     tosPumpWorker(&fixture.env, 2);
-    twfRequire(fixture.delivered == 1, "drain continued normal delivery after quiescence");
-    /* Closing loop admission stops dispatch; the runtime then cancels messages
-     * accepted before worker-message admission closed, including the remainder
-     * token coalesced into the already-running worker wakeup. */
+    twfRequire(fixture.delivered == 256 && g_twf_buffers.live_count == 256,
+               "stop request interrupted the admitted packet quantum or delivered its next-turn remainder");
+    for (unsigned i = 0; i < fixture.delivered; ++i)
+        twfRequire(fixture.ids[i] == i, "the final packet quantum changed FIFO ordering");
+    /* The final quantum finishes, then its pending continuation is canceled
+     * after the owner reaches a checkpoint and worker admission closes. */
     workerMessagesCloseAdmission(&fixture.env.workers[2]);
     testWorkerUnbindWID();
     workerMessagesCleanupPending(&fixture.env.workers[2]);

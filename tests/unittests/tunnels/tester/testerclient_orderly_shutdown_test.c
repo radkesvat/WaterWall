@@ -550,7 +550,7 @@ typedef enum testerclient_start_case_e
     kOwnedStartPaused,
     kOwnedStartFinish,
     kOwnedStartRefused,
-    kOwnedStartQuiesce
+    kOwnedStartRequestStop
 } testerclient_start_case_e;
 
 static void pauseDuringOwnedInit(tunnel_t *t, line_t *l)
@@ -568,10 +568,10 @@ static void finishDuringOwnedInit(tunnel_t *t, line_t *l)
     tunnelPrevDownStreamFinish(t, l);
 }
 
-static void quiesceDuringOwnedInit(tunnel_t *t, line_t *l)
+static void requestStopDuringOwnedInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
-    wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(l)));
+    discard wloopRequestQuiesce(getWorkerLoop(lineGetWID(l)));
 }
 
 static void runOwnedStartup(testerclient_start_case_e start_case)
@@ -607,9 +607,9 @@ static void runOwnedStartup(testerclient_start_case_e start_case)
     {
         next->fnInitU = finishDuringOwnedInit;
     }
-    else if (start_case == kOwnedStartQuiesce)
+    else if (start_case == kOwnedStartRequestStop)
     {
-        next->fnInitU = quiesceDuringOwnedInit;
+        next->fnInitU = requestStopDuringOwnedInit;
     }
 
     request_line_task_submissions = delayed_line_task_submissions = 0;
@@ -633,10 +633,15 @@ static void runOwnedStartup(testerclient_start_case_e start_case)
     {
         line_t *line = ts->workers[0].line;
         twfRequire(line != NULL && lineIsAlive(line), "successful Init did not leave an owned line");
-        if (start_case == kOwnedStartQuiesce)
+        if (start_case == kOwnedStartRequestStop)
         {
-            twfRequireEqualU32(request_line_task_submissions, 0, "quiescence submitted a request");
-            twfRequireEqualU32(delayed_line_task_submissions, 0, "quiescence armed a watchdog");
+            twfRequireEqualU32(request_line_task_submissions, 1, "stop request interrupted admitted startup");
+            twfRequireEqualU32(delayed_line_task_submissions, 1, "stop request prevented watchdog publication");
+            twfRequire(! wloopIsQuiescing(env.loops[0]), "startup applied a request before the loop checkpoint");
+            tosPumpWorker(&env, 0);
+            twfRequire(wloopIsQuiescing(env.loops[0]), "the next checkpoint did not enter quiescence");
+            twfRequireEqualU32(trace.next_payload, 0, "the next turn ran a request after observing stop");
+            workerMessagesCloseAdmission(&env.workers[0]);
         }
         else
         {
@@ -680,8 +685,8 @@ static void caseOwnedStartup(void)
     runOwnedStartup(kOwnedStartFinish);
     twfSetCase("testerclient request refusal closes its owned line without arming a watchdog");
     runOwnedStartup(kOwnedStartRefused);
-    twfSetCase("testerclient quiescence during Init suppresses startup");
-    runOwnedStartup(kOwnedStartQuiesce);
+    twfSetCase("testerclient stop request during Init lets startup settle before the checkpoint");
+    runOwnedStartup(kOwnedStartRequestStop);
 }
 
 static void estAndResumeDuringRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)

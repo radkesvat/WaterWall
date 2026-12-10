@@ -49,13 +49,12 @@ void muxDeferredCloseRemove(mux_deferred_closes_t *queue, mux_deferred_close_t *
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
-static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, wloop_t *loop, bool stopping)
+static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, bool stopping)
 {
     assert(! queue->running);
     queue->running   = true;
     queue->batch_end = queue->tail;
-    while (queue->head != NULL &&
-           (stopping || (queue->batch_end != NULL && ! queue->quiesced && wloopNormalDispatchAllowed(loop))))
+    while (queue->head != NULL && (stopping || (queue->batch_end != NULL && ! queue->quiesced)))
     {
         line_t *line = muxDeferredCloseTake(queue, queue->head);
         if (lineIsAlive(line))
@@ -69,7 +68,7 @@ static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, wloop_t *loop, 
 static void muxDeferredClosesOnWake(void *userdata)
 {
     mux_deferred_closes_t *queue = userdata;
-    muxDeferredClosesDrain(queue, getCurrentWorkerLoop(), false);
+    muxDeferredClosesDrain(queue, false);
     muxDeferredClosesSchedule(queue, queue->tunnel, getCurrentWorkerWID(), queue->deliver);
 }
 
@@ -97,5 +96,5 @@ void muxDeferredClosesQuiesce(mux_deferred_closes_t *queue)
 void muxDeferredClosesStop(mux_deferred_closes_t *queue)
 {
     muxDeferredClosesQuiesce(queue);
-    muxDeferredClosesDrain(queue, NULL, true);
+    muxDeferredClosesDrain(queue, true);
 }

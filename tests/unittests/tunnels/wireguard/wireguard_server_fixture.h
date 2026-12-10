@@ -468,6 +468,7 @@ static void wgServerFixtureQuiesce(wg_server_fixture_t *f, const ww_lifecycle_co
         discard tosSetCurrentWorker(wid);
         discard wloopCloseNormalAdmission(f->env.loops[wid]);
         workerMessagesCloseAdmission(&f->env.workers[wid]);
+        wloopBeginQuiesce(f->env.loops[wid]);
         wwLwipRuntimeQuiesceWorker(wid);
         nodemanagerQuiesceWorker(wid, context);
         workerMessagesCleanupPending(&f->env.workers[wid]);

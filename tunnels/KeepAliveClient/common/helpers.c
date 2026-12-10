@@ -317,9 +317,9 @@ void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         wloop_t                        *loop  = getWorkerLoop(lineGetWID(l));
         if (! state->quiesced && state->idle_table == NULL)
         {
-            /* An admitted callback can deliver Est after the loop closes timer admission. */
+            /* A synchronous lifecycle callback may deliver Est after timer creation closes. */
             state->idle_table = localIdleTableTryCreate(loop);
-            if (UNLIKELY(state->idle_table == NULL && wloopNormalDispatchAllowed(loop)))
+            if (UNLIKELY(state->idle_table == NULL && ! wloopIsQuiescing(loop)))
             {
                 LOGF("KeepAliveClient: failed to create idle timer with loop admission open");
                 abortProgramNow(1);
@@ -328,7 +328,7 @@ void keepaliveclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         /* Table creation refreshes the loop clock while installing its timer. */
         ls->established     = true;
         ls->next_ping_at_ms = wloopNowMonotonicMS(loop) + ts->ping_interval_ms;
-        if (! state->quiesced && state->idle_table != NULL && wloopNormalDispatchAllowed(loop))
+        if (! state->quiesced && state->idle_table != NULL)
             ls->ping_item =
                 keepaliveclientCreateIdleItem(t, l, &ls->ping_item, keepaliveclientPingExpired, ts->ping_interval_ms);
     }

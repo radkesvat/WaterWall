@@ -66,6 +66,7 @@ struct rtmp_session
     ww_rtmp_engine_t *engine;
     session_phase_t   phase;
     bool              server;
+    bool              receive_only;
     size_t            block_size;
     uint32_t          stream_id;
     rtmp_credit_t     credit;
@@ -151,6 +152,10 @@ static int captureWire(void *context, const void *header, size_t header_size, co
                        ww_rtmp_output_e kind)
 {
     rtmp_session_t *session = context;
+    /* Carrier Finish may still leave accepted input to decode. Protocol
+     * replies from that finite drain have no surviving carrier. */
+    if (session->receive_only)
+        return 0;
     if (header_size > RTMP_SESSION_WIRE_MAX || payload_size > RTMP_SESSION_WIRE_MAX - header_size)
         return -1;
 
@@ -329,7 +334,7 @@ static bool encodePlain(rtmp_session_t *session, uint32_t timestamp)
     return result == 0;
 }
 
-bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress)
+static bool receiveCarrier(rtmp_session_t *session, bool *progress)
 {
     *progress = false;
     if (session->phase == kFailed)
@@ -351,10 +356,23 @@ bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progres
         if (result != 0)
             return sessionCheck(session, false);
         const uint32_t window = session->credit.window;
-        if (window != 0 && wwRtmpEngineAdvertiseWindow(session->engine, window) != 0)
+        if (! session->receive_only && window != 0 && wwRtmpEngineAdvertiseWindow(session->engine, window) != 0)
             return sessionCheck(session, false);
     }
+    return true;
+}
 
+bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress)
+{
+    session->receive_only = true;
+    return receiveCarrier(session, progress);
+}
+
+bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress)
+{
+    assert(! session->receive_only);
+    if (! receiveCarrier(session, progress))
+        return false;
     if (session->phase == kActive && session->plain.head != NULL && session->wire_data.head == NULL)
     {
         *progress = true;

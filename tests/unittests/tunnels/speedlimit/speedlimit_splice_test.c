@@ -562,7 +562,8 @@ static void testResetRefusal(bool up, bool from_resume)
         pauseConsumer();
 
     discard wloopRequestQuiesce(env.loop);
-    twfRequire(! wloopNormalDispatchAllowed(env.loop), "failed to close drain timer admission");
+    wloopBeginQuiesce(env.loop);
+    twfRequire(wloopIsQuiescing(env.loop), "failed to enter drain timer quiescence");
     if (from_resume)
         resumeConsumer();
     else

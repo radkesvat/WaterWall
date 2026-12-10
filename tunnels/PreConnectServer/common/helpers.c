@@ -28,11 +28,6 @@ void preconnectserverOnWaitExpire(local_idle_item_t *item)
     assert(ls->phase == kPreConnectServerPhaseWaiting);
 
     ls->idle_handle = NULL;
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
-    {
-        /* Worker drain: the deadline goes away and the line's owner closes it. */
-        return;
-    }
 
     LOGD("PreConnectServer: closing a line that sent no payload within %u ms", ts->initial_idle_timeout_ms);
     preconnectserverLinestateDestroy(ls);

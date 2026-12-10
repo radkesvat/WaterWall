@@ -370,18 +370,18 @@ typedef struct direct_write_state_s
     int      close_callbacks;
 } direct_write_state_t;
 
-static void closeAdmissionAfterDirectSend(wio_t *io)
+static void requestStopAfterDirectSend(wio_t *io)
 {
     direct_write_state_t *state = weventGetUserdata(io);
     state->hook_calls++;
     require(wloopCloseNormalAdmission(io->loop), "failed to close admission after a direct send");
 }
 
-static void closeAdmissionAfterSendPublication(wio_t *io)
+static void requestStopAfterSendPublication(wio_t *io)
 {
     direct_write_state_t *state = weventGetUserdata(io);
     state->hook_calls++;
-    if (io->iocp_send_active != NULL && wloopNormalDispatchAllowed(io->loop))
+    if (io->iocp_send_active != NULL && ! wloopQuiesceRequested(io->loop))
     {
         require(wloopCloseNormalAdmission(io->loop), "failed to close admission after send publication");
     }
@@ -427,7 +427,7 @@ static void testDirectStreamWriteAdmission(env_t *env)
 
     warmLargeBufferCache(env->buffer_pool);
     const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
-    wioIocpTestSetAfterDirectSendHook(closeAdmissionAfterDirectSend);
+    wioIocpTestSetAfterDirectSendHook(requestStopAfterDirectSend);
     require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 's', 1)) == 1,
             "synchronous stream send did not complete directly");
     wioIocpTestSetAfterDirectSendHook(NULL);
@@ -435,10 +435,12 @@ static void testDirectStreamWriteAdmission(env_t *env)
     char received = 0;
     require(recv(client, &received, 1, 0) == 1 && received == 's', "direct stream send did not reach the peer");
     require(state.hook_calls == 1, "direct stream send did not reach the admission boundary");
-    require(state.write_callbacks == 0, "stream write callback ran after normal admission closed");
+    require(state.write_callbacks == 1 && wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop),
+            "a stop request interrupted the admitted stream write callback");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "direct stream send did not return its buffer exactly once");
 
+    wloopBeginQuiesce(loop);
     require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 'z', 0)) == -1,
             "zero-length TCP write was accepted after normal admission closed");
     require(wioIsOpened(state.conn) && state.close_callbacks == 0,
@@ -491,7 +493,7 @@ static void testDirectDatagramWriteAdmission(env_t *env)
 
     warmLargeBufferCache(env->buffer_pool);
     const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
-    wioIocpTestSetAfterDirectSendHook(closeAdmissionAfterDirectSend);
+    wioIocpTestSetAfterDirectSendHook(requestStopAfterDirectSend);
     require(wioWriteDatagram(sender, makeFilledBuffer(env->buffer_pool, 'd', 1), &receiver_address) == 1,
             "synchronous datagram send did not complete directly");
     wioIocpTestSetAfterDirectSendHook(NULL);
@@ -499,10 +501,12 @@ static void testDirectDatagramWriteAdmission(env_t *env)
     char received = 0;
     require(recv(receiver, &received, 1, 0) == 1 && received == 'd', "direct datagram did not reach the peer");
     require(state.hook_calls == 1, "direct datagram did not reach the admission boundary");
-    require(state.write_callbacks == 0, "datagram write callback ran after normal admission closed");
+    require(state.write_callbacks == 1 && wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop),
+            "a stop request interrupted the admitted datagram write callback");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "direct datagram send did not return its buffer exactly once");
 
+    wloopBeginQuiesce(loop);
     require(wioWriteDatagram(sender, makeFilledBuffer(env->buffer_pool, 'x', 1), &receiver_address) == -1,
             "datagram write was accepted after normal admission closed");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
@@ -624,7 +628,8 @@ static void testCrossLoopNestedWriteAdmission(env_t *env)
     require(accept_state.conn != NULL, "cross-loop IOCP connection was not accepted");
 
     cross_loop_write_state_t write_state = {.target = accept_state.conn, .pool = env->buffer_pool, .result = 0};
-    require(wloopCloseNormalAdmission(loop_b), "failed to close cross-loop IOCP target admission");
+    require(wloopRequestQuiesce(loop_b), "failed to request cross-loop IOCP quiescence");
+    wloopBeginQuiesce(loop_b);
     wevent_t event;
     memoryZero(&event, sizeof(event));
     event.loop = loop_a;
@@ -740,12 +745,24 @@ static void crossLoopCloseCallback(wio_t *io)
     state->close_generation_matches = wioGetID(io) == state->target_id;
 }
 
-static void crossLoopZeroLengthWriteEvent(wevent_t *event)
+static int failDirectStreamSendForClose(wio_t *io, const char *data, int length)
+{
+    discard io;
+    discard data;
+    require(length > 0, "send-failure fixture requires a nonempty write");
+    WSASetLastError(WSAECONNRESET);
+    return SOCKET_ERROR;
+}
+
+static void crossLoopCloseTestWriteEvent(wevent_t *event)
 {
     cross_loop_close_state_t *state = weventGetUserdata(event);
     state->source_event_active      = true;
-    state->result                   = wioWrite(state->target, makeFilledBuffer(state->pool, 'z', state->write_length));
-    state->source_event_active      = false;
+    if (state->write_length != 0)
+        wioIocpTestSetDirectStreamSendHook(failDirectStreamSendForClose);
+    state->result = wioWrite(state->target, makeFilledBuffer(state->pool, 'z', state->write_length));
+    wioIocpTestSetDirectStreamSendHook(NULL);
+    state->source_event_active = false;
 }
 
 static void testCrossLoopCloseSettlement(env_t *env, bool immediate_error)
@@ -775,28 +792,40 @@ static void testCrossLoopCloseSettlement(env_t *env, bool immediate_error)
     wioSetCallBackClose(accept_state.conn, crossLoopCloseCallback);
 
     warmLargeBufferCache(env->buffer_pool);
-    const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
+    const uint32_t cached_before  = largeBufferCacheCount(env->buffer_pool);
+    const int      control_before = event_queue_size(&loop_b->control_events);
+    const uint32_t records_before = wioGetIocpLiveRecords(state.target);
     wevent_t       event;
     memoryZero(&event, sizeof(event));
     event.loop     = loop_a;
-    event.cb       = crossLoopZeroLengthWriteEvent;
+    event.cb       = crossLoopCloseTestWriteEvent;
     event.userdata = &state;
-    if (immediate_error)
-    {
-        require(closesocket(wioGetFD(state.target)) == 0, "failed to force the cross-loop IOCP send error");
-    }
-    require(wloopPostEvent(loop_a, &event), "failed to post cross-loop zero-length IOCP write");
+    require(wloopPostEvent(loop_a, &event), "failed to post cross-loop IOCP write");
     discard wloopProcessEvents(loop_a, 0);
 
     require(state.result == (immediate_error ? -1 : 0), "cross-loop IOCP close handoff returned the wrong result");
     require(state.close_callbacks == 0 && wioIsOpened(state.target),
             "cross-loop IOCP close callback ran on the source call tree");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
-            "cross-loop zero-length IOCP write did not settle its buffer once");
+            "cross-loop IOCP write did not settle its buffer once");
 
-    for (int i = 0; i < 200 && state.close_callbacks == 0; ++i)
+    if (immediate_error)
     {
-        wloopProcessEvents(loop_b, 10);
+        require(state.target->error == WSAECONNRESET, "cross-loop close did not originate from its send failure");
+        for (int i = 0; i < 200 && state.close_callbacks == 0; ++i)
+            wloopProcessEvents(loop_b, 10);
+    }
+    else
+    {
+        require(event_queue_size(&loop_b->control_events) == control_before &&
+                    wioGetIocpLiveRecords(state.target) == records_before && state.target->iocp_send_active == NULL &&
+                    wioGetWriteBufSize(state.target) == 0,
+                "cross-loop empty write created close or native work");
+        discard wloopProcessEvents(loop_b, 0);
+        require(state.close_callbacks == 0 && wioIsOpened(state.target) && ! state.target->close &&
+                    state.target->close_timer == NULL,
+                "cross-loop empty write closed its connection on the next target turn");
+        require(wioClose(state.target) == 0, "explicit cross-loop empty-write cleanup failed");
     }
     require(state.close_callbacks == 1 && wioIsClosed(state.target),
             "target loop did not settle the cross-loop IOCP close exactly once");
@@ -839,7 +868,9 @@ static void nestedCrossLoopWriteCallback(wio_t *io)
     state->write_callbacks++;
     require(wloopCurrentThreadInNormalCallback(state->loop_b) && ! wloopCurrentThreadInNormalCallback(state->loop_a),
             "nested IOCP write callback did not receive exact target-loop authority");
-    state->nested_result = wioWrite(io, makeFilledBuffer(state->pool, 'z', 0));
+    wioIocpTestSetDirectStreamSendHook(failDirectStreamSendForClose);
+    state->nested_result = wioWrite(io, makeFilledBuffer(state->pool, 'z', 1));
+    wioIocpTestSetDirectStreamSendHook(NULL);
 }
 
 static void nestedCrossLoopOuterEvent(wevent_t *event)
@@ -882,8 +913,9 @@ static void testNestedCrossLoopCloseUsesOwnerThread(env_t *env)
     require(wloopPostEvent(loop_a, &event), "failed to post nested cross-loop IOCP write");
     discard wloopProcessEvents(loop_a, 0);
 
-    require(state.outer_result == 1 && state.write_callbacks == 1 && state.nested_result == 0,
-            "nested cross-loop IOCP write did not reach zero-length close settlement");
+    require(state.outer_result == 1 && state.write_callbacks == 1 && state.nested_result == -1 &&
+                state.target->error == WSAECONNRESET,
+            "nested cross-loop IOCP write did not reach send-failure close settlement");
     require(state.close_callbacks == 0 && wioIsOpened(state.target),
             "nested cross-loop IOCP close ran inline on the source worker");
 
@@ -1315,9 +1347,8 @@ static void testPendingFreeAndDescriptorReuse(env_t *env)
     wioFree(reused);
     require(loop->ios.ptr[reused_fd] == NULL, "reused descriptor remained attached after wioFree");
 
-    // Direct wioClose invokes the callback after its own final access to io, so
-    // callback-driven wioFree may finalize immediately without invalidating the
-    // outer close dispatch.
+    // Callback-driven wioFree defers finalization until the outer close has
+    // released the native handle and its close-stack lifetime reference.
     pending_free_state_t st       = {0};
     wio_t               *close_io = wioCreateSocket(loop, "127.0.0.1", 0, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
     require(close_io != NULL, "close-callback-free socket create failed");
@@ -1329,6 +1360,69 @@ static void testPendingFreeAndDescriptorReuse(env_t *env)
     require(loop->ios.ptr[close_fd] == NULL, "freeing close callback left a descriptor-table reference");
 
     wloopDestroy(&loop);
+}
+
+typedef struct descriptor_close_state_s
+{
+    unsigned closes;
+    bool     free_in_callback;
+} descriptor_close_state_t;
+
+static void requireSocketDuringClose(int fd)
+{
+    int type = 0;
+    int size = sizeof(type);
+    require(getsockopt((SOCKET) fd, SOL_SOCKET, SO_TYPE, (char *) &type, &size) == 0 && type == SOCK_STREAM,
+            "nested close released the outer callback's socket");
+}
+
+static void descriptorCloseCallback(wio_t *io)
+{
+    descriptor_close_state_t *state = weventGetUserdata(io);
+    const int                 fd    = wioGetFD(io);
+    ++state->closes;
+    requireSocketDuringClose(fd);
+    if (state->free_in_callback)
+    {
+        wioFree(io);
+        wioFree(io);
+    }
+    require(io->loop->ios.ptr[fd] == io, "free detached descriptor ownership before its close callback returned");
+    wClose(io->loop, fd);
+    requireSocketDuringClose(fd);
+}
+
+static void testDescriptorCloseOwnership(env_t *env)
+{
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        for (unsigned quiesce = 0; quiesce < 2; ++quiesce)
+        {
+            wloop_t *loop = createRunningTestLoop(env, 0);
+            wio_t   *io   = wioCreateSocket(loop, "127.0.0.1", 0, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
+            require(io != NULL, "descriptor-close socket creation failed");
+            const int                fd    = wioGetFD(io);
+            descriptor_close_state_t state = {.free_in_callback = mode != 0};
+            weventSetUserData(io, &state);
+            wioSetCallBackClose(io, descriptorCloseCallback);
+            if (quiesce)
+                wloopBeginQuiesce(loop);
+            if (mode == 1)
+                wioFree(io);
+            else
+                require(wioClose(io) == 0, "descriptor close failed");
+            require(state.closes == 1, "nested close invoked the close callback more than once");
+            int type = 0;
+            int size = sizeof(type);
+            require(getsockopt((SOCKET) fd, SOL_SOCKET, SO_TYPE, (char *) &type, &size) == SOCKET_ERROR &&
+                        WSAGetLastError() == WSAENOTSOCK,
+                    "outer close did not release its socket");
+            if (mode == 0)
+                wioFree(io);
+            require(loop->ios.ptr[fd] == NULL, "completed free retained its descriptor-table entry");
+            wloopDestroy(&loop);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2167,7 +2261,7 @@ static size_t forceQueuedSend(wio_t *conn, buffer_pool_t *pool, char value, size
     return expected_bytes;
 }
 
-static void testPartialSendPublishesBeforeAdmissionClosure(env_t *env)
+static void testPartialSendPublishesBeforeStopRequest(env_t *env)
 {
     wloop_t *loop = createRunningTestLoop(env, 0);
     require(loop != NULL, "partial-send admission loop create failed");
@@ -2194,21 +2288,22 @@ static void testPartialSendPublishesBeforeAdmissionClosure(env_t *env)
 
     warmLargeBufferCache(env->buffer_pool);
     const uint32_t cached_before = largeBufferCacheCount(env->buffer_pool);
-    wioIocpTestSetAfterDirectSendHook(closeAdmissionAfterSendPublication);
-    for (int i = 0; i < 4096 && wloopNormalDispatchAllowed(loop); ++i)
+    wioIocpTestSetAfterDirectSendHook(requestStopAfterSendPublication);
+    for (int i = 0; i < 4096 && ! wloopQuiesceRequested(loop); ++i)
     {
         require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 'p', SEND_TEST_CHUNK_SIZE)) >= 0,
                 "failed while forcing a partial direct send");
     }
     wioIocpTestSetAfterDirectSendHook(NULL);
 
-    require(! wloopNormalDispatchAllowed(loop) && state.conn->iocp_send_active != NULL,
-            "admission did not close after publishing the partial send record");
+    require(wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop) && state.conn->iocp_send_active != NULL,
+            "the partial send request did not preserve owner admission and native publication");
     require(state.conn->write_bufsize > 0, "partial send did not publish its remaining byte accounting");
     require(largeBufferCacheCount(env->buffer_pool) == cached_before,
             "partial-send publication did not settle the transferred buffer exactly once");
 
     const uint32_t pending_before = state.conn->write_bufsize;
+    wloopBeginQuiesce(loop);
     require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 'r', 1)) == -1,
             "a write was admitted after the partial-send boundary closed");
     require(state.conn->write_bufsize == pending_before && state.close_callbacks == 0 && wioIsOpened(state.conn),
@@ -2220,7 +2315,7 @@ static void testPartialSendPublishesBeforeAdmissionClosure(env_t *env)
     closesocket(client);
 }
 
-static unsigned __stdcall closeDuringPartialSend(void *arg)
+static unsigned __stdcall requestStopDuringPartialSend(void *arg)
 {
     direct_write_state_t *state = arg;
     if (WaitForSingleObject(state->start_closure, 5000) != WAIT_OBJECT_0)
@@ -2230,7 +2325,7 @@ static unsigned __stdcall closeDuringPartialSend(void *arg)
     return wloopCloseNormalAdmission(state->loop) ? 0 : 1;
 }
 
-static int sendPrefixThenWaitForClosure(wio_t *io, const char *data, int length)
+static int sendPrefixThenWaitForRequest(wio_t *io, const char *data, int length)
 {
     direct_write_state_t *state = weventGetUserdata(io);
     require(length == 4, "partial-send fixture did not receive its full payload");
@@ -2244,12 +2339,13 @@ static int sendPrefixThenWaitForClosure(wio_t *io, const char *data, int length)
     DWORD close_result = 1;
     require(GetExitCodeThread(state->closer, &close_result) && close_result == 0,
             "the admission closer did not publish and wake the stop request");
-    require(! wloopNormalDispatchAllowed(io->loop) && io->iocp_send_active == NULL && io->write_bufsize == 0,
-            "admission closure did not precede partial-send publication");
+    require(wloopQuiesceRequested(io->loop) && ! wloopIsQuiescing(io->loop) && io->iocp_send_active == NULL &&
+                io->write_bufsize == 0,
+            "the stop request changed admission before partial-send publication");
     return written;
 }
 
-static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
+static void testPartialSendPublishesAfterStopRequest(env_t *env)
 {
     wloop_t *loop = createRunningTestLoop(env, 0);
 
@@ -2269,7 +2365,7 @@ static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
 
     state.start_closure = CreateEventW(NULL, FALSE, FALSE, NULL);
     require(state.start_closure != NULL, "failed to create the partial-send rendezvous");
-    state.closer = (HANDLE) _beginthreadex(NULL, 0, closeDuringPartialSend, &state, 0, NULL);
+    state.closer = (HANDLE) _beginthreadex(NULL, 0, requestStopDuringPartialSend, &state, 0, NULL);
     require(state.closer != NULL, "failed to start the partial-send admission closer");
 
     warmLargeBufferCache(env->buffer_pool);
@@ -2279,7 +2375,7 @@ static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
     sbuf_t        *buf           = makeFilledBuffer(env->buffer_pool, 'a', 4);
     memoryCopy(sbufGetMutablePtr(buf), "abcd", 4);
 
-    wioIocpTestSetDirectStreamSendHook(sendPrefixThenWaitForClosure);
+    wioIocpTestSetDirectStreamSendHook(sendPrefixThenWaitForRequest);
     const int written = wioWrite(state.conn, buf);
     wioIocpTestSetDirectStreamSendHook(NULL);
     CloseHandle(state.closer);
@@ -2295,9 +2391,9 @@ static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
                 wloopGetIocpPostedOperations(loop) == posted_before + 1 &&
                 wloopGetIocpLiveOperations(loop) == live_before + 1,
             "the post-stop native submission was missing watcher or record accounting");
-    require(largeBufferCacheCount(env->buffer_pool) == cached_before && state.write_callbacks == 0 &&
+    require(largeBufferCacheCount(env->buffer_pool) == cached_before && state.write_callbacks == 1 &&
                 state.close_callbacks == 0,
-            "partial send failed to settle its buffer or dispatched a late callback");
+            "partial send failed to settle its buffer or complete its admitted callback");
 
     wloopQuiesceNormalWork(loop);
     require(wioClose(state.conn) == 0 && state.close_callbacks == 1 && wioGetIocpLiveRecords(state.conn) == 1 &&
@@ -2308,7 +2404,7 @@ static void testPartialSendPublishesAfterAdmissionClosure(env_t *env)
         require(iowatcherPollEvents(loop, 10) >= 0, "poll failed while retiring the admitted send");
     }
     require(wioGetIocpLiveRecords(state.conn) == 0 && state.conn->iocp_send_active == NULL &&
-                state.conn->write_bufsize == 0 && state.write_callbacks == 0 && state.close_callbacks == 1 &&
+                state.conn->write_bufsize == 0 && state.write_callbacks == 1 && state.close_callbacks == 1 &&
                 largeBufferCacheCount(env->buffer_pool) == cached_before,
             "completion did not retire the admitted send exactly once without a callback");
 
@@ -2337,7 +2433,8 @@ static void testClosedAdmissionRejectsExistingActiveQueue(env_t *env)
     woverlapped_t *active_before    = state.conn->iocp_send_active;
     const int      queue_before     = write_queue_size(&state.conn->write_queue);
     const uint32_t write_buf_before = state.conn->write_bufsize;
-    require(wloopCloseNormalAdmission(loop), "failed to close active-queue admission");
+    require(wloopRequestQuiesce(loop), "failed to request active-queue quiescence");
+    wloopBeginQuiesce(loop);
 
     sbuf_t        *rejected          = makeFilledBuffer(env->buffer_pool, 'x', 1);
     const uint32_t cached_after_take = largeBufferCacheCount(env->buffer_pool);
@@ -2351,6 +2448,92 @@ static void testClosedAdmissionRejectsExistingActiveQueue(env_t *env)
 
     wloopDestroy(&loop);
     closesocket(client);
+}
+
+static void testEmptyStreamWrite(env_t *env, bool queued)
+{
+    wloop_t             *loop   = createRunningTestLoop(env, 0);
+    direct_write_state_t state  = {0};
+    wio_t               *server = wloopCreateTcpServer(loop, "127.0.0.1", 0, directWriteAccept);
+    require(server != NULL, "empty-write server creation failed");
+    weventSetUserData(server, &state);
+    SOCKET client = connectClient(boundPort(server));
+    for (unsigned i = 0; i < 200 && state.conn == NULL; ++i)
+        wloopProcessEvents(loop, 10);
+    require(state.conn != NULL, "empty-write connection was not accepted");
+    int send_buffer_size = 1024;
+    require(
+        setsockopt(
+            wioGetFD(state.conn), SOL_SOCKET, SO_SNDBUF, (const char *) &send_buffer_size, sizeof(send_buffer_size)) ==
+            0,
+        "empty-write send-buffer setup failed");
+
+    warmLargeBufferCache(env->buffer_pool);
+    const uint32_t cached_before_output = largeBufferCacheCount(env->buffer_pool);
+    const size_t   prefix_size =
+        queued ? forceQueuedSend(state.conn, env->buffer_pool, 'A', 2U * SEND_TEST_CHUNK_SIZE) : 0;
+    wioSetCallBackWrite(state.conn, directWriteCallback);
+    wioSetCallBackClose(state.conn, directWriteCloseCallback);
+    const uint32_t cached_before_empty = largeBufferCacheCount(env->buffer_pool);
+    const uint32_t bytes_before        = wioGetWriteBufSize(state.conn);
+    const int      queue_before        = write_queue_size(&state.conn->write_queue);
+    const int      control_before      = event_queue_size(&loop->control_events);
+    const size_t   records_before      = wioGetIocpLiveRecords(state.conn);
+    woverlapped_t *active_before       = state.conn->iocp_send_active;
+    require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 'Z', 0)) == 0,
+            "accepted empty TCP write did not return zero");
+    require(largeBufferCacheCount(env->buffer_pool) == cached_before_empty,
+            "accepted empty TCP write did not recycle its buffer exactly once");
+    require(wioIsOpened(state.conn) && ! state.conn->close && state.conn->close_timer == NULL &&
+                state.close_callbacks == 0 && state.write_callbacks == 0 &&
+                event_queue_size(&loop->control_events) == control_before &&
+                wioGetIocpLiveRecords(state.conn) == records_before && state.conn->iocp_send_active == active_before &&
+                wioGetWriteBufSize(state.conn) == bytes_before &&
+                write_queue_size(&state.conn->write_queue) == queue_before,
+            "empty TCP write changed output, callbacks, native records, or close state");
+
+    require(wioWrite(state.conn, makeFilledBuffer(env->buffer_pool, 'B', 1)) >= 0,
+            "connection did not accept data after its empty write");
+    setSocketNonblocking(client);
+    size_t received_size = 0;
+    char   received[16384];
+    for (unsigned attempt = 0;
+         attempt < 20000 && (received_size < prefix_size + 1U || wioGetWriteBufSize(state.conn) != 0 ||
+                             state.conn->iocp_send_active != NULL);
+         ++attempt)
+    {
+        wloopProcessEvents(loop, 1);
+        for (;;)
+        {
+            const int nread = recv(client, received, sizeof(received), 0);
+            if (nread > 0)
+            {
+                require(received_size + (size_t) nread <= prefix_size + 1U, "empty write added stream bytes");
+                for (int i = 0; i < nread; ++i)
+                    require(received[i] == (received_size + (size_t) i < prefix_size ? 'A' : 'B'),
+                            "empty write disturbed the queued stream order");
+                received_size += (size_t) nread;
+                continue;
+            }
+            require(nread < 0 && WSAGetLastError() == WSAEWOULDBLOCK,
+                    "empty TCP write closed its connection or failed receive");
+            break;
+        }
+    }
+    require(received_size == prefix_size + 1U && wioGetWriteBufSize(state.conn) == 0 &&
+                state.conn->iocp_send_active == NULL && write_queue_empty(&state.conn->write_queue),
+            "empty-write test did not settle older and later output");
+    require(wioIsOpened(state.conn) && ! state.conn->close && state.conn->close_timer == NULL &&
+                state.close_callbacks == 0 && state.write_callbacks != 0,
+            "empty TCP write closed the connection after output drained");
+    require(largeBufferCacheCount(env->buffer_pool) == cached_before_output,
+            "empty-write stream did not restore its buffer-pool balance");
+    wioClose(state.conn);
+    wioClose(server);
+    closesocket(client);
+    require(pumpUntilOnlyWakeOperationRemains(loop, 500), "empty-write operation records did not drain");
+    require(state.close_callbacks == 1, "explicit empty-write cleanup did not close once");
+    wloopDestroy(&loop);
 }
 
 static void testSerializedSendQueue(env_t *env)
@@ -2870,7 +3053,8 @@ static void testConnectAdmissionRefusal(env_t *env)
     wioSetCallBackConnect(client, connectTimerConnected);
     wioSetCallBackClose(client, connectTimerClosed);
 
-    require(wloopCloseNormalAdmission(loop), "failed to close admission before connect");
+    require(wloopRequestQuiesce(loop), "failed to request quiescence before connect");
+    wloopBeginQuiesce(loop);
     require(wioConnect(client) == WSA_OPERATION_ABORTED && wioGetError(client) == WSA_OPERATION_ABORTED &&
                 wioIsClosed(client) && wioGetFD(client) == -1 && client->connect_timer == NULL,
             "connect admission refusal did not close the socket without a timer");
@@ -3330,14 +3514,17 @@ int main(int argc, char **argv)
     testTcpReadPause(&env, false);
     testTcpReadPause(&env, true);
     testPendingFreeAndDescriptorReuse(&env);
+    testDescriptorCloseOwnership(&env);
     testConnectCallbackFreeAndFamilies(&env);
     testConnectWithPreBoundSocket(&env);
     testAsyncDnsResolvesUnderIocp(&env);
     testAsyncDnsTcpConnectWaitsForReadiness(&env);
     testAsyncDnsPollsEveryWatchedSocket(&env);
-    testPartialSendPublishesBeforeAdmissionClosure(&env);
-    testPartialSendPublishesAfterAdmissionClosure(&env);
+    testPartialSendPublishesBeforeStopRequest(&env);
+    testPartialSendPublishesAfterStopRequest(&env);
     testClosedAdmissionRejectsExistingActiveQueue(&env);
+    testEmptyStreamWrite(&env, false);
+    testEmptyStreamWrite(&env, true);
     testSerializedSendQueue(&env);
     testCloseDrainsWriteQueue(&env);
     testCloseTimeoutForcesClose(&env);

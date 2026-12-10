@@ -10,13 +10,6 @@ void vmessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     vmessclientLinestateInitialize(ls, l);
     ls->tunnel = t;
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
-    {
-        vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
-        vmessclientLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
-        return;
-    }
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! vmessclientApplyTargetContext(t, l)))
     {

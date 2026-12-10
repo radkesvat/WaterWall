@@ -9,14 +9,6 @@ void preconnectclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     preconnectclient_thread_box_t *box  = &ts->threadlocal_pool[wid];
     address_context_t             *dest = lineGetDestinationAddressContext(l);
 
-    /* Final payload during drain may cause a late Init. Do not attach a new
-     * application to a spare or initialize another transport after closure. */
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
-    {
-        tunnelPrevDownStreamFinish(t, l);
-        return;
-    }
-
     /* A fixed-target transport can still honor a per-line destination pin.
      * An already-open TCP spare must not override it or an incompatible offer. */
     if (addresscontextDestinationIsPinned(dest) ||

@@ -14,10 +14,48 @@
 #undef kTunnelStateSize
 #include "VmessServer/auth.h"
 #include "VmessServer/internal.h"
+#include "application_shutdown.h"
+#define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
+#undef TWF_CUSTOM_PROCESS_API_WRAPS
 #include "loggers/network_logger.h"
 
 #include "vectors.h"
+
+static bool    allow_controller_shutdown;
+_Noreturn void __wrap_abortProgramNow(int exit_code);
+bool           __real_requestProgramShutdown(int exit_code);
+bool           __wrap_requestProgramShutdown(int exit_code);
+
+_Noreturn void __wrap_abortProgramNow(int exit_code)
+{
+    fprintf(stderr, "FAIL [%s]: a line-local failure called abortProgramNow(%d)\n", testCaseName(), exit_code);
+    fflush(stderr);
+    _Exit(1);
+}
+
+bool __wrap_requestProgramShutdown(int exit_code)
+{
+    if (allow_controller_shutdown)
+        return __real_requestProgramShutdown(exit_code);
+    fprintf(stderr, "FAIL [%s]: a line-local failure called requestProgramShutdown(%d)\n", testCaseName(), exit_code);
+    fflush(stderr);
+    _Exit(1);
+}
+
+static bool     refuse_message_wakeup;
+static unsigned refused_message_wakeups;
+bool            __real_wloopPostEvent(wloop_t *loop, wevent_t *event);
+bool            __wrap_wloopPostEvent(wloop_t *loop, wevent_t *event);
+bool            __wrap_wloopPostEvent(wloop_t *loop, wevent_t *event)
+{
+    if (refuse_message_wakeup)
+    {
+        ++refused_message_wakeups;
+        return false;
+    }
+    return __real_wloopPostEvent(loop, event);
+}
 
 static master_pool_t *message_master;
 static tunnel_t      *refresh_auth;
@@ -165,6 +203,75 @@ static void closeFixture(est_fixture_t *f)
 static void sendBytes(est_fixture_t *f, const void *bytes, size_t size)
 {
     tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, bytes, size));
+}
+
+static void closeAuthMessageGate(void *worker_ptr, void *arg1, void *arg2, void *arg3)
+{
+    discard   arg2;
+    discard   arg3;
+    worker_t *worker = worker_ptr;
+    twfRequire(requestProgramShutdown(0), "clean auth shutdown request failed");
+    if (arg1 != NULL)
+        refuse_message_wakeup = true;
+    else
+        workerMessagesCloseAdmission(worker);
+}
+
+static void authenticationMessageRefusal(void)
+{
+    static const char *cases[] = {"VMess pump admission closes before loop phase",
+                                  "VMess builder admission closes during an admitted pump",
+                                  "VMess pump enqueue failure escalates clean shutdown",
+                                  "VMess coalesced builder survives successor wake failure"};
+    for (unsigned mode = 0; mode < ARRAY_SIZE(cases); ++mode)
+    {
+        twfSetCase(cases[mode]);
+        refused_message_wakeups     = 0;
+        const bool    builder       = (mode & 1U) != 0;
+        const bool    refuse_wakeup = (mode & 2U) != 0;
+        est_fixture_t f;
+        setup(&f, 1000);
+        condmutexInit(&f.env.worker.control_condition_mutex);
+        condvarInit(&f.env.worker.control_condition);
+        GSTATE.application_shutdown = applicationShutdownCreate();
+        allow_controller_shutdown   = true;
+        twfRequire(GSTATE.application_shutdown != NULL, "auth shutdown controller setup failed");
+        void *failure = refuse_wakeup ? &f : NULL;
+        if (builder)
+        {
+            /* The first captured task changes admission. The following auth
+             * pump still runs in this admitted turn and requests its builder. */
+            twfRequire(sendWorkerMessageForceQueueWithCleanup(0, closeAuthMessageGate, NULL, failure, NULL, NULL) ==
+                           kWorkerMessageSubmitAccepted,
+                       "auth gate-change task was refused");
+        }
+        else
+        {
+            closeAuthMessageGate(&f.env.worker, failure, NULL, NULL);
+        }
+        sendBytes(&f, vector_request, sizeof(vector_request));
+        if (builder)
+            discard wloopProcessEvents(f.env.loop, 0);
+        refuse_message_wakeup = false;
+        twfRequire(! wloopIsQuiescing(f.env.loop), "auth refusal fixture passed the effective checkpoint");
+        twfRequire(refused_message_wakeups == (refuse_wakeup ? 1U : 0U),
+                   "wake-refusal scenario did not attempt the expected post");
+        /* A builder queued by this captured pump coalesces into the successor
+         * batch. Refusing that later wake retains accepted work via deferral;
+         * only a refused initial pump post rolls its submission back. */
+        const bool rejected_enqueue = refuse_wakeup && ! builder;
+        twfRequire(applicationShutdownGetExitCode() == (rejected_enqueue ? 1 : 0),
+                   "auth admission closure or accepted wake retry changed failure classification");
+        if (builder && refuse_wakeup)
+            twfRequire(! list_empty(&f.env.loop->deferred), "accepted builder lost its deferred wake retry");
+        twfRequire(f.init_count == 0, "refused auth work initialized a service branch");
+        allow_controller_shutdown = false;
+        applicationShutdownDestroy();
+        GSTATE.application_shutdown = NULL;
+        contvarDestroy(&f.env.worker.control_condition);
+        condmutexDestroy(&f.env.worker.control_condition_mutex);
+        closeFixture(&f);
+    }
 }
 
 static void sendRequest(est_fixture_t *f, bool udp)
@@ -1368,6 +1475,104 @@ static void packetaddrPermissionReentry(void)
     }
 }
 
+static vmess_body_ctx_t *source_resume_sender;
+static unsigned          source_resume_count;
+
+static void recreateBackendFromSourceResume(tunnel_t *t, line_t *carrier)
+{
+    est_fixture_t *f = estContext(t);
+    twfRequire(carrier == f->line && lineIsAlive(carrier), "source Resume used a retired carrier");
+    twfRequire(++source_resume_count == 1, "backend closure restarted the source repeatedly");
+    sendPacket(f, source_resume_sender, 0, false, false);
+}
+
+static void packetaddrRequestedQuiesceAllowsResume(void)
+{
+    est_fixture_t    f;
+    vmess_body_ctx_t tx = {0};
+    packetSetup(&f, &tx, 1);
+    vmessserver_tstate_t *ts = tunnelGetState(f.node);
+    vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
+    source_resume_sender     = &tx;
+    source_resume_count      = 0;
+    f.prev->fnResumeD        = recreateBackendFromSourceResume;
+    tunnelDownStreamPause(f.node, observed_backends[0]);
+    twfRequire(ls->udp_backend_paused && ls->udp_source_pause_sent, "backend did not pause its carrier");
+
+    wloopRequestQuiesce(f.env.loop);
+    twfRequire(! wloopIsQuiescing(f.env.loop), "a request closed admission inside the final turn");
+    tunnelDownStreamFin(f.node, observed_backends[0]);
+    twfRequire(source_resume_count == 1 && f.init_count == 2 && f.up_len == 2 && lineIsAlive(f.line) &&
+                   ls->udp_destination_count == 1 && ts->owned_backends[0] != NULL,
+               "request-only final turn suppressed Resume or its synchronous packet");
+    observed_backends[1] = ls->udp_destinations[0];
+    lineRef(observed_backends[1]);
+
+    tunnelUpStreamFin(f.node, f.line);
+    twfRequire(lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 1 &&
+                   f.down_finish_count == 0 && source_resume_count == 1,
+               "carrier Finish did not settle the replacement without reflection or restart");
+    twfRequireLineStateZeroed(f.line, f.node, "carrier Finish retained request-only state");
+    lineDestroy(f.line); /* The mock source owns the borrowed carrier. */
+    twfRequireEqualU32(twfLineRefCount(f.line), 1, "replacement retained its carrier reference");
+    releaseObservedBackend(&f, 0);
+    releaseObservedBackend(&f, 1);
+    twfRequireNoLeakedBuffers();
+    source_resume_sender = NULL;
+    vmessBodyDestroy(&tx);
+    closeFixture(&f);
+}
+
+static void packetaddrStoppedSourceSettlesFinalPayload(void)
+{
+    est_fixture_t    f;
+    vmess_body_ctx_t tx = {0};
+    packetSetup(&f, &tx, 1);
+    vmessserver_tstate_t *ts = tunnelGetState(f.node);
+    vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
+    source_resume_sender     = &tx;
+    source_resume_count      = 0;
+    f.prev->fnResumeD        = recreateBackendFromSourceResume;
+    tunnelDownStreamPause(f.node, observed_backends[0]);
+    twfRequire(ls->udp_backend_paused && ls->udp_source_pause_sent, "backend did not pause its carrier");
+
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    wloopRequestQuiesce(f.env.loop);
+    wloopBeginQuiesce(f.env.loop);
+    vmessserverAuthOnQuiesceRequest(f.node, context);
+    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
+    wloopQuiesceNormalWork(f.env.loop);
+    vmessserverAuthOnWorkerStop(f.node, 0, context);
+    twfRequire(wloopIsQuiescing(f.env.loop) && source_resume_count == 0 && f.init_count == 1 &&
+                   f.up_finish_count == 1 && lineIsAlive(f.line) && ls->udp_destination_count == 0 &&
+                   ts->owned_backends[0] == NULL && f.env.loop->ntimers == 0,
+               "worker Stop restarted the paused source or retained its backend/deadline");
+
+    /* A source later in the Stop pass may flush an accepted final packet. Its
+     * borrowed carrier remains usable until that source delivers Finish. */
+    sendPacket(&f, &tx, 0, false, false);
+    twfRequire(lineIsAlive(f.line) && f.init_count == 2 && f.up_len == 2 && ls->udp_destination_count == 1 &&
+                   ts->owned_backends[0] != NULL && source_resume_count == 0,
+               "final cleanup payload did not reach its transient packetaddr backend");
+    observed_backends[1] = ls->udp_destinations[0];
+    lineRef(observed_backends[1]);
+
+    /* Check settlement before closeFixture can invoke a second worker Stop. */
+    tunnelUpStreamFin(f.node, f.line);
+    twfRequire(lineIsAlive(f.line) && ts->owned_backends[0] == NULL && f.up_finish_count == 2 &&
+                   f.down_finish_count == 0 && source_resume_count == 0 && f.env.loop->ntimers == 0,
+               "mandatory carrier Finish depended on another Stop to settle the final backend");
+    twfRequireLineStateZeroed(f.line, f.node, "carrier Finish retained cleanup state");
+    lineDestroy(f.line);
+    twfRequireEqualU32(twfLineRefCount(f.line), 1, "final backend retained its carrier reference");
+    releaseObservedBackend(&f, 0);
+    releaseObservedBackend(&f, 1);
+    twfRequireNoLeakedBuffers();
+    source_resume_sender = NULL;
+    vmessBodyDestroy(&tx);
+    closeFixture(&f);
+}
+
 static void siblingFinishDuringDrain(tunnel_t *t, line_t *backend)
 {
     est_fixture_t *f = estContext(t);
@@ -1819,6 +2024,8 @@ int main(void)
     TEST_RUN_CASE(packetaddrParentFinish);
     TEST_RUN_CASE(packetaddrFailedInit);
     TEST_RUN_CASE(packetaddrPermissionReentry);
+    TEST_RUN_CASE(packetaddrRequestedQuiesceAllowsResume);
+    TEST_RUN_CASE(packetaddrStoppedSourceSettlesFinalPayload);
     TEST_RUN_CASE(packetaddrDrainReentry);
     TEST_RUN_CASE(packetaddrQueuedReplyOwnership);
     TEST_RUN_CASE(serverStrictReceive);
@@ -1830,6 +2037,7 @@ int main(void)
     TEST_RUN_CASE(tcpServiceContextAndSettlement);
     TEST_RUN_CASE(tcpServiceStartupAndWireReentry);
     TEST_RUN_CASE(serviceFinishDuringPartialResponse);
+    TEST_RUN_CASE(authenticationMessageRefusal);
     TEST_RUN_CASE(authenticationDeadlineAndCancellation);
     TEST_RUN_CASE(authenticationRefreshAfterMiss);
     TEST_RUN_CASE(authenticationRefreshWithTightCache);

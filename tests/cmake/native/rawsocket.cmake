@@ -701,7 +701,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationClient)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   target_link_libraries(authenticationclient_progress_test PRIVATE AuthenticationClient ww)
   target_link_options(authenticationclient_progress_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=fastRand32" "-Wl,--wrap=cJSON_PrintUnformatted" "-Wl,--wrap=cJSON_Delete" "-Wl,--wrap=cJSON_free")
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=fastRand32" "-Wl,--wrap=cJSON_PrintUnformatted" "-Wl,--wrap=cJSON_Delete" "-Wl,--wrap=cJSON_free"
+    "-Wl,--wrap=wloopPostEvent")
   add_dependencies(waterwall_unit_tests authenticationclient_progress_test)
   add_waterwall_unit_test(waterwall.authenticationclient_progress_unit authenticationclient_progress_test
     "unit;authentication;timer;worker;line")

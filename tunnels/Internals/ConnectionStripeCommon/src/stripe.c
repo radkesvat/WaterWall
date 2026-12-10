@@ -518,7 +518,7 @@ static void stripeNotifyEstablished(stripe_session_t *s)
 
 static bool stripeStartDrain(stripe_session_t *s)
 {
-    if (s->worker->quiesced || ! wloopNormalDispatchAllowed(getWorkerLoop(s->wid)))
+    if (s->worker->quiesced)
         return false;
     if (! s->drain_deadline)
     {
@@ -941,7 +941,7 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
     const char     *rejection = "invalid JOIN header, member index, count or receive window";
     /* Existing owners may flush synchronously during drain. They must not
      * complete a pending group or create another application after quiescence. */
-    if (stripeWorker(t, lineGetWID(line))->quiesced || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(line))))
+    if (stripeWorker(t, lineGetWID(line))->quiesced)
     {
         rejection = "JOIN admission closed";
         goto reject;
@@ -1048,7 +1048,7 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
     wid_t wid = lineGetWID(app);
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (stripeWorker(t, wid)->quiesced)
     {
         ts->output->application_finish(t, app);
         return;
@@ -1113,8 +1113,7 @@ void connectionstripeServerInit(tunnel_t *t, line_t *line)
     wid_t            wid = lineGetWID(line);
     stripe_worker_t *w   = stripeWorker(t, wid);
     stripeLineInit(t, line, NULL, kStripeTransportLine, 0);
-    if (w->quiesced || ! wloopNormalDispatchAllowed(getWorkerLoop(wid)) || w->pending_count >= ts->max_pending ||
-        ! stripeTryInitTimers(w, wid))
+    if (w->quiesced || w->pending_count >= ts->max_pending || ! stripeTryInitTimers(w, wid))
     {
         stripeLineClear(t, line);
         ts->output->transport_finish(t, line);

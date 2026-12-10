@@ -66,7 +66,7 @@ static void scheduleEngine(ww_lwip_engine_t *engine, void *argument)
 {
     engine_slot_t *slot = argument;
     assert(currentThreadOwnsWorker(slot->owner) && slot->engine == engine);
-    if (slot->quiesced || ! wloopNormalDispatchAllowed(slot->loop))
+    if (slot->quiesced)
         return;
     const uint32_t delay        = wwLwipEngineNextTimeout(engine);
     const uint32_t native_delay = delay == 0 ? 1 : delay;
@@ -96,11 +96,11 @@ ww_lwip_engine_t *wwLwipRuntimeGet(uint8_t owner)
     engine_slot_t *slot = &slots[owner];
     if (slot->quiesced)
         return NULL;
-    if (slot->engine != NULL)
-        return wloopNormalDispatchAllowed(slot->loop) ? slot->engine : NULL;
-    wloop_t *loop = getWorkerLoop(owner);
-    if (loop == NULL || ! wloopNormalDispatchAllowed(loop))
+    wloop_t *loop = slot->engine != NULL ? slot->loop : getWorkerLoop(owner);
+    if (loop == NULL || wloopIsQuiescing(loop))
         return NULL;
+    if (slot->engine != NULL)
+        return slot->engine;
     ww_lwip_engine_t *engine = wwLwipEngineCreate(owner, loop);
     if (engine == NULL)
         return NULL;
@@ -110,7 +110,7 @@ ww_lwip_engine_t *wwLwipRuntimeGet(uint8_t owner)
     scheduleEngine(engine, slot);
     if (slot->timer == NULL && wwLwipEngineNextTimeout(engine) != SYS_TIMEOUTS_SLEEPTIME_INFINITE)
     {
-        /* Timer admission can close during lazy construction. */
+        /* Keep a failed construction from publishing an unscheduled engine. */
         slot->engine = NULL;
         slot->loop   = NULL;
         wwLwipEngineSetWake(engine, NULL, NULL);

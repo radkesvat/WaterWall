@@ -10,12 +10,6 @@ void trojanclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     trojanclientLinestateInitialize(ls, l);
     ls->tunnel = t;
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)))))
-    {
-        trojanclientLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
-        return;
-    }
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! trojanclientApplyTargetContext(t, l)))

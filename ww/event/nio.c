@@ -115,10 +115,6 @@ static void nio_accept(wio_t *io)
     wio_t    *connio = NULL;
     while (accept_cnt++ < 16)
     {
-        if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-        {
-            return;
-        }
         addrlen = sizeof(sockaddr_u);
         connfd  = socketToFd(accept(wioGetFD(io), io->peeraddr, &addrlen));
         if (connfd < 0)
@@ -151,11 +147,6 @@ static void nio_accept(wio_t *io)
         connio->accept_cb = io->accept_cb;
         connio->userdata  = io->userdata;
 
-        if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-        {
-            wioClose(connio);
-            return;
-        }
         __accept_cb(connio);
     }
     return;
@@ -184,10 +175,7 @@ static void nio_connect(wio_t *io)
         addrlen = sizeof(sockaddr_u);
         getsockname(wioGetFD(io), io->localaddr, &addrlen);
 
-        if (LIKELY(wloopNormalDispatchAllowed(io->loop)))
-        {
-            __connect_cb(io);
-        }
+        __connect_cb(io);
 
         return;
     }
@@ -584,7 +572,6 @@ static void nio_read(wio_t *io)
         buffer_pool_t *pool       = io->loop->bufpool;
         const uint32_t read_limit = bufferpoolGetSplicePayloadLimit(pool);
         assert(read_limit > 0);
-        // wio_handle_events checked admission before entering this read; recheck before delivery below.
         buf = bufferpoolGetSpliceBuffer(pool);
         if (UNLIKELY(buf == NULL))
         {
@@ -613,11 +600,6 @@ static void nio_read(wio_t *io)
         // Only bytes already held in this private pipe become visible to the callback.
         buf->capacity = (uint32_t) sbufGetInitialHeadroom(buf) + (uint32_t) moved;
         sbufSetLength(buf, moved);
-        if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return;
-        }
         __read_cb(io, buf);
         // Ownership transferred; the callback may free both buf and io.
         return;
@@ -674,11 +656,6 @@ read_ordinary:
     if (io->io_type == WIO_TYPE_TCP && ! control_io)
         wioUpdateTcpReadCapacity(io, (uint32_t) nread, available);
     sbufSetLength(buf, min(available, (uint32_t) nread));
-    if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-    {
-        bufferpoolReuseBuffer(io->loop->bufpool, buf);
-        return;
-    }
     __read_cb(io, buf);
     // user consumed buffer
     return;
@@ -693,7 +670,9 @@ static void nio_write(wio_t *io)
 {
     // printd("nio_write fd=%d\n", wioGetFD(io));
     int nwrite = 0, err = 0;
-    //
+    // A write callback may append more output. Drain only the captured entry
+    // count so replenishment cannot prevent the next event-loop checkpoint.
+    size_t remaining = io->write_queue.size;
 write:
     if (write_queue_empty(&io->write_queue))
     {
@@ -748,24 +727,17 @@ write:
         // EVENTLOOP_FREE(pbuf->base);
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         write_queue_pop_front(&io->write_queue);
-        if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-        {
-            return;
-        }
+        --remaining;
         __write_cb(io);
 
-        if (! io->closed && LIKELY(wloopNormalDispatchAllowed(io->loop)))
+        if (! io->closed && (remaining != 0 || write_queue_empty(&io->write_queue)))
         {
-            // write continue
             goto write;
         }
     }
     else
     {
-        if (LIKELY(wloopNormalDispatchAllowed(io->loop)))
-        {
-            __write_cb(io);
-        }
+        __write_cb(io);
     }
 
     return;
@@ -780,11 +752,6 @@ disconnect:
 
 static void wio_handle_events(wio_t *io)
 {
-    if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-    {
-        io->revents = 0;
-        return;
-    }
     if ((io->events & WW_READ) && (io->revents & WW_READ))
     {
         if (io->accept)
@@ -797,11 +764,6 @@ static void wio_handle_events(wio_t *io)
         }
     }
 
-    if (UNLIKELY(! wloopNormalDispatchAllowed(io->loop)))
-    {
-        io->revents = 0;
-        return;
-    }
     if ((io->events & WW_WRITE) && (io->revents & WW_WRITE))
     {
         // NOTE: del WW_WRITE, if write_queue empty
@@ -842,7 +804,7 @@ int wioAccept(wio_t *io)
 
 int wioConnect(wio_t *io)
 {
-    if (! wloopNormalDispatchAllowed(io->loop))
+    if (! io->loop->normal_admission_open)
     {
         io->error = ECANCELED;
         wioClose(io);
@@ -963,8 +925,7 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     // Datagram writes never enter the stream write_queue.
     assert(write_queue_empty(&io->write_queue));
 
-    const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
+    if (! io->loop->normal_admission_open)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
@@ -1016,7 +977,7 @@ int wioWriteDatagramFrom(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr, co
     // Datagram sends are atomic: the kernel accepts the whole payload or fails.
     assert(nwrite == len);
     bufferpoolReuseBuffer(io->loop->bufpool, buf);
-    // The callback helper admits independent roots and preserves already-admitted nested callbacks.
+    // The normal phase remains stable until this owner operation returns.
     __write_cb(io);
     return nwrite;
 }
@@ -1057,16 +1018,20 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
     }
     int        nwrite = 0, err = 0, add_error = 0;
     int        len             = (int) sbufGetLength(buf);
-    const bool nested_callback = wloopCurrentThreadInNormalCallback(io->loop);
-    if (! nested_callback && ! wloopNormalDispatchAllowed(io->loop))
+    if (! io->loop->normal_admission_open)
     {
         bufferpoolReuseBuffer(io->loop->bufpool, buf);
         return -1;
     }
 
-    if (splice_buffer && len == 0)
+    if (len == 0)
     {
-        goto write_done;
+        bufferpoolReuseBuffer(io->loop->bufpool, buf);
+        // Preserve the splice completion notification; an empty ordinary stream
+        // write adds no output and must not enter the send or queue paths.
+        if (splice_buffer)
+            __write_cb(io);
+        return 0;
     }
     if (write_queue_empty(&io->write_queue))
     {
@@ -1106,9 +1071,8 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
             goto write_done;
         }
     enqueue:
-        // A send may already have consumed bytes. Publish its remainder even
-        // if stop was requested during the admitted write.
-        add_error = wioAddAlreadyAdmitted(io, wio_handle_events, WW_WRITE);
+        // Publish the admitted send's remainder before returning to the loop.
+        add_error = wioAdd(io, wio_handle_events, WW_WRITE);
         if (UNLIKELY(add_error != 0))
         {
             wloge("closing socket: write watcher registration failed (fd=%d, remaining_bytes=%zu, result=%d)",
@@ -1152,7 +1116,7 @@ int wioWriteWithHint(wio_t *io, sbuf_t *buf, bool more_after)
 
 write_done:
 
-    if (nwrite > 0 || (splice_buffer && len == 0))
+    if (nwrite > 0)
     {
         if (nwrite == len)
         {

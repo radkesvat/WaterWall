@@ -75,7 +75,7 @@ static worker_message_submit_result_e captureOpen(wid_t wid, WorkerMessageCallba
     require(wid == 0 && currentThreadOwnsWorker(wid), "refill scheduled outside its owner");
     require(fixture->pending_count < ARRAY_SIZE(fixture->pending) && cleanup != NULL,
             "too many queued opens or missing cleanup");
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (wloopIsQuiescing(getWorkerLoop(wid)))
     {
         cleanup(arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
         return kWorkerMessageSubmitRejectedCleanupRan;
@@ -320,6 +320,7 @@ static void fixtureTeardown(void)
     refill_fixture_t             *f       = fixture;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     discard                       wloopCloseNormalAdmission(f->env.loop);
+    wloopBeginQuiesce(f->env.loop);
     preconnectclientTunnelOnWorkerQuiesce(f->client, 0, context);
     while (f->pending_count != 0)
     {
@@ -510,6 +511,7 @@ static void testRecoveryRefusals(void)
     const unsigned                opens   = f.opens;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     require(wloopCloseNormalAdmission(f.env.loop), "could not close retry admission");
+    wloopBeginQuiesce(f.env.loop);
     preconnectclientTunnelOnWorkerQuiesce(f.client, 0, context);
     preconnectclientRefill(f.client, 0);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
@@ -645,28 +647,27 @@ static void testLateInitAndQueuedOpen(bool have_table)
     if (have_table)
         runOpen();
     const unsigned opens   = f.opens;
-    const unsigned ready   = box()->ready_count;
     const unsigned pending = f.pending_count;
 
-    require(wloopCloseNormalAdmission(f.env.loop), "could not close normal admission");
+    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop");
     preconnectclientRefill(f.client, 0);
-    require(f.pending_count == pending, "closed admission scheduled another background open");
+    require(f.pending_count == pending, "full open window reserved another spare");
 
-    /* Simulate a queued callback admitted just before the loop closed. Its
-     * independent open boundary must still return its reservation. */
+    /* A stop request does not revoke work in the owner's final normal turn. */
     dispatchOpen();
-    require(f.opens == opens && box()->connecting_count == pending - 1 && (box()->unused_spares != NULL) == have_table,
-            "late queued open created a spare or recreated a table");
+    require(f.opens == opens + 1 && box()->connecting_count == pending - 1 && box()->unused_spares != NULL &&
+                ! wloopIsQuiescing(f.env.loop),
+            "stop request revoked an admitted spare open");
 
     line_t *d = applicationLine();
     lineRef(d);
     preconnectclientTunnelUpStreamInit(f.client, d);
-    require(! lineIsAlive(d) && box()->ready_count == ready && f.fallback_opens == 0,
-            "late application Init attached a ready spare or opened a new transport");
-    require(((preconnectclient_lstate_t *) lineGetState(d, f.client))->spare == NULL,
-            "late Init published an association");
+    require(lineIsAlive(d) && f.fallback_opens == 0 &&
+                ((preconnectclient_lstate_t *) lineGetState(d, f.client))->spare != NULL,
+            "final normal turn failed to attach an available spare");
+    preconnectclientTunnelUpStreamFinish(f.client, d);
+    lineDestroy(d);
     lineUnref(d);
-
     fixtureTeardown();
 }
 

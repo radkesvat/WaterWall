@@ -155,7 +155,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_lstate_t *line_state = lineGetState(l, t);
     lineZeroState(line_state, sizeof(*line_state));
     quic_tstate_t *state = tunnelGetState(t);
-    if (atomicLoadRelaxed(&state->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (atomicLoadRelaxed(&state->stopping))
         return NULL;
     address_context_t *destination = lineGetDestinationAddressContext(l);
     const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
@@ -228,7 +228,7 @@ static bool quicForwardCarrierFlow(quic_context_t *context, bool paused)
 static bool quicRetireIfDispatchClosed(quic_context_t *context)
 {
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (atomicLoadRelaxed(&state->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(context->wid)))
+    if (atomicLoadRelaxed(&state->stopping))
     {
         quicRetire(context);
         return true;

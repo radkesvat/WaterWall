@@ -84,7 +84,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     tcplistener_tstate_t   *ts   = tunnelGetState(t);
 
     assert(wid == data->wid);
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(loop)))
+    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
     {
         LOGD("TcpListener: rejecting accepted FD:%x because tunnel is stopping", wioGetFD(io));
         goto refuse_socket;

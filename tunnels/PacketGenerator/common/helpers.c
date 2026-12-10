@@ -380,7 +380,7 @@ void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot)
 
 static void packetgeneratorReportInitialTimerFailure(packetgenerator_worker_state_t *slot)
 {
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(slot->wid))))
+    if (UNLIKELY(wloopIsQuiescing(getWorkerLoop(slot->wid))))
     {
         return;
     }
@@ -393,7 +393,7 @@ static void packetgeneratorReportInitialTimerFailure(packetgenerator_worker_stat
 
 static void packetgeneratorReportTimerRearmFailure(packetgenerator_worker_state_t *slot)
 {
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(slot->wid))))
+    if (UNLIKELY(wloopIsQuiescing(getWorkerLoop(slot->wid))))
     {
         return;
     }

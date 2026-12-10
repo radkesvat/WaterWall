@@ -1,21 +1,27 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation)
+static void requiredWorkFailed(tunnel_t *t, const char *operation)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     const bool stopping = ts->stopping;
     mutexUnlock(&ts->control_mutex);
-    /* Worker 0 admission closes before the node receives its quiesce hook.
-     * A callback already in progress may still try to arm its next wakeup. */
-    if (stopping || wloopQuiesceRequested(getWorkerLoop(0)))
+    if (stopping)
         return;
     LOGF("AuthenticationClient: could not admit required %s", operation);
     if (! requestProgramShutdown(1))
     {
         abortProgramNow(1);
     }
+}
+
+void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation)
+{
+    assert(currentThreadOwnsWorker(0));
+    /* Timer refusal is owner-local; message cancellation has its own reason. */
+    if (! wloopIsQuiescing(getWorkerLoop(0)))
+        requiredWorkFailed(t, operation);
 }
 
 static void syncProgress(wtimer_t *timer)
@@ -66,17 +72,24 @@ void authenticationclientScheduleSyncProgress(tunnel_t *t)
         authenticationclientRequiredWorkFailed(t, "synchronization progress timer");
 }
 
-static void reconnectCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+static void reconnectWorkSettled(tunnel_t *t)
 {
-    discard                        arg2;
-    discard                        arg3;
-    discard                        reason;
-    authenticationclient_tstate_t *ts = tunnelGetState(arg1);
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
     /* Tunnel lifetime extends through worker-message settlement. Cancellation
      * can be synchronous or foreign and never accesses owner-worker state. */
     mutexLock(&ts->control_mutex);
     ts->reconnect_work_pending = false;
     mutexUnlock(&ts->control_mutex);
+}
+
+static void reconnectCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    discard   arg2;
+    discard   arg3;
+    tunnel_t *t = arg1;
+    reconnectWorkSettled(t);
+    if (reason == kWorkerMessageCancelTargetUnavailable || reason == kWorkerMessageCancelEnqueueFailure)
+        requiredWorkFailed(t, "reconnect work");
 }
 
 static void reconnectOnWorker0(void *worker_ptr, void *arg1, void *arg2, void *arg3)
@@ -85,7 +98,9 @@ static void reconnectOnWorker0(void *worker_ptr, void *arg1, void *arg2, void *a
     tunnel_t *t      = arg1;
     assert(worker->wid == 0);
     discard worker;
-    reconnectCancelled(t, arg2, arg3, kWorkerMessageCancelQuiesced);
+    discard arg2;
+    discard arg3;
+    reconnectWorkSettled(t);
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     if (ts->reconnect_interval_ms == 0)
         authenticationclientOpenControlLine(t);
@@ -116,8 +131,8 @@ void authenticationclientScheduleReconnect(tunnel_t *t)
     {
         const worker_message_submit_result_e result =
             sendWorkerMessageForceQueueWithCleanup(0, reconnectOnWorker0, reconnectCancelled, t, NULL, NULL);
-        if (result != kWorkerMessageSubmitAccepted)
-            authenticationclientRequiredWorkFailed(t, "reconnect work");
+        /* Cancellation settles the latch and classifies synchronous refusal. */
+        discard result;
         return;
     }
     if (ts->reconnect_timer != NULL)

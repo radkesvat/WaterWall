@@ -140,6 +140,7 @@ static void fixtureCleanup(fixture_t *fix)
     const bool woken = wloopCloseNormalAdmission(fix->loop);
     require(wloopQuiesceRequested(fix->loop) && woken == (fix->loop->bufpool != NULL),
             "loop admission closure did not match wake channel availability");
+    wloopBeginQuiesce(fix->loop);
     workerMessagesCleanupPending(fix->worker);
     wloopQuiesceNormalWork(fix->loop);
     workerMessagesDestroy(fix->worker);
@@ -288,16 +289,23 @@ static void testOverdueProgress(bool quiesce)
         require(timer->next_timeout < clock_us, "timer overrun did not persist into the next round");
         require(wloopProcessEvents(fix.loop, 100) >= 0, "event processing failed");
         require(progress.timers == round, "overdue timer did not progress");
-        require(progress.sockets == (quiesce ? 0 : round), "overdue timer starved ready socket work");
-        require(progress.custom_events == (quiesce ? 0 : round), "overdue timer starved custom events");
-        require(progress.messages == (quiesce ? 0 : round), "overdue timer starved accepted worker messages");
+        require(progress.sockets == round, "overdue timer starved ready socket work");
+        require(progress.custom_events == round, "overdue timer starved custom events");
+        require(progress.messages == round, "overdue timer starved accepted worker messages");
         require(poll_calls == round && poll_timeout == 0, "overdue timer must poll with timeout zero");
         require(sleep_calls == 0, "loop slept despite registered I/O");
         require(timer->active && timer->repeat == INFINITE, "progress depended on stopping the timer");
     }
+    if (quiesce)
+    {
+        require(! wloopIsQuiescing(fix.loop), "a timer request interrupted its admitted turn");
+        require(wloopProcessEvents(fix.loop, 0) == 0 && wloopIsQuiescing(fix.loop) && progress.timers == 1 &&
+                    progress.sockets == 1 && progress.custom_events == 1 && progress.messages == 1,
+                "the next zero-timeout checkpoint did not stop the overdue timer and ready work");
+    }
     closesocket(peer);
     fixtureCleanup(&fix);
-    require(progress.cleanups == (quiesce ? 1U : 0U), "worker message was not settled exactly once");
+    require(progress.cleanups == 0, "an executed worker message was also canceled");
 }
 
 static void testWaitSelection(bool realtime, bool with_io, int64_t offset_us, int expected_ms)
@@ -512,7 +520,7 @@ static void deferredStop(void *userdata)
     deferred_progress_t *progress = userdata;
     ++progress->calls;
     require(wloopRequestQuiesce(progress->loop), "quiesce wake refused");
-    require(! wloopDefer(progress->loop, &progress->item, deferredRepeat, progress), "closed admission accepted");
+    require(! wloopIsQuiescing(progress->loop), "a deferred request interrupted its admitted turn");
 }
 
 static void testDeferredProgress(void)
@@ -540,8 +548,11 @@ static void testDeferredProgress(void)
     wloop_deferred_t stop = {0};
     require(wloopDefer(fix.loop, &stop, deferredStop, &progress), "stop submit refused");
     require(wloopDefer(fix.loop, &progress.item, deferredRepeat, &progress), "suffix submit refused");
-    require(wloopProcessEvents(fix.loop, 100) >= 0 && progress.calls == 4, "normal suffix ran after quiesce");
-    require(wloopDeferPending(&progress.item), "quiescence prematurely discarded inventory wakeup");
+    require(wloopProcessEvents(fix.loop, 100) >= 0 && progress.calls == 5,
+            "a stop request interrupted the captured deferred suffix");
+    require(wloopDeferPending(&progress.item), "the final deferred callback did not publish its next-turn wakeup");
+    require(wloopProcessEvents(fix.loop, 0) == 0 && wloopIsQuiescing(fix.loop) && progress.calls == 5,
+            "replenished deferred work bypassed the next checkpoint");
     closesocket(peer);
     fixtureCleanup(&fix);
     require(! wloopDeferPending(&progress.item), "quiescence left linked record");
@@ -670,13 +681,17 @@ static void testDeferredStandaloneStep(void)
 
     require(wloopDefer(loop, &probe.first, stopFromDeferred, loop), "standalone stop submit refused");
     require(wloopDefer(loop, &probe.last, deferredLast, &probe), "standalone suffix submit refused");
-    require(wloopProcessEvents(loop, 0) == 1 && probe.count == 1 && wloopDeferPending(&probe.last),
-            "standalone step dispatched the suffix after its callback requested stop");
-    require(! wloopDefer(loop, &probe.first, deferredLast, &probe), "standalone submit passed closed admission");
-    require(wloopProcessEvents(loop, 0) == 0 && probe.count == 1 && wloopDeferPending(&probe.last),
-            "standalone step dispatched after admission closed");
+    require(wloopProcessEvents(loop, 0) == 2 && probe.count == 2 && ! wloopDeferPending(&probe.last) &&
+                ! wloopIsQuiescing(loop),
+            "standalone step did not complete its final captured suffix");
+    require(wloopDefer(loop, &probe.first, deferredLast, &probe),
+            "a standalone request closed admission before the next checkpoint");
+    require(wloopProcessEvents(loop, 0) == 0 && probe.count == 2 && wloopDeferPending(&probe.first) &&
+                wloopIsQuiescing(loop),
+            "standalone step dispatched after observing its pending request");
+    require(! wloopDefer(loop, &probe.last, deferredLast, &probe), "standalone submit passed effective quiescence");
     wloopDestroy(&loop);
-    require(! wloopDeferPending(&probe.last), "standalone destroy left suppressed work linked");
+    require(! wloopDeferPending(&probe.first), "standalone destroy left suppressed work linked");
 }
 
 static void testDeferredStandaloneDestroy(void)

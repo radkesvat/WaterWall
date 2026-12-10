@@ -1,9 +1,10 @@
 /*
- * Covers: real bridge owner callbacks refusing required queued work during shutdown.
+ * Covers: final-turn bridge admission and refusal after the worker-message gate closes.
  * Setup: two runtime event workers, production worker-message admission and shutdown
  * arbitration, real TCP callbacks and CTP UDP Init through DomainResolver preparation,
  * and a bounded linker pause before the real scheduler.
- * Checks: accepted success stays 0, an initial terminal refusal selects 1, and owner
+ * Checks: a request alone admits final-turn work, accepted success stays 0, an initial
+ * terminal refusal selects 1, and owner
  * drain releases each PCB, retained buffer, registry obligation and normal line once.
  * CTest: waterwall.connectiontopackets_shutdown_refusal_unit;
  * waterwall.packetstoconnection_shutdown_refusal_unit
@@ -40,10 +41,11 @@ static sbuf_t         *retained_buffer;
 static pthread_mutex_t pause_mutex     = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  pause_condition = PTHREAD_COND_INITIALIZER;
 static bool            paused, released;
-static bool            udp_init_scenario;
+static bool              udp_init_scenario, refuse_submission;
 static atomic_bool     callback_returned;
 static unsigned        submissions, buffer_releases, owner_settlements, neighbor_finishes;
 static uint32_t        pcb_baseline;
+static ww_lwip_engine_t *owner_engine;
 
 static uint32_t pcbUsed(void);
 
@@ -99,10 +101,11 @@ line_task_submit_result_e __wrap_lineScheduleTask(line_t *line, LineTaskFnNoBuf 
     require(pthread_cond_broadcast(&pause_condition) == 0, "pause publication failed");
     waitFor(&released, "coordinator did not release the owner callback");
     require(pthread_mutex_unlock(&pause_mutex) == 0, "pause unlock failed");
-    require(! atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire),
-            "real worker-message admission was still open at submission");
+    require(atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire) == ! refuse_submission,
+            "worker-message gate did not match the submission scenario");
     const line_task_submit_result_e result = __real_lineScheduleTask(line, task, t, cancel);
-    require(result == kLineTaskSubmitRejectedSettled, "real scheduler did not reject and settle control");
+    require(result == (refuse_submission ? kLineTaskSubmitRejectedSettled : kLineTaskSubmitAcceptedAsync),
+            "real scheduler did not honor the final-turn admission gate");
     ++submissions;
     return result;
 }
@@ -170,6 +173,11 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         require(state->owned_lines[wid] == NULL, "PTC owner drain retained its normal line");
         require(neighbor_finishes == 1, "PTC owner drain did not send exactly one Finish");
 #endif
+        ww_lwip_engine_t *engine = owner_engine, *previous;
+        require(engine != NULL && wwLwipEngineEnter(engine, &previous), "drain owner engine unavailable");
+        require(pcbUsed() == pcb_baseline, "owner drain did not settle the accepted or refused PCB exactly once");
+        wwLwipEngineLeave(engine, previous);
+        owner_engine = NULL;
         require(! lineIsAlive(normal_line), "normal line remained logically alive after owner settlement");
         const uint8_t *bytes = lineGetState(normal_line, bridge);
         for (size_t i = 0; i < bridge->lstate_size; ++i)
@@ -194,6 +202,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     require(currentThreadOwnsWorker(kOwner), "callback dispatched on wrong runtime worker");
     ww_lwip_engine_t *engine = wwLwipRuntimeGet(kOwner), *previous;
     require(engine != NULL && wwLwipEngineEnter(engine, &previous), "runtime owner engine unavailable");
+    owner_engine = engine; /* Runtime keeps this cleanup handle alive through owner drain. */
     pcb_baseline = pcbUsed();
 #if TEST_CONNECTION_TO_PACKETS
     if (udp_init_scenario)
@@ -210,16 +219,18 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         tunnelNextUpStreamInit(source, normal_line);
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         ctp_tstate_t *state = tunnelGetState(bridge);
-        require(ls->tunnel == bridge && ls->kind == kCtpLineKindUdp && ls->udp_pcb == NULL && ! ls->flow_registered &&
-                    ! ls->terminal_pending && ls->connect_timer == NULL,
-                "UDP refusal did not detach its PCB and registration while preserving borrowed state");
+        require(ls->tunnel == bridge && ls->kind == kCtpLineKindUdp && ! ls->terminal_pending &&
+                    ls->connect_timer == NULL && (ls->udp_pcb != NULL) == ! refuse_submission &&
+                    ls->flow_registered == ! refuse_submission,
+                "UDP admission did not retain or settle its PCB and registration");
         require(state->active_lines[kOwner] == ls && state->terminal_lines[kOwner] == NULL &&
-                    ctp_flow_map_t_size(&state->flows) == 0,
-                "UDP refusal retained a flow registration or lost its borrowed-line inventory");
+                    ctp_flow_map_t_size(&state->flows) == (refuse_submission ? 0U : 1U),
+                "UDP admission lost its borrowed inventory or retained an unexpected flow");
         require(! tunnelIsActiveForLine(state->domain_resolver_tunnel, normal_line),
                 "DomainResolver did not settle its preparation state after UDP Init");
         require(wwLwipEngineEnter(engine, &previous), "UDP owner engine reentry failed");
-        require(pcbUsed() == pcb_baseline, "UDP refusal did not release its PCB once");
+        require(pcbUsed() == pcb_baseline + (refuse_submission ? 0U : 1U),
+                "UDP admission did not retain or release exactly one PCB");
         wwLwipEngineLeave(engine, previous);
         require(lineIsAlive(normal_line) && lineIsAlive(tunnelchainGetWorkerPacketLine(chain, kOwner)),
                 "UDP refusal destroyed a normal or packet line before source drain");
@@ -251,12 +262,14 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     tcp_err(pcb, ctpTcpErrorCallback);
     pcb->connected     = ctpTcpConnectedCallback;
     const err_t result = pcb->connected(pcb->callback_arg, pcb, ERR_OK);
-    require(ls->tcp_pcb == NULL && ! ls->flow_registered && ls->terminal_pending,
-            "CTP refusal did not detach its producer and publish terminal work");
-    require(! ls->write_poll_armed && ! ls->write_retry_queued, "CTP refusal retained poll/retry work");
+    require((ls->tcp_pcb != NULL) == ! refuse_submission && ls->flow_registered == ! refuse_submission &&
+                ls->terminal_pending == refuse_submission,
+            "CTP admission did not retain or detach its producer and terminal work");
+    require(! ls->write_poll_armed && ! ls->write_retry_queued, "CTP callback retained poll/retry work");
     ctp_tstate_t *state = tunnelGetState(bridge);
-    require(state->terminal_lines[kOwner] == normal_line && ctp_flow_map_t_size(&state->flows) == 0,
-            "CTP terminal registry or exact-flow detachment is incorrect");
+    require(state->terminal_lines[kOwner] == (refuse_submission ? normal_line : NULL) &&
+                ctp_flow_map_t_size(&state->flows) == (refuse_submission ? 0U : 1U),
+            "CTP terminal registry or exact-flow lifetime is incorrect");
 #else
     ptc_lstate_t *ls = lineGetState(normal_line, bridge);
     ptcLinestateInitialize(ls, bridge, normal_line, kPtcLineKindTcp, pcb);
@@ -272,12 +285,15 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     ls->write_poll_armed = true;
     tcp_err(pcb, lwipThreadPtcTcpConnectionErrorCallback);
     const err_t result = pcb->recv(pcb->callback_arg, pcb, NULL, ERR_OK);
-    require(ls->tcp_pcb == NULL && ls->terminal_required && ! ls->write_poll_armed && ! ls->write_retry_queued,
-            "PTC refusal did not detach its producer and publish terminal work");
+    require((ls->tcp_pcb != NULL) == ! refuse_submission && ls->terminal_required == refuse_submission &&
+                ls->write_poll_armed == ! refuse_submission && ! ls->write_retry_queued,
+            "PTC admission did not retain or detach its producer and terminal work");
     ptc_tstate_t *state = tunnelGetState(bridge);
     require(state->owned_lines[kOwner] == normal_line, "PTC refusal lost its owner inventory");
 #endif
-    require(result == ERR_ABRT && pcbUsed() == pcb_baseline, "callback refusal did not release its PCB once");
+    require(result == (refuse_submission ? ERR_ABRT : ERR_OK) &&
+                pcbUsed() == pcb_baseline + (refuse_submission ? 0U : 1U),
+            "callback admission result or PCB lifetime was incorrect");
     require(lineIsAlive(normal_line) && lineIsAlive(tunnelchainGetWorkerPacketLine(chain, kOwner)),
             "protocol callback destroyed a normal or packet line before owner drain");
     wwLwipEngineLeave(engine, previous);
@@ -357,14 +373,17 @@ static void setupBridge(void)
     source->chain = bridge->chain = next->chain = chain;
 }
 
-static void runScenario(bool accepted_success, bool udp)
+static void runScenario(bool accepted_success, bool udp, bool refuse)
 {
     alarm(30);
     udp_init_scenario = udp;
-    testCaseSet(udp ? (accepted_success ? "accepted shutdown success then CTP UDP Init refusal"
-                                        : "initial CTP UDP Init refusal")
-                    : (accepted_success ? "accepted shutdown success then real TCP bridge refusal"
-                                        : "initial real TCP bridge refusal"));
+    refuse_submission = refuse;
+    testCaseSet(! refuse ? (udp ? "pending request permits final-turn UDP Init admission"
+                                : "pending request permits final-turn TCP control admission")
+                : udp    ? (accepted_success ? "accepted shutdown success then CTP UDP Init refusal"
+                                             : "initial CTP UDP Init refusal")
+                         : (accepted_success ? "accepted shutdown success then real TCP bridge refusal"
+                                             : "initial real TCP bridge refusal"));
     static char            off[]        = "OFF";
     ww_construction_data_t data         = {0};
     data.workers_count                  = 2;
@@ -402,8 +421,14 @@ static void runScenario(bool accepted_success, bool udp)
 #endif
     require(workerRequestQuiesceWithContext(getWorker(kOwner), wwLifecycleProcessShutdown()),
             "production owner quiesce request was unavailable");
-    require(! atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire),
-            "production quiesce did not close worker-message admission");
+    require(atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire),
+            "request closed message admission during the admitted callback");
+    if (refuse_submission)
+    {
+        workerMessagesCloseAdmission(getWorker(kOwner));
+        require(! atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire),
+                "explicit gate closure did not refuse worker messages");
+    }
     released = true;
     require(pthread_cond_broadcast(&pause_condition) == 0, "owner callback release failed");
     require(pthread_mutex_unlock(&pause_mutex) == 0, "coordinator pause unlock failed");
@@ -446,20 +471,20 @@ static void runScenario(bool accepted_success, bool udp)
 
 int main(void)
 {
-    const unsigned scenarios = TEST_CONNECTION_TO_PACKETS ? 4 : 2;
+    const unsigned scenarios = TEST_CONNECTION_TO_PACKETS ? 6 : 3;
     for (unsigned scenario = 0; scenario < scenarios; ++scenario)
     {
         const pid_t child = fork();
         require(child >= 0, "scenario fork failed");
         if (child == 0)
         {
-            runScenario(scenario % 2 == 0, scenario >= 2);
+            runScenario(scenario % 3 != 1, scenario >= 3, scenario % 3 != 2);
             _Exit(0);
         }
         int status;
         require(waitpid(child, &status, 0) == child, "scenario wait failed");
         require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "shutdown refusal scenario failed");
     }
-    puts("real bridge shutdown refusal status and owner settlement passed");
+    puts("real bridge final-turn admission, refusal status and owner settlement passed");
     return 0;
 }

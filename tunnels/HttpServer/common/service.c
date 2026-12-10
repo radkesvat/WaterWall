@@ -23,7 +23,7 @@ bool httpserverServiceStart(tunnel_t *t, line_t *wire)
     assert(lineIsOnCurrentWorker(wire) && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];
     wire_ls->line_role                = kHttpServerLineWire;
-    if (worker->stopping || ! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (worker->stopping)
     {
         httpserverWireClose(t, wire, true);
         return false;

@@ -84,17 +84,14 @@ static reverseclient_fixture_t *g_fixture;
 static _Thread_local wloop_t     *refuse_next_wake;
 static _Thread_local wloop_t     *capture_next_wake;
 static _Thread_local wloop_t     *close_admission_on_loop;
-static _Thread_local unsigned int checks_until_close;
 static _Thread_local wevent_cb    captured_wake_cb;
 
 static void closeDuringWorkerWake(wevent_t *event)
 {
-    /* Pass the queue check and the per-message check. The open callback's
-     * own admission check is the first observation of the closed loop. */
-    close_admission_on_loop = weventGetLoop(event);
-    checks_until_close      = 2;
+    wloop_t *loop = weventGetLoop(event);
+    require(wloopRequestQuiesce(loop), "failed to request stop during worker delivery");
     captured_wake_cb(event);
-    require(close_admission_on_loop == NULL, "did not reach the per-message admission boundary");
+    require(! wloopIsQuiescing(loop), "stop request revoked the admitted worker turn");
 }
 
 bool __real_wloopPostEvent(wloop_t *loop, wevent_t *event);
@@ -117,20 +114,26 @@ bool __wrap_wloopPostEvent(wloop_t *loop, wevent_t *event)
     return __real_wloopPostEvent(loop, event);
 }
 
-bool __real_wloopNormalDispatchAllowed(wloop_t *loop);
-bool __wrap_wloopNormalDispatchAllowed(wloop_t *loop);
-bool __wrap_wloopNormalDispatchAllowed(wloop_t *loop)
+worker_message_submit_result_e __real_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
+                                                                             WorkerMessageCleanupCallback cleanup,
+                                                                             void *arg1, void *arg2, void *arg3);
+worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
+                                                                             WorkerMessageCleanupCallback cleanup,
+                                                                             void *arg1, void *arg2, void *arg3);
+worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
+                                                                             WorkerMessageCleanupCallback cleanup,
+                                                                             void *arg1, void *arg2, void *arg3)
 {
-    const bool allowed = __real_wloopNormalDispatchAllowed(loop);
-    if (close_admission_on_loop != NULL && loop == close_admission_on_loop && --checks_until_close == 0)
+    wloop_t *loop = getWorkerLoop(wid);
+    if (close_admission_on_loop != NULL && loop == close_admission_on_loop)
     {
-        require(allowed, "outer ReverseClient admission check did not succeed");
         close_admission_on_loop = NULL;
-        workerMessagesCloseAdmission(getWorker(0));
-        discard wloopCloseNormalAdmission(loop);
+        workerMessagesCloseAdmission(getWorker(wid));
+        discard wloopRequestQuiesce(loop);
     }
-    return allowed;
+    return __real_sendWorkerMessageForceQueueWithCleanup(wid, callback, cleanup, arg1, arg2, arg3);
 }
+
 #endif
 
 static const ww_lifecycle_context_t *shutdownContext(void)
@@ -381,7 +384,9 @@ static void stageDuePair(reverseclient_fixture_t *fixture)
 
 static void quiesceAndDrain(reverseclient_fixture_t *fixture)
 {
+    workerMessagesCloseAdmission(getWorker(0));
     discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    wloopBeginQuiesce(getWorkerLoop(0));
     workerMessagesCleanupPending(getWorker(0));
     reverseclientTunnelOnWorkerStop(fixture->reverse, 0, shutdownContext());
     require(reverseclientOwnedPairCount(fixture->reverse, 0) == 0, "ReverseClient worker drain retained an owned pair");
@@ -399,12 +404,15 @@ static void fixtureTeardown(reverseclient_fixture_t *fixture)
     g_fixture = NULL;
 
     worker_t *worker = getWorker(0);
+    workerMessagesCloseAdmission(worker);
     mutexLock(&worker->control_mutex);
     wloop_t *loop            = worker->loop;
     worker->loop             = fixture->saved_loop;
     GSTATE.shortcut_loops[0] = fixture->saved_loop;
     mutexUnlock(&worker->control_mutex);
     wloopDestroy(&loop);
+    if (workerGetLifecycle(worker) == kWorkerLifecycleInitialized)
+        require(workerMessagesOpenAdmission(worker), "failed to restore admission for the runtime's original loop");
 }
 
 static void testConnectingPairDrain(void)
@@ -707,7 +715,9 @@ static void testInvalidActivation(uint32_t size, bool truncated)
     reverseclient_fixture_t fixture;
     fixtureSetup(&fixture, kEndpointEstablish);
     createFirstPair(&fixture);
+    workerMessagesCloseAdmission(getWorker(0));
     discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    wloopBeginQuiesce(getWorkerLoop(0));
     uint8_t header[4];
     reverseActivationWriteSize(header, size);
     reverseclientTunnelDownStreamPayload(
@@ -796,7 +806,9 @@ static void testFinishBeforeDrainDoesNotDuplicateClose(void)
     fixtureSetup(&fixture, kEndpointEstablish);
     createFirstPair(&fixture);
 
+    workerMessagesCloseAdmission(getWorker(0));
     discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    wloopBeginQuiesce(getWorkerLoop(0));
     reverseclientTunnelDownStreamFinish(fixture.reverse, fixture.upstream_line);
     require(reverseclientOwnedPairCount(fixture.reverse, 0) == 0, "adjacent Finish retained the pair");
     reverseclientTunnelOnWorkerStop(fixture.reverse, 0, shutdownContext());
@@ -891,17 +903,12 @@ static void testRefillRacingClosure(bool during_dispatch)
     reverseclient_fixture_t fixture;
     fixtureSetup(&fixture, kEndpointLeaveConnecting);
     wloop_t *loop = getWorkerLoop(0);
-
     if (during_dispatch)
-    {
         capture_next_wake = loop;
-    }
     else
     {
-        /* The refill check passes. The worker queue then refuses the
-         * reserved open and executes cleanup synchronously on the owner. */
+        /* Close queue admission after the refill reserves an open. */
         close_admission_on_loop = loop;
-        checks_until_close      = 1;
     }
     reverseclientInitiateConnectOnWorker(fixture.reverse, 0);
     if (during_dispatch)
@@ -909,14 +916,16 @@ static void testRefillRacingClosure(bool during_dispatch)
         const reverseclient_tstate_t *ts = tunnelGetState(fixture.reverse);
         require(ts->threadlocal_pool[0].connecting_cons_count == 1, "dispatch race did not queue a reserved open");
         discard wloopProcessEvents(loop, 0);
+        require(reverseclientOwnedPairCount(fixture.reverse, 0) == 1 && fixture.upstream_init_count == 1,
+                "final admitted turn did not finish its reserved open");
     }
-    require(capture_next_wake == NULL && close_admission_on_loop == NULL && ! wloopNormalDispatchAllowed(loop),
-            "did not close admission at the selected ReverseClient boundary");
-    expectNoPairWork(&fixture);
+    else
+        expectNoPairWork(&fixture);
+    require(capture_next_wake == NULL && close_admission_on_loop == NULL && ! wloopIsQuiescing(loop),
+            "request unexpectedly closed the admitted normal turn");
     require(! applicationShutdownWasRequested(), "expected admission refusal requested shutdown");
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
-    require(workerMessagesOpenAdmission(getWorker(0)), "failed to restore admission for the runtime's original loop");
 }
 
 static void testStartupWakeRefusal(void)
@@ -982,7 +991,10 @@ static void drainStartupWorker(worker_t *worker, void *arg1, void *arg2, void *a
     discard                  arg3;
     reverseclient_fixture_t *fixture = arg1;
     require(workerRequestQuiesceWithContext(worker, wwLifecycleStartupRollback()),
-            "second worker could not close its own admission");
+            "second worker could not request its own stop");
+    /* This fixture drains its unregistered component on the owner callback.
+     * Stop producer admission first; the worker enters quiescence on return. */
+    workerMessagesCloseAdmission(worker);
     workerMessagesCleanupPending(worker);
     reverseclientTunnelOnWorkerStop(fixture->reverse, worker->wid, shutdownContext());
     require(reverseclientOwnedPairCount(fixture->reverse, worker->wid) == 0, "second worker retained its startup pair");
@@ -1021,6 +1033,8 @@ static void testMultiworkerStartup(void)
                 kWorkerMessageSubmitAccepted,
             "could not schedule the second owner's startup drain");
     waitForFlag(&fixture.other_worker_drained, "second worker did not drain its pair");
+    require(workerWaitForPhase(getWorker(1), kWorkerLifecycleQuiesced, 5000),
+            "second worker did not finish its final callback turn");
     quiesceAndDrain(&fixture);
     require(fixture.startup_finishes[0] == 1 && fixture.startup_finishes[1] == 1,
             "startup pair cleanup did not notify both initialized sides exactly once");

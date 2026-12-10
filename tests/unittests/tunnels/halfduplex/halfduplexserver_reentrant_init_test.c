@@ -1399,7 +1399,10 @@ static void caseUploadDrainWaitsForOwnerTurn(unsigned mode)
     f.next->fnPayloadU                                    = orderDrainPayload;
     protocolIngress(&f, order.download)->prev->fnPayloadD = orderDrainResponse;
     if (mode == 2)
-        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
+    {
+        twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
+        wloopBeginQuiesce(f.env.loop);
+    }
     f.closing_transport = order.upload;
     order.upload_closed = true;
     halfduplexserverTunnelUpStreamFinish(protocolIngress(&f, order.upload), order.upload);
@@ -1458,7 +1461,10 @@ static void caseTransportFinishDefersSibling(unsigned side, bool shutdown)
     lineRef(service);
     f.closing_transport = side == 1 ? order.upload : order.download;
     if (shutdown)
-        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
+    {
+        twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
+        wloopBeginQuiesce(f.env.loop);
+    }
     orderClose(side);
     f.closing_transport = NULL;
     twfRequire(! lineIsAlive(service) && f.transport_finish_count == 1 && order.next_finishes == 1,
@@ -1513,7 +1519,10 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     lineRef(order.download);
 
     if (close_case == kTransportCloseRefused)
-        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
+    {
+        twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
+        wloopBeginQuiesce(f.env.loop);
+    }
 
     // The upload middle closes from an internal failure. Send Finish up first
     // while the same upload is still attached to its paired owner below.
@@ -1534,7 +1543,8 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
 
     if (close_case == kTransportCloseCanceled)
     {
-        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
+        twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
+        wloopBeginQuiesce(f.env.loop);
         workerMessagesCloseAdmission(&f.env.worker);
         workerMessagesCleanupPending(&f.env.worker);
         twfRequire(f.transport_finish_count == 1, "canceling the task called the download owner");

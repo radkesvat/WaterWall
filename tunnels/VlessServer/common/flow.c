@@ -126,7 +126,6 @@ void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
 {
     vlessserver_lstate_t *client = lineGetState(client_l, t);
     if (client->phase == kVlessServerPhaseClosing || client->tunnel != t ||
-        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(client_l))) ||
         client->udp_backend_paused == client->udp_source_pause_sent)
         return;
     /* Publish before reentry. Resume may replace the backend and acquire a new
@@ -134,7 +133,7 @@ void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
     client->udp_source_pause_sent = client->udp_backend_paused;
     if (client->udp_source_pause_sent)
         discard lineCallWithRef(client_l, tunnelPrevDownStreamPause, t);
-    else
+    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
         discard lineCallWithRef(client_l, tunnelPrevDownStreamResume, t);
 }
 

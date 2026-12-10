@@ -61,9 +61,11 @@ struct wloop_s
 {
     uint32_t   flags;
     atomic_int status;
-    // Monotonic shutdown request and owner-local admission indicator. The
-    // worker control mutex publishes the lifecycle context separately.
+    // Foreign producers only request a stop. The owner observes it at loop checkpoints.
     atomic_bool stop_requested;
+    // Changes only at an owner checkpoint or exclusive teardown. Foreign normal
+    // posts read it under custom_events_mutex; owner-local APIs read it directly.
+    bool        normal_admission_open;
     uint64_t    start_ms;     // ms
     uint64_t    start_hrtime; // us
     uint64_t    end_hrtime;
@@ -85,6 +87,9 @@ struct wloop_s
     struct list_head deferred_ready;
     atomic_long      deferred_owner_tid;
     bool             worker_owned; // Set before publication by wloopCreateWorker().
+    // Owner-local binding installed with message admission and cleared before
+    // queue/loop detachment. Its gate closes before raw-event admission.
+    struct worker_s *message_owner;
     // pendings: with priority as array.index
     wevent_t *pendings[WEVENT_PRIORITY_SIZE];
     // idles
@@ -111,7 +116,7 @@ struct wloop_s
     uint32_t iocp_posted_operations; // records currently posted to the kernel
 #endif
     // custom_events
-    // custom_events_mutex serializes normal posts with stop publication and
+    // custom_events_mutex serializes normal posts with owner admission closure and
     // protects both queues, wake state, and the dispatch handoff. After the
     // handoff, producers cannot modify the owner-local wake watcher.
     // wakeup_pending means that one readiness notification is armed for the

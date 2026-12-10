@@ -194,12 +194,6 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
     reverseclient_tstate_t *ts  = tunnelGetState(t);
     const wid_t             wid = worker->wid;
 
-    if (! wloopNormalDispatchAllowed(worker->loop))
-    {
-        reverseclientReleaseConnectingReservation(&ts->threadlocal_pool[wid]);
-        return;
-    }
-
     reverseclient_pair_t *pair = memoryAllocate(sizeof(*pair));
     /* The fresh allocation supplies a unique key. The shared table can still
      * refuse index geometry. An expiry can only call back later on this owner. */
@@ -248,10 +242,6 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
 void reverseclientInitiateConnectOnWorker(tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
-    {
-        return;
-    }
 
     reverseclient_tstate_t     *ts  = tunnelGetState(t);
     reverseclient_thread_box_t *box = &ts->threadlocal_pool[wid];

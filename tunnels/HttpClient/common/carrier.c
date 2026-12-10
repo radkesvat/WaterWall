@@ -86,7 +86,8 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     httpclient_lstate_t *app_ls = lineGetState(application, t);
     const wid_t          wid    = lineGetWID(application);
     httpclientLinestateInitialize(app_ls, t, application);
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    httpclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->workers[wid].split_stopping)
     {
         httpclientLinestateDestroy(app_ls);
         tunnelPrevDownStreamFinish(t, application);

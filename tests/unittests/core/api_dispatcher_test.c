@@ -4,6 +4,7 @@
  * through both worker-stop orders. Real worker queues/pools; no lines or sockets.
  * CTest: waterwall.api_dispatcher_unit. */
 #include "loggers/internal_logger.h"
+#include "wevent.h"
 #include "worker_messages.h"
 #include "wwapi.h"
 
@@ -416,6 +417,7 @@ static void initializeRuntime(bool publish_workers)
     init.network_logger_data.log_level  = log_off;
     init.dns_logger_data.log_level      = log_off;
     require(wwStartupSucceeded(createGlobalState(init)), "worker runtime failed");
+    atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_relaxed);
     require(nodeApiRegister(&target, &worker_zero_operation, 1), "test operation registration failed");
     nodeApiFreeze();
     if (publish_workers)

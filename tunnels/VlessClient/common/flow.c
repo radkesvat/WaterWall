@@ -25,8 +25,7 @@ void vlessclientTryBypass(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 void vlessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused ||
-        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
         return;
     /* Encoding consumes no caller input and performs its sole callback last. */
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
@@ -55,7 +54,7 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     {
         vlessclient_lstate_t *ls   = lineGetState(l, t);
         wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent && wloopNormalDispatchAllowed(loop))
+        if (! ls->request_sent)
         {
             vlessclient_tstate_t *ts = tunnelGetState(t);
             firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);

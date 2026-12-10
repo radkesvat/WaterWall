@@ -59,13 +59,18 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32
     const idle_timer_stop_e stage = idle_timer_stop;
     idle_timer_stop               = kIdleTimerStopNone;
     if (stage == kIdleTimerStopBeforeAdd)
-        twfRequire(wloopNormalDispatchAllowed(loop) && wloopCloseNormalAdmission(loop),
-                   "failed to race idle timer add");
+    {
+        twfRequire(! wloopIsQuiescing(loop), "timer refusal fixture already quiesced");
+        wloopBeginQuiesce(loop);
+    }
     wtimer_t *timer = __real_wtimerAdd(loop, cb, timeout, repeat);
     if (stage == kIdleTimerStopBeforeAdd)
-        twfRequire(timer == NULL, "timer admission stayed open after refusal checkpoint");
+        twfRequire(timer == NULL, "quiescing owner admitted a timer");
     if (stage == kIdleTimerStopAfterAdd)
-        twfRequire(timer != NULL && wloopCloseNormalAdmission(loop), "failed to race idle table publication");
+    {
+        twfRequire(timer != NULL, "failed to create timer before exclusive quiescence");
+        wloopBeginQuiesce(loop);
+    }
     return timer;
 }
 
@@ -921,6 +926,7 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
     {
         const int fd = wioGetFD(fixture.io);
         wloopCloseNormalAdmission(fixture.env.loop);
+        wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
         tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
         tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
@@ -1032,6 +1038,7 @@ static void runCloseLingerAdmissionCase(void)
     progressSetup(&fixture, false);
     configureCloseFixture(&fixture, true);
     wloopCloseNormalAdmission(fixture.env.loop);
+    wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
     tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
     tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
@@ -1607,9 +1614,8 @@ static void runLateInitCase(void)
         twfRequire((stage == 4 ? tables[0] != NULL : tables[0] == old_table) &&
                        (tables[0] == NULL || localidletableGetItemCount(tables[0]) == 0) && wloopNIOS(env.loop) == ios,
                    "late Init retained an unexpected idle table, item or socket watcher");
-        twfRequire(stage < 3 ? created_connect_fd < 0
-                             : created_connect_fd >= 0 && fcntl(created_connect_fd, F_GETFD) == -1 && errno == EBADF,
-                   "late Init created or retained a connector descriptor");
+        twfRequire(created_connect_fd < 0 || (fcntl(created_connect_fd, F_GETFD) == -1 && errno == EBADF),
+                   "late Init retained its transient connector descriptor");
         lineUnref(line);
         tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
         wloopQuiesceNormalWork(env.loop);
@@ -1712,7 +1718,11 @@ static void runAcceptedAdmissionCase(void)
         accepted_finishes          = 0;
 
         if (stage == kIdleTimerStopNone)
-            twfRequire(wloopCloseNormalAdmission(env.loop), "failed to close accept admission before delivery");
+        {
+            twfRequire(wloopCloseNormalAdmission(env.loop), "failed to request stop before accept delivery");
+            wloopBeginQuiesce(env.loop);
+            tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleOwnedChildStop());
+        }
         idle_timer_stop = stage;
         tcplistenerOnInboundConnected(&event);
         twfRequire(idle_timer_stop == kIdleTimerStopNone && accepted_results_destroyed == 1,

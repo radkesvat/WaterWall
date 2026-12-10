@@ -57,12 +57,12 @@ CATEGORY_B = [
     # ------------------------------------------------------------------
     # Converted by the orderly-runtime-failure audit.
     # ------------------------------------------------------------------
-    ("tunnels/AuthenticationClient/common/progress.c", "authenticationclientRequiredWorkFailed",
+    ("tunnels/AuthenticationClient/common/progress.c", "requiredWorkFailed",
      ("1",),
      ("mutexUnlock(&ts->control_mutex);",
-      "if (stopping || wloopQuiesceRequested(getWorkerLoop(0)))",
+      "if (stopping)",
       "return;", "AuthenticationClient: could not admit required %s"),
-     "required work refusal outside orderly worker quiescence"),
+     "required work failure after cancellation or owner-local refusal classification"),
     ("tunnels/PacketsToStream/instance/start.c", "packetstostreamStartWorkerTimer",
      ("1",),
      ("PacketsToStream: failed to create sensitive-mode timer on worker %u",),

@@ -59,10 +59,11 @@ int main(int argc, char **argv)
 
     testWorkerMessageInitialCapacity();
 #if defined(WW_WORKER_MESSAGE_LINK_WRAP) && defined(HAS_UNIX_FORK)
-    testTimedDispatchQuiescenceInIsolatedProcess();
+    testTimedDispatchRequestInIsolatedProcess();
 #endif
 #if defined(HAS_UNIX_FORK)
-    testLocalBatchCleanupCannotReadmitInIsolatedProcess();
+    testCheckpointClosesMessageAdmissionInIsolatedProcess();
+    testFinalBatchAndPendingCleanupInIsolatedProcess();
     testLocalBatchQuiescencePositionsInIsolatedProcess();
     testPendingCleanupReentryInIsolatedProcess();
     testForeignDelayedCancellationInIsolatedProcess();

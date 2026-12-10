@@ -849,13 +849,30 @@ static void testTimerInstallAdmissionBoundary(void)
     tunnel_t *probe_tunnel = probeTunnelCreate(&probe);
     line_t   *line         = createLine(&env, 0);
 
-    workerMessagesTimerInstallTestCloseAdmission();
+    workerMessagesTimerInstallTestRequestQuiesce();
+    require(lineScheduleDelayedTask(line, probeTask, 60000, probe_tunnel, probeCancellation) ==
+                kLineTaskSubmitTimerArmed,
+            "a pending stop request interrupted owner-local timer installation");
+    require(wloopQuiesceRequested(getWorkerLoop(0)) && ! wloopIsQuiescing(getWorkerLoop(0)),
+            "timer install seam did not leave the owner turn active with a pending request");
+    require(atomicLoadRelaxed(&probe.tasks) == 0 && atomicLoadRelaxed(&probe.cancellations) == 0,
+            "armed final-turn timer settled before the owner entered quiescence");
+    worker_t *worker = getWorker(0);
+    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+            "failed to install the timer-boundary worker quiesce context");
+    workerPerformQuiesce(worker, testShutdownContext());
+    requireCancelDisposition(
+        &probe, kLineTaskCancelQuiesced, "final-turn timer did not settle during owner quiescence");
+    // Owner quiescence also removes the fixture's DNS/system component timers.
+    env.timer_count_baseline = 0;
+    requirePoolBaseline(&env, "final-turn timer retained scheduler state after quiescence");
+
+    probeReset(&probe);
     require(lineScheduleDelayedTask(line, probeTask, 25, probe_tunnel, probeCancellation) ==
                 kLineTaskSubmitRejectedSettled,
-            "timer-boundary admission closure did not settle the owner submission synchronously");
-    requireCancelDisposition(
-        &probe, kLineTaskCancelAdmissionClosed, "timer-boundary admission closure was mislabeled as resource failure");
-    requirePoolBaseline(&env, "timer-boundary admission closure retained scheduler state");
+            "effective quiescence did not refuse a new owner timer synchronously");
+    requireCancelDisposition(&probe, kLineTaskCancelAdmissionClosed, "effective closure reported the wrong refusal");
+    requirePoolBaseline(&env, "closed timer admission retained scheduler state");
 
     lineDestroy(line);
     tunnelDestroy(probe_tunnel);

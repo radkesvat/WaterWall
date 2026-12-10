@@ -149,8 +149,6 @@ static void packetAffinityDrain(worker_t *worker, packet_affinity_queue_t *queue
         packetBatchBegin(&batch);
     while (packets < kPacketAffinityPacketQuantum && bytes < kPacketAffinityByteQuantum)
     {
-        if (! wloopNormalDispatchAllowed(worker->loop))
-            break;
         mutexLock(&affinity->lock);
         packet_affinity_record_t *record = queue->head;
         if (record != NULL)

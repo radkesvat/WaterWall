@@ -1303,8 +1303,8 @@ static void testSpliceReadConditions(void)
                 "read loop did not retry transient input or deliver actual short-splice lengths");
         splice_read_limit = SIZE_MAX;
     }
-    // Zero splice progress with queued data, errors, admission closure after splice,
-    // and a missing callback must settle every still-local wrapper.
+    // Zero splice progress with queued data, errors, a stop request after splice,
+    // and a missing callback must settle every transferred or still-local wrapper.
     for (unsigned int mode = 0; mode < 4; ++mode)
     {
         test_env_t env;
@@ -1324,8 +1324,15 @@ static void testSpliceReadConditions(void)
         splice_read_error         = mode == 1 ? ECONNRESET : 0;
         quiesce_after_splice_read = mode == 2 ? env.loop : NULL;
         require(send(sockets[1], probe.data, 9, 0) == 9, "failed to supply read-condition payload");
-        require(wloopProcessEvents(env.loop, 0) >= 0 && probe.calls == (mode == 0 ? 1U : 0U),
-                "read loop delivered payload after a terminal or suppressed read");
+        require(wloopProcessEvents(env.loop, 0) >= 0 && probe.calls == (mode == 0 || mode == 2 ? 1U : 0U),
+                "read loop lost admitted payload or delivered a terminal or callback-free read");
+        if (mode == 2)
+        {
+            require(probe.received == 9 && wloopQuiesceRequested(env.loop) && ! wloopIsQuiescing(env.loop),
+                    "a request between splice and delivery interrupted the admitted turn");
+            require(wloopProcessEvents(env.loop, 0) == 0 && wloopIsQuiescing(env.loop),
+                    "the next checkpoint did not stop splice delivery");
+        }
         if (mode == 1)
         {
             require(probe.closes == 1 && wioIsClosed(io) && wioGetError(io) == (mode == 1 ? ECONNRESET : 0),
@@ -1876,7 +1883,8 @@ static void testPrivateCancellation(void)
         sbuf_t *b      = makeSpliceWriteBuffer(&env, source, source_fds[1], "BBB", "");
         if (mode == 0)
         {
-            require(wloopRequestQuiesce(env.loop), "failed to close write admission");
+            require(wloopRequestQuiesce(env.loop), "failed to request write quiescence");
+            wloopBeginQuiesce(env.loop);
             require(wioWrite(dest, a) == -1, "closed admission accepted a write");
         }
         else

@@ -29,6 +29,10 @@ bool rtmpSessionQueuePlain(rtmp_session_t *session, const uint8_t *bytes, size_t
 bool rtmpSessionQueueCarrier(rtmp_session_t *session, const uint8_t *bytes, size_t size);
 /* Performs bounded protocol work without handing off any output. */
 bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress);
+/* Terminal receive-only step over already queued carrier bytes. Discards
+ * protocol replies and never encodes application output. The caller must
+ * reject new input, drain decoded output, then destroy the session. */
+bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress);
 
 bool   rtmpSessionPublishPending(const rtmp_session_t *session);
 bool   rtmpSessionIsActive(const rtmp_session_t *session);

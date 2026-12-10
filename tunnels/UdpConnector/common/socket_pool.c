@@ -374,7 +374,7 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
     }
 
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    if (worker_pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(worker_pool->wid)))
+    if (worker_pool->quiescing)
     {
         return NULL;
     }

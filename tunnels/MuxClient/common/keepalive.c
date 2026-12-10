@@ -148,9 +148,7 @@ void muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent)
     assert(state->transport_established && state->ping_item == NULL);
     if (! ts->keepalive || worker->quiescing || parent->selection_retired)
         return;
-    wloop_t *loop = getWorkerLoop(lineGetWID(parent->l));
-    if (UNLIKELY(! wloopNormalDispatchAllowed(loop)))
-        return;
+    wloop_t       *loop = getWorkerLoop(lineGetWID(parent->l));
     const uint64_t now  = wloopNowMonotonicMS(loop);
     const uint64_t age  = state->next_ping_at_ms > now ? state->next_ping_at_ms - now : 0;
     if (worker->keepalive_table == NULL)

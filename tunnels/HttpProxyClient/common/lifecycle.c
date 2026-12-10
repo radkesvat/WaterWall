@@ -8,7 +8,7 @@ uint64_t hpcNow(line_t *l)
 bool hpcAllowed(tunnel_t *t, line_t *l)
 {
     hpc_tstate_t *ts = tunnelGetState(t);
-    return ! ts->workers[lineGetWID(l)].quiescing && wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)));
+    return ! ts->workers[lineGetWID(l)].quiescing;
 }
 void hpcDetachTimer(hpc_lstate_t *ls)
 {

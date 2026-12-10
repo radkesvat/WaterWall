@@ -274,9 +274,8 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
     }
 
     /* A packet source can still deliver final bytes during drain. It may use
-     * the existing stream, but must not recreate one after normal admission closes. */
-    if (ls->recreation == kPacketsToStreamRecreationQueued ||
-        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(packet_line))))
+     * the existing stream, but cannot create another after its owner starts quiescing. */
+    if (ls->recreation == kPacketsToStreamRecreationQueued || wloopIsQuiescing(getWorkerLoop(lineGetWID(packet_line))))
     {
         return NULL;
     }

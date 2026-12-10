@@ -260,7 +260,7 @@ static bool udpconnectorStartPacketDnsResolve(tunnel_t *t, line_t *l, udpconnect
     udpconnector_tstate_t *ts       = tunnelGetState(t);
     address_context_t     *dest_ctx = &cache->dest_ctx;
     udpconnector_worker_pool_t *pool     = udpconnectorGetLineWorkerPool(ts, l);
-    if (UNLIKELY(pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(pool->wid))))
+    if (UNLIKELY(pool->quiescing))
     {
         return false;
     }
@@ -458,7 +458,7 @@ static udpconnector_packet_peer_result_e udpconnectorSelectPacketPeer(tunnel_t *
     if (addresscontextIsDomain(&cache->dest_ctx) && ! addresscontextIsDomainResolved(&cache->dest_ctx))
     {
         udpconnector_worker_pool_t *pool = udpconnectorGetLineWorkerPool(ts, l);
-        if (UNLIKELY(pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(pool->wid))))
+        if (UNLIKELY(pool->quiescing))
         {
             lineReuseBuffer(l, buf);
             return kUdpConnectorPacketPeerConsumed;

@@ -59,12 +59,6 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
     ls->prev_finished    = true;
     httpclientLinestateDestroy(app_ls);
 
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(carrier))))
-    {
-        httpclientCarrierClose(t, carrier);
-        lineUnref(carrier);
-        return;
-    }
     assert(ts->close_drain_timeout_ms > 0);
     ls->close_drain_deadline_ms = getHRTimeUs() / 1000 + ts->close_drain_timeout_ms;
     ls->close_drain_timer =

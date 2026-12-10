@@ -123,8 +123,6 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 {
     vmessserver_tstate_t *ts = tunnelGetState(t);
-    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(line))))
-        goto failed;
     if (! vmessserverGatherHeader(ls, 16))
         return true;
     if (ls->auth_result == 0)

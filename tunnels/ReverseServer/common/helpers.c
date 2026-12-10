@@ -99,9 +99,9 @@ void reverseserverPumpClose(tunnel_t *t, line_t *line)
             settleCloseDrain(t, line, NULL);
             break;
         }
-        if (closeDrainTimeRemaining(&ls->close_drain) == 0 || ! wloopNormalDispatchAllowed(loop))
+        if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            settleCloseDrain(t, line, "close drain deadline or worker admission ended");
+            settleCloseDrain(t, line, "close drain deadline ended");
             break;
         }
         if (ls->activation != NULL)

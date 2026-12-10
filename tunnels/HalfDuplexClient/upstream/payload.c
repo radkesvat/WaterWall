@@ -81,9 +81,9 @@ void halfduplexclientPump(halfduplexclient_pair_t *pair, sbuf_t *direct)
         const bool closing = pair->main == NULL;
         if (closing)
         {
-            if (closeDrainTimeRemaining(&pair->deadline) == 0 || ! wloopNormalDispatchAllowed(getCurrentWorkerLoop()))
+            if (closeDrainTimeRemaining(&pair->deadline) == 0)
             {
-                halfduplexclientEndPair(pair, "close drain deadline or worker admission ended");
+                halfduplexclientEndPair(pair, "close drain deadline ended");
                 break;
             }
             if (pair->download != NULL && pair->download_read_paused)

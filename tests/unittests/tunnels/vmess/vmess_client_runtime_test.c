@@ -260,7 +260,7 @@ static void act(unsigned boundary)
         twfRequire(! ls->first_payload.started, "nested Est started the deadline before next Init returned");
     }
     if (action == kInitQuiesce)
-        twfRequire(wloopRequestQuiesce(f.env.loop), "fixture failed to quiesce during next Init");
+        twfRequire(wloopRequestQuiesce(f.env.loop), "fixture failed to request quiescence during next Init");
     if (action == kFinishDirectDuringTerminal)
     {
         twfRequire(! f.udp && boundary == 3, "direct terminal regression used the wrong callback");
@@ -588,15 +588,18 @@ static void timing(void)
                    "zero timeout split the first payload or armed a timer after request submission");
         end();
 
-        twfSetCase("quiescence during next Init prevents idle output");
+        twfSetCase("stop request during next Init permits final-turn idle output");
         settings = configuration("aes-128-gcm", udp);
         cJSON_AddNumberToObject(settings, "first-payload-timeout-ms", 0);
         initial_action = kInitQuiesce;
         begin(settings, udp);
         initial_action = 0;
-        ls             = lineGetState(f.carrier, f.client);
-        twfRequire(lineIsAlive(f.application) && ! ls->first_payload.started && f.up_calls == 0,
-                   "quiescence started the first-payload window");
+        twfRequire(lineIsAlive(f.application) && f.up_calls == 1 && wloopNTimers(f.env.loop) == 0 &&
+                       wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+                   "pending stop request interrupted immediate output in the admitted turn");
+        readRequest();
+        twfRequire(f.up_size == f.request_size, "final-turn idle request contained unexpected body bytes");
+        wloopQuiesceNormalWork(f.env.loop);
         end();
     }
     for (unsigned udp = 0; udp < 2; ++udp)

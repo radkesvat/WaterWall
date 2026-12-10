@@ -7,7 +7,7 @@
  * testDescriptorConfigurationFailure, testDescriptorRegistrationRejection,
  * testStopPublicationAfterWakeFailure, owner preparation and startup failure, testManyPostsBeforeRun,
  * testChunkedControlBeforeNormalFIFO,
- * testChunkedNormalClosure; the driver lists the remaining cases
+ * testChunkedNormalTurnCompletes; the driver lists the remaining cases
  * Checks: Assertion labels include: custom event post was rejected; test did not select the pipe wake
  * backend; test did not select the socketpair wake backend; wake descriptors were not created
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -626,7 +626,7 @@ static void chunkedWakeCloseCallback(wevent_t *event)
     }
 }
 
-static void testChunkedNormalClosure(env_t *env)
+static void testChunkedNormalTurnCompletes(env_t *env)
 {
     const size_t positions[] = {0, 7, 31};
     for (size_t case_index = 0; case_index < ARRAY_SIZE(positions); ++case_index)
@@ -647,7 +647,8 @@ static void testChunkedNormalClosure(env_t *env)
         require(waitForFlag(&runner.finished, 5000), "chunked normal closure wake batch did not finish");
         runnerJoin(&runner);
         require(! probe.failed, "forced wake backend changed FIFO before chunked normal closure");
-        require(probe.runs == probe.stopper + 1, "forced wake backend started a copied normal event after closure");
+        require(probe.runs == kChunkedWakeEvents && wloopIsQuiescing(runner.loop),
+                "forced wake backend interrupted the admitted batch or missed its next checkpoint");
         runnerDestroy(&runner);
     }
 }
@@ -867,7 +868,7 @@ int main(void)
     testStopPublicationAfterWakeFailure(&env);
     testManyPostsBeforeRun(&env);
     testChunkedControlBeforeNormalFIFO(&env);
-    testChunkedNormalClosure(&env);
+    testChunkedNormalTurnCompletes(&env);
     testRecursivePosting(&env);
     testPostDuringCallbackUsesNextBatch(&env);
     testConcurrentProducers(&env);

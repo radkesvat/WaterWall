@@ -220,7 +220,7 @@ static void capturePeerInput(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void exchangeWithPeer(rtmp_peer_fixture_t *fixture, TunnelFlowRoutinePayload receive_wire)
 {
     est_fixture_t *f = &fixture->flow;
-    for (unsigned step = 0; step < 128; ++step)
+    for (unsigned step = 0; step < 1024; ++step)
     {
         bool progress;
         twfRequire(rtmpSessionStep(fixture->peer, step, &progress), "peer rejected wire input");
@@ -235,7 +235,9 @@ static void exchangeWithPeer(rtmp_peer_fixture_t *fixture, TunnelFlowRoutinePayl
                 return;
             progress = true;
         }
-        if (! progress)
+        if (wloopProcessEvents(f->env.loop, 0) > 0)
+            progress = true;
+        if (! lineIsAlive(f->line) || ! progress)
             return;
     }
     twfRequire(false, "RTMP peers did not finish exchanging wire output");
@@ -261,6 +263,80 @@ static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
     tunnelDownStreamEst(f->node, f->line);
     exchangeWithPeer(fixture, tunnelDownStreamPayload);
     twfRequire(rtmpSessionIsActive(fixture->peer) && ! wloopNTimers(f->env.loop), "client did not reach active state");
+}
+
+static unsigned replenish_remaining;
+static bool     replenish_requests_stop;
+
+static void replenishOnResume(tunnel_t *t, line_t *l)
+{
+    est_fixture_t *f = estContext(t);
+    if (replenish_remaining == 0)
+        return;
+    --replenish_remaining;
+    if (replenish_requests_stop)
+    {
+        replenish_requests_stop = false;
+        twfRequire(wloopRequestQuiesce(f->env.loop), "could not request stop from the synchronous producer");
+    }
+    const uint8_t byte = 0x36;
+    tunnelUpStreamPayload(f->node, l, estBytes(l, &byte, 1));
+}
+
+static void testReplenishingProducerYields(void)
+{
+    enum
+    {
+        kComplete,
+        kFinishPending,
+        kStopPending
+    };
+    for (unsigned ending = kComplete; ending <= kStopPending; ++ending)
+    {
+        rtmp_peer_fixture_t fixture;
+        node_t              metadata;
+        startClient(&fixture, &metadata);
+        est_fixture_t *f        = &fixture.flow;
+        f->prev->fnResumeD      = replenishOnResume;
+        replenish_remaining     = 256;
+        replenish_requests_stop = ending == kStopPending;
+
+        const uint8_t byte = 0x36;
+        tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, &byte, 1));
+        twfRequire(lineIsAlive(f->line) && replenish_remaining > 0 && replenish_remaining < 255,
+                   "synchronous replenishment did not finish a bounded pump batch");
+        const unsigned pending = replenish_remaining;
+        if (ending == kComplete)
+        {
+            exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+            twfRequire(replenish_remaining == 0, "later turns did not resume the retained pump work");
+            unsigned received = 0;
+            uint8_t  decoded;
+            while (rtmpSessionTakePlain(fixture.peer, &decoded, 1) != 0)
+            {
+                twfRequire(decoded == byte, "the resumed pump changed the producer's stream");
+                ++received;
+            }
+            twfRequire(received == 257, "the resumed pump lost or duplicated submitted bytes");
+            ownerFinish(f, f->line);
+        }
+        else if (ending == kFinishPending)
+        {
+            ownerFinish(f, f->line);
+            discard wloopProcessEvents(f->env.loop, 0);
+            twfRequire(replenish_remaining == pending, "Finish left a runnable pump continuation");
+        }
+        else
+        {
+            twfRequire(! wloopIsQuiescing(f->env.loop), "a stop request revoked the admitted pump batch");
+            discard wloopProcessEvents(f->env.loop, 0);
+            twfRequire(replenish_remaining == pending, "the next checkpoint admitted a requested-stop continuation");
+            wloopQuiesceNormalWork(f->env.loop);
+            ownerFinish(f, f->line);
+        }
+        rtmpSessionDestroy(fixture.peer);
+        destroyFixture(f, &metadata);
+    }
 }
 
 static void testClientApplicationPause(void)
@@ -494,6 +570,8 @@ static void testCarrierPressureAcrossReverseWrites(void)
             received += n;
             progress = true;
         }
+        if (wloopProcessEvents(f->env.loop, 0) > 0)
+            progress = true;
         if (! progress)
             break;
     }
@@ -607,6 +685,253 @@ static void checkReceiveClose(bool server, receive_close_t close, bool finish_du
     destroyFixture(f, &metadata);
 }
 
+static void rejectFinishedCarrierPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard t;
+    lineReuseBuffer(l, buf);
+    twfRequire(false, "terminal receive drain wrote to the finished carrier");
+}
+
+static void rejectFinishedCarrierPressure(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
+    twfRequire(false, "terminal receive drain changed pressure on the finished carrier");
+}
+
+static void replenishTerminalInput(est_fixture_t *f, line_t *l)
+{
+    const uint8_t byte = 0xff;
+    /* Both directions are closed to producers before any final handoff. */
+    tunnelUpStreamPayload(f->node, l, estBytes(l, &byte, 1));
+    tunnelDownStreamPayload(f->node, l, estBytes(l, &byte, 1));
+}
+
+static size_t accepted_batch_bytes;
+
+static void finishAfterAcceptedBatch(tunnel_t *t, line_t *l)
+{
+    const est_fixture_t *f      = estContext(t);
+    const size_t         length = t == f->next ? f->up_len : f->down_len;
+    twfRequire(length == accepted_batch_bytes, "application received Finish before the complete accepted batch");
+    twfRequireLineStateZeroed(l, f->node, "RTMP retained session state at application Finish");
+    estFinish(t, l);
+}
+
+typedef enum
+{
+    kReceiveLoopOpen,
+    kReceiveLoopRequested,
+    kReceiveLoopQuiesced
+} receive_loop_phase_t;
+
+static size_t encodeReceiveRecords(rtmp_session_t *peer, uint8_t *wire, size_t capacity, uint8_t *expected,
+                                   size_t first, size_t count)
+{
+    size_t used = 0;
+    for (size_t i = first; i < first + count; ++i)
+    {
+        expected[i] = (uint8_t) (i * 29 + 7);
+        bool progress, data;
+        twfRequire(rtmpSessionQueuePlain(peer, expected + i, 1) && rtmpSessionStep(peer, 1, &progress) && progress,
+                   "could not encode the accepted receive batch");
+        const size_t length = rtmpSessionTakeWire(peer, wire + used, capacity - used, &data);
+        twfRequire(length != 0 && data, "expected a one-byte application record");
+        used += length;
+    }
+    return used;
+}
+
+static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during_delivery, receive_loop_phase_t phase,
+                                                 unsigned final_payloads)
+{
+    /* A ping at the end also requires a protocol reply while draining input. */
+    static const uint8_t ping[] = {2, 0, 0, 0, 0, 0, 6, 4, 0, 0, 0, 0, 0, 6, 0x81, 0x11, 0x22, 0x33};
+    rtmp_peer_fixture_t  fixture;
+    node_t               metadata;
+    if (server)
+        startServer(&fixture, &metadata);
+    else
+        startClient(&fixture, &metadata);
+    est_fixture_t           *f        = &fixture.flow;
+    TunnelFlowRoutinePayload receive  = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    const size_t            *received = server ? &f->up_len : &f->down_len;
+    const uint8_t           *bytes    = server ? f->up : f->down;
+    uint8_t                  expected[403], wire[12000];
+    twfRequire(final_payloads <= 3, "too many final payloads for the receive fixture");
+    accepted_batch_bytes = 400 + final_payloads;
+    size_t used          = encodeReceiveRecords(fixture.peer, wire, sizeof(wire), expected, 0, 400);
+    twfRequire(used > 8192 && used + sizeof(ping) <= sizeof(wire),
+               "terminal receive fixture must span multiple parser slices");
+    memcpy(wire + used, ping, sizeof(ping));
+    used += sizeof(ping);
+    receive(f->node, f->line, estBytes(f->line, wire, used));
+    twfRequire(lineIsAlive(f->line) && *received > 0 && *received < 400 && ! list_empty(&f->env.loop->deferred),
+               "receive batch did not leave work for the deferred pump");
+    if (phase != kReceiveLoopOpen)
+        twfRequire(wloopRequestQuiesce(f->env.loop), "could not request receive-loop quiescence");
+    if (phase == kReceiveLoopQuiesced)
+        wloopQuiesceNormalWork(f->env.loop);
+    twfRequire(wloopIsQuiescing(f->env.loop) == (phase == kReceiveLoopQuiesced) &&
+                   list_empty(&f->env.loop->deferred) == (phase == kReceiveLoopQuiesced),
+               "request or effective quiescence changed the wrong continuation state");
+    for (unsigned i = 0; i < final_payloads; ++i)
+    {
+        used = encodeReceiveRecords(fixture.peer, wire, sizeof(wire), expected, 400 + i, 1);
+        receive(f->node, f->line, estBytes(f->line, wire, used));
+        twfRequire(lineIsAlive(f->line) && f->up_finish_count == 0 && f->down_finish_count == 0,
+                   "refused continuation closed the session before carrier Finish");
+        twfRequire(list_empty(&f->env.loop->deferred) == (phase == kReceiveLoopQuiesced),
+                   "final payload bypassed the effective continuation gate");
+    }
+    const size_t before_finish = *received;
+    twfRequire(before_finish < accepted_batch_bytes, "final payloads did not retain a receive tail for carrier Finish");
+
+    if (server)
+    {
+        f->next->fnFinU     = finishAfterAcceptedBatch;
+        f->prev->fnPayloadD = rejectFinishedCarrierPayload;
+        f->prev->fnPauseD = f->prev->fnResumeD = rejectFinishedCarrierPressure;
+        f->on_up                               = finish_during_delivery ? nextFinish : replenishTerminalInput;
+        ownerFinish(f, f->line);
+    }
+    else
+    {
+        f->prev->fnFinD     = finishAfterAcceptedBatch;
+        f->next->fnPayloadU = rejectFinishedCarrierPayload;
+        f->next->fnPauseU = f->next->fnResumeU = rejectFinishedCarrierPressure;
+        f->on_down                             = finish_during_delivery ? ownerFinish : replenishTerminalInput;
+        nextFinish(f, f->line);
+    }
+    const size_t expected_length = finish_during_delivery ? before_finish + 1 : accepted_batch_bytes;
+    twfRequire(*received == expected_length && memcmp(bytes, expected, expected_length) == 0,
+               "carrier Finish lost, reordered, replenished, or over-delivered accepted bytes");
+    const unsigned application_finish = server ? f->up_finish_count : f->down_finish_count;
+    const unsigned carrier_finish     = server ? f->down_finish_count : f->up_finish_count;
+    twfRequire(! lineIsAlive(f->line) && application_finish == (unsigned) ! finish_during_delivery &&
+                   carrier_finish == 0,
+               "terminal receive drain lost or reflected Finish");
+    discard wloopProcessEvents(f->env.loop, 0);
+    twfRequire(*received == expected_length, "carrier Finish left a runnable pump continuation");
+    rtmpSessionDestroy(fixture.peer);
+    destroyFixture(f, &metadata);
+}
+
+static void testCarrierFinishBeforeDeferredPump(void)
+{
+    checkCarrierFinishBeforeDeferredPump(false, false, kReceiveLoopOpen, 0);
+    checkCarrierFinishBeforeDeferredPump(false, true, kReceiveLoopOpen, 0);
+    checkCarrierFinishBeforeDeferredPump(true, false, kReceiveLoopOpen, 0);
+    checkCarrierFinishBeforeDeferredPump(true, true, kReceiveLoopOpen, 0);
+}
+
+static void testFinalCarrierPayloadsDuringQuiescence(void)
+{
+    for (unsigned server = 0; server < 2; ++server)
+    {
+        for (receive_loop_phase_t phase = kReceiveLoopOpen; phase <= kReceiveLoopQuiesced; ++phase)
+        {
+            checkCarrierFinishBeforeDeferredPump(server != 0, false, phase, 1);
+            checkCarrierFinishBeforeDeferredPump(server != 0, false, phase, 3);
+        }
+        checkCarrierFinishBeforeDeferredPump(server != 0, true, kReceiveLoopQuiesced, 3);
+    }
+}
+
+static void sendReverseBlock(est_fixture_t *f)
+{
+    static const uint8_t block[32 * 1024] = {0x44};
+    twfRequire(f->pause_count == resumes, "reverse producer submitted data while paused");
+    tunnelDownStreamPayload(f->node, f->line, estBytes(f->line, block, sizeof(block)));
+    twfRequire(lineIsAlive(f->line), "reverse credit prefill closed the line");
+}
+
+static void deliverPeerAck(rtmp_peer_fixture_t *fixture)
+{
+    est_fixture_t *f = &fixture->flow;
+    for (unsigned step = 0; step < 256; ++step)
+    {
+        bool progress, data;
+        twfRequire(rtmpSessionStep(fixture->peer, step, &progress) && progress, "peer stalled before its first ACK");
+        uint8_t ack[RTMP_SESSION_WIRE_MAX];
+        size_t  length = rtmpSessionTakeWire(fixture->peer, ack, sizeof(ack), &data);
+        if (length != 0)
+        {
+            /* The peer's first control chunk has a full header and RTMP message type 3 (Acknowledgement). */
+            twfRequire(! data && length >= 8 && ack[7] == 3, "peer did not produce an ACK");
+            tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, ack, length));
+            return;
+        }
+    }
+    twfRequire(false, "peer did not acknowledge the reverse stream");
+}
+
+static void checkQuiescedSendDeadline(bool refresh, bool expire)
+{
+    rtmp_peer_fixture_t fixture;
+    node_t              metadata;
+    startServer(&fixture, &metadata);
+    est_fixture_t *f = &fixture.flow;
+    uint8_t        expected[141], first[4096], next[2048], last[64];
+    const size_t   first_len = encodeReceiveRecords(fixture.peer, first, sizeof(first), expected, 0, 100);
+    const size_t   next_len  = encodeReceiveRecords(fixture.peer, next, sizeof(next), expected, 100, 40);
+    const size_t   last_len  = encodeReceiveRecords(fixture.peer, last, sizeof(last), expected, 140, 1);
+
+    /* Seven blocks fit the initial credit window. The eighth leaves an encoded tail.
+     * Send it before the pump yields to exercise refresh, or after it yields to exercise first arm. */
+    for (unsigned i = 0; i < 7; ++i)
+        sendReverseBlock(f);
+    if (refresh)
+        sendReverseBlock(f);
+    twfRequire(wloopNTimers(f->env.loop) == (unsigned) refresh && f->pause_count == resumes + (unsigned) refresh,
+               "initial send deadline and producer hold disagree with available credit");
+
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, first, first_len));
+    twfRequire(f->up_len > 0 && f->up_len < 100 && ! list_empty(&f->env.loop->deferred),
+               "the receive batch did not yield with retained records");
+    if (refresh)
+        deliverPeerAck(&fixture);
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, next, next_len));
+    if (! refresh)
+    {
+        tunnelDownStreamPause(f->node, f->line);
+        sendReverseBlock(f);
+        twfRequire(f->pause_count == resumes + 1 && wloopNTimers(f->env.loop) == 0,
+                   "the pending pump did not retain the last reverse block before its first deadline");
+    }
+
+    wloopQuiesceNormalWork(f->env.loop);
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, last, last_len));
+    twfRequire(lineIsAlive(f->line) && f->up_finish_count == 0 && f->down_finish_count == 0 &&
+                   wloopNTimers(f->env.loop) == 0,
+               "send-deadline scheduling during quiescence closed the line or armed a timer");
+    if (expire)
+    {
+        now_us += UINT64_C(30001000);
+        tunnelDownStreamResume(f->node, f->line);
+        twfRequire(! lineIsAlive(f->line) && f->up_finish_count == 1 && f->down_finish_count == 1,
+                   "a synchronous pump ignored the elapsed send deadline");
+    }
+    else
+    {
+        accepted_batch_bytes = sizeof(expected);
+        f->next->fnFinU      = finishAfterAcceptedBatch;
+        ownerFinish(f, f->line);
+        twfRequire(f->up_len == sizeof(expected) && memcmp(f->up, expected, sizeof(expected)) == 0 &&
+                       f->up_finish_count == 1 && f->down_finish_count == 0,
+                   "send-deadline scheduling lost received records or reflected carrier Finish");
+    }
+    rtmpSessionDestroy(fixture.peer);
+    destroyFixture(f, &metadata);
+}
+
+static void testQuiescedSendDeadline(void)
+{
+    checkQuiescedSendDeadline(false, false);
+    checkQuiescedSendDeadline(true, false);
+    checkQuiescedSendDeadline(false, true);
+}
+
 static void testDecodedTailBeforeClose(void)
 {
     checkReceiveClose(true, kEofInSeparateRead, false);
@@ -622,6 +947,7 @@ int main(void)
 {
     TEST_RUN_CASE(testClientUrls);
     TEST_RUN_CASE(testClientStartupPressure);
+    TEST_RUN_CASE(testReplenishingProducerYields);
     TEST_RUN_CASE(testClientApplicationPause);
     TEST_RUN_CASE(testClientFinishFromEst);
     TEST_RUN_CASE(testClientFinishFromCarrierPayload);
@@ -632,5 +958,8 @@ int main(void)
     TEST_RUN_CASE(testServerSendDeadline);
     TEST_RUN_CASE(testCarrierPressureAcrossReverseWrites);
     TEST_RUN_CASE(testDecodedTailBeforeClose);
+    TEST_RUN_CASE(testCarrierFinishBeforeDeferredPump);
+    TEST_RUN_CASE(testFinalCarrierPayloadsDuringQuiescence);
+    TEST_RUN_CASE(testQuiescedSendDeadline);
     return 0;
 }

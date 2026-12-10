@@ -231,7 +231,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     ls->peer_addr   = addr;
 
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    if (UNLIKELY(worker_pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(worker_pool->wid))))
+    if (UNLIKELY(worker_pool->quiescing))
     {
         goto fail;
     }

@@ -62,11 +62,6 @@ static bool handleOpenFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
     const wid_t wid = lineGetWID(parent_l);
     if (UNLIKELY(ts->worker_states[wid].quiescing))
         return false;
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(wid))))
-    {
-        return rejectFreshOpen(
-            t, parent_l, parent_ls, frame->cid, "worker admission is closed", ts->max_live_children, false);
-    }
 
     if (parent_ls->children_count >= ts->max_children)
     {

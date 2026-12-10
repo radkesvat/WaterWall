@@ -307,6 +307,8 @@ static void tosWorkerEnvTeardown(tos_worker_env_t *env)
     for (wid_t wi = 0; wi < env->count; ++wi)
     {
         discard tosSetCurrentWorker(wi);
+        workerMessagesCloseAdmission(&env->workers[wi]);
+        wloopBeginQuiesce(env->loops[wi]);
         workerMessagesDestroy(&env->workers[wi]);
         wloopDestroy(&env->loops[wi]);
         env->workers[wi].loop = NULL;

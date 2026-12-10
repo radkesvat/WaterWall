@@ -59,7 +59,7 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
     const size_t               charge   = sbufGetQueueCharge(ls->buffering);
     mutexLock(&ts->pending_line_maps_mutex);
     hmap_cons_t_iter it = waitingUpload(ts, ls);
-    if (! wloopNormalDispatchAllowed(loop) || ts->detached_count >= kHalfDuplexServerDetachedUploads ||
+    if (ts->detached_count >= kHalfDuplexServerDetachedUploads ||
         charge > kHalfDuplexServerDetachedCharge - ts->detached_charge)
     {
         hmap_cons_t_erase_at(&ts->upload_line_map, it);
@@ -259,9 +259,9 @@ void halfduplexserverPumpClose(tunnel_t *t, line_t *main)
             halfduplexserverCloseService(t, main, true, NULL);
             break;
         }
-        if (closeDrainTimeRemaining(&ls->close_drain) == 0 || ! wloopNormalDispatchAllowed(loop))
+        if (closeDrainTimeRemaining(&ls->close_drain) == 0)
         {
-            halfduplexserverCloseService(t, main, true, "service close drain deadline or worker admission ended");
+            halfduplexserverCloseService(t, main, true, "service close drain deadline ended");
             break;
         }
         if (ls->next_paused)

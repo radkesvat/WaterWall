@@ -412,12 +412,14 @@ static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_
     fixtureTeardown(&fixture);
 }
 
-static void caseCapableInitRefusesClosedAdmission(void)
+static void caseCapableInitRefusesStoppedWorker(void)
 {
-    twfSetCase("HttpServer refuses new service ownership after normal admission closes");
+    twfSetCase("HttpServer refuses new service ownership after component WorkerStop");
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
     wloopCloseNormalAdmission(fixture.env.loop);
+    wloopBeginQuiesce(fixture.env.loop);
+    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
     fixtureStartCapable(&fixture, kHttpServerVersionModeHttp2);
     twfRequire(fixture.service == NULL && fixture.trace.next_init == 0, "closed admission published a new service");
     twfRequireEqualText(fixture.trace.seq, "f", "refused service Init did not synchronously close its wire");
@@ -486,7 +488,7 @@ static void closeAdmissionOnFirstWirePayload(tunnel_t *prev, line_t *line, sbuf_
 
 static void caseDeferredWireClosesHandOffToStop(void)
 {
-    twfSetCase("HttpServer leaves unstarted wire closes for Stop in FIFO order");
+    twfSetCase("HttpServer finishes its wire-close snapshot and leaves reentrant work for Stop");
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
     line_t *older                = fixtureCreateObservedHttp1Line(&fixture);
@@ -502,13 +504,13 @@ static void caseDeferredWireClosesHandOffToStop(void)
     httpserverQueueClose(fixture.http, older, kHttpServerSplitCloseResponse);
 
     fixtureAdvanceTo(&fixture, now_us);
-    twfRequireEqualText(fixture.trace.seq, "pppf", "deferred close ran more than its admitted wire entry");
-    twfRequire(! lineIsAlive(fixture.line) && lineIsAlive(older) && lineIsAlive(newer),
-               "normal dispatch did not leave unstarted wires for Stop");
+    twfRequireEqualText(fixture.trace.seq, "pppfpppf", "stop request interrupted the admitted wire-close snapshot");
+    twfRequire(! lineIsAlive(fixture.line) && ! lineIsAlive(older) && lineIsAlive(newer),
+               "normal dispatch did not finish its snapshot and leave newly queued work for Stop");
     httpserver_tstate_t *ts      = tunnelGetState(fixture.http);
     struct list_head    *pending = &ts->split_workers[0].pending_close;
-    twfRequire(pending->next == &older_ls->split_entry && pending->prev == &newer_ls->split_entry,
-               "wire close queued reentrantly overtook an older pending close");
+    twfRequire(pending->next == &newer_ls->split_entry && pending->prev == &newer_ls->split_entry,
+               "reentrant close did not remain alone after the older snapshot finished");
 
     wloopQuiesceNormalWork(fixture.env.loop);
     httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
@@ -671,6 +673,7 @@ static void caseRefusedSiblingTimerSettlesAtStop(void)
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     wloopCloseNormalAdmission(fixture.env.loop);
+    wloopBeginQuiesce(fixture.env.loop);
     httpserverTunnelDownStreamFinish(fixture.http, fixture.service);
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
     twfRequire(! lineIsAlive(fixture.service) && lineIsAlive(fixture.line) &&
@@ -1203,7 +1206,7 @@ int main(void)
     caseHttp2UpgradeKeepsCallbacksImmutable();
     caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeHttp2);
     caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeBoth);
-    caseCapableInitRefusesClosedAdmission();
+    caseCapableInitRefusesStoppedWorker();
     caseServiceFinishesDuringInit();
     caseWireFinishThenIndependentServiceFinish();
     caseRefusedSiblingTimerSettlesAtStop();

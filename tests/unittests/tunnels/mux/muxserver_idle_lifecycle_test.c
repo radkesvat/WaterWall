@@ -178,71 +178,52 @@ static void checkTimerAdmissionReservation(void)
                "idle table admission did not own exactly one unpublished child reservation");
 }
 
-static void finishParentOnRejectedOpen(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
+static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool two_opens)
 {
-    muxserver_idle_fixture_t *fixture = g_idle_fixture;
-    twfPrevPayload(prev, parent_l, buf);
-    requireOpenInventory(fixture, 0);
-    muxserverTunnelUpStreamFinish(fixture->mux, parent_l);
-    fixture->parent_l = NULL;
-    lineDestroy(parent_l);
-}
-
-static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool finish_parent_in_rejection)
-{
-    twfSetCase("MuxServer settles a fresh Open reservation at loop timer admission and preserves its parent contract");
+    twfSetCase("MuxServer finishes admitted Open frames after a stop request");
     muxserver_idle_fixture_t fixture;
     idleFixtureSetup(&fixture);
     muxserver_tstate_t *ts     = tunnelGetState(fixture.mux);
     line_t             *parent = fixture.parent_l;
     lineRef(parent);
-    local_idle_table_t *existing = NULL;
+    unsigned live_children = 0;
     if (stop == kMuxIdleTimerNoStop)
     {
         sendFrame(&fixture, 121, kMuxFlagOpen, 0, 0);
-        existing = ts->worker_states[0].child_idle_table;
-        requireOpenInventory(&fixture, 1);
-        twfRequire(wloopRequestQuiesce(fixture.env.loop), "failed to close admission with one live child");
+        ++live_children;
+        twfRequire(wloopRequestQuiesce(fixture.env.loop), "failed to request stop with one live child");
     }
     stop_during_idle_timer_add  = stop;
     check_before_idle_timer_add = checkTimerAdmissionReservation;
-    if (finish_parent_in_rejection)
+    if (two_opens)
     {
-        fixture.prev->fnPayloadD = finishParentOnRejectedOpen;
-        sbuf_t *frames           = bufferpoolGetLargeBuffer(fixture.env.pool);
+        sbuf_t *frames = bufferpoolGetLargeBuffer(fixture.env.pool);
         sbufSetLength(frames, 2 * kMuxFrameLength);
         writeFrameHeader(sbufGetMutablePtr(frames), 0, kMuxFlagOpen, 122);
         writeFrameHeader(sbufGetMutablePtr(frames) + kMuxFrameLength, 0, kMuxFlagOpen, 123);
         muxserverTunnelUpStreamPayload(fixture.mux, parent, frames);
+        live_children += 2;
     }
-    else
-        sendFrame(&fixture, 122, kMuxFlagOpen, 0, 0);
-    check_before_idle_timer_add = NULL;
-    twfRequire(stop_during_idle_timer_add == kMuxIdleTimerNoStop && ! wloopNormalDispatchAllowed(fixture.env.loop),
-               "Open did not reach the selected timer admission boundary");
-
-    const uint32_t live_children = stop == kMuxIdleTimerStopBeforeAdmission ? 0 : 1;
-    requireOpenInventory(&fixture, live_children);
-    twfRequireEqualU32(fixture.trace.next_init, live_children, "Open issued Init for a refused child");
-    twfRequireEqualU32(fixture.trace.next_finish, 0, "Open sent Finish for an uninitialized child");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "Open rejection reflected a carrier Finish");
-    twfRequire(lineIsAlive(parent) != finish_parent_in_rejection, "Open rejection changed the wrong parent lifetime");
-    if (stop == kMuxIdleTimerStopAfterAdmission)
-        twfRequireEqualU32(fixture.trace.prev_payload, 0, "admitted Open returned a rejection frame");
     else
     {
-        twfRequireEqualU32(fixture.trace.prev_payload, 1, "refused Open did not emit exactly one Close");
-        twfRequire(fixture.trace.capture_len == kMuxFrameLength && fixture.capture[3] == kMuxFlagClose &&
-                       readFrameCid(fixture.capture) == 122,
-                   "refused Open targeted the wrong CID or continued the captured batch after parent Finish");
-        twfRequire(ts->worker_states[0].child_idle_table == existing, "refused Open changed the owner idle table");
+        sendFrame(&fixture, 122, kMuxFlagOpen, 0, 0);
+        ++live_children;
     }
-
+    check_before_idle_timer_add = NULL;
+    twfRequire(stop_during_idle_timer_add == kMuxIdleTimerNoStop && ! wloopIsQuiescing(fixture.env.loop),
+               "stop request revoked the admitted Open batch");
+    requireOpenInventory(&fixture, live_children);
+    twfRequireEqualU32(fixture.trace.next_init, live_children, "Open batch did not finish initializing its children");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "Open batch prematurely finished a child");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "Open batch reflected a carrier Finish");
+    twfRequireEqualU32(fixture.trace.prev_payload, 0, "stop request rejected an admitted Open");
+    twfRequire(lineIsAlive(parent), "stop request changed the parent lifetime");
+    wloopBeginQuiesce(fixture.env.loop);
     muxserverTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     requireOpenInventory(&fixture, 0);
     twfRequire(ts->worker_states[0].child_idle_table == NULL && wloopNTimers(fixture.env.loop) == 0,
                "owner Stop left an armed child table after closure");
-    twfRequireEqualU32(fixture.trace.next_finish, live_children, "owner Stop misdirected or duplicated child Finish");
+    twfRequireEqualU32(fixture.trace.next_finish, live_children, "owner Stop lost or duplicated child Finish");
     lineUnref(parent);
     idleFixtureTeardown(&fixture);
 }

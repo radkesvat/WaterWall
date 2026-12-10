@@ -14,8 +14,7 @@ void vmessclientSendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) ||
-        (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused) ||
-        ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+        (ls->kind == kVmessClientLineKindUdpCarrier && ls->carrier_paused))
         return;
     vmessclientTransmit(t, l);
 }
@@ -42,7 +41,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     {
         vmessclient_lstate_t *ls   = lineGetState(l, t);
         wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent && wloopNormalDispatchAllowed(loop))
+        if (! ls->request_sent)
         {
             vmessclient_tstate_t *ts = tunnelGetState(t);
             firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);

@@ -617,7 +617,21 @@ static void testUdpPressureRelease(void)
         }
         end();
     }
-    twfSetCase("client teardown and shutdown suppress backend pressure restart");
+    twfSetCase("a pending shutdown request permits source Resume in the admitted turn");
+    begin(false, false, 128);
+    startUdp();
+    datagram(443, "A", 1, true);
+    tunnelDownStreamPause(f.t, f.remotes[0]);
+    wloopRequestQuiesce(f.env.loop);
+    twfRequire(! wloopIsQuiescing(f.env.loop), "request prematurely closed the owner's phase");
+    f.resume_input = true;
+    tunnelDownStreamFin(f.t, f.remotes[0]);
+    twfRequire(f.source_resumes == 1 && ! f.source_paused && lineIsAlive(f.line) && f.remote_count == 2 &&
+                   f.calls_up == 2 && f.up_len == 2 && memoryEqual(f.up, "AB", 2),
+               "request suppressed final-turn Resume or its reentrant payload");
+    end();
+
+    twfSetCase("client teardown and effective shutdown suppress backend pressure restart");
     for (unsigned shutdown = 0; shutdown < 2; ++shutdown)
     {
         begin(false, false, 128);
@@ -1483,7 +1497,7 @@ static void testUdpNestedRetention(void)
 
 static void testShutdownAdmission(void)
 {
-    twfSetCase("shutdown refuses new protocol branches but preserves existing forwarding");
+    twfSetCase("shutdown cleanup settles transient branches and preserves accepted forwarding");
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         begin(true, false, 128);
@@ -1494,10 +1508,12 @@ static void testShutdownAdmission(void)
         wloopCloseNormalAdmission(f.env.loop);
         wloopQuiesceNormalWork(f.env.loop);
         tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
-        twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.inits == 0 && f.fallback_inits == 0 &&
-                       f.branch_finishes == 0 && f.remote_count == 0,
-                   "late request started or finished an unopened branch");
+        if (mode == 1 && lineIsAlive(f.line))
+            datagram(1001, "A", 1, true);
+        twfRequire(f.inits + f.fallback_inits == 1, "late request did not exercise its selected branch");
         end();
+        twfRequire(f.branch_finishes == f.inits + f.fallback_inits,
+                   "cleanup did not settle every initialized direction exactly once");
     }
 
     begin(false, false, 128);
@@ -1522,8 +1538,11 @@ static void testShutdownAdmission(void)
     tunnelDownStreamFin(f.t, f.remotes[0]);
     twfRequire(lineIsAlive(f.line) && ! lineIsAlive(f.remotes[0]), "backend Finish lost ownership");
     datagram(1001, "C", 1, true);
-    twfRequire(! lineIsAlive(f.line) && f.inits == 1 && f.remote_count == 1, "shutdown recreated a closed UDP backend");
+    twfRequire(lineIsAlive(f.line) && f.inits == 2 && f.remote_count == 2 && f.calls_up == 3 && f.up_len == 3 &&
+                   memoryEqual(f.up, "ABC", 3),
+               "late UDP payload did not complete its replacement backend handoff");
     end();
+    twfRequire(f.branch_finishes == 1, "source Finish missed the replacement or reflected the closed backend Finish");
 }
 
 int main(void)

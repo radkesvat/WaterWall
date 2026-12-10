@@ -327,8 +327,8 @@ static void ownerFinish(tunnel_t *t, line_t *l)
     {
         twfRequire(lineIsAlive(l), "Init refusal destroyed the borrowed line before notifying its owner");
         twfRequireLineStateZeroed(l, f.t, "Init refusal notified its owner before clearing local state");
-        twfRequire(f.carrier == NULL && f.inits == 0 && f.transport_finishes == 0,
-                   "Init refusal reached an uninitialized next branch or created a carrier");
+        twfRequire(f.carrier != NULL && f.inits == 1 && f.transport_finishes == 1,
+                   "timer refusal did not settle the initialized transport exactly once");
     }
     lineDestroy(l);
 }
@@ -341,7 +341,7 @@ static void nextFinish(tunnel_t *t, line_t *l)
 enum
 {
     kInitSetCachedClock = 17,
-    kInitCloseAdmission,
+    kInitRequestQuiesce,
     kInitEstWithPayload,
     kInitSetReceivePadding,
 };
@@ -364,7 +364,7 @@ static void nextInit(tunnel_t *t, line_t *l)
         twfRequire(wloopNTimers(f.env.loop) == 0, "first-payload timer armed inside next Init");
         f.env.loop->cur_hrtime = first_payload_cached_us;
         break;
-    case kInitCloseAdmission:
+    case kInitRequestQuiesce:
         wloopCloseNormalAdmission(f.env.loop);
         break;
     case kInitEstWithPayload:
@@ -441,7 +441,7 @@ static void resumed(tunnel_t *t, line_t *l)
     ++f.resumes;
     performAction(7);
 }
-static void closeAdmission(unsigned mode)
+static void requestQuiesce(unsigned mode)
 {
     if (mode == 1)
         wloopCloseNormalAdmission(f.env.loop);
@@ -451,7 +451,7 @@ static void closeAdmission(unsigned mode)
         /* Inject the stop bit without creating or writing a wake channel. */
         atomicStoreExplicit(&f.env.loop->stop_requested, true, memory_order_relaxed);
     }
-    twfRequire(! wloopNormalDispatchAllowed(f.env.loop), "fixture did not close normal dispatch");
+    twfRequire(wloopQuiesceRequested(f.env.loop), "fixture did not publish its stop request");
 }
 
 static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, unsigned init_action, bool context,
@@ -527,7 +527,10 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     f.action                              = init_action;
     f.expect_init_refusal                 = admission != 0;
     if (admission != 0)
-        closeAdmission(admission);
+    {
+        requestQuiesce(admission);
+        wloopBeginQuiesce(f.env.loop);
+    }
     tunnelUpStreamInit(f.t, f.application);
     if (udp && lineIsAlive(f.application))
         twfRequire(lineGetDestinationAddressContext(f.application)->proto_udp, "application context changed to TCP");
@@ -1623,12 +1626,14 @@ static void testTimers(void)
             }
             end();
         }
-    twfSetCase("quiescence during Init leaves no first-payload timer");
+    twfSetCase("stop request during Init permits the final-turn first-payload timer");
     for (unsigned udp = 0; udp < 2; ++udp)
     {
-        begin(udp, "127.0.0.1", 128, kInitCloseAdmission, false);
-        twfRequire(lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
-                   "Init created work after quiescence");
+        begin(udp, "127.0.0.1", 128, kInitRequestQuiesce, false);
+        twfRequire(lineIsAlive(f.application) && f.requests == 0 && wloopNTimers(f.env.loop) == 1 &&
+                       wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+                   "stop request interrupted first-payload timer creation in the final turn");
+        wloopQuiesceNormalWork(f.env.loop);
         end();
     }
     twfSetCase("real-loop idle header expires with no Est");
@@ -1704,12 +1709,12 @@ static void testInitAdmission(void)
         for (unsigned udp = 0; udp < 2; ++udp)
             for (unsigned admission = 1; admission <= 2; ++admission)
             {
-                twfSetCase(admission == 1 ? "VlessClient Init refuses closed normal admission before next Init"
-                                          : "VlessClient Init refuses a stop without a wake before next Init");
+                twfSetCase(admission == 1 ? "VlessClient timer setup refuses after the owner enters quiescence"
+                                          : "VlessClient timer setup refuses after quiescence without a wake");
                 beginWithOptions(udp, "127.0.0.1", 128, 0, true, admission, 400);
-                twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.inits == 0 && f.carrier == NULL &&
-                               f.transport_finishes == 0 && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
-                           "late Init was not refused before creating downstream work");
+                twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.inits == 1 && f.carrier != NULL &&
+                               f.transport_finishes == 1 && f.requests == 0 && wloopNTimers(f.env.loop) == 0,
+                           "closed timer admission did not settle the transient transport and its application");
                 twfRequireEqualU32(twfLineRefCount(f.application), 1, "Init refusal leaked a line reference");
                 end();
             }
@@ -1720,7 +1725,7 @@ static void sendFinalAdmittedPayload(void *context)
 {
     unsigned admission = *(unsigned *) context;
     twfRequire(wloopCurrentThreadInNormalCallback(f.env.loop), "final delivery lacks an admitted callback root");
-    closeAdmission(admission);
+    requestQuiesce(admission);
     tunnelUpStreamPayload(f.t, f.application, bytes("B", 1, false, 320));
     if (f.udp)
     {
@@ -1734,7 +1739,7 @@ static void sendFinalAdmittedPayload(void *context)
 
 static void testExistingAssociationAfterAdmissionClose(void)
 {
-    twfSetCase("VlessClient already-admitted TCP/UDP payloads continue after creation admission closes");
+    twfSetCase("VlessClient already-admitted TCP/UDP payloads finish while a stop request is pending");
     for (unsigned udp = 0; udp < 2; ++udp)
         for (unsigned admission = 1; admission <= 2; ++admission)
         {
@@ -1749,7 +1754,7 @@ static void testExistingAssociationAfterAdmissionClose(void)
             twfRequire(lineIsAlive(f.application) && f.carrier == carrier && f.inits == 1 && f.finishes == 0 &&
                            f.transport_finishes == 0 && f.requests == 1 && f.up_len == prior_up + (udp ? 3 : 1) &&
                            f.up[f.up_len - 1] == 'B' && f.down_len == 1 && f.down[0] == 'R',
-                       "closed creation admission interrupted an existing association's final payloads");
+                       "pending stop request interrupted an existing association's final payloads");
             end();
         }
 }

@@ -543,7 +543,10 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
     if (! accepted)
+    {
         wloopCloseNormalAdmission(fixture.env.loop);
+        wloopBeginQuiesce(fixture.env.loop);
+    }
 
     httpclient_split_observer_t *observer = tunnelGetState(fixture.next);
     observer->origin_active               = true;
@@ -570,9 +573,9 @@ static void closeAdmissionOnFirstSplitPayload(tunnel_t *next, line_t *line, sbuf
     }
 }
 
-static void caseSplitClosesHandOffToAbortiveStop(void)
+static void caseSplitClosesFinishTheirAdmittedSnapshot(void)
 {
-    twfSetCase("HttpClient leaves unstarted split closes for abortive Stop");
+    twfSetCase("HttpClient finishes its split-close snapshot before observing stop");
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
     fixture.trace.capture    = NULL;
@@ -591,14 +594,14 @@ static void caseSplitClosesHandOffToAbortiveStop(void)
     finishSplitMainFromOwner(fixture.prev, fixture.main_line);
     finishSplitMainFromOwner(fixture.prev, main);
     twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0, "split close dispatch failed");
-    twfRequireEqualText(fixture.trace.seq, "PPPF", "split close drain ran more than its admitted entry");
-    twfRequire(! lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line) && lineIsAlive(upload) &&
-                   lineIsAlive(download),
-               "normal dispatch did not leave the unstarted lines for Stop");
+    twfRequireEqualText(fixture.trace.seq, "PPPFFPPPFF", "stop request interrupted the admitted split-close snapshot");
+    twfRequire(! lineIsAlive(fixture.upload_line) && ! lineIsAlive(fixture.download_line) && ! lineIsAlive(upload) &&
+                   ! lineIsAlive(download),
+               "the admitted split-close snapshot did not settle all of its lines");
 
     wloopQuiesceNormalWork(fixture.env.loop);
     httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
-    twfRequireEqualText(fixture.trace.seq, "PPPFFFF", "abortive Stop sent final output or missed a pending Finish");
+    twfRequireEqualText(fixture.trace.seq, "PPPFFPPPFF", "abortive Stop repeated an already-settled split close");
     twfRequire(! lineIsAlive(upload) && ! lineIsAlive(download), "Stop retained the second split pair");
     lineUnref(upload);
     lineUnref(download);
@@ -984,7 +987,7 @@ int main(void)
     caseSplitDownloadFinishDefersUpload(true);
     caseSplitShutdownSettlesDeferredClose(false);
     caseSplitShutdownSettlesDeferredClose(true);
-    caseSplitClosesHandOffToAbortiveStop();
+    caseSplitClosesFinishTheirAdmittedSnapshot();
     caseSplitShutdownClosesActiveTrio();
     TEST_RUN_CASE(caseSplitUploadFinishDuringDownloadInit);
     TEST_RUN_CASE(caseSplitPayloadDistinguishesUploadAndDownloadRoles);

@@ -96,12 +96,6 @@ static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_cont
 
 bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, bool reject_short_uuid)
 {
-    /* Final replay during drain may reach a server whose branch is still unopened. */
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)))))
-    {
-        vlessserverCloseLineBidirectional(t, l);
-        return false;
-    }
     if (reject_short_uuid)
     {
         LOGW("VlessServer: rejected segmented UUID authentication on worker %u", (unsigned int) lineGetWID(l));

@@ -795,7 +795,7 @@ typedef enum peer_resume_action
 {
     kResumeDeliverInput,
     kResumeFinishCarrier,
-    kResumeCloseAdmission
+    kResumeRequestStop
 } peer_resume_action_t;
 
 static struct
@@ -1123,9 +1123,9 @@ static void resumePeerReads(tunnel_t *t, line_t *l)
         abortCarrier(f);
         return;
     }
-    if (peer.resume_action == kResumeCloseAdmission)
+    if (peer.resume_action == kResumeRequestStop)
     {
-        twfRequire(wloopCloseNormalAdmission(f->env.loop), "fixture could not close worker admission from Resume");
+        twfRequire(wloopRequestQuiesce(f->env.loop), "fixture could not request worker stop from Resume");
         return;
     }
     ww_quic_event_t event;
@@ -1271,13 +1271,34 @@ static void testPausedCarrierResumeAbortReentry(void)
             setupPeer(&f, client != 0);
             handshakePeer(&f);
             pausePeerCarrier(&f);
-            peer.resume_action = quiesce ? kResumeCloseAdmission : kResumeFinishCarrier;
+            peer.resume_action = quiesce ? kResumeRequestStop : kResumeFinishCarrier;
             sendApplication(&f, "queued");
             finishApplication(&f);
-            twfRequire(peer.carrier_resumes == 1 && peer.final_wire == 0 &&
-                           f.up_finish_count == (quiesce && client ? 1U : 0U) &&
-                           f.down_finish_count == (quiesce && ! client ? 1U : 0U),
-                       "Resume reentry continued protocol work or sent Finish in the wrong direction");
+            twfRequire(peer.carrier_resumes == 1, "Resume reentry released carrier reads twice");
+            if (quiesce)
+            {
+                quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
+                twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop) &&
+                               ! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
+                           "stop request interrupted the admitted application Finish");
+                /* Wire output may wait for the protocol's pacing timer. The current
+                 * call still stages FIN and rearms its independently owned drain. */
+                twfRequire(context != NULL && context->final_flush && context->fin_sent && context->timer != NULL,
+                           "stop request prevented admitted final-flush progress");
+                discard wloopProcessEvents(f.env.loop, 0);
+                twfRequire(wloopIsQuiescing(f.env.loop), "the next checkpoint did not observe the stop request");
+                f.node->onQuiesceRequest(f.node, NULL);
+                f.node->onWorkerQuiesce(f.node, 0, NULL);
+                wloopQuiesceNormalWork(f.env.loop);
+                f.node->onWorkerStop(f.node, 0, NULL);
+                twfRequire(f.up_finish_count == (client ? 1U : 0U) && f.down_finish_count == (client ? 0U : 1U),
+                           "checkpoint drain sent Finish in the wrong direction");
+            }
+            else
+            {
+                twfRequire(peer.final_wire == 0 && f.up_finish_count == 0 && f.down_finish_count == 0,
+                           "carrier Finish reentry continued protocol work or reflected Finish");
+            }
             requireSettled(&f);
             destroyPeer(&f);
         }

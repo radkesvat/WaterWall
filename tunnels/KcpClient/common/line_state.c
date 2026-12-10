@@ -79,14 +79,11 @@ void kcpclientReleaseReadHold(void *user)
     if (transport == NULL || ! lineIsAlive(transport))
         return;
 
-    kcpclient_tstate_t *ts   = tunnelGetState(session->tunnel);
-    wloop_t            *loop = getWorkerLoop(session->wid);
+    kcpclient_tstate_t *ts = tunnelGetState(session->tunnel);
     lineRef(transport);
-    if (held && ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[session->wid].quiescing &&
-        wloopNormalDispatchAllowed(loop))
+    if (held && ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[session->wid].quiescing)
         tunnelNextUpStreamResume(session->tunnel, transport);
-    if (lineIsAlive(transport) &&
-        (atomicLoadRelaxed(&ts->stopping) || ts->workers[session->wid].quiescing || ! wloopNormalDispatchAllowed(loop)))
+    if (lineIsAlive(transport) && (atomicLoadRelaxed(&ts->stopping) || ts->workers[session->wid].quiescing))
         kcpSessionAbort(session->driver, kKcpAborted);
     lineUnref(transport);
 }
@@ -165,7 +162,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     kcpclient_worker_t *worker         = &ts->workers[wid];
     kcpclient_lstate_t *application_ls = lineGetState(application, t);
     kcpclientLinestateDestroy(application_ls);
-    if (atomicLoadRelaxed(&ts->stopping) || worker->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (atomicLoadRelaxed(&ts->stopping) || worker->quiescing)
         return false;
     address_context_t *application_destination = lineGetDestinationAddressContext(application);
     if (addresscontextSelectTransport(application_destination, kAddressContextTransportTcp) == 0)

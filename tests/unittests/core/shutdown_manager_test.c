@@ -105,6 +105,7 @@ typedef struct paused_timer_install_s
     atomic_bool entered;
     atomic_bool release;
     wtimer_t   *timer;
+    wtimer_t   *after_request_timer;
 } paused_timer_install_t;
 
 /* Indexed by the checked owner WID. The requester only accesses the latches. */
@@ -405,7 +406,9 @@ static void reclaimAdmittedTimerCB(wevent_t *ev)
                 ! wloopCurrentThreadInNormalCallback(loop),
             "timer cleanup did not run as control work before the quiescence acknowledgement");
     paused_timer_install_t *install = currentTimerInstall();
-    require(install->timer != NULL, "admitted timer handle was missing or reclaimed twice");
+    require(wloopIsQuiescing(loop) && install->timer != NULL && install->after_request_timer != NULL,
+            "final-turn timer handles were missing or reclaimed before effective quiescence");
+    wtimerDeleteAndClear(&install->after_request_timer);
     wtimerDeleteAndClear(&install->timer);
 }
 
@@ -418,9 +421,11 @@ static void installAdmittedTimerCB(wevent_t *ev)
     install->timer                      = wtimerAddDeadline(loop, unexpectedTimerCB, 1);
     require(clock_pause == NULL && install->timer != NULL && wloopNTimers(loop) == timer_count + 1U,
             "admitted timer did not publish its handle and count after closure");
-    require(! wloopNormalDispatchAllowed(loop), "admitted timer returned before observing the stop request");
-    require(wtimerAddDeadline(loop, unexpectedTimerCB, 1) == NULL && wloopNTimers(loop) == timer_count + 1U,
-            "stop admitted another timer or changed the existing timer count");
+    require(wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop),
+            "the stop request changed admission before the owner's next checkpoint");
+    install->after_request_timer = wtimerAddDeadline(loop, unexpectedTimerCB, 1);
+    require(install->after_request_timer != NULL && wloopNTimers(loop) == timer_count + 2U,
+            "the final admitted turn could not publish another timer after the request");
 
     wevent_t cleanup = {.cb = reclaimAdmittedTimerCB};
     require(wloopPostControlEvent(loop, &cleanup), "closed normal admission rejected owner timer cleanup");

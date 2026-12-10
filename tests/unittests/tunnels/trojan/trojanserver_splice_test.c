@@ -1643,7 +1643,7 @@ static void testUdpNestedRetention(void)
 
 static void testShutdownAdmission(void)
 {
-    twfSetCase("shutdown refuses new protocol branches but preserves existing forwarding");
+    twfSetCase("shutdown cleanup settles transient branches and preserves accepted forwarding");
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         begin(true, false, 128);
@@ -1654,10 +1654,12 @@ static void testShutdownAdmission(void)
         wloopCloseNormalAdmission(f.env.loop);
         wloopQuiesceNormalWork(f.env.loop);
         tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
-        twfRequire(! lineIsAlive(f.line) && f.finishes == 1 && f.inits == 0 && f.fallback_inits == 0 &&
-                       f.branch_finishes == 0 && f.remote_count == 0,
-                   "late request started or finished an unopened branch");
+        if (mode == 1 && lineIsAlive(f.line))
+            datagram(1001, "A", 1, true);
+        twfRequire(f.inits + f.fallback_inits == 1, "late request did not exercise its selected branch");
         end();
+        twfRequire(f.branch_finishes == f.inits + f.fallback_inits,
+                   "cleanup did not settle every initialized direction exactly once");
     }
 
     begin(false, false, 128);
@@ -1680,9 +1682,11 @@ static void testShutdownAdmission(void)
     datagram(1001, "B", 1, true);
     twfRequire(lineIsAlive(f.line) && f.calls_up == 2 && f.inits == 1, "shutdown suppressed an existing UDP backend");
     datagram(1002, "C", 1, true);
-    twfRequire(! lineIsAlive(f.line) && f.inits == 1 && f.remote_count == 1 && ! lineIsAlive(f.remotes[0]),
-               "shutdown created a new UDP backend or leaked the existing one");
+    twfRequire(lineIsAlive(f.line) && f.inits == 2 && f.remote_count == 2 && f.calls_up == 3 && f.up_len == 3 &&
+                   memoryEqual(f.up, "ABC", 3),
+               "late UDP payload did not complete its transient backend handoff");
     end();
+    twfRequire(f.branch_finishes == 2, "source Finish did not settle both UDP backend directions");
 }
 
 int main(void)

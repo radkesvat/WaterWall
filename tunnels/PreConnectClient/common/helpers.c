@@ -317,14 +317,7 @@ static void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
     assert(box->connecting_count > 0);
 
-    /* A queued open or retry may already be admitted when shutdown closes
-     * the loop. Do not create a line or table after that boundary. */
     wloop_t *loop = getWorkerLoop(wid);
-    if (! wloopNormalDispatchAllowed(loop))
-    {
-        --box->connecting_count;
-        return;
-    }
     if (box->unused_spares == NULL)
     {
         box->unused_spares = localIdleTableTryCreate(loop);
@@ -442,10 +435,6 @@ void preconnectclientRefill(tunnel_t *t, wid_t wid)
     assert(currentThreadOwnsWorker(wid));
 
     wloop_t *loop = getWorkerLoop(wid);
-    if (! wloopNormalDispatchAllowed(loop))
-    {
-        return;
-    }
 
     if (box->failure_streak != 0)
     {

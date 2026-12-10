@@ -164,10 +164,11 @@ static inline bool wloopDeferPending(const wloop_deferred_t *item)
 /* Single-step dispatch requires exclusive ownership. A stopped standalone loop
  * with open admission runs for one turn and returns to STOP. Wake-capable loops
  * prepare their watcher if needed. Timer-only loops may dispatch without WIO
- * resources. */
+ * resources. QUIT_WHEN_NO_ACTIVE_EVENTS applies only to wloopRun(), not a step. */
 WW_EXPORT int wloopProcessEvents(wloop_t *loop, int timeout_ms DEFAULT(0));
 
-// NOTE: when no active events, loop will quit if WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS set.
+// QUIT_WHEN_NO_ACTIVE_EVENTS exits after a pre-poll checkpoint when no ordinary
+// active or queued custom/control work remains. RUN_ONCE ends after one turn.
 WW_EXPORT wloop_run_result_e wloopRun(wloop_t *loop);
 // NOTE: wloopStop called in loop-thread just set flag to quit in next loop,
 // if called in other thread, it will wakeup loop-thread from blocking poll system call,
@@ -179,39 +180,34 @@ WW_EXPORT int            wloopWakeup(wloop_t *loop);
 WW_EXPORT wloop_status_e wloopStatus(wloop_t *loop);
 
 /**
- * @brief Dedicated shutdown-control stop request. Thread-safe.
+ * @brief Publish a monotonic stop request and wake the poller. Thread-safe.
  *
- * Closes normal admission and publishes the level-triggered stop request while
- * holding the custom-event lock, then ensures that the poller has a pending
- * eventfd/pipe/socketpair wake. Repeated requests coalesce without writing
- * additional wake tokens.
+ * The owner observes the request immediately before and after polling. A turn
+ * already dispatching finishes normally before the next checkpoint. Requests
+ * do not revoke in-flight work or close submission admission themselves.
+ * The caller keeps the loop alive through the request.
  *
- * The queue lock orders normal posts with closure. An owner-local operation
- * admitted by a positive observation may finish synchronous publication after
- * this call returns. A pre-run request remains set until dispatch observes it.
- * The caller must keep the loop alive through the request.
- *
- * @return false for NULL or when the immediate wake could not be armed. The atomic
- * stop condition remains published and is still observed by the loop's bounded
- * polling/check path.
+ * @return false for NULL or when the immediate wake could not be armed. The
+ * request remains published and bounded polling still observes it.
  */
 WW_EXPORT bool wloopRequestQuiesce(wloop_t *loop);
 
-/**
- * @brief Whether a shutdown-control stop was requested for this loop.
- */
+/** Thread-safe observation of the published request, not owner acknowledgement. */
 WW_EXPORT bool wloopQuiesceRequested(wloop_t *loop);
 
 /** Publish the same stop request as wloopRequestQuiesce(). */
 WW_EXPORT bool wloopCloseNormalAdmission(wloop_t *loop);
 
-/** Sample whether independent normal work may begin on this loop.
- * The caller must provide a non-NULL loop whose lifetime remains valid.
- * This is a snapshot, not an admission lease.
- */
-WW_EXPORT bool wloopNormalDispatchAllowed(wloop_t *loop);
+/** Whether normal execution has ended. Requires owner-thread or exclusive access
+ * to a live, non-NULL loop; a pending stop request alone does not change this. */
+WW_EXPORT bool wloopIsQuiescing(const wloop_t *loop);
 
-/** Settle loop-owned pending normal work after dispatch has returned. */
+/** Close normal resource and raw-event admission under exclusive owner access.
+ * Call outside dispatch/callback roots, before invoking quiescence cleanup.
+ * This transition is idempotent and does not publish a stop request. */
+WW_EXPORT void wloopBeginQuiesce(wloop_t *loop);
+
+/** Enter quiescence and cancel loop-owned pending normal work after dispatch returns. */
 WW_EXPORT void wloopQuiesceNormalWork(wloop_t *loop);
 
 /** Whether the current call tree is inside a normal callback admitted by this exact loop. */
@@ -345,8 +341,9 @@ WW_EXPORT uint32_t wloopGetIocpPostedOperations(wloop_t *loop);
 WW_EXPORT uint32_t wioGetIocpLiveRecords(wio_t *io);
 #endif
 
-// NOTE: wioGet returns NULL when fd cannot be used as an array index; in that
-// case it has not taken ownership of fd. If socket initialization later rejects
+// NOTE: wioGet returns NULL when fd cannot be used as an array index or when
+// quiescence refuses a new/reopened handle. In either case fd remains caller-owned.
+// Existing open handles remain accessible for cleanup. If socket initialization rejects
 // the fd (e.g. it cannot be switched to nonblocking), the returned io is already
 // closed and its fd released. Callers must handle both cases before treating the
 // io as usable. wioCreateSocket*() returns NULL in either case.
@@ -542,8 +539,10 @@ WW_EXPORT int wioCloseAsync(wio_t *io);
 WW_EXPORT wio_t *wRead(wloop_t *loop, int fd, wread_cb read_cb);
 // wWrite, wSend and wSendTo return the original open WIO if it still belongs to this loop.
 // A synchronous callback may retire it, so a completed write can return NULL.
+// They take ownership of buf on every result, including registration refusal.
 WW_EXPORT wio_t *wWrite(wloop_t *loop, int fd, sbuf_t *buf, wwrite_cb write_cb DEFAULT(NULL));
-// wioGet -> wioClose
+// Owner cleanup also adopts fresh/reused descriptors after normal admission closes.
+// A nested close leaves an in-progress close callback's descriptor with its outer call.
 WW_EXPORT void wClose(wloop_t *loop, int fd);
 
 // tcp

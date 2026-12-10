@@ -10,12 +10,6 @@ void vlessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     vlessclientLinestateInitialize(ls, l);
     ls->tunnel = t;
-    if (UNLIKELY(! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l)))))
-    {
-        vlessclientLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
-        return;
-    }
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! vlessclientApplyTargetContext(t, l)))
