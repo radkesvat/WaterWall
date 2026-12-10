@@ -1,5 +1,5 @@
 <!--
-Documentation version: 1
+Documentation version: 2
 Sync note: Any change to this file must also be applied to WaterWall-Docs/docs/02-noderefs/PreConnectClient.mdx and WaterWall-Docs/i18n/fa/docusaurus-plugin-content-docs/current/02-noderefs/PreConnectClient.mdx, and all files must keep the same documentation version.
 -->
 
@@ -89,6 +89,25 @@ pool and open normally, preserving their own context.
   spare, this refusal counts as a failed open and delays its replacement.
 - **No retry after data.** A taken spare that fails closes the line, as an
   ordinary line would. Bytes are never re-sent on another spare.
+
+## Line ownership and handoff
+
+The incoming application line is borrowed. Each spare is a separate normal line
+owned by `PreConnectClient`, created and registered on its worker before `next`
+receives `Init`. Taking a spare links these two existing lifetimes; it does not
+transfer ownership of the application line or replace the spare's empty context.
+
+On `Finish`, both local association slots and the spare's inventory entry are
+removed before a neighbor is called. The owned spare is logically destroyed
+synchronously; the borrowed application is closed through its own upstream owner.
+A Finish is never reflected toward its sender. Background refill may create a
+new spare later, but it does not postpone retirement of the finished spare.
+
+A successful allocation-liveness check after `Est`, held `Pause`, or a held-data
+callback does not prove that the pair still exists. Handoff also checks that the
+application slot still names the same spare before continuing FIFO replay.
+Reentrant bytes remain in that bounded FIFO until handoff completes. Worker Stop
+retires every owned spare, including active pairs, after refill admission closes.
 
 ## Settings
 

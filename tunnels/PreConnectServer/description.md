@@ -1,5 +1,5 @@
 <!--
-Documentation version: 1
+Documentation version: 2
 Sync note: Any change to this file must also be applied to WaterWall-Docs/docs/02-noderefs/PreConnectServer.mdx and WaterWall-Docs/i18n/fa/docusaurus-plugin-content-docs/current/02-noderefs/PreConnectServer.mdx, and all files must keep the same documentation version.
 -->
 
@@ -46,6 +46,26 @@ once.
 **Server-speaks-first protocols do not work behind `PreConnectServer`.** A
 protocol whose server sends first (SMTP, SSH banners, some databases) waits for
 a client byte that never comes, until `initial-idle-timeout-ms` closes the line.
+
+## Line ownership and deferred Init
+
+`PreConnectServer` borrows the incoming line throughout waiting and opening; it
+creates no companion line and never destroys the owner's line. Waiting defers
+`Init` toward `next`, so expiry or Finish before the first payload clears local
+state without notifying a next branch that was never initialized. An expiry
+notifies only the previous direction, where the line's owner settles its lifetime.
+
+The first payload opens the next branch on that same live line. The bounded
+next-Init gate preserves the initiating payload, reentrant bytes, and the latest
+flow-control state until the opening callbacks finish. Its checks retain both
+allocation liveness and the local opening phase: a live line can already have
+lost this node's association during a callback. Successful replay clears the
+local slot and permanently bypasses the node. Finish during opening settles the
+initialized direction synchronously and releases queued bytes before returning.
+
+Worker shutdown removes waiting deadlines. These lines remain borrowed, so their
+owners close them through the ordinary owner-worker drain; no delayed Init can
+admit a new backend after normal admission closes.
 
 ## Settings
 

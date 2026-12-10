@@ -1,6 +1,7 @@
 /*
  * Covers: first-payload admission at the exact monotonic deadline, timer
- * expiry, successful opening/bypass, and owner-ordered shutdown.
+ * expiry, successful opening/bypass, owner-ordered shutdown, and exact-line
+ * synchronous Finish before/during Init and after permanent bypass.
  * CTest: waterwall.preconnectserver_deadline_unit
  */
 #include "PreConnectServer/structure.h"
@@ -24,6 +25,7 @@ typedef struct deadline_fixture_s
     tunnel_chain_t  *chain;
     line_t          *line;
     unsigned         next_init, next_payload, next_finish, prev_finish;
+    unsigned         close_during_init;
 } deadline_fixture_t;
 
 static deadline_fixture_t *fixture;
@@ -33,6 +35,17 @@ static void nextInit(tunnel_t *t, line_t *l)
     discard t;
     require(l == fixture->line, "wrong backend line");
     ++fixture->next_init;
+    if (fixture->close_during_init == 1)
+    {
+        tunnelNextUpStreamFinish(fixture->prev, l);
+        require(lineIsAlive(l), "server destroyed a borrowed line during Init");
+        lineDestroy(l);
+    }
+    else if (fixture->close_during_init == 2)
+    {
+        tunnelPrevDownStreamFinish(fixture->next, l);
+        require(! lineIsAlive(l), "backend Finish during Init did not reach the owner before return");
+    }
 }
 
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -81,6 +94,7 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
     f->prev->fnFinD       = prevFinish;
     f->server->fnInitU    = preconnectserverTunnelUpStreamInit;
     f->server->fnFinU     = preconnectserverTunnelUpStreamFinish;
+    f->server->fnFinD     = preconnectserverTunnelDownStreamFinish;
     f->server->fnPayloadU = preconnectserverTunnelUpStreamPayload;
     f->next->fnInitU      = nextInit;
     f->next->fnPayloadU   = nextPayload;
@@ -240,6 +254,42 @@ static void testLateFirstPayload(bool after_drain)
     teardown();
 }
 
+static void testCloseBoundary(unsigned boundary, bool from_backend)
+{
+    deadline_fixture_t f;
+    setup(&f);
+    if (boundary == 0)
+    {
+        ownerClose();
+        require(f.next_init == 0 && f.next_finish == 0 && f.prev_finish == 0,
+                "waiting close notified an uninitialized backend or reflected Finish");
+    }
+    else if (boundary == 1)
+    {
+        f.close_during_init = from_backend ? 2U : 1U;
+        sendFirst();
+        require(f.next_init == 1 && f.next_payload == 0 && f.next_finish == (from_backend ? 0U : 1U) &&
+                    f.prev_finish == (from_backend ? 1U : 0U),
+                "Init close replayed bytes or reflected/duplicated Finish");
+    }
+    else
+    {
+        sendFirst();
+        require(! tunnelIsActiveForLine(f.server, f.line), "first payload did not bypass the retired server slot");
+        if (from_backend)
+            tunnelPrevDownStreamFinish(f.next, f.line);
+        else
+            ownerClose();
+        require(f.next_init == 1 && f.next_payload == 4 && f.next_finish == (from_backend ? 0U : 1U) &&
+                    f.prev_finish == (from_backend ? 1U : 0U),
+                "bypassed close lost its initialized direction or reflected Finish");
+    }
+    require(! lineIsAlive(f.line) && lineState()->phase == kPreConnectServerPhaseNone &&
+                localidletableGetItemCount(state()->waiting_lines[0]) == 0,
+            "close returned with a live owner, retired state, or deadline");
+    teardown();
+}
+
 int main(void)
 {
     testCaseSet("preconnectserver_deadline_test");
@@ -252,6 +302,11 @@ int main(void)
     testLateInit(true);
     testLateFirstPayload(false);
     testLateFirstPayload(true);
+    testCloseBoundary(0, false);
+    testCloseBoundary(1, false);
+    testCloseBoundary(1, true);
+    testCloseBoundary(2, false);
+    testCloseBoundary(2, true);
 
     puts("PreConnectServer deadline tests passed");
     return 0;

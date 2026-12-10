@@ -2,6 +2,8 @@
  * Covers: failed unused spare admission, increasing jittered retry delays,
  * successful handoff/expiry recovery, single-flight retry, queued-open
  * retirement, immediate fallback, refusal and shutdown cancellation.
+ * Est/Pause/Payload handoff reentry closes the exact owned carrier before
+ * return, with real owner destruction and no stale spare/backlog access.
  * Setup: Real worker, line, idle table, deadline timer and buffer ownership.
  * Healthy open messages are captured; the timer seam dispatches a real
  * pending one-shot without sleeping. A mock transport reports Est or waits.
@@ -42,6 +44,9 @@ typedef struct refill_fixture_s
     bool             refuse_timer;
     bool             refuse_open;
     bool             close_during_init;
+    unsigned         handoff_close_event;
+    unsigned         handoff_est, handoff_pause, handoff_payload, prev_finishes;
+    bool             handoff_close_from_carrier;
 } refill_fixture_t;
 
 static refill_fixture_t  *fixture;
@@ -148,9 +153,44 @@ static void nextFinish(tunnel_t *t, line_t *l)
     ++fixture->finishes;
 }
 
+static bool closeDuringHandoff(line_t *application, unsigned event)
+{
+    if (fixture->handoff_close_event != event)
+        return false;
+
+    line_t *carrier = fixture->upstream;
+    require(carrier != NULL && carrier != application, "handoff did not use independent lines");
+    lineRef(carrier);
+    if (fixture->handoff_close_from_carrier)
+    {
+        fixture->upstream = NULL;
+        preconnectclientTunnelDownStreamFinish(fixture->client, carrier);
+        require(! lineIsAlive(application), "carrier Finish did not synchronously notify the application owner");
+    }
+    else
+    {
+        preconnectclientTunnelUpStreamFinish(fixture->client, application);
+        require(lineIsAlive(application), "PreConnectClient destroyed its borrowed application");
+        lineDestroy(application);
+    }
+    require(! lineIsAlive(carrier), "handoff close returned with the owned carrier alive");
+    lineUnref(carrier);
+    return true;
+}
+
+static void prevPause(tunnel_t *t, line_t *l)
+{
+    discard t;
+    ++fixture->handoff_pause;
+    discard closeDuringHandoff(l, 2);
+}
+
 static void prevEst(tunnel_t *t, line_t *l)
 {
     discard t;
+    ++fixture->handoff_est;
+    if (closeDuringHandoff(l, 1))
+        return;
     if (fixture->close_during_take)
     {
         preconnectclientTunnelUpStreamFinish(fixture->client, l);
@@ -161,14 +201,17 @@ static void prevEst(tunnel_t *t, line_t *l)
 static void prevFinish(tunnel_t *t, line_t *l)
 {
     discard t;
+    ++fixture->prev_finishes;
     lineDestroy(l);
 }
 
 static void prevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
+    ++fixture->handoff_payload;
     fixture->delivered += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
+    discard closeDuringHandoff(l, 3);
 }
 
 static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
@@ -184,6 +227,7 @@ static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
     f->next      = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->client != NULL && f->next != NULL, "could not create fixture tunnels");
     f->prev->fnEstD     = prevEst;
+    f->prev->fnPauseD   = prevPause;
     f->prev->fnFinD     = prevFinish;
     f->prev->fnPayloadD = prevPayload;
     f->next->fnInitU    = nextInit;
@@ -626,6 +670,32 @@ static void testLateInitAndQueuedOpen(bool have_table)
     fixtureTeardown();
 }
 
+static void testHandoffClose(unsigned event, bool from_carrier)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    sendHeld(4);
+    sendHeld(3);
+    preconnectclientTunnelDownStreamPause(f.client, f.upstream);
+    f.handoff_close_event        = event;
+    f.handoff_close_from_carrier = from_carrier;
+    line_t *application          = applicationLine();
+    lineRef(application);
+    preconnectclientTunnelUpStreamInit(f.client, application);
+    require(! lineIsAlive(application), "handoff callback returned with the application still open");
+    require(f.handoff_est == 1 && f.handoff_pause == (event >= 2 ? 1U : 0U) &&
+                f.handoff_payload == (event == 3 ? 1U : 0U) && f.delivered == (event == 3 ? 4U : 0U),
+            "handoff published callbacks or queued bytes after close");
+    require(f.prev_finishes == (from_carrier ? 1U : 0U) && f.finishes == (from_carrier ? 0U : 1U),
+            "handoff close reflected or duplicated Finish");
+    require(((preconnectclient_lstate_t *) lineGetState(application, f.client))->spare == NULL,
+            "retired application retained its spare association");
+    lineUnref(application);
+    requireRetired();
+    fixtureTeardown();
+}
+
 int main(void)
 {
     testCaseSet("preconnectclient_refill_test");
@@ -646,6 +716,11 @@ int main(void)
     testPinnedApplicationBypass();
     testLateInitAndQueuedOpen(false);
     testLateInitAndQueuedOpen(true);
+    for (unsigned event = 1; event <= 3; ++event)
+    {
+        testHandoffClose(event, false);
+        testHandoffClose(event, true);
+    }
 
     frandThreadCleanup();
     frandGlobalCleanup();
