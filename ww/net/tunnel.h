@@ -76,12 +76,20 @@ typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
 /*
- * When closing one line affects siblings, publish which members are closing and
- * detach retiring associations before calling out. If a sibling notification can
- * lead back into the original line's active close, deliver it only after that
- * close returns. The same ordering applies on queue refusal and shutdown.
- * The owner receiving Finish on its own normal line must still return with that
- * line logically dead. See Part 2, "Sibling notifications during Finish".
+ * Finish closes the sender's direction: never reflect any callback on that line.
+ * A borrower must deliver an owed owner-facing Finish on the exact normal line
+ * before returning, without waiting for credit, a timer, ACK or a later pump.
+ * Its creator must make that line logically dead before its close returns.
+ * If the owner originated Finish, it may destroy the line when that originating
+ * frame unwinds; a borrower must not reflect Finish to force earlier death.
+ * Future protocol work needs an independent line/session chosen before Init.
+ *
+ * Publish group retirement and detach associations before calling out. Defer a
+ * distinct sibling notification if it can reenter the original active close;
+ * this never defers the exact line's owner-facing obligation. Refusal, cancel
+ * and shutdown must settle that notification without reviving the association.
+ * Packet lines remain chain-owned. See Part 2, "Synchronous normal-line Finish"
+ * and "Sibling notifications during Finish".
  */
 typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
 /*
@@ -609,6 +617,8 @@ static inline bool tunnelIsActiveForLine(const tunnel_t *t, const line_t *line)
  * buffers, timers, tasks, references and other cleanup obligations, then zero
  * the entire aligned lstate_size region. Debug builds assert every byte is zero
  * before clearing the bit. Bypass does not perform cleanup or deliver Finish.
+ * It retires local state without killing the line, so logical life alone cannot
+ * prove local validity to an already-running caller.
  * Line owners, endpoints, and nodes still needed for routing or flow control
  * must remain active. Already-running callbacks are not canceled by this call.
  * On a worker packet line, bypass applies to all packets using that line.

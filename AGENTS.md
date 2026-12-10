@@ -87,11 +87,11 @@ These guardrails do not replace the mandatory guide reading:
    the call and re-check `lineIsAlive()`; a reference preserves allocation memory,
    not logical life. After a failed `lineCallWithRef()`, touch neither the line
    nor its destroyed state.
-5. Receiving `Finish` closes the sender's direction. Send no callback back toward
-   that side; destroy local state first and propagate only away from it. Only a
-   normal line's creator calls `lineDestroy()`, and an owner receiving `Finish` must
-   return with its line logically dead. `requestProgramShutdown()` does not satisfy
-   that obligation.
+5. Never reflect `Finish` or callbacks. Borrowers settle owed owner-facing
+   normal-line Finish before returning; only the creator destroys that line.
+   Owner close returns logically dead. Future waits require independent lifetimes;
+   owner-originated unwinding and sibling exceptions are in Part 2. Shutdown requests
+   never substitute for local close.
 6. Never call `lineDestroy()` on a packet line; only `tunnelchainDestroy()` releases
    it. Read Part 4 before deciding whether packet-line `Finish` is fatal, forwarded,
    or intentionally absorbed.

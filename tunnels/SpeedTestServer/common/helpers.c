@@ -262,7 +262,7 @@ bool speedtestserverVerifyPattern(const uint8_t *ptr, uint32_t len, uint32_t str
 static bool speedtestserverSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
-    /* The receiver can finish this borrowed stream and keep its line alive. */
+    /* Recheck the retained receive-parser identity after the reentrant send. */
     return lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) && ls->recv_stream != NULL;
 }
 
@@ -631,7 +631,7 @@ void speedtestserverReportTask(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
-    /* Finish clears the latch even if the owner keeps the line alive until the timer fires. */
+    /* A live task target alone does not prove that this report is still pending. */
     if (! ls->report_scheduled)
     {
         return;
@@ -963,7 +963,7 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
         const bool alive = lineIsAlive(l);
         lineUnref(l);
-        // Finish destroys this state, and a node before this one may keep the line alive to deliver queued data.
+        // Preserve the receive-parser check as well as exact line survival after frame dispatch.
         if (! alive || ls->recv_stream == NULL)
         {
             return;

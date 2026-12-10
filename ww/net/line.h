@@ -140,6 +140,11 @@ static inline void lineUnref(line_t *const line)
 /**
  * @brief Mark the line logically dead and release its creator reference.
  *
+ * Only the creator may destroy this exact normal line. Its terminal close must
+ * do so before returning, even when physical references or detached OS cleanup
+ * remain. Borrowers synchronously deliver any owed owner-facing Finish instead.
+ * Persistent packet lines are released only by chain teardown.
+ *
  * @param l Pointer to the line.
  */
 static inline void lineDestroy(line_t *const l)
@@ -218,15 +223,18 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * The destination must be newly created and unpublished, with no user markers
  * or credentials. Node-local state may already be initialized.
  *
- * Copies both address contexts, including their protocol and optional metadata,
- * the listener/source ports, and all user markers and credentials through the
- * existing copy helpers. The new companion keeps its own line mark.
+ * Copies both address contexts through addresscontextCopy(), the listener/source
+ * ports, and all user markers/credentials. Address copying selects the IP or
+ * domain endpoint; an observed name attached to an IP needs an explicit private
+ * copy when the new role inherits that route. The companion keeps its own mark.
  * The caller selects the final endpoints and protocols
  * before Init. No callback is dispatched and no association is created.
  *
  * Lifetime, pool/worker ownership, established state, tunnel state and bypass
  * mask remain unchanged. Read preferences, fallback and close-linger policy
- * remain the caller's responsibility.
+ * remain the caller's responsibility. Select and register independent line roles
+ * before Init; never replace the identity of an already initialized path merely
+ * to keep protocol work alive after its original line receives Finish.
  *
  * @param dest Newly created destination line.
  * @param src Source line whose routing context and user identity are inherited.
@@ -608,7 +616,9 @@ typedef void (*LineDnsResolveFn)(tunnel_t *t, line_t *l, void *userdata, int sta
  * and final reclamation until this function acquires its own reference. A raw
  * pointer, or a physical reference without a logical-life gate, is not enough
  * to race lineDestroy(). The task always executes on the immutable owner WID
- * and is force-queued rather than called inline.
+ * and is force-queued rather than called inline. Queueing cannot defer an owed
+ * owner-facing Finish on this exact normal line. A later sibling/independent-leg
+ * notification needs its own still-valid association after the original close.
  *
  * With non-NULL @p on_cancel, exactly one of @p task or @p on_cancel executes.
  * Cancellation may run synchronously before return. A NULL callback deliberately
@@ -713,7 +723,7 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
                                                                      LineTaskCancelFn on_cancel);
 
 /**
- * @brief Resolve a domain on the line's worker while keeping the line alive.
+ * @brief Resolve a domain on the line's worker while retaining its allocation.
  *
  * Must be called from line->wid. The callback runs only if the line is still
  * alive when the DNS result arrives. Resolver cleanup statuses are consumed by
@@ -730,7 +740,7 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
 int lineResolveDomainAsync(line_t *const line, const char *domain, LineDnsResolveFn cb, tunnel_t *t, void *userdata);
 
 /**
- * @brief Resolve a domain/service pair on the line's worker while keeping the line alive.
+ * @brief Resolve a domain/service pair on the line's worker with a physical reference.
  *
  * Must be called from line->wid. The callback runs only if the line is still
  * alive when the DNS result arrives. Resolver cleanup statuses are consumed by
@@ -764,7 +774,10 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
  *
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
- * line nor its destroyed line state.
+ * line nor its destroyed line state. A true result proves only logical life;
+ * bypass, protocol phase, membership and pending sibling associations may still
+ * have changed. Remove a local validity check only if every reachable retirement
+ * of that exact state also kills this exact line before the callback returns.
  *
  * @param line Target line.
  * @param task Callback to execute.
@@ -791,7 +804,10 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
  *
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
- * line nor its destroyed line state.
+ * line nor its destroyed line state. A true result proves only logical life;
+ * bypass, protocol phase, membership and pending sibling associations may still
+ * have changed. Remove a local validity check only if every reachable retirement
+ * of that exact state also kills this exact line before the callback returns.
  *
  * @param line Target line.
  * @param task Callback to execute.
