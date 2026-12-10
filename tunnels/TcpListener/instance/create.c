@@ -26,7 +26,7 @@ static bool parseBasicSettings(tcplistener_tstate_t *state, const cJSON *setting
         return false;
     }
 
-    getBoolFromJsonObject(&(state->option_tcp_no_delay), settings, "nodelay");
+    getBoolFromJsonObjectOrDefault(&(state->option_tcp_no_delay), settings, "nodelay", true);
     state->linger_on_normal_close = true;
     if (jsonGetObjectBoolean(settings, "linger-on-normal-close", &state->linger_on_normal_close) == kJsonValueInvalid)
     {

@@ -33,7 +33,7 @@ static tunnel_t *constructSetting(node_t *node, const char *name, const char *ne
     {
         cJSON *item = cJSON_Parse(value);
         twfRequire(item != NULL && cJSON_AddItemToObject(node->node_settings_json, setting_name, item),
-                   "failed to add linger setting to fixture");
+                   "failed to add TCP setting to fixture");
     }
 
     ww_startup_context_t startup = {0};
@@ -105,6 +105,30 @@ static void runSettingsCase(const char *value, bool accepted, bool linger_enable
     destroy(&udp_connector_node);
     destroy(&udp_listener_node);
     destroy(&connector_node);
+    destroy(&listener_node);
+}
+
+static void runListenerNoDelaySettingsCase(const char *value, bool expected)
+{
+    twfSetCase(value != NULL ? value : "omitted nodelay defaults to true");
+    twfRequire(socketmanagerCreate() != NULL, "failed to create nodelay fixture SocketManager");
+    node_t      listener_node          = nodeTcpListenerGet();
+    node_t      combined_listener_node = nodeTcpUdpListenerGet();
+    const char *settings               = "{\"address\":\"127.0.0.1\",\"port\":8000}";
+    tunnel_t   *listener = constructSetting(&listener_node, "listener", "connector", settings, "nodelay", value);
+    tunnel_t   *combined_listener =
+        constructSetting(&combined_listener_node, "combined-listener", "connector", settings, "nodelay", value);
+    twfRequire(listener != NULL && combined_listener != NULL, "failed to construct nodelay fixtures");
+
+    const tcplistener_tstate_t    *listener_state = tunnelGetState(listener);
+    const tcpudplistener_tstate_t *combined_state = tunnelGetState(combined_listener);
+    twfRequire(combined_state->tcp_listener != NULL, "combined listener did not create its TCP child");
+    const tcplistener_tstate_t *child_state = tunnelGetState(combined_state->tcp_listener);
+    twfRequire(listener_state->option_tcp_no_delay == expected, "TcpListener did not apply expected nodelay setting");
+    twfRequire(child_state->option_tcp_no_delay == expected, "TcpUdpListener TCP child lost its nodelay setting");
+
+    socketmanagerDestroy();
+    destroy(&combined_listener_node);
     destroy(&listener_node);
 }
 
@@ -183,6 +207,9 @@ int main(void)
     runSettingsCase("null", false, false);
     runSettingsCase("\"true\"", false, false);
     runSettingsCase("1", false, false);
+    runListenerNoDelaySettingsCase(NULL, true);
+    runListenerNoDelaySettingsCase("true", true);
+    runListenerNoDelaySettingsCase("false", false);
     runDiscardBudgetSettingsCase(NULL, true, UINT64_C(1048576));
     runDiscardBudgetSettingsCase("0", true, 0);
     runDiscardBudgetSettingsCase("1", true, 1);

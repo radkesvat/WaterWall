@@ -97,7 +97,7 @@ One of `port` or `port-range` is required.
 
 - `nodelay` `(boolean)`
   Enables `TCP_NODELAY` on accepted sockets.
-  Default: `false`
+  Default: `true`
 
 - `linger-on-normal-close` `(boolean)`
   Enables bounded linger for ordinary accepted TCP sockets on Linux.
