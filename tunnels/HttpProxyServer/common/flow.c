@@ -113,9 +113,7 @@ void hpsUpdatePressure(hps_session_t *s)
                     (d == kHpsUpstream && (s->upload_stopped || s->phase == kHpsError));
         if (! want && n > hpsSettings(s)->max_pending / 2 && dir->read_paused)
             want = true;
-        const bool tunnel_mode = s->phase == kHpsConnect || s->phase == kHpsRelay || s->phase == kHpsFallback;
-        if (want == dir->read_paused ||
-            (d == kHpsDownstream && (! s->child || (! tunnel_mode && ! s->child_established))))
+        if (want == dir->read_paused || (d == kHpsDownstream && ! s->child))
             continue;
         dir->read_paused = want;
         line_t *line     = d == kHpsUpstream ? s->client : s->child;
@@ -154,9 +152,8 @@ void hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b)
 static bool flush(hps_session_t *s, hps_direction_t d)
 {
     hps_direction_state_t *dir = &s->directions[d];
-    if (! dir->output || dir->paused ||
-        (d == kHpsUpstream &&
-         (! s->child || s->child_initializing || (s->phase != kHpsFallback && ! s->child_established))))
+    /* Valid request bytes can select the outbound route that will later produce Est. */
+    if (! dir->output || dir->paused || (d == kHpsUpstream && (! s->child || s->child_initializing)))
         return false;
     sbuf_t *b   = dir->output;
     dir->output = NULL;
@@ -180,8 +177,8 @@ static bool admitDeferred(hps_session_t *s, hps_direction_t d)
     if (! dir->deferred || dir->paused || s->phase == kHpsError || s->phase == kHpsConnect || s->phase == kHpsRelay ||
         s->phase == kHpsFallback)
         return false;
-    if (d == kHpsUpstream &&
-        (s->upload_stopped || (s->phase == kHpsExchange && (! s->child_established || dir->body.kind == kHpsBodyDone))))
+    if (d == kHpsUpstream && (s->upload_stopped || (s->phase == kHpsExchange && (! s->child || s->child_initializing ||
+                                                                                 dir->body.kind == kHpsBodyDone))))
         return false;
     size_t room = hpsSettings(s)->max_pending - hpsPendingBytes(s);
     if ((d == kHpsUpstream ? s->phase == kHpsRequest : s->response_header) && room > 1024)
@@ -326,7 +323,8 @@ void hpsPump(hps_session_t *s)
                 s->again = true;
             if (! hpsIsActive(s) || s->phase != kHpsExchange)
                 continue;
-            if (s->child_established && ! s->upload_stopped && hpsProcessBody(s, kHpsUpstream) == kHpsStepProgress)
+            if (s->child && ! s->child_initializing && ! s->upload_stopped &&
+                hpsProcessBody(s, kHpsUpstream) == kHpsStepProgress)
                 s->again = true;
             if (! hpsIsActive(s) || s->phase != kHpsExchange)
                 continue;

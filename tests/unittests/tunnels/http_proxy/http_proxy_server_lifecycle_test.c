@@ -412,6 +412,98 @@ static void resetClient(tunnel_chain_t *chain)
             "server chose read preferences before request selection");
 }
 
+static void establishOnFirstRequest(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    const bool first = request_writes == 0;
+    lineRef(l);
+    childPayload(t, l, buf);
+    if (first && lineIsAlive(l))
+        httpproxyserverTunnelDownStreamEst(proxy, l);
+    lineUnref(l);
+}
+
+static void pauseRequestDuringInit(tunnel_t *t, line_t *l)
+{
+    childInit(t, l);
+    httpproxyserverTunnelDownStreamPause(proxy, l);
+    require(! request_writes && ! child_pauses, "HTTP startup entered its unfinished child Init");
+}
+
+static void httpStartupCases(tunnel_chain_t *chain)
+{
+    const char *requests[] = {
+        "GET http://127.0.0.1:80/start HTTP/1.1\r\nHost: ignored.test\r\n\r\n",
+        "POST http://127.0.0.1:80/start HTTP/1.1\r\nHost: ignored.test\r\nContent-Length: 6\r\n\r\nold"};
+    for (unsigned post = 0; post < ARRAY_SIZE(requests); ++post)
+    {
+        for (unsigned event = 0; event < 3; ++event)
+        {
+            resetClient(chain);
+            automatic_response  = false;
+            delay_establishment = true;
+            next->fnPayloadU    = event == 1 ? establishOnFirstRequest : childPayload;
+            finish_request      = event == 2;
+            nested_payload[0]   = post && ! finish_request;
+            nested_bytes        = "new";
+            sendBytes(client, false, requests[post]);
+            require(request_writes != 0, "HTTP startup waited for transport Est");
+            if (finish_request)
+            {
+                require(! lineIsAlive(client) && ! child && ! closes && ! establishments && request_writes == 1 &&
+                            strstr(received, "502 Bad Gateway"),
+                        "first HTTP Payload Finish did not settle the owned child and pending request");
+                lineUnref(client);
+                continue;
+            }
+
+            hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
+            require(lineIsAlive(client) && child && s && s->phase == kHpsExchange &&
+                        s->child_established == (event == 1) && (s->connect_at == 0) == (event == 1) &&
+                        establishments == (unsigned) (event == 1),
+                    "HTTP startup changed transport establishment or its connect deadline");
+            const char *body = strstr(sent, "\r\n\r\n");
+            require(body && ! stringCompare(body + 4, post ? "oldnew" : "") &&
+                        strstr(sent, post ? "POST /start HTTP/1.1\r\n" : "GET /start HTTP/1.1\r\n"),
+                    "HTTP startup lost header/body ordering before Est");
+            const unsigned writes = request_writes;
+            httpproxyserverTunnelDownStreamEst(proxy, child);
+            httpproxyserverTunnelDownStreamEst(proxy, child);
+            require(s->child_established && ! s->connect_at && establishments == 1 && request_writes == writes,
+                    "late or repeated Est replayed the HTTP request");
+            sendBytes(child, true, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            require(lineIsAlive(client) && strstr(received, "\r\n\r\nok"), "HTTP startup response was lost");
+            clientClose();
+            lineUnref(client);
+        }
+    }
+
+    resetClient(chain);
+    automatic_response  = false;
+    delay_establishment = true;
+    next->fnInitU       = pauseRequestDuringInit;
+    next->fnPayloadU    = childPayload;
+    httpproxyserverTunnelUpStreamPause(proxy, client);
+    sendBytes(client,
+              false,
+              "POST http://127.0.0.1:80/start HTTP/1.1\r\nHost: ignored.test\r\nContent-Length: 6\r\n\r\noldnew");
+    require(child && ! establishments && ! request_writes && producer_paused[0] && producer_paused[1] &&
+                child_pauses == 1,
+            "HTTP startup failed to reconcile both directions' Pause before Est");
+    httpproxyserverTunnelUpStreamResume(proxy, client);
+    require(! producer_paused[1] && ! request_writes, "response Resume released the paused HTTP request");
+    httpproxyserverTunnelDownStreamResume(proxy, child);
+    const char *body = strstr(sent, "\r\n\r\n");
+    require(! establishments && body && ! stringCompare(body + 4, "oldnew") && ! producer_paused[0],
+            "HTTP request did not resume in order before Est");
+    hps_session_t *s = ((hps_lstate_t *) lineGetState(client, proxy))->session;
+    require(s && ! s->child_established && s->connect_at, "pre-Est Resume cleared the connection deadline");
+    clientClose();
+    lineUnref(client);
+    next->fnInitU    = childInit;
+    next->fnPayloadU = childPayload;
+    require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "HTTP startup leaked a line");
+}
+
 static void inputAccumulatorCases(tunnel_chain_t *chain)
 {
     hps_tstate_t  *settings    = tunnelGetState(proxy);
@@ -1385,7 +1477,7 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
     resetClient(chain);
     automatic_response  = false;
     delay_establishment = delayed;
-    pause_request       = ! delayed;
+    pause_request       = true;
     const size_t n      = SPLICE_PAYLOAD_LIMIT;
     char        *text   = memoryAllocate(n + 6000);
     char         padding[5001];
@@ -1412,12 +1504,14 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
         memoryFree(text);
         return;
     }
-    if (delayed)
-        httpproxyserverTunnelDownStreamEst(proxy, child);
-    else
-        httpproxyserverTunnelDownStreamResume(proxy, child);
+    httpproxyserverTunnelDownStreamResume(proxy, child);
     const char *body = strstr(sent, "\r\n\r\n");
     require(body && strlen(body + 4) == n && strspn(body + 4, "q") == n, "large request bytes changed");
+    if (delayed)
+    {
+        require(! establishments, "large HTTP request required Est to drain after Resume");
+        httpproxyserverTunnelDownStreamEst(proxy, child);
+    }
     prefix = stringNPrintf(text, n + 6000, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", n);
     memorySet(text + prefix, 'r', n);
     text[prefix + n] = 0;
@@ -1986,6 +2080,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     proxy->chain_index    = 1;
     next->chain_index     = 2;
     fallback->chain_index = 3;
+    httpStartupCases(chain);
     inputAccumulatorCases(chain);
     bypassChildEntry(chain);
 #if WW_HAVE_SPLICE

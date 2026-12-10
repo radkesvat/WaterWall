@@ -350,7 +350,7 @@ void hpsAcceptPayload(hps_session_t *s, line_t *l, sbuf_t *buf, hps_direction_t 
            ! dir->deferred && ! dir->paused && s->phase != kHpsError &&
            ! (d == kHpsUpstream &&
               (s->upload_stopped || s->phase == kHpsConnect ||
-               (s->phase == kHpsExchange && (! s->child_established || dir->body.kind == kHpsBodyDone)))))
+               (s->phase == kHpsExchange && (! s->child || s->child_initializing || dir->body.kind == kHpsBodyDone)))))
     {
         size_t room = hpsSettings(s)->max_pending - hpsPendingBytes(s);
         if ((d == kHpsUpstream ? s->phase == kHpsRequest : s->response_header) && room > 1024)
