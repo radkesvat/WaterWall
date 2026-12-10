@@ -1,6 +1,6 @@
 /*
  * Covers: due/overdue timer polling, socket/custom-event/worker-message progress,
- * timer priority, wait rounding, backend errors and quiescence.
+ * timer priority, wait rounding, backend errors, quiescence and deferred ownership.
  * Setup: Real Linux epoll/eventfd, socketpairs and a registered worker with its
  * real message queue. Controlled clocks make timer overruns deterministic;
  * link wrappers observe epoll/sleep arguments without inferring waits from timing.
@@ -15,6 +15,7 @@
 #include "worker_messages.h"
 
 #include <sys/epoll.h>
+#include <sys/wait.h>
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -118,7 +119,7 @@ static void fixtureInit(fixture_t *fix, bool with_io)
         fix->masters[0], fix->masters[1], fix->masters[2], 64, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, 8192, 8192);
     fix->wio_pools[0] = threadsafegenericpoolCreateWithDefaultAllocatorAndCapacity(fix->masters[3], sizeof(wio_t), 64);
     GSTATE.shortcut_wios_pools = fix->wio_pools;
-    fix->loop                  = wloopCreate(0, with_io ? fix->buffers : NULL, 0);
+    fix->loop                  = wloopCreateWorker(0, with_io ? fix->buffers : NULL, 0);
     require(! with_io || wloopPrepareWakeup(fix->loop), "failed to prepare the fairness wake channel");
     /* Exact calendar deadlines must not race a real wall-clock second boundary. */
     fix->loop->start_ms = (uint64_t) clock_seconds * 1000U;
@@ -349,9 +350,362 @@ static void testOverdueBackendError(void)
     fixtureCleanup(&fix);
 }
 
+typedef struct deferred_probe_s
+{
+    wloop_t          *loop;
+    wloop_deferred_t  first;
+    wloop_deferred_t  canceled;
+    wloop_deferred_t  last;
+    wloop_deferred_t *freed;
+    unsigned          order[8];
+    unsigned          count;
+} deferred_probe_t;
+
+static void deferredLast(void *userdata)
+{
+    deferred_probe_t *probe      = userdata;
+    probe->order[probe->count++] = 3;
+}
+
+static void deferredCanceled(void *userdata)
+{
+    deferred_probe_t *probe      = userdata;
+    probe->order[probe->count++] = 2;
+}
+
+static void deferredFirst(void *userdata)
+{
+    deferred_probe_t *probe = userdata;
+    require(! wloopDeferPending(&probe->first), "record not idle at callback");
+    probe->order[probe->count++] = 1;
+    require(wloopProcessEvents(probe->loop, 0) == kWLoopRunErrorAlreadyRunning, "recursive step accepted");
+    require(wloopRun(probe->loop) == kWLoopRunErrorAlreadyRunning, "recursive run accepted");
+    require(wloopDeferCancel(probe->loop, &probe->canceled), "could not cancel captured record");
+    require(wloopDefer(probe->loop, &probe->canceled, deferredCanceled, probe), "could not reuse canceled record");
+    require(wloopDefer(probe->loop, &probe->first, deferredLast, probe), "could not requeue running record");
+}
+
+static void deferredFree(void *userdata)
+{
+    deferred_probe_t *probe = userdata;
+    require(! wloopDeferPending(probe->freed), "freed record still linked");
+    memoryFree(probe->freed);
+    probe->freed                 = NULL;
+    probe->order[probe->count++] = 4;
+}
+
+typedef struct deferred_foreign_call_s
+{
+    deferred_probe_t *probe;
+    bool              cancel;
+} deferred_foreign_call_t;
+
+static WTHREAD_ROUTINE(deferredForeign)
+{
+    const deferred_foreign_call_t *call  = userdata;
+    deferred_probe_t              *probe = call->probe;
+    if (call->cancel)
+        discard wloopDeferCancel(probe->loop, &probe->first);
+    else
+        discard wloopDefer(probe->loop, &probe->last, deferredLast, probe);
+    return 0;
+}
+
+static void testDeferredForeignAbort(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, false);
+    deferred_probe_t probe = {.loop = fix.loop};
+    require(wloopDefer(fix.loop, &probe.first, deferredFirst, &probe), "owner submit refused");
+
+    for (unsigned int cancel = 0; cancel < 2; ++cancel)
+    {
+        pid_t child = fork();
+        require(child >= 0, "failed to fork deferred ownership test");
+        if (child == 0)
+        {
+            deferred_foreign_call_t call = {.probe = &probe, .cancel = cancel != 0};
+            wthread_t               thread;
+            if (threadCreate(&thread, deferredForeign, &call) != kWThreadErrorNone)
+                _Exit(2);
+            discard threadJoin(thread);
+            _Exit(0);
+        }
+
+        int status = 0;
+        require(waitpid(child, &status, 0) == child, "failed to wait for deferred ownership test");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                cancel ? "foreign cancellation of a pending record did not hard-abort"
+                       : "foreign submission of an idle record did not hard-abort");
+    }
+
+    require(wloopDeferCancel(fix.loop, &probe.first), "owner cancel refused");
+    fixtureCleanup(&fix);
+}
+
+static void testDeferredDetachedWorkerAbort(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, false);
+
+    pid_t child = fork();
+    require(child >= 0, "failed to fork detached worker test");
+    if (child == 0)
+    {
+        // Create the target in the child so its TID is also the creator TID.
+        fix.worker->loop = wloopCreateWorker(0, NULL, 0);
+        wloop_t                *loop;
+        worker_message_queue_t *queue;
+        workerMessagesCloseAdmissionAndDetach(fix.worker, &loop, &queue);
+        testWorkerUnbindWID();
+
+        // The creator is now unbound, but the live loop still belongs to the worker.
+        deferred_probe_t probe = {.loop = loop};
+        discard          wloopDefer(loop, &probe.last, deferredLast, &probe);
+        _Exit(0);
+    }
+
+    int status = 0;
+    require(waitpid(child, &status, 0) == child, "failed to wait for detached worker test");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 1, "detached worker loop admitted its creator as owner");
+    fixtureCleanup(&fix);
+}
+
+static void testDeferredSnapshot(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, false);
+    deferred_probe_t probe = {.loop = fix.loop};
+    probe.freed            = memoryAllocateZero(sizeof(*probe.freed));
+    const uint32_t active  = wloopNActives(fix.loop);
+    require(wloopDefer(fix.loop, &probe.first, deferredFirst, &probe), "first submit refused");
+    require(! wloopDefer(fix.loop, &probe.first, deferredLast, &probe), "duplicate accepted");
+    require(wloopDefer(fix.loop, &probe.canceled, deferredCanceled, &probe), "second submit refused");
+    require(wloopDefer(fix.loop, &probe.last, deferredLast, &probe), "third submit refused");
+    require(wloopDefer(fix.loop, probe.freed, deferredFree, &probe), "free submit refused");
+    require(probe.count == 0 && wloopNActives(fix.loop) == active + 4, "inline dispatch or wrong accounting");
+    require(wloopProcessEvents(fix.loop, 100) == 3, "snapshot dispatch count");
+    require(probe.count == 3 && probe.order[0] == 1 && probe.order[1] == 3 && probe.order[2] == 4,
+            "snapshot FIFO/cancellation incorrect");
+    require(wloopProcessEvents(fix.loop, 100) == 2, "next snapshot dispatch count");
+    require(probe.count == 5 && probe.order[3] == 2 && probe.order[4] == 3, "requeue FIFO incorrect");
+    require(sleep_calls == 0 && wloopNActives(fix.loop) == active, "deferred work slept or leaked active events");
+    fixtureCleanup(&fix);
+}
+
+typedef struct deferred_progress_s
+{
+    wloop_t         *loop;
+    wloop_deferred_t item;
+    unsigned         calls;
+} deferred_progress_t;
+
+static void deferredRepeat(void *userdata)
+{
+    deferred_progress_t *progress = userdata;
+    ++progress->calls;
+    require(wloopDefer(progress->loop, &progress->item, deferredRepeat, progress), "repeat refused");
+}
+
+static void deferredStop(void *userdata)
+{
+    deferred_progress_t *progress = userdata;
+    ++progress->calls;
+    require(wloopRequestQuiesce(progress->loop), "quiesce wake refused");
+    require(! wloopDefer(progress->loop, &progress->item, deferredRepeat, progress), "closed admission accepted");
+}
+
+static void testDeferredProgress(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, true);
+    deferred_progress_t progress = {.loop = fix.loop};
+    progress_t          other    = {0};
+    int                 peer     = registerSocket(&fix, &other);
+    wtimer_t           *timer    = wtimerAdd(fix.loop, timerCallback, 1, INFINITE);
+    require(timer != NULL, "timer refused");
+    weventSetUserData(timer, &other);
+    require(wloopDefer(fix.loop, &progress.item, deferredRepeat, &progress), "repeat initial submit refused");
+    for (unsigned i = 1; i <= 3; ++i)
+    {
+        other.expected_timers = i;
+        setDeadline(fix.loop, timer, 0);
+        queueReadyWork(&fix, &other, peer);
+        require(wloopProcessEvents(fix.loop, 100) >= 0, "deferred turn failed");
+        require(progress.calls == i && other.timers == i && other.sockets == i && other.custom_events == i &&
+                    other.messages == i && poll_timeout == 0,
+                "deferred repeat starved ready work or extended snapshot");
+    }
+    require(wloopDeferCancel(fix.loop, &progress.item), "repeat cancel failed");
+    wloop_deferred_t stop = {0};
+    require(wloopDefer(fix.loop, &stop, deferredStop, &progress), "stop submit refused");
+    require(wloopDefer(fix.loop, &progress.item, deferredRepeat, &progress), "suffix submit refused");
+    require(wloopProcessEvents(fix.loop, 100) >= 0 && progress.calls == 4, "normal suffix ran after quiesce");
+    require(wloopDeferPending(&progress.item), "quiescence prematurely discarded inventory wakeup");
+    closesocket(peer);
+    fixtureCleanup(&fix);
+    require(! wloopDeferPending(&progress.item), "quiescence left linked record");
+}
+
+static void deferredCount(void *userdata)
+{
+    ++*(unsigned *) userdata;
+}
+
+static void testDeferredBudget(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, false);
+    wloop_deferred_t items[130] = {0};
+    unsigned         calls      = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(items); ++i)
+        require(wloopDefer(fix.loop, &items[i], deferredCount, &calls), "budget submit refused");
+    require(wloopDeferCancel(fix.loop, &items[1]), "cancel before capture refused");
+    require(! wloopDeferPending(&items[1]), "canceled record remained queued");
+    require(wloopProcessEvents(fix.loop, 100) == 64 && calls == 64, "first batch exceeded budget");
+    require(wloopDeferPending(&items[65]), "budget suffix disappeared");
+    require(wloopDefer(fix.loop, &items[1], deferredCount, &calls), "reused record refused");
+    require(wloopProcessEvents(fix.loop, 100) == 64 && calls == 128, "second batch exceeded budget");
+    require(wloopDeferPending(&items[1]), "new work overtook captured suffix");
+    require(wloopProcessEvents(fix.loop, 100) == 1 && calls == 129, "old suffix lost");
+    require(wloopProcessEvents(fix.loop, 100) == 1 && calls == 130, "new snapshot lost");
+    require(sleep_calls == 0, "pending batch slept");
+    fixtureCleanup(&fix);
+}
+
+static void deferFromTimer(wtimer_t *timer)
+{
+    deferred_probe_t *probe = weventGetUserdata(timer);
+    require(wloopDefer(probe->loop, &probe->last, deferredLast, probe), "timer submit refused");
+    require(probe->count == 0, "timer continuation ran inline");
+}
+
+static void testDeferredFromTimer(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, false);
+    deferred_probe_t probe = {.loop = fix.loop};
+    wtimer_t        *timer = wtimerAddDeadline(fix.loop, deferFromTimer, 1);
+    require(timer != NULL, "timer setup refused");
+    weventSetUserData(timer, &probe);
+    clock_us += 2000;
+    require(wloopProcessEvents(fix.loop, 0) == 1 && probe.count == 0, "timer extended current snapshot");
+    require(wloopProcessEvents(fix.loop, 100) == 1 && probe.count == 1, "timer continuation missed next turn");
+    fixtureCleanup(&fix);
+}
+
+static void testDeferredLoopFailure(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, true);
+    deferred_probe_t probe = {.loop = fix.loop};
+    require(wloopDefer(fix.loop, &probe.last, deferredLast, &probe), "backend failure submit refused");
+    fail_poll = true;
+    require(wloopProcessEvents(fix.loop, 100) == kWLoopRunErrorBackend, "deferred masked backend failure");
+    require(probe.count == 0 && wloopDeferPending(&probe.last), "work delivered after backend failure");
+    fixtureCleanup(&fix);
+    require(! wloopDeferPending(&probe.last), "backend failure cleanup left record linked");
+}
+
+static void retireWakeReader(wloop_t *loop)
+{
+    wio_t *reader = wioGet(loop, loop->eventfds[0]);
+    require(reader != NULL && wioClose(reader) == 0, "could not retire the registered wake reader");
+    require(! loop->wake_reader_registered, "wake reader remained registered after close");
+}
+
+static void retireWakeReaderFromControl(wevent_t *event)
+{
+    retireWakeReader(event->loop);
+}
+
+static void retireWakeReaderFromDeferred(void *userdata)
+{
+    retireWakeReader(userdata);
+}
+
+static void testDeferredWakeReaderLoss(bool during_deferred)
+{
+    fixture_t fix;
+    fixtureInit(&fix, true);
+    atomicStoreExplicit(&fix.loop->status, WLOOP_STATUS_STOP, memory_order_relaxed);
+
+    wloop_deferred_t retire = {0};
+    if (during_deferred)
+    {
+        require(wloopDefer(fix.loop, &retire, retireWakeReaderFromDeferred, fix.loop),
+                "reader retirement submit refused");
+    }
+    else
+    {
+        wevent_t event = {.cb = retireWakeReaderFromControl};
+        require(wloopPostControlEvent(fix.loop, &event), "reader retirement control event refused");
+    }
+
+    deferred_probe_t probe = {.loop = fix.loop};
+    require(wloopDefer(fix.loop, &probe.last, deferredLast, &probe), "wake loss probe submit refused");
+    require(wloopRun(fix.loop) == kWLoopRunErrorBackend, "wake reader loss did not report a backend failure");
+    require(! wloopDeferPending(&retire), "reader retirement did not dispatch");
+    require(probe.count == 0 && wloopDeferPending(&probe.last), "deferred work dispatched after wake reader loss");
+    require(wloopDeferCancel(fix.loop, &probe.last), "wake failure suffix could not be canceled");
+    require(! wloopRequestQuiesce(fix.loop) && wloopQuiesceRequested(fix.loop),
+            "wake loss disrupted shutdown admission");
+    fixtureCleanup(&fix);
+}
+
+static void stopFromDeferred(void *userdata)
+{
+    wloop_t *loop = userdata;
+    require(wloopStop(loop) == 0 && wloopQuiesceRequested(loop), "standalone callback could not stop its loop");
+}
+
+static void testDeferredStandaloneStep(void)
+{
+    wloop_t         *loop  = wloopCreate(0, NULL, 0);
+    deferred_probe_t probe = {.loop = loop};
+    require(wloopDefer(loop, &probe.last, deferredLast, &probe) && probe.count == 0, "standalone submit did not queue");
+    require(wloopProcessEvents(loop, 0) == 1 && probe.count == 1 && ! wloopDeferPending(&probe.last),
+            "standalone single-step did not deliver deferred work");
+    require(wloopStatus(loop) == WLOOP_STATUS_STOP, "standalone step left the loop running");
+
+    require(wloopDefer(loop, &probe.first, stopFromDeferred, loop), "standalone stop submit refused");
+    require(wloopDefer(loop, &probe.last, deferredLast, &probe), "standalone suffix submit refused");
+    require(wloopProcessEvents(loop, 0) == 1 && probe.count == 1 && wloopDeferPending(&probe.last),
+            "standalone step dispatched the suffix after its callback requested stop");
+    require(! wloopDefer(loop, &probe.first, deferredLast, &probe), "standalone submit passed closed admission");
+    require(wloopProcessEvents(loop, 0) == 0 && probe.count == 1 && wloopDeferPending(&probe.last),
+            "standalone step dispatched after admission closed");
+    wloopDestroy(&loop);
+    require(! wloopDeferPending(&probe.last), "standalone destroy left suppressed work linked");
+}
+
+static void testDeferredStandaloneDestroy(void)
+{
+    wloop_t         *loop  = wloopCreate(0, NULL, 0);
+    deferred_probe_t probe = {.loop = loop};
+    require(wloopDefer(loop, &probe.last, deferredLast, &probe), "standalone defer refused");
+    wloopDestroy(&loop);
+    require(! wloopDeferPending(&probe.last) && probe.count == 0, "standalone destroy delivered or leaked wakeup");
+}
+
+static void testDeferredRunMode(void)
+{
+    fixture_t fix;
+    fixtureInit(&fix, true);
+    deferred_probe_t probe = {.loop = fix.loop};
+    fix.loop->flags        = WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS | WLOOP_FLAG_RUN_ONCE;
+    atomicStoreExplicit(&fix.loop->status, WLOOP_STATUS_STOP, memory_order_relaxed);
+    require(wloopDefer(fix.loop, &probe.last, deferredLast, &probe), "run-mode defer refused");
+    require(wloopRun(fix.loop) == kWLoopRunNoEvents && probe.count == 1,
+            "pending work did not keep run-once loop alive");
+    fixtureCleanup(&fix);
+}
+
 int main(void)
 {
     testCaseSet("wloop_timer_fairness_test");
+    testDeferredForeignAbort();
+    testDeferredDetachedWorkerAbort();
     testOverdueProgress(false);
     testOverdueProgress(true);
     const int64_t offsets[] = {-1000, 0, 2500, 250000};
@@ -367,5 +721,15 @@ int main(void)
         }
     }
     testOverdueBackendError();
+    testDeferredSnapshot();
+    testDeferredProgress();
+    testDeferredBudget();
+    testDeferredFromTimer();
+    testDeferredLoopFailure();
+    testDeferredWakeReaderLoss(false);
+    testDeferredWakeReaderLoss(true);
+    testDeferredStandaloneStep();
+    testDeferredStandaloneDestroy();
+    testDeferredRunMode();
     return 0;
 }

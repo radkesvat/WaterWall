@@ -2,6 +2,9 @@
 
 #include "wevent.h"
 
+/* Construct a loop permanently bound to its registered worker WID. */
+wloop_t *wloopCreateWorker(int flags, buffer_pool_t *pool, long wid);
+
 wio_t *wloopCreateUdpListener(wloop_t *loop, const char *host, int port, const char *interface_name, int fwmark,
                               int send_buffer_size, int recv_buffer_size);
 

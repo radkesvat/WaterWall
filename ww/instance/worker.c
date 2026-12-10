@@ -9,7 +9,7 @@
 #include "tunnel.h"
 #include "wevent.h"
 #include "wfrand.h"
-#include "wloop.h"
+#include "wloop_internal.h"
 #include "worker_messages.h"
 #include "wthread.h"
 
@@ -465,7 +465,7 @@ bool workerInit(worker_t *worker, wid_t wid)
     }
 
     // The loop depends on the worker's buffer pool.
-    worker->loop             = wloopCreate(0, worker->buffer_pool, wid);
+    worker->loop             = wloopCreateWorker(0, worker->buffer_pool, wid);
     worker->loop->timer_pool = worker->timer_pool;
 
     int dns_rc = asyncdnsInit(&worker->dns_resolver, worker->loop, &GSTATE.dns_options);

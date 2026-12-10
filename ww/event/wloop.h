@@ -6,6 +6,7 @@
 #include "wplatform.h"
 
 #include "buffer_pool.h"
+#include "list.h"
 #include "wsocket.h"
 
 // Upper bound on any fd used as a dense-array index. Bounds loop->ios at
@@ -15,6 +16,17 @@
 
 typedef struct wloop_s  wloop_t;
 typedef struct wevent_s wevent_t;
+
+typedef void (*WLoopDeferredFn)(void *userdata);
+
+/* Caller-owned, zero-initialized, stable-address wakeup; do not copy while pending. */
+typedef struct wloop_deferred_s
+{
+    struct list_node node;
+    wloop_t         *loop;
+    WLoopDeferredFn  run;
+    void            *userdata;
+} wloop_deferred_t;
 
 // NOTE: The following structures are subclasses of wevent_t,
 // inheriting wevent_t data members and function members.
@@ -130,8 +142,29 @@ WW_EXPORT wloop_t *wloopCreate(int flags DEFAULT(WLOOP_FLAG_AUTO_FREE), buffer_p
 // WARN: Forbid to call wloopDestroy if WLOOP_FLAG_AUTO_FREE set.
 WW_EXPORT void wloopDestroy(wloop_t **pp);
 
-/* Single-step dispatch requires exclusive ownership. Wake-capable loops prepare
- * their watcher if needed. Timer-only loops may dispatch without WIO resources. */
+/* Owner-local wakeup for component-inventoried work. Accepted entries run FIFO
+ * in a bounded snapshot captured before polling on a subsequent outer turn.
+ * Never inline. A false result (including duplicate submission or closed
+ * admission) adds no work. An already-pending record stays queued.
+ * Cancel removes either queued or captured work, without running a callback.
+ * Quiescence/destruction unlink remaining records without delivery; their
+ * owners must settle the underlying inventory, keeping records alive until
+ * cancellation or dispatch. A callback may free or requeue its idle record.
+ * Submission and cancellation require the owning worker. On a standalone loop
+ * they require the exclusive loop owner (initially the creator, then the
+ * dispatch thread). Wrong-thread calls abort the process.
+ * Pending may also be inspected after an exclusive lifecycle handoff. */
+WW_EXPORT bool     wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata);
+WW_EXPORT bool     wloopDeferCancel(wloop_t *loop, wloop_deferred_t *item);
+static inline bool wloopDeferPending(const wloop_deferred_t *item)
+{
+    return item->loop != NULL;
+}
+
+/* Single-step dispatch requires exclusive ownership. A stopped standalone loop
+ * with open admission runs for one turn and returns to STOP. Wake-capable loops
+ * prepare their watcher if needed. Timer-only loops may dispatch without WIO
+ * resources. */
 WW_EXPORT int wloopProcessEvents(wloop_t *loop, int timeout_ms DEFAULT(0));
 
 // NOTE: when no active events, loop will quit if WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS set.

@@ -80,6 +80,11 @@ struct wloop_s
     uint32_t intern_nevents;
     uint32_t nactives;
     uint32_t npendings;
+    // Owner-local deferred wakeups: new work and the captured FIFO prefix.
+    struct list_head deferred;
+    struct list_head deferred_ready;
+    atomic_long      deferred_owner_tid;
+    bool             worker_owned; // Set before publication by wloopCreateWorker().
     // pendings: with priority as array.index
     wevent_t *pendings[WEVENT_PRIORITY_SIZE];
     // idles
