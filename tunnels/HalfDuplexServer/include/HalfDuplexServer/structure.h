@@ -93,6 +93,7 @@ typedef struct halfduplexserver_lstate_s
     bool            startup_dispatching;
     bool            next_paused;
     bool            source_paused;
+    bool            close_start_pending;
     unsigned        handoff_depth;
     close_drain_t   close_drain;
 } halfduplexserver_lstate_t;
@@ -181,6 +182,7 @@ void halfduplexserverFinishPendingTransport(tunnel_t *t, line_t *line);
 void halfduplexserverScheduleTransportFinish(tunnel_t *t, line_t *line, bool may_finish_inline);
 void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadline_ms);
 void halfduplexserverCloseService(tunnel_t *t, line_t *main, bool send_finish, const char *reason);
+void halfduplexserverStartUploadCloseDrain(tunnel_t *t, line_t *main);
 void halfduplexserverPumpClose(tunnel_t *t, line_t *main);
 void halfduplexserverSendServicePayload(tunnel_t *t, line_t *main, sbuf_t *buf);
 void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

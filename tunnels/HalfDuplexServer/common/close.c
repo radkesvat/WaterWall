@@ -216,11 +216,42 @@ void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadl
         closeDrainBeginAt(&ls->close_drain, head, serviceCloseExpired, deadline_ms);
 }
 
+static void serviceCloseStart(wtimer_t *timer)
+{
+    close_drain_t *drain = weventGetUserdata(timer);
+    assert(drain != NULL && drain->timer == timer);
+    halfduplexserver_lstate_t *ls = container_of(drain, halfduplexserver_lstate_t, close_drain);
+    assert(ls->close_start_pending);
+    drain->timer            = NULL;
+    ls->close_start_pending = false;
+    halfduplexserverPumpClose(ls->ingress_tunnel, ls->main_line);
+}
+
+void halfduplexserverStartUploadCloseDrain(tunnel_t *t, line_t *main)
+{
+    halfduplexserver_lstate_t *ls = lineGetState(main, t);
+    assert(closeDrainIsActive(&ls->close_drain) && ! ls->close_start_pending && ls->close_drain.timer == NULL);
+    if (ls->startup_initial == NULL && bufferqueueGetEntryCount(&ls->startup_pending) == 0)
+    {
+        halfduplexserverPumpClose(t, main);
+        return;
+    }
+
+    /* The upload's originating close may still be unwinding. Retained service
+     * output can produce a response through its surviving download. Start that
+     * work on a later owner-loop turn, even if Resume arrives in the meantime.
+     * Refused timer admission leaves the registered drain for worker Stop. */
+    ls->close_start_pending = true;
+    ls->close_drain.timer   = wtimerAddDeadline(getWorkerLoop(lineGetWID(main)), serviceCloseStart, 1);
+    if (ls->close_drain.timer != NULL)
+        weventSetUserData(ls->close_drain.timer, &ls->close_drain);
+}
+
 void halfduplexserverPumpClose(tunnel_t *t, line_t *main)
 {
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    if (! closeDrainIsActive(&ls->close_drain) || ls->startup_initializing || ls->startup_dispatching ||
-        ls->handoff_depth != 0)
+    if (! closeDrainIsActive(&ls->close_drain) || ls->close_start_pending || ls->startup_initializing ||
+        ls->startup_dispatching || ls->handoff_depth != 0)
         return;
 
     wloop_t *loop = getWorkerLoop(lineGetWID(main));

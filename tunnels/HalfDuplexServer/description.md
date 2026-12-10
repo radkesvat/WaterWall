@@ -273,9 +273,11 @@ upload Finish. The pairing group holds at most 64 such uploads and 8 MiB of
 retained allocation charge. A matching download on another worker moves to the
 record's owner through PipeTunnel. Entries with incomplete intros are discarded.
 
-After pairing, upload Finish detaches that transport. The service receives the
-initial body and admitted startup FIFO in order as its Pause permits, then
-receives one Finish. If the download sends Finish during the service's Finish
+After pairing, upload Finish detaches that transport. When retained startup
+bytes remain, their service drain starts on a later owner-worker loop turn.
+Resume before that turn records permission without starting delivery. The
+service receives the initial body and admitted startup FIFO in order as its
+Pause permits, then receives one Finish. The original close deadline is unchanged. If the download sends Finish during the service's Finish
 callback, it cancels the pending download notification. Otherwise the server
 finishes the download after settling the owned service line.
 The original 30-second deadline includes any time spent

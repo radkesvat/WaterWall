@@ -123,7 +123,7 @@ void halfduplexserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         service->source_paused              = false;
         halfduplexserverBeginServiceClose(owner, main, 0);
         halfduplexserverLinestateDestroy(ls);
-        halfduplexserverPumpClose(owner, main);
+        halfduplexserverStartUploadCloseDrain(owner, main);
     }
     break;
 

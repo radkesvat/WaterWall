@@ -721,6 +721,17 @@ static void protocolDispatchPendingTransport(halfduplexserver_protocol_fixture_t
     close_clock_offset_us = 0;
 }
 
+static void protocolDispatchServiceAndTransport(halfduplexserver_protocol_fixture_t *fixture)
+{
+    /* Starting a service drain can register a later transport Finish timer. */
+    for (unsigned turn = 1; turn <= 2; ++turn)
+    {
+        close_clock_offset_us = 2000U * turn;
+        twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "deferred close work did not dispatch");
+    }
+    close_clock_offset_us = 0;
+}
+
 static void protocolFixtureTeardown(halfduplexserver_protocol_fixture_t *fixture)
 {
     protocolCloseMain(fixture);
@@ -1349,7 +1360,7 @@ static void casePairingOrder(void)
             orderPair(&f, false, false, false);
             if (side == 1 && f.main_line != NULL)
                 halfduplexserverTunnelDownStreamResume(f.halfduplex, f.main_line);
-            protocolDispatchPendingTransport(&f);
+            protocolDispatchServiceAndTransport(&f);
             twfRequire(f.main_line == NULL && f.transport_finish_count == 2,
                        "close during startup callback leaked association");
             twfRequire(order.next_finishes == (side == 0 ? 0 : 1), "Finish reflected toward next or missed next");
@@ -1372,11 +1383,88 @@ static void caseUploadFinishDrainsPausedService(bool service_closes)
         order.close_side  = 0;
     }
     halfduplexserverTunnelDownStreamResume(f.halfduplex, f.main_line);
-    protocolDispatchPendingTransport(&f);
+    protocolDispatchServiceAndTransport(&f);
     const size_t length = service_closes ? 1 : 3;
     twfRequire(f.main_line == NULL && order.next_finishes == ! service_closes && f.transport_finish_count == 2 &&
                    f.forwarded_length == length && memoryEqual(f.forwarded_payload, "ABC", length),
                "service drain misdelivered body or reflected Finish");
+    protocolFixtureTeardown(&f);
+}
+
+static void orderDrainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    halfduplexserver_protocol_fixture_t *f = g_protocol_fixture;
+    twfRequire(f->closing_transport == NULL, "service output ran inside the originating upload close");
+    orderPayload(t, line, buf);
+    halfduplexserverTunnelDownStreamPayload(f->halfduplex, line, halfduplexTestBytes(f->env.pool, "R", 1, false, 0));
+}
+
+static void orderDrainResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    twfRequire(line == order.download && g_protocol_fixture->closing_transport == NULL,
+               "response did not reach the download after the upload close unwound");
+    twfPrevPayload(t, line, buf);
+}
+
+static void caseUploadDrainWaitsForOwnerTurn(unsigned mode)
+{
+    twfSetCase("HalfDuplexServer defers retained upload delivery until the source close has unwound");
+    halfduplexserver_protocol_fixture_t f;
+    orderSetup(&f, 2, 0, 0);
+    orderPair(&f, false, false, false);
+    line_t *service = f.main_line;
+    lineRef(service);
+    lineRef(order.upload);
+    lineRef(order.download);
+    f.next->fnPayloadU                                    = orderDrainPayload;
+    protocolIngress(&f, order.download)->prev->fnPayloadD = orderDrainResponse;
+    if (mode == 2)
+        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
+    f.closing_transport = order.upload;
+    order.upload_closed = true;
+    halfduplexserverTunnelUpStreamFinish(protocolIngress(&f, order.upload), order.upload);
+    twfRequire(lineIsAlive(order.upload) && lineIsAlive(service) && f.forwarded_length == 0,
+               "upload close did not detach its retained service");
+    twfRequireLineStateZeroed(order.upload, protocolIngress(&f, order.upload), "upload retained state after Finish");
+
+    /* Permission can change before the originating close frame has returned.
+     * Record it without delivering retained output in this frame. */
+    halfduplexserverTunnelDownStreamResume(f.halfduplex, service);
+    twfRequire(f.forwarded_length == 0 && order.next_finishes == 0 && lineIsAlive(service),
+               "service drain escaped the owner-turn boundary");
+    protocolTransportFinish(protocolIngress(&f, order.upload)->prev, order.upload);
+    f.closing_transport = NULL;
+    twfRequire(! lineIsAlive(order.upload), "source owner did not settle its upload");
+
+    if (mode == 1)
+    {
+        protocolCloseMain(&f);
+        twfRequire(! lineIsAlive(service), "service Finish waited for the pending drain timer");
+    }
+    if (mode == 2)
+    {
+        halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
+        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+    }
+    else
+        protocolDispatchServiceAndTransport(&f);
+
+    twfRequire(! lineIsAlive(service) && order.next_finishes == (mode != 1),
+               "deferred service did not settle exactly once");
+    if (mode == 0)
+        twfRequire(f.forwarded_length == 3 && memoryEqual(f.forwarded_payload, "ABC", 3) &&
+                       f.trace.prev_payload == order.callbacks && f.trace.prev_payload_bytes == order.callbacks,
+                   "deferred service did not preserve its accepted bytes and responses");
+    else
+        twfRequire(f.forwarded_length == 0 && f.trace.prev_payload == 0, "canceled service delivered retained bytes");
+    twfRequire(! lineIsAlive(order.download) && f.transport_finish_count == 2,
+               "deferred drain did not settle the download");
+    twfRequire(wloopNTimers(f.env.loop) == 0 &&
+                   ((halfduplexserver_tstate_t *) tunnelGetState(f.halfduplex))->drains[0] == NULL,
+               "deferred drain retained a timer or inventory entry");
+    lineUnref(order.download);
+    lineUnref(order.upload);
+    lineUnref(service);
     protocolFixtureTeardown(&f);
 }
 
@@ -1531,6 +1619,7 @@ static void caseDownloadFinishesDuringServiceFinish(void)
     orderClose(1);
     lineRef(order.download);
     halfduplexserverTunnelDownStreamResume(f.halfduplex, f.main_line);
+    protocolDispatchServiceAndTransport(&f);
     twfRequire(order.next_finishes == 1 && f.main_line == NULL && f.forwarded_length == 3 &&
                    memoryEqual(f.forwarded_payload, "ABC", 3),
                "service did not receive its final upload bytes and one Finish");
@@ -1800,6 +1889,8 @@ static void runSuite(void)
     casePairingOrder();
     caseUploadFinishDrainsPausedService(false);
     caseUploadFinishDrainsPausedService(true);
+    for (unsigned mode = 0; mode < 3; ++mode)
+        caseUploadDrainWaitsForOwnerTurn(mode);
     for (unsigned side = 1; side <= 2; ++side)
     {
         caseTransportFinishDefersSibling(side, false);
@@ -1836,6 +1927,8 @@ static void runSuite(void)
     casePairingOrder();
     caseUploadFinishDrainsPausedService(false);
     caseUploadFinishDrainsPausedService(true);
+    for (unsigned mode = 0; mode < 3; ++mode)
+        caseUploadDrainWaitsForOwnerTurn(mode);
     caseDownloadFinishesDuringServiceFinish();
     for (unsigned mode = 0; mode < 3; ++mode)
         caseUploadEofBeforeDownload(mode);
