@@ -4,7 +4,8 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: Reentrant final writes, deferred carrier close/reset, later DATA and queued DATA after service Finish;
- * fixed drain deadlines, early timer wakeup, timer refusal and quiesced cleanup.
+ * graceful GOAWAY on the accepted stream, fixed drain deadlines, timer refusal and quiesced cleanup; service context
+ * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement.
  * Checks: Assertion labels include: HttpServer sent payload after the previous direction finished;
  * HttpServer emitted a callback after re-entrant Finish; HttpServer did not stop after the first
  * payload; HttpServer did not use the forced first chunk
@@ -82,6 +83,9 @@ typedef struct httpserver_fixture_s
     tunnel_t        *http;
     tunnel_t        *next;
     line_t          *line;
+    line_t          *service;
+    twf_line_pool_t  lines;
+    tunnel_chain_t  *chain;
     nghttp2_session *peer;
     uint32_t         carrier_credit_queued;
     unsigned         carrier_resumes;
@@ -111,6 +115,27 @@ static void finishServerFromPrevOnFirstPayload(tunnel_t *prev, line_t *line, sbu
 
     twfRequireEqualU32(trace->prev_payload, 1, "HttpServer sent payload after the previous direction finished");
     httpserverTunnelUpStreamFinish(prev->next, line);
+    lineDestroy(line);
+}
+
+static void finishWireOwner(tunnel_t *prev, line_t *line)
+{
+    twfPrevFinish(prev, line);
+    lineDestroy(line);
+}
+
+static void initializeService(tunnel_t *next, line_t *line)
+{
+    httpserver_fixture_t *fixture = container_of(twfTrace(next), httpserver_fixture_t, trace);
+    twfRequire(line != fixture->line, "HTTP/2 service reused the wire line");
+    fixture->service = line;
+    ++fixture->trace.next_init;
+    lineRef(line);
+}
+
+static line_t *fixtureServiceLine(httpserver_fixture_t *fixture)
+{
+    return fixture->service != NULL ? fixture->service : fixture->line;
 }
 
 static void fixtureSetup(httpserver_fixture_t *fixture)
@@ -133,10 +158,19 @@ static void fixtureSetup(httpserver_fixture_t *fixture)
     ts->close_drain_timeout_ms = 30000;
 
     fixture->prev->fnPayloadD = finishServerFromPrevOnFirstPayload;
+    fixture->prev->fnFinD     = finishWireOwner;
+    fixture->next->fnInitU    = initializeService;
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
-    fixture->line           = twfLineCreate(fixture->http->lstate_size);
+    twfLinePoolSetup(&fixture->lines, fixture->http->lstate_size, 8);
+    fixture->chain                = memoryAllocateZero(sizeof(*fixture->chain) + sizeof(generic_pool_t *));
+    fixture->chain->workers_count = 1;
+    fixture->chain->line_pools[0] = fixture->lines.pools[0];
+    fixture->http->chain          = fixture->chain;
+    httpserverSplitInitWorkers(ts);
+    fixture->line = twfLinePoolCreateLine(&fixture->lines);
+    lineRef(fixture->line); /* Test observations survive the real owner close. */
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     httpserverLinestateInitialize(ls, fixture->http, fixture->line);
     ls->runtime_proto            = kHttpServerRuntimeHttp1;
@@ -145,9 +179,20 @@ static void fixtureSetup(httpserver_fixture_t *fixture)
 
 static void fixtureTeardown(httpserver_fixture_t *fixture)
 {
+    httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
     twfRequireNoLeakedBuffers();
     twfRequire(wloopNTimers(fixture->env.loop) == 0, "HttpServer retained a drain timer after cleanup");
-    twfLineDestroy(fixture->line);
+    twfRequire(! lineIsAlive(fixture->line), "wire owner did not retire its exact line");
+    if (fixture->service != NULL)
+    {
+        twfRequire(! lineIsAlive(fixture->service), "owned service survived fixture cleanup");
+        twfRequireEqualU32(twfLineRefCount(fixture->service), 1, "owned service leaked a reference");
+        lineUnref(fixture->service);
+    }
+    lineUnref(fixture->line);
+    twfRequire(masterpoolGetCheckedOut(fixture->lines.master) == 0, "HTTP line pool retained checked-out storage");
+    twfLinePoolTeardown(&fixture->lines);
+    memoryFree(fixture->chain);
     if (fixture->peer != NULL)
     {
         nghttp2_session_del(fixture->peer);
@@ -157,6 +202,7 @@ static void fixtureTeardown(httpserver_fixture_t *fixture)
     {
         nghttp2_session_callbacks_del(ts->cbs);
     }
+    httpserverSplitDestroyWorkers(ts);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);
@@ -174,6 +220,157 @@ static void fixtureAdvanceTo(httpserver_fixture_t *fixture, uint64_t time_us)
     twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "HttpServer timer dispatch failed");
 }
 
+static void fixtureFinishService(httpserver_fixture_t *fixture)
+{
+    httpserverTunnelDownStreamFinish(fixture->http, fixtureServiceLine(fixture));
+    if (fixture->service != NULL)
+    {
+        twfRequire(! lineIsAlive(fixture->service), "service Finish returned before exact owned line death");
+        twfRequireLineStateZeroed(fixture->service, fixture->http, "service Finish retained its association slot");
+        twfRequire(lineIsAlive(fixture->line), "service Finish closed its distinct wire before the close unwound");
+        fixtureAdvanceTo(fixture, now_us + 2000);
+    }
+}
+
+static void fixtureStartCapable(httpserver_fixture_t *fixture, httpserver_version_mode_t mode)
+{
+    httpserverLinestateDestroy(lineGetState(fixture->line, fixture->http));
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    ts->version_mode        = mode;
+    ts->status_code         = 200;
+    twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+    /* A real ingress offers TCP before initializing this stream transport. */
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
+    httpserverTunnelUpStreamInit(fixture->http, fixture->line);
+}
+
+static void initializeServiceWithContext(tunnel_t *next, line_t *line)
+{
+    initializeService(next, line);
+    httpserver_fixture_t *fixture = container_of(twfTrace(next), httpserver_fixture_t, trace);
+    line_t               *wire    = fixture->line;
+    httpserver_lstate_t  *ls      = lineGetState(line, fixture->http);
+    httpserver_lstate_t  *wire_ls = lineGetState(wire, fixture->http);
+    httpserver_tstate_t  *ts      = tunnelGetState(fixture->http);
+    twfRequire(ls->wire_line == wire && wire_ls->service_line == line && ! list_empty(&ts->split_workers[0].main_lines),
+               "service Init ran before association and inventory publication");
+    twfRequire(lineGetWID(line) == lineGetWID(wire) && ! line->is_packet_line,
+               "service did not preserve the normal line worker geometry");
+    twfRequire(line->routing_context.local_listener_port == 8443 && line->routing_context.peer_source_port == 4040 &&
+                   lineGetSourceAddressContext(line)->port == 4040 &&
+                   lineGetDestinationAddressContext(line)->port == 443,
+               "service Init did not receive ingress and destination routing context");
+    twfRequire(memcmp(&lineGetSourceAddressContext(line)->ip_address,
+                      &lineGetSourceAddressContext(wire)->ip_address,
+                      sizeof(ip_addr_t)) == 0 &&
+                   memcmp(&lineGetDestinationAddressContext(line)->ip_address,
+                          &lineGetDestinationAddressContext(wire)->ip_address,
+                          sizeof(ip_addr_t)) == 0,
+               "service Init changed source or destination address");
+    address_context_t *dest = lineGetDestinationAddressContext(line);
+    twfRequire(dest->domain != NULL, "service Init lost the observed destination name");
+    twfRequireEqualText(dest->domain, "unit.example", "service Init changed the observed destination name");
+    address_context_t *src = lineGetSourceAddressContext(line);
+    twfRequire(src->domain != NULL && src->domain != lineGetSourceAddressContext(wire)->domain,
+               "service Init lost independent observed source-name storage");
+    twfRequireEqualText(src->domain, "peer.example", "service Init changed the observed source name");
+    twfRequire(dest->domain != lineGetDestinationAddressContext(wire)->domain &&
+                   addresscontextDestinationIsPinned(dest) && addresscontextIsResolverDns(dest) &&
+                   (dest->metadata_flags & kAddressContextProtocolTls) != 0 && dest->proto_tcp,
+               "service Init lost independent routing metadata storage");
+    twfRequireEqualText(lineGetAuthenticatedUsername(line), "test-user", "service Init lost user identity");
+    twfRequireEqualText(lineGetAuthenticatedPassword(line), "test-password", "service Init lost credentials");
+    twfRequire(lineGetAuthenticatedUsername(line) != lineGetAuthenticatedUsername(wire),
+               "service and wire share credential ownership");
+    twfRequire(lineGetMark(line) != NULL && memcmp(lineGetMark(line), lineGetMark(wire), sizeof(line_mark_t)) == 0 &&
+                   memcmp(line->active_tunnels_mask, wire->active_tunnels_mask, sizeof(line->active_tunnels_mask)) == 0,
+               "service Init lost the routing mark or bypass branch");
+    twfRequire(line->fallback_mode && line->prefer_ordinary_read_u && line->prefer_ordinary_read_d &&
+                   ! lineHasCloseLingerReason(line, kLineCloseLingerPeerWriteShutdown),
+               "service Init lost read policy or inherited wire close policy");
+}
+
+static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_t mode)
+{
+    twfSetCase(mode == kHttpServerVersionModeHttp2
+                   ? "HttpServer version 2 publishes service context before Init"
+                   : "HttpServer version both selects stable service geometry before detection");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    address_context_t *src  = lineGetSourceAddressContext(fixture.line);
+    address_context_t *dest = lineGetDestinationAddressContext(fixture.line);
+    twfRequire(addresscontextSetIpAddressPortProtocol(src, "192.0.2.10", 4040, IP_PROTO_TCP) &&
+                   addresscontextSetIpAddressPortProtocol(dest, "203.0.113.20", 443, IP_PROTO_TCP),
+               "fixture address setup failed");
+    twfRequire(addresscontextSetObservedDomain(dest, (const uint8_t *) "unit.example", 12) &&
+                   addresscontextSetObservedDomain(src, (const uint8_t *) "peer.example", 12),
+               "fixture observed name setup failed");
+    addresscontextSetDestinationPinned(dest, true);
+    addresscontextSetResolverDns(dest, true);
+    dest->metadata_flags |= kAddressContextProtocolTls;
+    fixture.line->routing_context.local_listener_port = 8443;
+    fixture.line->routing_context.peer_source_port    = 4040;
+    lineAddAuthenticatedCredentials(fixture.line, "test-user", "test-password");
+    line_mark_t mark = {{0x12, 0x34, 0x56}};
+    lineSetMark(fixture.line, &mark);
+    fixture.line->active_tunnels_mask[kTunnelMaskWordCount - 1] &= ~(UINT64_C(1) << 63);
+    fixture.line->fallback_mode          = true;
+    fixture.line->prefer_ordinary_read_u = true;
+    fixture.line->prefer_ordinary_read_d = true;
+    lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    fixture.next->fnInitU = initializeServiceWithContext;
+
+    fixtureStartCapable(&fixture, mode);
+
+    twfRequireEqualU32(fixture.trace.next_init, 1, "capable Init did not create exactly one service");
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    twfRequire(mode != kHttpServerVersionModeBoth || ls->runtime_proto == kHttpServerRuntimeUnknown,
+               "version both detected the protocol before service geometry was established");
+    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
+    twfRequireEqualText(fixture.trace.seq, "Ff", "worker Stop did not close the independent service and wire once");
+    twfRequireLineStateZeroed(fixture.service, fixture.http, "worker Stop retained the owned service slot");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "worker Stop retained the wire protocol slot");
+    fixtureTeardown(&fixture);
+}
+
+static void caseCapableInitRefusesClosedAdmission(void)
+{
+    twfSetCase("HttpServer refuses new service ownership after normal admission closes");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    wloopCloseNormalAdmission(fixture.env.loop);
+    fixtureStartCapable(&fixture, kHttpServerVersionModeHttp2);
+    twfRequire(fixture.service == NULL && fixture.trace.next_init == 0, "closed admission published a new service");
+    twfRequireEqualText(fixture.trace.seq, "f", "refused service Init did not synchronously close its wire");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "refused service Init retained protocol storage");
+    fixtureTeardown(&fixture);
+}
+
+static void finishServiceDuringInit(tunnel_t *next, line_t *line)
+{
+    initializeService(next, line);
+    httpserver_fixture_t *fixture = container_of(twfTrace(next), httpserver_fixture_t, trace);
+    httpserverTunnelDownStreamFinish(fixture->http, line);
+    twfRequire(! lineIsAlive(line), "inline Init failure returned before exact service death");
+    twfRequireLineStateZeroed(line, fixture->http, "inline Init failure retained the service association");
+    twfRequire(lineIsAlive(fixture->line) && fixture->trace.prev_finish == 0,
+               "inline service Finish reentered its sibling owner close");
+}
+
+static void caseServiceFinishesDuringInit(void)
+{
+    twfSetCase("HttpServer settles exact service Finish during inline next Init");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixture.next->fnInitU = finishServiceDuringInit;
+    fixtureStartCapable(&fixture, kHttpServerVersionModeHttp2);
+    twfRequire(fixture.service != NULL && ! lineIsAlive(fixture.service) && lineIsAlive(fixture.line),
+               "Init return did not preserve the independent wire close obligation");
+    fixtureAdvanceTo(&fixture, now_us + 2000);
+    twfRequireEqualText(fixture.trace.seq, "f", "inline service failure reflected or lost a Finish");
+    fixtureTeardown(&fixture);
+}
+
 static void caseFinishDuringFirstFinalChunkStopsRemainingOutput(void)
 {
     twfSetCase("HttpServer Finish during first final-chunk payload");
@@ -182,7 +379,7 @@ static void caseFinishDuringFirstFinalChunkStopsRemainingOutput(void)
     fixtureSetup(&fixture);
 
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
 
     twfRequireEqualText(fixture.trace.seq, "p", "HttpServer emitted a callback after re-entrant Finish");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "HttpServer did not stop after the first payload");
@@ -190,9 +387,9 @@ static void caseFinishDuringFirstFinalChunkStopsRemainingOutput(void)
         fixture.trace.prev_payload_bytes, kForcedSendChunkSize, "HttpServer did not use the forced first chunk");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "HttpServer reflected Finish toward the finished previous side");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "HttpServer reflected Finish toward the original sender");
-    twfRequire(lineIsAlive(fixture.line), "borrowed HttpServer line was destroyed");
+    twfRequire(! lineIsAlive(fixture.line), "wire owner did not complete its initiated close");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "HttpServer line state was not destroyed exactly once");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "HttpServer leaked a line reference");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "HttpServer leaked a line reference");
 
     fixtureTeardown(&fixture);
 }
@@ -224,6 +421,9 @@ static void fixturePrepareHttp2(httpserver_fixture_t *fixture, bool blocked_resp
     twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
     twfRequire(httpserverTransportPrepareHttp2Session(fixture->http, fixture->line, ls),
                "HTTP/2 session preparation failed");
+
+    twfRequire(httpserverServiceStart(fixture->http, fixture->line), "HTTP/2 service did not initialize");
+    twfRequire(fixture->service != NULL && lineIsAlive(fixture->service), "HTTP/2 service missing after Init");
 
     nghttp2_session_callbacks *callbacks = NULL;
     twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "peer callbacks allocation failed");
@@ -284,11 +484,12 @@ static void caseHttp2FinishDuringActiveProvider(bool finishing_response)
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
     if (finishing_response)
     {
-        httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+        fixtureFinishService(&fixture);
     }
     else
     {
-        httpserverTunnelDownStreamPayload(fixture.http, fixture.line, fixturePayload(&fixture, 3));
+        httpserverTunnelDownStreamPayload(fixture.http, fixtureServiceLine(&fixture), fixturePayload(&fixture, 3));
+        fixtureAdvanceTo(&fixture, now_us + 2000);
     }
 
     twfRequireEqualText(fixture.trace.seq,
@@ -298,9 +499,10 @@ static void caseHttp2FinishDuringActiveProvider(bool finishing_response)
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "HTTP/2 reflected Finish toward the previous side");
     twfRequireEqualU32(
         fixture.trace.next_finish, finishing_response ? 0 : 1, "HTTP/2 Finish did not preserve its sender direction");
-    twfRequire(lineIsAlive(fixture.line), "borrowed HTTP/2 server line was destroyed");
+    twfRequire(! lineIsAlive(fixture.line), "HTTP/2 wire owner did not complete its initiated close");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "HTTP/2 provider state remained after Finish");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "HTTP/2 reentrant close leaked a line reference");
+    twfRequireEqualU32(
+        twfLineRefCount(fixture.line), initial_refc - 1, "HTTP/2 reentrant close leaked a line reference");
     twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
@@ -309,12 +511,51 @@ static void fixtureQueueBlockedResponse(httpserver_fixture_t *fixture)
 {
     fixturePrepareHttp2(fixture, true);
     fixture->prev->fnPayloadD = twfPrevPayload;
-    httpserverTunnelDownStreamPayload(fixture->http, fixture->line, fixturePayload(fixture, kHttp2BodySize));
+    httpserverTunnelDownStreamPayload(
+        fixture->http, fixtureServiceLine(fixture), fixturePayload(fixture, kHttp2BodySize));
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     twfRequireEqualU32((uint32_t) h2DataPendingBytes(&ls->h2_data),
                        kHttp2BodySize,
                        "zero peer window did not retain the complete response");
     twfRequireEqualU32(fixture->trace.prev_payload, 0, "response escaped a zero peer window");
+}
+
+static void caseWireFinishThenIndependentServiceFinish(void)
+{
+    twfSetCase("HttpServer independent service Finish cancels its pending sibling notification");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixturePrepareHttp2(&fixture, false);
+    httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
+    twfRequire(lineIsAlive(fixture.service) && fixture.trace.next_finish == 0,
+               "wire Finish delivered sibling notification before its close unwound");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "wire Finish retained protocol state");
+    httpserverTunnelDownStreamFinish(fixture.http, fixture.service);
+    twfRequire(! lineIsAlive(fixture.service), "independent service Finish waited on queued notification");
+    twfRequireLineStateZeroed(fixture.service, fixture.http, "independent service Finish retained its queued entry");
+    fixtureAdvanceTo(&fixture, now_us + 2000);
+    twfRequireEqualText(fixture.trace.seq, "", "canceled sibling notification emitted a duplicate Finish");
+    fixtureTeardown(&fixture);
+}
+
+static void caseRefusedSiblingTimerSettlesAtStop(void)
+{
+    twfSetCase("HttpServer refused sibling timer leaves only a distinct wire obligation for Stop");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixtureQueueBlockedResponse(&fixture);
+    wloopCloseNormalAdmission(fixture.env.loop);
+    httpserverTunnelDownStreamFinish(fixture.http, fixture.service);
+    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+    twfRequire(! lineIsAlive(fixture.service) && lineIsAlive(fixture.line) &&
+                   ts->split_workers[0].close_timer == NULL && ! list_empty(&ts->split_workers[0].pending_close),
+               "refused sibling timer retained the finished service or lost the live wire");
+    twfRequireLineStateZeroed(fixture.service, fixture.http, "timer refusal retained the owned service slot");
+    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
+    twfRequireEqualText(fixture.trace.seq, "f", "worker Stop did not retire the refused wire drain exactly once");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "worker Stop retained the refused response drain");
+    fixtureTeardown(&fixture);
 }
 
 static void caseHttp2CarrierFinishWhileResponseBlocked(void)
@@ -324,18 +565,19 @@ static void caseHttp2CarrierFinishWhileResponseBlocked(void)
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
     twfRequire(ls->session != NULL && ls->next_finished && ! ls->h2_end_stream_emitted,
                "service Finish did not defer the window-blocked final response");
     twfRequireEqualText(fixture.trace.seq, "", "service Finish closed before draining its response");
 
     httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
 
     twfRequireEqualText(fixture.trace.seq, "", "carrier Finish reflected a callback to a finished direction");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "deferred carrier Finish retained HTTP/2 state");
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed its borrowed carrier line");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "deferred carrier Finish leaked a reference");
+    twfRequire(! lineIsAlive(fixture.line), "carrier owner did not destroy the finished wire");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "deferred carrier Finish leaked a reference");
     fixtureTeardown(&fixture);
 }
 
@@ -346,7 +588,7 @@ static void caseHttp2ResetWhileResponseBlocked(void)
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
 
     sbuf_t              *input  = fixturePayload(&fixture, HTTP2_FRAME_HDLEN + 4);
     const http2_frame_hd header = {.length = 4, .type = kHttP2RstStream, .stream_id = 1};
@@ -360,8 +602,8 @@ static void caseHttp2ResetWhileResponseBlocked(void)
 
     twfRequireEqualText(fixture.trace.seq, "f", "RST_STREAM did not close only the remaining carrier direction");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "RST_STREAM retained the impossible response drain");
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed its borrowed carrier line after RST_STREAM");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "RST_STREAM leaked a line reference");
+    twfRequire(! lineIsAlive(fixture.line), "RST_STREAM did not reach the carrier owner");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "RST_STREAM leaked a line reference");
     fixtureTeardown(&fixture);
 }
 
@@ -374,6 +616,7 @@ static void finishServiceFromNextPayload(tunnel_t *next, line_t *line, sbuf_t *b
     lineReuseBuffer(line, buf);
     twfRequireEqualU32(trace->next_payload, 1, "queued request DATA reached the finished service");
     httpserverTunnelDownStreamFinish(next->prev, line);
+    twfRequire(! lineIsAlive(line), "nested service Finish returned with its owned line live");
 }
 
 static void fixtureFeedData(httpserver_fixture_t *fixture, uint32_t frame_count)
@@ -453,10 +696,11 @@ static void caseHttp2DiscardsRequestAfterServiceFinish(bool queued_before_finish
     {
         fixture.next->fnPayloadU = finishServiceFromNextPayload;
         fixtureFeedData(&fixture, 2);
+        fixtureAdvanceTo(&fixture, now_us + 2000);
     }
     else
     {
-        httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+        fixtureFinishService(&fixture);
         fixtureFeedData(&fixture, 1);
     }
     twfRequireEqualU32(
@@ -470,8 +714,8 @@ static void caseHttp2DiscardsRequestAfterServiceFinish(bool queued_before_finish
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "completed response did not close the carrier exactly once");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "completed response reflected Finish toward the service");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "completed deferred response retained HTTP/2 state");
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed its borrowed carrier line");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "deferred response leaked a reference");
+    twfRequire(! lineIsAlive(fixture.line), "carrier owner did not destroy the finished wire");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "deferred response leaked a reference");
     fixtureTeardown(&fixture);
 }
 
@@ -480,11 +724,49 @@ static void fixtureRequireDrainClosed(httpserver_fixture_t *fixture, uint32_t in
     twfRequireEqualU32(fixture->trace.prev_finish, 1, "drain failure did not close the carrier exactly once");
     twfRequireEqualU32(fixture->trace.next_finish, 0, "drain failure reflected Finish toward the finished service");
     twfRequireLineStateZeroed(fixture->line, fixture->http, "drain failure retained HTTP/2 state");
-    twfRequire(lineIsAlive(fixture->line), "drain failure destroyed the borrowed carrier line");
-    twfRequireEqualU32(twfLineRefCount(fixture->line), initial_refc, "drain failure leaked a line reference");
+    twfRequire(! lineIsAlive(fixture->line), "drain failure did not reach the carrier owner");
+    twfRequireEqualU32(twfLineRefCount(fixture->line), initial_refc - 1, "drain failure leaked a line reference");
     twfRequire(wloopNTimers(fixture->env.loop) == 0, "drain failure retained its timer");
     fixtureAdvanceTo(fixture, now_us + UINT64_C(1000000));
     twfRequireEqualU32(fixture->trace.prev_finish, 1, "drain failure notified the carrier again after cleanup");
+}
+
+static void caseHttp2GracefulGoAwayPreservesAcceptedResponse(void)
+{
+    twfSetCase("HttpServer graceful GOAWAY preserves the accepted stream's independent response drain");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixtureQueueBlockedResponse(&fixture);
+    uint8_t captured[kHttp2BodySize + 4096];
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+    const uint32_t initial_refc    = twfLineRefCount(fixture.line);
+    fixtureFinishService(&fixture);
+    httpserver_lstate_t *ls       = lineGetState(fixture.line, fixture.http);
+    const uint64_t       deadline = ls->close_drain_deadline_ms;
+    wtimer_t *const      timer    = ls->close_drain_timer;
+
+    sbuf_t              *input  = fixturePayload(&fixture, HTTP2_FRAME_HDLEN + 8);
+    const http2_frame_hd header = {.length = 8, .type = kHttP2Goaway, .stream_id = 0};
+    uint8_t             *wire   = sbufGetMutablePtr(input);
+    http2FrameHdPack(&header, wire);
+    /* The peer has accepted no server-initiated streams; its request stream 1
+     * remains eligible to complete after GOAWAY(NO_ERROR). */
+    memoryZero(wire + HTTP2_FRAME_HDLEN, 8);
+    httpserverTunnelUpStreamPayload(fixture.http, fixture.line, input);
+
+    twfRequire(lineIsAlive(fixture.line) && ! lineIsAlive(fixture.service) &&
+                   h2DataPendingBytes(&ls->h2_data) == kHttp2BodySize && fixture.trace.prev_finish == 0,
+               "graceful GOAWAY discarded the accepted response or revived the service");
+    twfRequire(ls->close_drain_deadline_ms == deadline && ls->close_drain_timer == timer,
+               "graceful GOAWAY changed the fixed response deadline");
+    twfRequire(fixture.trace.next_payload == 0 && fixture.trace.next_finish == 0,
+               "graceful GOAWAY called the retired service");
+
+    fixtureIncreaseResponseWindow(&fixture, 65535);
+    fixtureRequireCompleteResponse(&fixture);
+    fixtureRequireDrainClosed(&fixture, initial_refc);
+    fixtureTeardown(&fixture);
 }
 
 static void pauseCarrier(tunnel_t *prev, line_t *line)
@@ -511,6 +793,7 @@ static void resumeCarrier(tunnel_t *prev, line_t *line)
     if (fixture->carrier_closes_on_resume)
     {
         httpserverTunnelUpStreamFinish(fixture->http, line);
+        lineDestroy(line);
         return;
     }
     uint32_t credit                = fixture->carrier_credit_queued;
@@ -538,7 +821,7 @@ static void caseHttp2FinishReleasesCarrier(enum carrier_resume_case mode)
     fixture.prev->fnPauseD  = pauseCarrier;
     fixture.prev->fnResumeD = resumeCarrier;
     /* Hold reads even before protocol detection, as during h2c startup. */
-    httpserverTunnelDownStreamPause(fixture.http, fixture.line);
+    httpserverTunnelDownStreamPause(fixture.http, fixtureServiceLine(&fixture));
     fixtureQueueBlockedResponse(&fixture);
     uint8_t captured[kHttp2BodySize + 4096];
     fixture.trace.capture            = captured;
@@ -547,10 +830,10 @@ static void caseHttp2FinishReleasesCarrier(enum carrier_resume_case mode)
     const uint32_t initial_refc      = twfLineRefCount(fixture.line);
 
     if (mode == kCarrierAlreadyResumed)
-        httpserverTunnelDownStreamResume(fixture.http, fixture.line);
+        httpserverTunnelDownStreamResume(fixture.http, fixtureServiceLine(&fixture));
     if (mode == kCarrierReleasesCredit || mode == kCarrierClosesOnResume)
         offerCarrierCredit(&fixture, 65535);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     twfRequire(fixture.carrier_resumes == 1 && ! fixture.carrier_paused, "service Finish left carrier reads paused");
 
     if (mode == kCarrierWithholdsCredit)
@@ -575,7 +858,7 @@ static void caseHttp2FinishReleasesCarrier(enum carrier_resume_case mode)
     twfRequire(fixture.trace.next_payload == 0 && fixture.trace.next_finish == 0,
                "carrier Resume called the finished service");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "carrier Resume retained HTTP/2 state");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "carrier Resume leaked a reference");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "carrier Resume leaked a reference");
     fixtureTeardown(&fixture);
 }
 
@@ -594,7 +877,7 @@ static void caseHttp2DrainDeadlineWithoutInput(void)
                "HTTP/2 started its close deadline before service Finish");
 
     const uint64_t expected_deadline = wloopNowMonotonicMS(fixture.env.loop) + 40;
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
     twfRequire(ls->close_drain_deadline_ms == expected_deadline && ls->close_drain_timer != NULL &&
                    wloopNTimers(fixture.env.loop) == 1,
@@ -616,7 +899,7 @@ static void caseHttp2DrainProgressDoesNotExtendDeadline(void)
     httpserver_tstate_t *ts     = tunnelGetState(fixture.http);
     ts->close_drain_timeout_ms  = 1000;
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     httpserver_lstate_t *ls       = lineGetState(fixture.line, fixture.http);
     const uint64_t       deadline = ls->close_drain_deadline_ms;
     wtimer_t *const      timer    = ls->close_drain_timer;
@@ -660,7 +943,7 @@ static void caseHttp2DrainExpiresDuringFinalOutput(void)
     fixture.prev->fnPayloadD    = expireDrainDuringResponseOutput;
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
 
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
 
     twfRequireEqualU32(fixture.trace.prev_payload_bytes,
                        kHttp2FrameSize + HTTP2_FRAME_HDLEN,
@@ -678,9 +961,9 @@ static void caseHttp2DrainEarlyTimer(bool refuse_reset)
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     httpserver_tstate_t *ts     = tunnelGetState(fixture.http);
-    ts->close_drain_timeout_ms  = 1000;
+    ts->close_drain_timeout_ms  = 1002; /* The sibling turn consumes 2 ms before the coarse 1000 ms timer. */
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     httpserver_lstate_t *ls       = lineGetState(fixture.line, fixture.http);
     const uint64_t       deadline = ls->close_drain_deadline_ms;
     twfRequire(ls->close_drain_timer->next_timeout < deadline * 1000, "fixture did not exercise coarse timer rounding");
@@ -708,7 +991,7 @@ static void caseHttp2DrainTimerRefusal(void)
     fixtureQueueBlockedResponse(&fixture);
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
     refuse_timer_add            = true;
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     twfRequireEqualU32(timer_add_calls, 1, "blocked final response did not attempt to arm a deadline");
     fixtureRequireDrainClosed(&fixture, initial_refc);
     fixtureTeardown(&fixture);
@@ -721,21 +1004,28 @@ static void caseHttp2QuiescedDrainCleanup(void)
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
-    httpserverTunnelDownStreamFinish(fixture.http, fixture.line);
+    fixtureFinishService(&fixture);
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
     twfRequire(ls->close_drain_timer != NULL, "blocked response did not retain a timer before quiescence");
     wloopCloseNormalAdmission(fixture.env.loop);
     wloopQuiesceNormalWork(fixture.env.loop);
     twfRequire(ls->close_drain_timer->quiesced, "quiescence did not detach the drain timer callback");
     httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
     twfRequireLineStateZeroed(fixture.line, fixture.http, "carrier drain retained the quiesced timer or HTTP/2 state");
     twfRequireEqualText(fixture.trace.seq, "", "quiesced cleanup reflected Finish toward a finished direction");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc, "quiesced cleanup leaked a line reference");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "quiesced cleanup leaked a line reference");
     fixtureTeardown(&fixture);
 }
 
 int main(void)
 {
+    caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeHttp2);
+    caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeBoth);
+    caseCapableInitRefusesClosedAdmission();
+    caseServiceFinishesDuringInit();
+    caseWireFinishThenIndependentServiceFinish();
+    caseRefusedSiblingTimerSettlesAtStop();
     caseFinishDuringFirstFinalChunkStopsRemainingOutput();
     caseHttp2FinishDuringActiveProvider(false);
     caseHttp2FinishDuringActiveProvider(true);
@@ -748,6 +1038,7 @@ int main(void)
     caseHttp2FinishReleasesCarrier(kCarrierWithholdsCredit);
     caseHttp2CarrierFinishWhileResponseBlocked();
     caseHttp2ResetWhileResponseBlocked();
+    caseHttp2GracefulGoAwayPreservesAcceptedResponse();
     caseHttp2DrainDeadlineWithoutInput();
     caseHttp2DrainProgressDoesNotExtendDeadline();
     caseHttp2DrainExpiresDuringFinalOutput();

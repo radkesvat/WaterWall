@@ -4,9 +4,8 @@
 
 static void failAndCloseD(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    if (! lineIsAlive(l))
+    if (! lineIsAlive(l) || ls->line == NULL)
     {
-        httpserverLinestateDestroy(ls);
         return;
     }
 
@@ -14,6 +13,17 @@ static void failAndCloseD(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 }
 
 void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
+{
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->line_role == kHttpServerLineService)
+    {
+        httpserverServiceFinish(t, l);
+        return;
+    }
+    httpserverFinishResponse(t, l);
+}
+
+void httpserverFinishResponse(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
     httpserver_tstate_t *ts = tunnelGetState(t);

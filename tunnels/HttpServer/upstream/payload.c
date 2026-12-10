@@ -57,7 +57,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (ls->h2_end_stream_emitted)
             {
-                httpserverTunnelDownStreamFinish(t, l);
+                httpserverFinishResponse(t, l);
             }
             lineUnref(l);
             return;
@@ -146,7 +146,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (ls->h2_end_stream_emitted)
             {
-                httpserverTunnelDownStreamFinish(t, l);
+                httpserverFinishResponse(t, l);
             }
             lineUnref(l);
             return;
@@ -191,7 +191,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (ls->h2_end_stream_emitted)
             {
-                httpserverTunnelDownStreamFinish(t, l);
+                httpserverFinishResponse(t, l);
             }
             lineUnref(l);
             return;
@@ -238,7 +238,8 @@ static void rejectInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
     sbuf_t *slice;
-    while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
+    while (ls->split_close == kHttpServerSplitCloseNone &&
+           (slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
     {
         processPayload(t, l, slice);
         if (! lineIsAlive(l) || ls->line == NULL)
@@ -296,10 +297,18 @@ bool httpserverDrainSplitInput(tunnel_t *t, line_t *l)
     return ok;
 }
 
+void httpserverResumeInput(tunnel_t *t, line_t *l)
+{
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->receive.draining)
+        discard drainReceivedInput(t, l, ls);
+}
+
 void httpserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->split_close != kHttpServerSplitCloseNone)
+    if (ls->split_close != kHttpServerSplitCloseNone &&
+        ! (ls->line_role == kHttpServerLineWire && ls->split_close == kHttpServerSplitCloseResponse))
     {
         lineReuseBuffer(l, buf);
         return;

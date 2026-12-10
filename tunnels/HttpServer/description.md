@@ -239,8 +239,9 @@ If omitted, the current implementation defaults to:
   The fixed deadline starts at the first backend `Finish`. Incoming traffic, additional
   flow-control credit and partial response progress do not restart it. At expiry, any
   remaining response is discarded and the carrier direction is finished. This applies
-  to direct and upgraded HTTP/2, including WebSocket over HTTP/2; it does not change
-  HTTP/1.1, split HTTP/1.1 or custom raw-upgrade closing behavior.
+  to direct and upgraded HTTP/2, including WebSocket over HTTP/2. HTTP/1.1, split
+  HTTP/1.1 and custom raw upgrades keep their existing final-output format and do
+  not wait for HTTP/2 flow-control credit.
 
 - `verbose` `(boolean)`
   Enables extra debug logging for protocol detection, handshakes, and framing flow.
@@ -318,7 +319,7 @@ Behavior after header parsing:
 
 Trailer blocks are consumed internally.
 
-In single mode, request-body completion is remembered internally and response bytes may continue to flow downstream on the same line. The line stays open until its transport closes.
+In single mode, request-body completion is remembered internally and response bytes may continue to flow downstream on the service association. Completing the request body does not close either lifetime.
 
 ### Split HTTP/1.1 mode
 
@@ -400,6 +401,24 @@ When the next tunnel finishes:
 
 ### Direct HTTP/2 behavior
 
+With `http-version` set to `2` or `both`, HttpServer borrows the incoming wire line and
+creates a separate owned service line before initializing the next node. The wire
+owns the HTTP parser, nghttp2 session, response queues and close deadline; the
+service carries decoded request bytes and backend callbacks. The two lines remain
+on the same worker and preserve routing context and user identity. This adds one
+line allocation, including the complete chain's aligned state, without adding a
+socket, backend dial or logical user connection. HTTP/1-only and split HTTP/1
+configurations retain their existing line geometry.
+
+A backend `Finish` detaches and destroys the exact service line before returning.
+The independently live wire may then finish admitted response bytes. Its final
+output is scheduled after the service close unwinds, so a sibling callback cannot
+reenter that close. Conversely, wire loss retires wire state immediately and
+queues only the distinct service's notification. An independently received service
+Finish settles that service immediately, including when a sibling notification is
+pending. Queue/timer refusal leaves pending sibling cleanup in the worker inventory
+for shutdown; worker Stop drains owned services and outstanding close work.
+
 For direct HTTP/2, `HttpServer` creates an nghttp2 server session and accepts a single request stream per line.
 
 Current session settings include:
@@ -433,8 +452,8 @@ confirmation that the client received them.
 
 If the carrier closes first, the pending response is canceled and HTTP state and queued buffers are released.
 Peer stream cancellation also aborts the pending response; the node does not wait to finish a canceled stream.
-A close arriving inside a final-byte callback is settled by that active close operation; a close arriving later,
-while waiting for credit, cleans up immediately.
+Wire Finish also clears its state immediately when it arrives inside a final-byte callback.
+The suspended output frame retains allocation storage only and stops when the callback returns.
 
 `close-drain-timeout-ms` bounds this HTTP/2 wait, with a default of 30000 milliseconds and an integer range of
 1 through 86400000. Its fixed deadline starts at the first backend `Finish`; incoming traffic, WINDOW_UPDATE and
@@ -481,12 +500,13 @@ If `upgrade-protocol` is set to a non-`h2c` value instead:
 - then forwards bytes bidirectionally without further HTTP body framing
 
 After the complete `101` response and admitted raw tails have been delivered, the
-node destroys its HTTP state and permanently bypasses itself on that line. During
-that handoff, reentrant raw payload stays in FIFO order; each directional queue
-is limited to 2 MiB of allocation charge and 1,024 buffers, and overflow closes
-the line. HTTP body, HTTP/2, WebSocket and split modes remain active for framing
-or line mapping. Same-line Pause/Resume notifications are transparent and
-repeatable, including during upgrade; they do not postpone ready output.
+H2-capable server keeps its wire/service association and relays raw bytes without
+further HTTP body framing. This boundary cannot permanently bypass itself because
+its two lines have independent lifetimes. Reentrant raw payload stays in FIFO order;
+each directional queue is limited to 2 MiB of allocation charge and 1,024 buffers,
+and overflow closes the association. Pause/Resume retains its exact wire/service
+mapping and does not postpone ready output. HTTP body, HTTP/2, WebSocket and split
+modes remain active for their framing or line-ownership duties.
 
 ## Implementation details
 
@@ -497,8 +517,9 @@ repeatable, including during upgrade; they do not postpone ready output.
 On upstream `Init`, `HttpServer`:
 
 - allocates per-line HTTP state
-- forwards upstream `Init` to the next tunnel
-- chooses its runtime mode according to `http-version`
+- selects same-line HTTP/1-only or independent wire/service geometry
+- initializes the next tunnel on the exact service line for H2-capable configurations
+- chooses its runtime protocol according to `http-version`
 
 The runtime protocol rules are:
 

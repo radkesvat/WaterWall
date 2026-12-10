@@ -50,6 +50,9 @@ typedef struct httpserver_chunked_fixture_s
     tunnel_t        *http;
     tunnel_t        *next;
     line_t          *line;
+    line_t          *service;
+    twf_line_pool_t  lines;
+    tunnel_chain_t  *chain;
     bool             retired;
 } httpserver_chunked_fixture_t;
 
@@ -62,6 +65,7 @@ static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
     fixture->http = tunnelCreate(NULL, sizeof(httpserver_tstate_t), sizeof(httpserver_lstate_t));
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
+    ((httpserver_tstate_t *) tunnelGetState(fixture->http))->version_mode = kHttpServerVersionModeHttp1;
 
     fixture->prev->chain_index = 0;
     fixture->http->chain_index = 1;
@@ -111,7 +115,23 @@ static void fixtureTeardown(httpserver_chunked_fixture_t *fixture)
     }
     twfRequireNoLeakedBuffers();
 
-    twfLineDestroy(fixture->line);
+    if (fixture->chain != NULL)
+    {
+        httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+        httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
+        twfRequire(! lineIsAlive(fixture->line) && ! lineIsAlive(fixture->service),
+                   "raw upgrade retained a wire or owned service");
+        twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "raw wire leaked a reference");
+        twfRequireEqualU32(twfLineRefCount(fixture->service), 1, "raw service leaked a reference");
+        lineUnref(fixture->line);
+        lineUnref(fixture->service);
+        twfRequire(masterpoolGetCheckedOut(fixture->lines.master) == 0, "raw upgrade leaked a pooled line");
+        httpserverSplitDestroyWorkers(ts);
+        twfLinePoolTeardown(&fixture->lines);
+        memoryFree(fixture->chain);
+    }
+    else
+        twfLineDestroy(fixture->line);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);
@@ -331,7 +351,7 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
         for (unsigned i = 0; i < 2; ++i)
         {
             tunnelUpStreamPause(prev->next, line);
-            tunnelDownStreamPause(prev->next, line);
+            tunnelDownStreamPause(prev->next, upgrade_fixture->service);
         }
         if (upgrade_stop >= 2)
         {
@@ -342,14 +362,14 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
                 if (upgrade_stop == 2)
                     tunnelUpStreamPayload(prev->next, line, nested);
                 else
-                    tunnelDownStreamPayload(prev->next, line, nested);
+                    tunnelDownStreamPayload(prev->next, upgrade_fixture->service, nested);
                 if (((httpserver_lstate_t *) lineGetState(line, prev->next))->line == NULL)
                     break;
             }
             return;
         }
         fixtureFeed(upgrade_fixture, "B");
-        tunnelDownStreamPayload(prev->next, line, upgradeBuffer(line, "R"));
+        tunnelDownStreamPayload(prev->next, upgrade_fixture->service, upgradeBuffer(line, "R"));
     }
     else if (queued_body && upgrade_stop == 0)
     {
@@ -359,19 +379,51 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
 
 static void upgradeDuringNextInit(tunnel_t *next, line_t *line)
 {
+    twfRequire(line != upgrade_fixture->line, "raw-capable Init reused the borrowed wire");
+    upgrade_fixture->service = line;
+    lineRef(line);
     twfNextInit(next, line);
     tunnelDownStreamPayload(next->prev, line, upgradeBuffer(line, "Q"));
     fixtureFeed(upgrade_fixture,
                 "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: raw-test\r\n\r\nA");
-    twfRequireLineStateZeroed(line, next->prev, "raw transition left state after nested next Init");
+    if (upgrade_stop == 0)
+        twfRequire(lineIsAlive(line) && tunnelIsActiveForLine(next->prev, line),
+                   "raw transition retired its required service mapping");
+    if (upgrade_stop == 1)
+        twfRequire(! lineIsAlive(line), "nested raw service Finish returned with a live owned line");
 }
 
-static void caseCustomUpgradeBypassesAfterReentrantTails(unsigned stop)
+static void upgradeWireFinish(tunnel_t *prev, line_t *line)
 {
-    twfSetCase("HttpServer custom upgrade settles nested tails before permanent bypass");
+    twfPrevFinish(prev, line);
+    lineDestroy(line);
+}
+
+static void drainUpgradeSiblingClose(httpserver_chunked_fixture_t *fixture)
+{
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    for (unsigned attempt = 0; attempt < 8 && ! list_empty(&ts->split_workers[0].pending_close); ++attempt)
+        twfRequire(wloopProcessEvents(fixture->env.loop, 5) >= 0, "raw sibling continuation dispatch failed");
+    twfRequire(list_empty(&ts->split_workers[0].pending_close), "raw sibling close did not settle");
+}
+
+static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
+{
+    twfSetCase("HttpServer custom upgrade preserves independent service and wire with nested tails");
     httpserver_chunked_fixture_t fixture;
     fixtureSetup(&fixture);
     httpserverLinestateDestroy(lineGetState(fixture.line, fixture.http));
+    twfLineDestroy(fixture.line);
+    twfLinePoolSetup(&fixture.lines, fixture.http->lstate_size, 8);
+    fixture.line = twfLinePoolCreateLine(&fixture.lines);
+    lineRef(fixture.line);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.line), IP_PROTO_TCP);
+    fixture.chain                = memoryAllocateZero(sizeof(*fixture.chain) + sizeof(generic_pool_t *));
+    fixture.chain->workers_count = 1;
+    fixture.chain->line_pools[0] = fixture.lines.pools[0];
+    fixture.http->chain          = fixture.chain;
+    httpserverSplitInitWorkers(tunnelGetState(fixture.http));
+    fixture.prev->fnFinD = upgradeWireFinish;
     fixture.retired = true;
     upgrade_fixture = &fixture;
     upgrade_up_len = upgrade_down_len = 0;
@@ -388,11 +440,10 @@ static void caseCustomUpgradeBypassesAfterReentrantTails(unsigned stop)
     char upgrade_protocol[]  = "raw-test";
     ts->upgrade_protocol     = upgrade_protocol;
     tunnelUpStreamInit(fixture.http, fixture.line);
-    twfRequire(lineIsAlive(fixture.line), "HttpServer destroyed a borrowed line");
-    twfRequireLineStateZeroed(fixture.line, fixture.http, "suspended Init revived retired HTTP state");
     if (stop == 0)
     {
-        twfRequire(! tunnelIsActiveForLine(fixture.http, fixture.line), "completed raw upgrade stayed active");
+        twfRequire(lineIsAlive(fixture.line) && lineIsAlive(fixture.service), "raw upgrade closed a live association");
+        twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "raw upgrade bypassed its lifetime boundary");
         twfRequireEqualText(upgrade_up, "ABCD", "raw upgrade reordered nested request data");
         twfRequireEqualText(upgrade_down,
                             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-test\r\n\r\nQR",
@@ -401,16 +452,19 @@ static void caseCustomUpgradeBypassesAfterReentrantTails(unsigned stop)
         for (unsigned i = 0; i < 2; ++i)
         {
             tunnelUpStreamResume(fixture.http, fixture.line);
-            tunnelDownStreamResume(fixture.http, fixture.line);
+            tunnelDownStreamResume(fixture.http, fixture.service);
         }
         fixtureFeed(&fixture, "E");
-        tunnelDownStreamPayload(fixture.http, fixture.line, upgradeBuffer(fixture.line, "S"));
+        tunnelDownStreamPayload(fixture.http, fixture.service, upgradeBuffer(fixture.line, "S"));
         twfRequireEqualText(upgrade_up, "ABCDE", "bypassed request did not reach next");
         tunnelUpStreamFin(fixture.http, fixture.line);
-        twfRequireEqualU32(fixture.trace.next_finish, 1, "bypassed Finish did not reach next");
+        lineDestroy(fixture.line);
+        drainUpgradeSiblingClose(&fixture);
+        twfRequireEqualU32(fixture.trace.next_finish, 1, "raw wire close did not finish its separate service");
     }
     else
     {
+        drainUpgradeSiblingClose(&fixture);
         twfRequire(tunnelIsActiveForLine(fixture.http, fixture.line), "failed upgrade incorrectly bypassed");
         twfRequireEqualU32(fixture.trace.prev_finish, 1, "failed upgrade did not finish previous direction");
         twfRequireEqualU32(fixture.trace.next_finish, stop == 1 ? 0 : 1, "failed upgrade violated Finish direction");
@@ -695,7 +749,7 @@ int main(void)
     caseEmptyResponsePayloadDoesNotTerminate(false);
     caseEmptyResponsePayloadDoesNotTerminate(true);
     for (unsigned stop = 0; stop < 4; ++stop)
-        caseCustomUpgradeBypassesAfterReentrantTails(stop);
+        caseCustomUpgradeKeepsIndependentLifetimes(stop);
     for (unsigned mode = 0; mode < 3; ++mode)
         caseHeaderLimitExcludesDeliveredBody(mode);
     caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes();

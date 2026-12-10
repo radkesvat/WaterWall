@@ -468,10 +468,13 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->h1_transport_mode == kHttpServerH1TransportSplit)
+    if (ts->h1_transport_mode == kHttpServerH1TransportSplit || ts->version_mode != kHttpServerVersionModeHttp1)
     {
         httpserverSplitInitWorkers(ts);
-        t->onWorkerStop       = httpserverSplitWorkerStop;
+        t->onWorkerStop = httpserverSplitWorkerStop;
+    }
+    if (ts->h1_transport_mode == kHttpServerH1TransportSplit)
+    {
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);
         if (! pipe_tunnel)
         {

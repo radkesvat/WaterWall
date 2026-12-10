@@ -30,5 +30,5 @@ void httpserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         // The queued HTTP/2 DATA backlog still holds next until nghttp2 drains it.
         return;
     }
-    tunnelNextUpStreamResume(t, l);
+    tunnelNextUpStreamResume(t, httpserverUpstreamTargetLine(ls, l));
 }

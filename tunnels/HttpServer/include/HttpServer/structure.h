@@ -45,6 +45,15 @@ typedef enum httpserver_h1_transport_mode_e
     kHttpServerH1TransportSplit  = 1
 } httpserver_h1_transport_mode_t;
 
+/* A capable server selects its lifetime geometry before next Init. Protocol
+ * storage stays on the borrowed wire; its owned service is only an association. */
+typedef enum httpserver_line_role_e
+{
+    kHttpServerLineDirect,
+    kHttpServerLineWire,
+    kHttpServerLineService
+} httpserver_line_role_t;
+
 typedef enum httpserver_split_role_e
 {
     kHttpServerSplitRoleNone     = 0,
@@ -81,6 +90,10 @@ typedef struct httpserver_lstate_s
 {
     tunnel_t *tunnel;
     line_t   *line;
+
+    httpserver_line_role_t line_role;
+    line_t                *service_line;
+    line_t                *wire_line;
 
     nghttp2_session *session;
     wtimer_t        *close_drain_timer;
@@ -282,6 +295,18 @@ void httpserverStartCloseDrain(httpserver_lstate_t *ls);
 bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls);
 bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
 void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
+
+/* Independent HTTP/2-capable wire/service lifetimes. */
+bool httpserverServiceStart(tunnel_t *t, line_t *wire);
+void httpserverServiceFinish(tunnel_t *t, line_t *service);
+void httpserverServiceClose(tunnel_t *t, line_t *service, bool notify_next);
+void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
+void httpserverFinishResponse(tunnel_t *t, line_t *wire);
+void httpserverResumeInput(tunnel_t *t, line_t *wire);
+void httpserverQueueClose(tunnel_t *t, line_t *line, httpserver_split_close_t how);
+
+/* The caller retains its wire across callbacks and rechecks its exact slot. */
+line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);
 
 bool httpserverSplitIsEnabled(tunnel_t *t);
 void httpserverSplitInitWorkers(httpserver_tstate_t *ts);

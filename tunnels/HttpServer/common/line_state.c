@@ -53,6 +53,13 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     {
         list_del(&ls->split_entry);
     }
+    if (ls->line_role == kHttpServerLineService)
+    {
+        assert(ls->wire_line == NULL && ls->service_line == NULL);
+        lineZeroState(ls, sizeof(*ls));
+        return;
+    }
+    assert(ls->service_line == NULL);
     httpserverCancelCloseDrain(ls);
     if (ls->session != NULL)
     {

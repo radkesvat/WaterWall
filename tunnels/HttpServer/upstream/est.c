@@ -11,5 +11,6 @@ void httpserverTunnelUpStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    tunnelNextUpStreamEst(t, l);
+    if (! ls->next_finished)
+        tunnelNextUpStreamEst(t, httpserverUpstreamTargetLine(ls, l));
 }

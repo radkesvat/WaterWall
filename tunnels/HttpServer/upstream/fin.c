@@ -19,17 +19,19 @@ void httpserverTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
+    if (ls->line_role == kHttpServerLineWire)
+    {
+        httpserverWireClose(t, l, false);
+        return;
+    }
+
     lineRef(l);
 
     if (ls->next_finished)
     {
-        /* A nested Finish leaves cleanup to the active final-output call.
-         * Between callbacks, carrier loss instead cancels the retained drain. */
-        ls->prev_finished = true;
-        if (! ls->finish_dispatching)
-        {
-            httpserverLinestateDestroy(ls);
-        }
+        /* The outer final-output frame holds only an allocation reference.
+         * It observes the retired slot when this nested close returns. */
+        httpserverLinestateDestroy(ls);
         lineUnref(l);
         return;
     }

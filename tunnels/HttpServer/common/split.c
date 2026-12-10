@@ -659,6 +659,28 @@ static void splitRunPendingClose(struct list_head *pending)
         tunnel_t            *t  = ls->tunnel;
         line_t              *l  = ls->line;
         assert(lineIsAlive(l) && ls->split_close != kHttpServerSplitCloseNone);
+        if (ls->line_role == kHttpServerLineService)
+        {
+            httpserverServiceClose(t, l, true);
+            continue;
+        }
+        if (ls->line_role == kHttpServerLineWire)
+        {
+            if (ls->split_close == kHttpServerSplitCloseFinish)
+            {
+                httpserverWireClose(t, l, true);
+                continue;
+            }
+            lineRef(l);
+            list_del(&ls->split_entry);
+            ls->split_entry = (struct list_head) {0};
+            ls->split_close = kHttpServerSplitCloseNone;
+            httpserverFinishResponse(t, l);
+            if (lineIsAlive(l) && ls->line == l)
+                httpserverResumeInput(t, l);
+            lineUnref(l);
+            continue;
+        }
         if (ls->split_role == kHttpServerSplitRoleMain)
         {
             splitCloseMain(t, l, true);
@@ -696,7 +718,7 @@ static void splitCloseTimer(wtimer_t *timer)
     splitRunPendingClose(&pending);
 }
 
-static void splitQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
+void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
 {
     if (l == NULL)
     {
@@ -716,7 +738,7 @@ static void splitQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how
     ls->split_upload_line   = NULL;
     ls->split_download_line = NULL;
     ls->split_close         = how;
-    if (ls->split_role == kHttpServerSplitRoleMain)
+    if (ls->split_role == kHttpServerSplitRoleMain || ls->line_role == kHttpServerLineService)
     {
         list_move_tail(&ls->split_entry, &worker->pending_close);
     }
@@ -746,10 +768,10 @@ static void splitCloseFromTransport(tunnel_t *t, line_t *l, bool finish_sender)
     /* A close or final write on the download can make its previous owner
      * call back on the original upload. Retire the group before delivery. */
     if (ls->split_download_line != l)
-        splitQueueClose(t, ls->split_download_line, kHttpServerSplitCloseFinish);
+        httpserverQueueClose(t, ls->split_download_line, kHttpServerSplitCloseFinish);
     if (ls->split_upload_line != l)
-        splitQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
-    splitQueueClose(t, ls->split_main_line, kHttpServerSplitCloseFinish);
+        httpserverQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
+    httpserverQueueClose(t, ls->split_main_line, kHttpServerSplitCloseFinish);
 
     splitCloseTransport(t, l, finish_sender);
 }
@@ -772,9 +794,14 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
     while (! list_empty(&worker->main_lines))
     {
         httpserver_lstate_t *ls = list_first_entry(&worker->main_lines, httpserver_lstate_t, split_entry);
-        splitQueueClose(t, ls->split_download_line, kHttpServerSplitCloseFinish);
-        splitQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
-        splitQueueClose(t, ls->line, kHttpServerSplitCloseFinish);
+        if (ls->line_role == kHttpServerLineService)
+        {
+            httpserverServiceClose(t, ls->line, true);
+            continue;
+        }
+        httpserverQueueClose(t, ls->split_download_line, kHttpServerSplitCloseFinish);
+        httpserverQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
+        httpserverQueueClose(t, ls->line, kHttpServerSplitCloseFinish);
     }
     splitRunPendingClose(&worker->pending_close);
 }
@@ -1193,8 +1220,8 @@ static void splitFinishService(tunnel_t *t, line_t *l, bool notify_service)
 
     /* A final response write can synchronously close the borrowed download.
      * Settle the owned main before that transport can call back into it. */
-    splitQueueClose(t, mls->split_download_line, kHttpServerSplitCloseResponse);
-    splitQueueClose(t, mls->split_upload_line, kHttpServerSplitCloseFinish);
+    httpserverQueueClose(t, mls->split_download_line, kHttpServerSplitCloseResponse);
+    httpserverQueueClose(t, mls->split_upload_line, kHttpServerSplitCloseFinish);
     splitCloseMain(t, l, notify_service);
 }
 

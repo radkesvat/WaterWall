@@ -12,8 +12,23 @@ static void failAndCloseDownStream(tunnel_t *t, line_t *l, httpserver_lstate_t *
 
 void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
+    buffer_pool_t       *pool = lineGetBufferPool(l);
     httpserver_lstate_t *ls = lineGetState(l, t);
     httpserver_tstate_t *ts = tunnelGetState(t);
+
+    if (ls->line_role == kHttpServerLineService)
+    {
+        line_t *wire = ls->wire_line;
+        if (wire == NULL)
+        {
+            bufferpoolReuseBuffer(pool, buf);
+            return;
+        }
+        lineRef(wire);
+        httpserverTunnelDownStreamPayload(t, wire, buf);
+        lineUnref(wire);
+        return;
+    }
 
     if (ls->split_role == kHttpServerSplitRoleMain)
     {
@@ -26,6 +41,9 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->runtime_proto == kHttpServerRuntimeUpgradedRaw)
     {
         httpserverTransportQueueUpgradePayload(t, l, buf, false);
+        if (lineIsAlive(l) && ls->line != NULL && ! ls->receive.draining && ! ls->pending_down_draining &&
+            ! httpserverTransportFinishCustomUpgrade(t, l, ls))
+            failAndCloseDownStream(t, l, ls);
         lineUnref(l);
         return;
     }
@@ -52,7 +70,7 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (! httpserverTransportSubmitHttp2ResponseHeaders(t, l, ls, false))
             {
-                lineReuseBuffer(l, buf);
+                bufferpoolReuseBuffer(pool, buf);
                 failAndCloseDownStream(t, l, ls);
                 lineUnref(l);
                 return;
@@ -83,7 +101,7 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (! httpserverTransportSendHttp1ResponseHeaders(t, l))
             {
-                lineReuseBuffer(l, buf);
+                bufferpoolReuseBuffer(pool, buf);
                 failAndCloseDownStream(t, l, ls);
                 lineUnref(l);
                 return;
@@ -115,7 +133,7 @@ void httpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             if (! httpserverTransportSubmitHttp2ResponseHeaders(t, l, ls, false))
             {
-                lineReuseBuffer(l, buf);
+                bufferpoolReuseBuffer(pool, buf);
                 failAndCloseDownStream(t, l, ls);
                 lineUnref(l);
                 return;
