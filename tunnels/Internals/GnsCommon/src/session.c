@@ -724,7 +724,7 @@ void gnsSessionStart(gns_session_t *s)
 
 void gnsSessionQuiesce(gns_session_t *s)
 {
-    assert(! quiescenceGateIsActive(s->config.port_admission));
+    assert(currentThreadOwnsWorker(s->config.wid));
     s->quiesced = true;
     sessionDeleteTimer(s);
 }

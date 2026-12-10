@@ -723,9 +723,11 @@ static void caseAbortAndQuiesce(void)
     gnsRequire(! gnsSessionIsAlive(pair.client.session), "an aborted session is still alive");
 
     /* A quiesced session takes no more work, and its application's Finish settles it at once. */
+    wloopBeginQuiesce(getWorkerLoop(0));
+    gnsSessionQuiesce(pair.server.session);
+    gnsRequire(quiescenceGateIsActive(&pair.server.port_admission), "session quiescence closed shared port admission");
     quiescenceGateClose(&pair.server.port_admission);
     quiescenceGateWaitQuiesced(&pair.server.port_admission, quiescenceGateYieldThread, NULL);
-    gnsSessionQuiesce(pair.server.session);
     endSend(&pair.server, kChunk);
     gnsSessionAppFinish(pair.server.session);
     gnsRequire(pair.server.terminal && pair.server.result == kGnsSessionAborted,

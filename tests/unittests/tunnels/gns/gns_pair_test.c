@@ -1056,20 +1056,44 @@ static void caseAdmissionDeadline(void)
     teardown();
 }
 
-static void caseWorkerStop(void)
+static void finishLateCarrier(tunnel_t *wire, line_t *carrier)
+{
+    gnsRequire(wire == active->wire && carrier != active->carrier, "late Init finished the existing carrier");
+    gnsRequire(addresscontextGetTransportOffer(lineGetDestinationAddressContext(carrier)) ==
+                   kAddressContextTransportBoth,
+               "late Init selected UDP before refusing the new session");
+    lineDestroy(carrier);
+}
+
+static void caseWorkerQuiescesBeforePortClosure(void)
 {
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     fixture.hold_wire = true;
     sendBytes(0, kChunk);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    fixture.client->onQuiesceRequest(fixture.client, context);
-    fixture.server->onQuiesceRequest(fixture.server, context);
+    /* A failed worker enters local quiescence while the coordinator can still be in its last admitted turn. */
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    wloop_t                      *loop    = getWorkerLoop(0);
+    gnsRequire(wloopNTimers(loop) == timers_at_start + 2, "expected a timer for each established session");
+    wloopBeginQuiesce(loop);
     fixture.client->onWorkerQuiesce(fixture.client, 0, context);
     fixture.server->onWorkerQuiesce(fixture.server, 0, context);
+    gnsRequire(wloopNTimers(loop) == timers_at_start, "early worker quiescence left a session timer attached");
+    gnsRequire(lineIsAlive(fixture.transport) && lineIsAlive(fixture.service_line),
+               "early worker quiescence retired an established session before drain");
+
+    line_t *late = lineCreate(fixture.chain->line_pools, 0);
+    lineRef(late);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(late), kAddressContextTransportBoth);
+    fixture.wire->fnFinD = finishLateCarrier;
+    tunnelNextUpStreamInit(fixture.wire, late);
+    fixture.wire->fnFinD = carrierFinish;
+    requireRetired(late, fixture.server, "a quiesced server worker admitted a new carrier");
+
+    fixture.client->onQuiesceRequest(fixture.client, context);
+    fixture.server->onQuiesceRequest(fixture.server, context);
     fixture.client->onQuiesceWait(fixture.client, context);
     fixture.server->onQuiesceWait(fixture.server, context);
-    gnsRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "worker quiescence left a session timer attached");
     fixture.client->onWorkerStop(fixture.client, 0, context);
     fixture.server->onWorkerStop(fixture.server, 0, context);
     /* Shutdown does not wait for a drain: every owned line is dead and every owner was told. */
@@ -1175,9 +1199,9 @@ int main(void)
         TEST_RUN_CASE(caseCarrierFinishDuringDelivery);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
-        TEST_RUN_CASE(caseWorkerStop);
         TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseConstructorErrors);
+        TEST_RUN_CASE(caseWorkerQuiescesBeforePortClosure);
         gnsRequire(wloopNTimers(getWorkerLoop(0)) == timers_at_start, "a session timer survived the fixtures");
         gnsTestRuntimeStop();
     }
