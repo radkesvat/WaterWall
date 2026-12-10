@@ -4,7 +4,8 @@
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runCapacityCase, runWriteCompletionCase, runActiveWriteChargeCase, runQueuedWriteFailureCase,
- * runLateInitCase, runResolverPreEstCase, runAcceptedInitPauseCase, runReadPreferenceCase; remaining
+ * runCloseDiscardBudgetCase, runCloseDiscardFlushCase, runCloseLingerUncappedCase, runLateInitCase,
+ * runResolverPreEstCase, runAcceptedInitPauseCase, runReadPreferenceCase; remaining
  * scenario calls are explicit in main
  * Checks: Assertion labels include: unexpected extra adapter drain send; connector destroyed its borrowed
  * line; Pause used the wrong neighbor or line; Pause preceded incoming FIFO admission
@@ -971,6 +972,179 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
     progressTeardown(&fixture);
 }
 
+enum
+{
+    kCloseDiscardTestBytes = 1024 * 1024
+};
+
+static void deliverDiscardBytes(tcp_progress_fixture_t *fixture, uint32_t bytes)
+{
+    const wread_cb read_cb = wioGetCallBackRead(fixture->io);
+    twfRequire(read_cb != NULL, "detached socket lost its discard callback");
+    sbuf_t *buf = twfTrackAcquired(sbufCreate(bytes));
+    sbufSetLength(buf, bytes);
+    read_cb(fixture->io, buf);
+}
+
+static void requireDiscardCleanupClosed(tcp_progress_fixture_t *fixture, int fd)
+{
+    twfRequire(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "discard cleanup retained its socket descriptor");
+    twfRequire(fixture->tables[0] == NULL || localidletableGetItemCount(fixture->tables[0]) == 0,
+               "discard cleanup retained its shutdown inventory entry");
+    twfRequire(! lineIsAlive(fixture->line) && twfLineRefCount(fixture->line) == 1,
+               "discard cleanup retained the normal line");
+    twfRequireLineStateZeroed(fixture->line, adapter, "discard cleanup reused retired line state");
+    twfRequire(fixture->finishes == 0 && fixture->resumes == 0, "discard cleanup called a tunnel after Finish");
+}
+
+static void runCloseLingerUncappedCase(bool fallback, bool requested)
+{
+    twfSetCase(fallback    ? "fallback peer shutdown keeps uncapped receive cleanup"
+               : requested ? "propagated peer-shutdown request keeps uncapped receive cleanup"
+                           : "listener or zero-budget connector retains time-bounded receive cleanup");
+    tcp_progress_fixture_t fixture;
+    progressSetup(&fixture, false);
+    configureCloseFixture(&fixture, ! requested);
+#ifndef TCP_PAUSE_TEST_LISTENER
+    adapter_tstate_t *state         = tunnelGetState(adapter);
+    state->linger_max_discard_bytes = requested ? kCloseDiscardTestBytes : 0;
+#endif
+    if (fallback)
+        lineMarkFallback(fixture.line);
+    if (requested)
+        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    const int fd = wioGetFD(fixture.io);
+    finishLine(fixture.line);
+    deliverDiscardBytes(&fixture, kCloseDiscardTestBytes + 1);
+    twfRequire(fcntl(fd, F_GETFD) != -1 && (fixture.io->events & WW_READ) &&
+                   localidletableGetItemCount(fixture.tables[0]) == 1,
+               "uncapped listener, connector or fallback stopped at the ordinary byte budget");
+    twfRequire(shutdown(fixture.peer, SHUT_WR) == 0, "failed to finish uncapped discard peer");
+    for (unsigned attempt = 0; attempt < 32 && fcntl(fd, F_GETFD) != -1; ++attempt)
+        discard wloopProcessEvents(fixture.env.loop, 0);
+    requireDiscardCleanupClosed(&fixture, fd);
+    progressTeardown(&fixture);
+}
+
+#ifndef TCP_PAUSE_TEST_LISTENER
+static void runCloseDiscardBudgetCase(bool cross_limit)
+{
+    twfSetCase(cross_limit ? "connector closes when a receive crosses the cumulative discard budget"
+                           : "connector closes exactly at the cumulative discard budget");
+    tcp_progress_fixture_t fixture;
+    progressSetup(&fixture, false);
+    configureCloseFixture(&fixture, true);
+    adapter_tstate_t *state         = tunnelGetState(adapter);
+    state->linger_max_discard_bytes = kCloseDiscardTestBytes;
+    const int fd                    = wioGetFD(fixture.io);
+    finishLine(fixture.line);
+    deliverDiscardBytes(&fixture, kCloseDiscardTestBytes / 2);
+    twfRequire(fcntl(fd, F_GETFD) != -1, "connector closed before half of its discard budget");
+    deliverDiscardBytes(&fixture, kCloseDiscardTestBytes / 2 - 1);
+    twfRequire(fcntl(fd, F_GETFD) != -1 && (fixture.io->events & WW_READ) &&
+                   localidletableGetItemCount(fixture.tables[0]) == 1,
+               "connector stopped receiving below its cumulative discard budget");
+    deliverDiscardBytes(&fixture, cross_limit ? 2 : 1);
+    requireDiscardCleanupClosed(&fixture, fd);
+    progressTeardown(&fixture);
+}
+
+typedef enum discard_flush_finish_e
+{
+    kDiscardFlushComplete,
+    kDiscardFlushTimeout,
+    kDiscardFlushStop,
+    kDiscardAcrossWriteShutdown
+} discard_flush_finish_t;
+
+static void runCloseDiscardFlushCase(discard_flush_finish_t completion)
+{
+    const bool across_shutdown = completion == kDiscardAcrossWriteShutdown;
+    twfSetCase(across_shutdown ? "connector preserves discarded-byte accounting across write shutdown"
+               : completion == kDiscardFlushTimeout ? "exhausted discard budget retains the original flush expiry"
+               : completion == kDiscardFlushStop
+                   ? "worker stop releases a budget-exhausted pending flush"
+                   : "exhausted discard budget stops reads and preserves accepted output");
+    tcp_progress_fixture_t fixture;
+    progressSetup(&fixture, false);
+    configureCloseFixture(&fixture, true);
+    adapter_tstate_t *state         = tunnelGetState(adapter);
+    state->linger_max_discard_bytes = kCloseDiscardTestBytes;
+    const size_t body_bytes         = 256 * 1024;
+    sbuf_t      *body               = twfTrackAcquired(sbufCreate(body_bytes));
+    memorySet(sbufGetMutablePtr(body), 'A', body_bytes);
+    sbufSetLength(body, body_bytes);
+    submit(fixture.line, body);
+    sbuf_t *suffix = bufferpoolGetSmallBuffer(fixture.env.pool);
+    sbufWrite(suffix, "BC", 2);
+    sbufSetLength(suffix, 2);
+    submit(fixture.line, suffix);
+    twfRequire(! wioCheckWriteComplete(fixture.io), "discard-budget fixture requires queued output");
+
+    const uint64_t start_ms      = UINT64_C(5000000000);
+    fixture.env.loop->cur_hrtime = start_ms * 1000;
+    const int    fd              = wioGetFD(fixture.io);
+    const hash_t socket_id       = (hash_t) wioGetID(fixture.io);
+    finishLine(fixture.line);
+    const size_t pending_bytes = wioGetWriteBufSize(fixture.io);
+    twfRequire(pending_bytes != 0, "Finish did not retain the accepted output");
+    fixture.env.loop->cur_hrtime = (start_ms + 10000) * 1000;
+    deliverDiscardBytes(&fixture, kCloseDiscardTestBytes - (across_shutdown ? 1 : 0));
+    twfRequire(fcntl(fd, F_GETFD) != -1, "discard exhaustion abandoned queued output");
+    twfRequire(wioGetWriteBufSize(fixture.io) == pending_bytes &&
+                   ((fixture.io->events & WW_READ) != 0) == across_shutdown,
+               "discard exhaustion lost accepted output or retained read interest");
+    const local_idle_item_t *idle = localidletableGetIdleItemByHash(fixture.tables[0], socket_id);
+    twfRequire(idle != NULL && idle->expire_at_ms == start_ms + 60000,
+               "discard input replaced or extended the original flush deadline");
+    twfRequire(! lineIsAlive(fixture.line) && twfLineRefCount(fixture.line) == 1,
+               "pending discard cleanup retained a live line or extra reference");
+
+    if (completion == kDiscardFlushTimeout)
+    {
+        localidletableTestSetNowMS(fixture.tables[0], start_ms + 60000 - 1);
+        localidletableTestRunExpiry(fixture.tables[0]);
+        twfRequire(fcntl(fd, F_GETFD) != -1, "budget-exhausted flush expired before its original deadline");
+        localidletableTestSetNowMS(fixture.tables[0], start_ms + 60000);
+        localidletableTestRunExpiry(fixture.tables[0]);
+    }
+    else if (completion == kDiscardFlushStop)
+    {
+        wloopCloseNormalAdmission(fixture.env.loop);
+        wloopBeginQuiesce(fixture.env.loop);
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        twfRequire(fixture.tables[0] == NULL, "worker stop retained the budget-exhausted drain table");
+    }
+    else
+    {
+        wloopUpdateTime(fixture.env.loop);
+        size_t received = 0;
+        for (unsigned attempt = 0; attempt < 1024; ++attempt)
+        {
+            if (across_shutdown ? wioCheckWriteComplete(fixture.io) : fcntl(fd, F_GETFD) == -1)
+                break;
+            received = progressReadPeer(&fixture, received, body_bytes);
+            discard wloopProcessEvents(fixture.env.loop, 0);
+        }
+        received = progressReadPeer(&fixture, received, body_bytes);
+        twfRequire(received == body_bytes + 2, "discard budget truncated accepted output or changed FIFO");
+        char byte;
+        twfRequire(recv(fixture.peer, &byte, 1, MSG_DONTWAIT) == 0,
+                   "discard-budget output completion did not close the sending direction");
+        if (across_shutdown)
+        {
+            twfRequire(fcntl(fd, F_GETFD) != -1 && wioCheckWriteComplete(fixture.io),
+                       "under-budget flush did not enter receive cleanup");
+            deliverDiscardBytes(&fixture, 1);
+        }
+    }
+    requireDiscardCleanupClosed(&fixture, fd);
+    wloopUpdateTime(fixture.env.loop);
+    progressTeardown(&fixture);
+}
+#endif
+
 typedef enum linger_expiry_e
 {
     kLingerIdleExpiry,
@@ -988,6 +1162,10 @@ static void runCloseLingerDeadlineCase(linger_expiry_t expiry)
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
     configureCloseFixture(&fixture, true);
+#ifndef TCP_PAUSE_TEST_LISTENER
+    adapter_tstate_t *state         = tunnelGetState(adapter);
+    state->linger_max_discard_bytes = kCloseDiscardTestBytes;
+#endif
     const uint64_t start_ms      = UINT64_C(5000000000);
     fixture.env.loop->cur_hrtime = start_ms * 1000;
     finishLine(fixture.line);
@@ -1952,6 +2130,17 @@ int main(int argc, char **argv)
     runCloseLingerCase(false, false);
     runCloseLingerCase(true, false);
     runCloseLingerCase(true, true);
+    runCloseLingerUncappedCase(false, false);
+    runCloseLingerUncappedCase(true, true);
+    runCloseLingerUncappedCase(false, true);
+#ifndef TCP_PAUSE_TEST_LISTENER
+    runCloseDiscardBudgetCase(false);
+    runCloseDiscardBudgetCase(true);
+    runCloseDiscardFlushCase(kDiscardFlushComplete);
+    runCloseDiscardFlushCase(kDiscardFlushTimeout);
+    runCloseDiscardFlushCase(kDiscardFlushStop);
+    runCloseDiscardFlushCase(kDiscardAcrossWriteShutdown);
+#endif
     runCloseLingerDeadlineCase(kLingerIdleExpiry);
     runCloseLingerDeadlineCase(kLingerAbsoluteTimerExpiry);
     runCloseLingerDeadlineCase(kLingerAbsoluteReadExpiry);

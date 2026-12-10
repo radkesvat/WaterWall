@@ -128,6 +128,10 @@ array and connect the neighboring nodes shown above.
   Enables bounded linger for ordinary outbound TCP sockets on Linux. This node setting applies across all destinations.
   Default: `true`
 
+- `linger-max-discard-bytes` `(nonnegative integer)`
+  Limits input discarded per socket during ordinary close linger. This node setting applies across all destinations; fallback and explicit fallback linger requests are exempt. `0` disables the byte cap.
+  Default: `1048576` (1 MiB)
+
 - `fastopen` `(boolean)`
   Requests `TCP_FASTOPEN` on the outbound socket when the platform exposes that socket option.
   Default: `false`
@@ -416,7 +420,44 @@ connections. This avoids the extra socket retention and increases the risk that
 unread peer data causes a reset and truncates outgoing data. A confirmed fallback
 peer write shutdown still requests linger so the receiving peer can finish
 reading. A full fallback close or an unconfirmed shutdown uses ordinary close.
-Platforms without linger support accept the setting and use ordinary close.
+Platforms without linger support accept the settings and use ordinary close.
+
+`linger-max-discard-bytes` sets a per-socket budget for input discarded during
+ordinary close linger. It is an integer from `0` through `9223372036854775807`,
+shared across this node's destinations. Omission uses `1048576` bytes (1 MiB).
+An explicit `0` disables the byte cap.
+It does not enable linger when `linger-on-normal-close` is `false`. Fallback
+connections and explicit fallback peer-write-shutdown linger requests are exempt.
+`TcpListener` has no corresponding byte cap.
+
+The budget counts input from the moment the socket detaches, including the
+initial output-flush phase. At or above the budget, reads stop. If WIO has no
+pending output, the socket closes immediately. Otherwise only already-accepted
+output continues draining under the original 60-second flush deadline; completion
+closes the socket without starting another receive-linger period. Reaching the
+budget never resets or extends that deadline. Below the budget, the existing
+5-second receive inactivity and 30-second post-write-shutdown deadlines still
+apply. EOF, error or worker stop can end cleanup sooner.
+
+The budget is checked after each read, so the discarded amount can exceed it by
+the read that reaches the threshold. Kernel-buffered and in-flight traffic is
+also outside this application-level count. Stopping reads preserves the
+opportunity to flush accepted output, but eventual close with unread input can
+still cause a reset; an empty WIO queue does not prove peer delivery.
+
+For a connector that exits directly to internet destinations, this settings
+fragment permits 1 MiB of detached receive draining per ordinary socket:
+
+```json
+{
+  "linger-on-normal-close": true,
+  "linger-max-discard-bytes": 1048576
+}
+```
+
+Merge these fields into the connector's existing `settings` object. A connector
+may instead carry a VPN or proxy transport; choose the budget for that role, or
+use `0` to keep time-only cleanup.
 
 After backend EOF, a still-live client-facing adapter makes its own decision.
 On clean fallback EOF, the connector can use the Linux diagnostic to confirm

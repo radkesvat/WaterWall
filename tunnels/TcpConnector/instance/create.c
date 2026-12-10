@@ -69,6 +69,16 @@ static bool parseBasicSettings(tcpconnector_tstate_t *state, const cJSON *settin
         LOGF("JSON Error: TcpConnector->settings->linger-on-normal-close must be a boolean");
         return false;
     }
+    int64_t linger_max_discard_bytes = 1024 * 1024;
+    if (jsonGetObjectIntegerInRange(settings, "linger-max-discard-bytes", 0, INT64_MAX, &linger_max_discard_bytes) ==
+        kJsonValueInvalid)
+    {
+        LOGF("JSON Error: TcpConnector->settings->linger-max-discard-bytes must be an integer between 0 and "
+             "9223372036854775807");
+        return false;
+    }
+    state->linger_max_discard_bytes = (uint64_t) linger_max_discard_bytes;
+
     const dns_policy_defaults_t dns_defaults = {
         .resolve          = true,
         .strategy         = GSTATE.domain_strategy,

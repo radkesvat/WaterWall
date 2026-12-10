@@ -22,7 +22,8 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
-static tunnel_t *construct(node_t *node, const char *name, const char *next, const char *settings, const char *value)
+static tunnel_t *constructSetting(node_t *node, const char *name, const char *next, const char *settings,
+                                  const char *setting_name, const char *value)
 {
     node->name               = (char *) name;
     node->next               = (char *) next;
@@ -31,7 +32,7 @@ static tunnel_t *construct(node_t *node, const char *name, const char *next, con
     if (value != NULL)
     {
         cJSON *item = cJSON_Parse(value);
-        twfRequire(item != NULL && cJSON_AddItemToObject(node->node_settings_json, "linger-on-normal-close", item),
+        twfRequire(item != NULL && cJSON_AddItemToObject(node->node_settings_json, setting_name, item),
                    "failed to add linger setting to fixture");
     }
 
@@ -41,6 +42,11 @@ static tunnel_t *construct(node_t *node, const char *name, const char *next, con
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
     twfRequire(node->instance == NULL || wwStartupSucceeded(result), "constructed node reported startup failure");
     return node->instance;
+}
+
+static tunnel_t *construct(node_t *node, const char *name, const char *next, const char *settings, const char *value)
+{
+    return constructSetting(node, name, next, settings, "linger-on-normal-close", value);
 }
 
 static void destroy(node_t *node)
@@ -102,6 +108,41 @@ static void runSettingsCase(const char *value, bool accepted, bool linger_enable
     destroy(&listener_node);
 }
 
+static void runDiscardBudgetSettingsCase(const char *value, bool accepted, uint64_t expected_budget)
+{
+    twfSetCase(value != NULL ? value : "omitted linger-max-discard-bytes defaults to 1 MiB");
+    twfRequire(socketmanagerCreate() != NULL, "failed to create discard-budget constructor fixture SocketManager");
+    node_t      connector_node     = nodeTcpConnectorGet();
+    node_t      udp_connector_node = nodeTcpUdpConnectorGet();
+    const char *socket_settings    = "{\"address\":\"127.0.0.1\",\"port\":8000}";
+    const char *destinations       = "{\"addresses\":[{\"address\":\"127.0.0.1\",\"port\":8000,\"weight\":2},"
+                                     "{\"address\":\"127.0.0.1\",\"port\":8001,\"weight\":1}]}";
+    tunnel_t   *connector =
+        constructSetting(&connector_node, "connector", NULL, destinations, "linger-max-discard-bytes", value);
+    tunnel_t *udp_connector = constructSetting(
+        &udp_connector_node, "combined-connector", NULL, socket_settings, "linger-max-discard-bytes", value);
+    twfRequire((connector != NULL) == accepted,
+               "TcpConnector accepted an invalid discard budget or rejected a valid one");
+    twfRequire((udp_connector != NULL) == accepted, "TcpUdpConnector lost its TCP child's discard-budget validation");
+    if (accepted)
+    {
+        const tcpconnector_tstate_t    *connector_state = tunnelGetState(connector);
+        const tcpudpconnector_tstate_t *combined_state  = tunnelGetState(udp_connector);
+        twfRequire(combined_state->tcp_connector != NULL && combined_state->udp_connector != NULL,
+                   "combined budget fixture did not construct both transport legs");
+        const tcpconnector_tstate_t *child_state = tunnelGetState(combined_state->tcp_connector);
+        twfRequire(connector_state->destinations_count == 2 &&
+                       connector_state->linger_max_discard_bytes == expected_budget &&
+                       child_state->linger_max_discard_bytes == expected_budget,
+                   "connector or combined TCP child lost its node-wide discard budget");
+        twfRequire(connector_state->linger_on_normal_close && child_state->linger_on_normal_close,
+                   "discard budget changed the ordinary linger setting");
+    }
+    socketmanagerDestroy();
+    destroy(&udp_connector_node);
+    destroy(&connector_node);
+}
+
 static void runOppositeSettingsCase(bool listener_lingers)
 {
     twfSetCase(listener_lingers ? "listener enables linger and connector disables it in one chain"
@@ -142,6 +183,22 @@ int main(void)
     runSettingsCase("null", false, false);
     runSettingsCase("\"true\"", false, false);
     runSettingsCase("1", false, false);
+    runDiscardBudgetSettingsCase(NULL, true, UINT64_C(1048576));
+    runDiscardBudgetSettingsCase("0", true, 0);
+    runDiscardBudgetSettingsCase("1", true, 1);
+    runDiscardBudgetSettingsCase("1048576", true, UINT64_C(1048576));
+    runDiscardBudgetSettingsCase("9223372036854775807", true, INT64_MAX);
+    runDiscardBudgetSettingsCase("-1", false, 0);
+    runDiscardBudgetSettingsCase("1.5", false, 0);
+    runDiscardBudgetSettingsCase("1048576.0", false, 0);
+    runDiscardBudgetSettingsCase("1e6", false, 0);
+    runDiscardBudgetSettingsCase("9223372036854775808", false, 0);
+    runDiscardBudgetSettingsCase("18446744073709551615", false, 0);
+    runDiscardBudgetSettingsCase("null", false, 0);
+    runDiscardBudgetSettingsCase("true", false, 0);
+    runDiscardBudgetSettingsCase("\"1048576\"", false, 0);
+    runDiscardBudgetSettingsCase("[]", false, 0);
+    runDiscardBudgetSettingsCase("{}", false, 0);
     runOppositeSettingsCase(true);
     runOppositeSettingsCase(false);
     twfWorkerEnvTeardown(&env);

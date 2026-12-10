@@ -9,6 +9,8 @@ typedef struct tcp_adapter_linger_s
     local_idle_table_t *table;
     local_idle_item_t  *idle;
     uint64_t            deadline_ms;
+    uint64_t            max_discard_bytes;
+    uint64_t            discard_bytes_remaining;
 } tcp_adapter_linger_t;
 
 enum
@@ -50,7 +52,21 @@ static void onLingerExpire(local_idle_item_t *item)
 static void onLingerRead(wio_t *io, sbuf_t *buf)
 {
     tcp_adapter_linger_t *linger = weventGetUserdata(io);
+    const uint64_t        bytes  = sbufGetLength(buf);
     bufferpoolReuseBuffer(wloopGetBufferPool(weventGetLoop(io)), buf);
+    if (linger->max_discard_bytes != 0)
+    {
+        linger->discard_bytes_remaining -= min(linger->discard_bytes_remaining, bytes);
+        if (linger->discard_bytes_remaining == 0)
+        {
+            wioPauseTcpRead(io);
+            // Keep accepted output and its original flush deadline, without
+            // reopening the receive window or starting a new linger phase.
+            if (wioCheckWriteComplete(io))
+                wioFree(io);
+            return;
+        }
+    }
     if (linger->deadline_ms == 0)
         return;
 
@@ -69,6 +85,13 @@ static void onLingerWriteComplete(wio_t *io)
     if (! wioCheckWriteComplete(io))
         return;
 
+    tcp_adapter_linger_t *linger = weventGetUserdata(io);
+    if (linger->max_discard_bytes != 0 && linger->discard_bytes_remaining == 0)
+    {
+        wioFree(io);
+        return;
+    }
+
     wioSetCallBackWrite(io, NULL);
     if (shutdown(wioGetFD(io), SHUT_WR) != 0)
     {
@@ -76,10 +99,9 @@ static void onLingerWriteComplete(wio_t *io)
         return;
     }
 
-    tcp_adapter_linger_t *linger = weventGetUserdata(io);
-    local_idle_item_t    *idle   = linger->idle;
-    linger->idle                 = NULL;
-    bool removed                 = localidletableRemoveIdleItem(linger->table, idle);
+    local_idle_item_t *idle = linger->idle;
+    linger->idle            = NULL;
+    bool removed            = localidletableRemoveIdleItem(linger->table, idle);
     if (! removed)
     {
         LOGF("TcpAdapterCommon: failed to replace draining socket idle item");
@@ -97,7 +119,7 @@ static void onLingerWriteComplete(wio_t *io)
 }
 #endif
 
-bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table)
+bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table, uint64_t max_discard_bytes)
 {
     assert(io != NULL && table != NULL);
 #ifdef OS_LINUX
@@ -105,10 +127,12 @@ bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table)
         return false;
 
     // The socket owns no line reference and remains in the worker's drain inventory.
-    tcp_adapter_linger_t *linger = memoryAllocateZero(sizeof(*linger));
-    linger->io                   = io;
-    linger->table                = table;
-    linger->idle                 = localidletableCreateItem(
+    tcp_adapter_linger_t *linger    = memoryAllocateZero(sizeof(*linger));
+    linger->io                      = io;
+    linger->table                   = table;
+    linger->max_discard_bytes       = max_discard_bytes;
+    linger->discard_bytes_remaining = max_discard_bytes;
+    linger->idle                    = localidletableCreateItem(
         linger->table, (hash_t) wioGetID(io), linger, onLingerExpire, WIO_DEFAULT_CLOSE_TIMEOUT);
     if (linger->idle == NULL)
     {
@@ -127,6 +151,7 @@ bool tcpAdapterBeginCloseLinger(wio_t *io, local_idle_table_t *table)
 #else
     discard table;
     discard io;
+    discard max_discard_bytes;
     return false;
 #endif
 }

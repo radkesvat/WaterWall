@@ -97,6 +97,7 @@ Most options are inherited directly from `TcpConnector` and `UdpConnector`:
 - `large-send-buffer`, `large-recv-buffer`, `interface`, `source-ip`, and `fwmark` are parsed by both child connectors where supported.
 - `nodelay` and `fastopen` apply to the internal `TcpConnector`.
 - `linger-on-normal-close` applies only to the internal `TcpConnector` and defaults to `true`.
+- `linger-max-discard-bytes` applies only to the internal `TcpConnector`. It defaults to `1048576` (1 MiB per ordinary socket); explicit `0` disables the byte cap. The TCP connector's fallback exemptions and flush deadlines apply.
 - `balance-mode` applies to the internal `UdpConnector`.
 
 See `TcpConnector` and `UdpConnector` documentation for detailed destination selection and socket behavior.
