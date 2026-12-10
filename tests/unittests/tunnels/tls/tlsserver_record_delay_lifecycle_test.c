@@ -6,7 +6,7 @@
  * Cases: testServerImmediateRetirementAndDirectOutput, testServerFullRecordFallbackRetires,
  * testServerRetiresBeforeReentrantProducerResume, testServerRetirementSurvivesReentrantFinalPause,
  * testServerRetiredCloseNotifyOrdering, testServerPausedRetiredCloseNotifyFinishes,
- * testServerCombinesWireAndShapingPressure, testServerDeferredFinishSuppressesIncomingPayload;
+ * testServerCombinesWireAndShapingPressure, testServerSynchronousFinishSuppressesIncomingPayload;
  * the driver lists the remaining cases
  * Checks: Assertion labels include: delay lifecycle client handshake failed; delay lifecycle client
  * handshake transfer failed; delay lifecycle TlsServer handshake failed; delay lifecycle server
@@ -17,6 +17,7 @@
  */
 #include "TlsServer/structure.h"
 #include "fixtures/worker_registry_fixture.h"
+#include "wloop_internal.h"
 
 #include <openssl/err.h>
 
@@ -44,14 +45,17 @@ typedef struct server_delay_context_s
     size_t    captured_length;
     bool      captured_close_notify;
     bool      finish_on_prev_payload;
-    bool      kill_on_close_callback;
-    bool      kill_on_prev_finish;
+    bool      cleartext_finish_on_prev_payload;
+    bool      fatal_on_prev_payload;
+    bool      resume_on_prev_payload;
     bool      pause_on_prev_payload;
     bool      downstream_resume_payload_sent;
 } server_delay_context_t;
 
 typedef struct server_delay_fixture_s
 {
+    master_pool_t         *line_master;
+    generic_pool_t        *line_pools[1];
     master_pool_t         *large_master;
     master_pool_t         *small_master;
     master_pool_t         *medium_master;
@@ -130,11 +134,8 @@ static void serverCaptureOutput(server_delay_context_t *context, const sbuf_t *b
 static void serverCloseFromOwner(server_delay_context_t *context, line_t *l)
 {
     tlsserverTunnelUpStreamFinish(context->tls, l);
-    if (context->kill_on_close_callback)
-    {
-        /* The fixture retains the allocation/reference while modeling owner death. */
-        l->alive = false;
-    }
+    requireServer(lineIsAlive(l), "borrowed TlsServer destroyed its owner's line");
+    lineDestroy(l);
 }
 
 static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -150,6 +151,19 @@ static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         serverCloseFromOwner(context, l);
         return;
     }
+    if (context->cleartext_finish_on_prev_payload)
+    {
+        context->cleartext_finish_on_prev_payload = false;
+        tlsserverTunnelDownStreamFinish(context->tls, l);
+        requireServer(! lineIsAlive(l), "server due-timer nested Finish deferred owner notification");
+        return;
+    }
+    if (context->fatal_on_prev_payload)
+    {
+        context->fatal_on_prev_payload = false;
+        tlsserverCloseLineFatal(context->tls, l);
+        return;
+    }
     if (context->upstream_payload_on_prev_payload != NULL)
     {
         sbuf_t *upstream_payload                  = context->upstream_payload_on_prev_payload;
@@ -160,6 +174,11 @@ static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         context->pause_on_prev_payload = false;
         tlsserverTunnelUpStreamPause(context->tls, l);
+    }
+    if (context->resume_on_prev_payload)
+    {
+        context->resume_on_prev_payload = false;
+        tlsserverTunnelUpStreamResume(context->tls, l);
     }
 }
 
@@ -173,10 +192,8 @@ static void serverPrevFinish(tunnel_t *t, line_t *l)
         requireServer(context->captured_close_notify,
                       "server finished the frontend before its reciprocal close_notify");
     }
-    if (context->kill_on_prev_finish)
-    {
-        l->alive = false;
-    }
+    requireServer(lineIsAlive(l), "TlsServer finished an already destroyed line");
+    lineDestroy(l);
 }
 
 static void serverNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -373,12 +390,16 @@ static void serverFixtureSetupWithShaping(server_delay_fixture_t *fixture, bool 
         SSL_CTX_set_msg_callback(fixture->server_ctx, tlsserverRecordMessageCallback);
     }
 
-    fixture->line = memoryAllocateCacheAlignedZero(sizeof(line_t) + fixture->tls->lstate_size);
-    requireServer(fixture->line != NULL, "failed to allocate server lifecycle line");
-    atomic_init(&fixture->line->refc, 1);
-    memorySet(fixture->line->active_tunnels_mask, 0xFF, sizeof(fixture->line->active_tunnels_mask));
-    fixture->line->alive = true;
-    fixture->line->wid   = 0;
+    uint32_t line_item_size;
+    requireServer(tunnelchainTryComputeLineItemSize(fixture->tls->lstate_size, &line_item_size),
+                  "invalid server lifecycle line geometry");
+    fixture->line_master = masterpoolCreateWithCapacity(2);
+    fixture->line_pools[0] =
+        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(fixture->line_master, line_item_size, 2);
+    requireServer(fixture->line_pools[0] != NULL, "failed to allocate server lifecycle line pool");
+    fixture->line = lineCreate(fixture->line_pools, 0);
+    /* Observe logical death and zeroed state without retaining the creator's reference. */
+    lineRef(fixture->line);
 
     tlsserver_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
     requireServer(tlsserverLinestateInitialize(ls, fixture->server_ctx, fixture->pool, &config, false),
@@ -427,9 +448,18 @@ static void serverFixtureTeardown(server_delay_fixture_t *fixture)
         tlsserverLinestateDestroy(ls);
     }
     requireServer(serverStateIsZero(fixture), "server lifecycle state was not zeroed");
+    if (lineIsAlive(fixture->line))
+    {
+        lineDestroy(fixture->line);
+    }
     requireServer(atomicLoadU32(&fixture->line->refc) == 1, "server lifecycle line reference leaked");
-
-    memoryFreeAligned(fixture->line);
+    requireServer(fixture->loops[0]->ntimers == 0, "server lifecycle retained a timer after line cleanup");
+    lineUnref(fixture->line);
+    fixture->line = NULL;
+    requireServer(masterpoolGetCheckedOut(fixture->line_master) == 0, "server lifecycle line pool leaked");
+    genericpoolDestroy(fixture->line_pools[0]);
+    masterpoolMakeEmpty(fixture->line_master);
+    masterpoolDestroy(fixture->line_master);
     SSL_free(fixture->client);
     SSL_CTX_free(fixture->client_ctx);
     SSL_CTX_free(fixture->server_ctx);
@@ -729,43 +759,93 @@ static void testServerCombinesWireAndShapingPressure(void)
     }
 }
 
-static void testServerDeferredFinishSuppressesIncomingPayload(void)
+static void testServerSynchronousFinishSuppressesIncomingPayload(void)
 {
-    static const uint8_t   plaintext[] = "deferred-server-finish";
-    static const uint8_t   incoming[]  = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
+    static const uint8_t   first[]    = "accepted-first-server-record";
+    static const uint8_t   second[]   = "accepted-second-server-record";
+    static const uint8_t   incoming[] = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
     server_delay_fixture_t fixture;
     serverFixtureSetup(&fixture);
+    fixture.context.capture_client = fixture.client;
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
 
     requireServer(tlsserverEncryptAndSendApplicationData(
-                      fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, plaintext, sizeof(plaintext))),
+                      fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, first, sizeof(first))) &&
+                      tlsserverEncryptAndSendApplicationData(
+                          fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, second, sizeof(second))),
                   "server lifecycle fixture could not queue application ciphertext");
-    requireServer(! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && ls->shaping_output_timer != NULL,
+    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
+                      fixture.context.prev_payload == 0,
                   "server lifecycle fixture did not defer application ciphertext");
+    fixture.context.upstream_payload_on_prev_payload = serverMakeBytes(&fixture, incoming, sizeof(incoming));
+    fixture.context.pause_on_prev_payload            = true;
+    fixture.context.resume_on_prev_payload           = true;
 
     tlsserverTunnelDownStreamFinish(fixture.tls, fixture.line);
-    ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(ls->upstream_finished && ls->downstream_finish_deferred &&
-                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) >= 2,
-                  "server Finish was not deferred behind application data and close_notify");
 
-    tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, incoming, sizeof(incoming)));
-    requireServer(fixture.context.next_payload == 0 && fixture.context.next_est == 0 &&
-                      fixture.context.next_pause == 0 && fixture.context.next_resume == 0 &&
-                      fixture.context.next_finish == 0,
-                  "server deferred Finish reflected a callback toward its finished cleartext side");
+    requireServer(! lineIsAlive(fixture.line) && fixture.context.prev_finish == 1 &&
+                      fixture.context.prev_payload == 3 && serverStateIsZero(&fixture) &&
+                      fixture.loops[0]->ntimers == 0,
+                  "server Finish returned before final ciphertext, timer retirement and owner destruction");
+    requireServer(fixture.context.captured_close_notify &&
+                      fixture.context.captured_length == sizeof(first) + sizeof(second) &&
+                      memcmp(fixture.context.captured_plaintext, first, sizeof(first)) == 0 &&
+                      memcmp(fixture.context.captured_plaintext + sizeof(first), second, sizeof(second)) == 0,
+                  "server synchronous close changed accepted bytes, FIFO order or reciprocal alert");
+    requireServer(fixture.context.upstream_payload_on_prev_payload == NULL && fixture.context.next_payload == 0 &&
+                      fixture.context.next_est == 0 && fixture.context.next_pause == 0 &&
+                      fixture.context.next_resume == 0 && fixture.context.next_finish == 0,
+                  "server synchronous Finish reflected a callback toward its finished cleartext side");
+    serverFixtureTeardown(&fixture);
+}
 
-    tlsserverCancelShapedOutputTimer(ls);
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true),
-                  "server deferred Finish queue did not force-drain");
-    ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(! tlsserverTryCompleteDeferredFinish(fixture.tls, fixture.line, ls),
-                  "server deferred Finish did not complete when its queue emptied");
-    requireServer(fixture.context.prev_payload >= 2 && fixture.context.prev_finish == 1 &&
-                      fixture.context.next_payload == 0 && fixture.context.next_finish == 0 &&
-                      serverStateIsZero(&fixture),
-                  "server deferred Finish ordering or directional suppression changed");
+static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
+{
+    static const uint8_t   first[] = "due-timer-first";
+    static const uint8_t   last[]  = "due-timer-last";
+    server_delay_fixture_t fixture;
+    serverFixtureSetup(&fixture);
 
+    tlsserver_tstate_t *ts                          = tunnelGetState(fixture.tls);
+    ts->record_shaping.outcomes[0].delay_ms.minimum = 2;
+    ts->record_shaping.outcomes[0].delay_ms.maximum = 2;
+    fixture.context.capture_client                  = fixture.client;
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, first, sizeof(first)));
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
+    tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
+    requireServer(ls->shaping_output_timer != NULL && fixture.loops[0]->ntimers == 1 &&
+                      fixture.context.prev_payload == 0,
+                  "server due-timer fixture did not retain delayed ciphertext");
+
+    fixture.context.finish_on_prev_payload           = finish_from_owner;
+    fixture.context.cleartext_finish_on_prev_payload = ! finish_from_owner;
+    /* Dispatch the real one-shot timer, including its pending-allocation retirement. */
+    atomicStoreRelaxed(&fixture.loops[0]->status, WLOOP_STATUS_RUNNING);
+    const uint64_t deadline_us = getHRTimeUs() + 500000;
+    while (lineIsAlive(fixture.line) && getHRTimeUs() < deadline_us)
+    {
+        requireServer(wloopProcessEvents(fixture.loops[0], 5) >= 0, "server due-timer dispatch failed");
+    }
+    atomicStoreRelaxed(&fixture.loops[0]->status, WLOOP_STATUS_STOP);
+
+    requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && fixture.loops[0]->ntimers == 0,
+                  "server due-timer Finish retained its line, state, or timer");
+    requireServer(fixture.context.captured_length == sizeof(first) + (finish_from_owner ? 0 : sizeof(last)) &&
+                      memoryCompare(fixture.context.captured_plaintext, first, sizeof(first)) == 0,
+                  "server due-timer Finish changed the accepted ciphertext prefix");
+    if (finish_from_owner)
+    {
+        requireServer(fixture.context.prev_payload == 1 && fixture.context.prev_finish == 0 &&
+                          fixture.context.next_finish == 1 && ! fixture.context.captured_close_notify,
+                      "server raw owner Finish emitted output or reflected a terminal callback");
+    }
+    else
+    {
+        requireServer(fixture.context.prev_payload == 3 && fixture.context.prev_finish == 1 &&
+                          fixture.context.next_finish == 0 && fixture.context.captured_close_notify &&
+                          memoryCompare(fixture.context.captured_plaintext + sizeof(first), last, sizeof(last)) == 0,
+                      "server cleartext Finish lost final ciphertext or reflected a terminal callback");
+    }
     serverFixtureTeardown(&fixture);
 }
 
@@ -788,7 +868,6 @@ static void testServerReadyDrainContinuesThroughReentrantPause(void)
 
 static void testServerPeerFinishSuppressesBackpressureCallbacks(void)
 {
-    static const uint8_t   incoming[] = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
     server_delay_fixture_t fixture;
     serverFixtureSetup(&fixture);
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
@@ -796,26 +875,13 @@ static void testServerPeerFinishSuppressesBackpressureCallbacks(void)
     {
         serverQueueRecord(&fixture, 18000);
     }
+    fixture.context.pause_on_prev_payload  = true;
+    fixture.context.resume_on_prev_payload = true;
     tlsserverTunnelDownStreamFinish(fixture.tls, fixture.line);
-    requireServer(ls->upstream_finished && ls->downstream_finish_deferred && ls->shaping_producer_paused &&
-                      fixture.context.next_pause == 0,
-                  "server sent shaping Pause toward the peer-finished side");
-
-    tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, incoming, sizeof(incoming)));
-    requireServer(fixture.context.next_payload == 0,
-                  "server forwarded Payload toward the peer-finished cleartext side");
-
-    tlsserverTunnelUpStreamPause(fixture.tls, fixture.line);
-    tlsserverTunnelUpStreamResume(fixture.tls, fixture.line);
-    requireServer(fixture.context.next_pause == 0 && fixture.context.next_resume == 0,
-                  "server forwarded wire pressure toward the peer-finished side");
-
-    tlsserverCancelShapedOutputTimer(ls);
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true) && ! ls->shaping_producer_paused &&
-                      fixture.context.next_resume == 0,
-                  "server sent shaping Resume toward the peer-finished side");
-    requireServer(! tlsserverTryCompleteDeferredFinish(fixture.tls, fixture.line, ls),
-                  "server deferred Finish did not complete when its queue emptied");
+    requireServer(! lineIsAlive(fixture.line) && fixture.context.prev_finish == 1 && serverStateIsZero(&fixture) &&
+                      fixture.context.next_pause == 0 && fixture.context.next_resume == 0 &&
+                      fixture.context.next_finish == 0 && fixture.loops[0]->ntimers == 0,
+                  "server terminal high-water drain reflected pressure or deferred its owner Finish");
     serverFixtureTeardown(&fixture);
 }
 
@@ -826,15 +892,13 @@ static sbuf_t *serverMakePeerCloseNotify(server_delay_fixture_t *fixture)
     return serverDrainBio(fixture, SSL_get_wbio(fixture->client));
 }
 
-static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay_ms, bool pause_output,
-                                              bool kill_on_finish)
+static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay_ms, bool pause_output)
 {
     static const uint8_t   plaintext[] = "accepted-before-peer-close-notify";
     server_delay_fixture_t fixture;
     serverFixtureSetupWithShaping(&fixture, shape_records);
     serverUseSingleRecordScope(&fixture, delay_ms);
     fixture.context.capture_client      = fixture.client;
-    fixture.context.kill_on_prev_finish = kill_on_finish;
     tlsserver_lstate_t *ls              = lineGetState(fixture.line, fixture.tls);
     requireServer(tlsserverEncryptAndSendApplicationData(
                       fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, plaintext, sizeof(plaintext))),
@@ -857,35 +921,13 @@ static void testServerPeerCloseNotifyFinishes(bool shape_records, uint32_t delay
 
     tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 1, "peer close_notify did not retire the backend exactly once");
-    if (delay_ms != 0)
-    {
-        ls = lineGetState(fixture.line, fixture.tls);
-        requireServer(ls->upstream_finished && ls->downstream_finish_deferred && ls->shaping_output_timer != NULL &&
-                          fixture.context.prev_payload == 0 && fixture.context.prev_finish == 0,
-                      "peer close_notify did not preserve delayed ciphertext before frontend Finish");
-        static const uint8_t incoming[] = {0x17, 0x03, 0x03, 0x00, 0x01, 0x00};
-        tlsserverTunnelUpStreamPayload(
-            fixture.tls, fixture.line, serverMakeBytes(&fixture, incoming, sizeof(incoming)));
-        requireServer(ls->downstream_finish_deferred && fixture.context.prev_finish == 0 &&
-                          fixture.context.next_payload == 0,
-                      "late wire data interrupted the already accepted peer-close drain");
-        requireServer(tlsserverFlushPendingDownQueue(fixture.tls, fixture.line, ls) &&
-                          bufferqueueGetEntryCount(&ls->pending_down) == 2,
-                      "peer-close drain started encrypting retained pre-handshake plaintext");
-        tlsserverTunnelUpStreamResume(fixture.tls, fixture.line);
-        requireServer(fixture.context.next_resume == 0, "peer close_notify reflected Resume to its finished backend");
-        tlsserverCancelShapedOutputTimer(ls);
-        requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true),
-                      "peer close_notify could not drain accepted ciphertext");
-        requireServer(! tlsserverTryCompleteDeferredFinish(fixture.tls, fixture.line, ls),
-                      "peer close_notify left the frontend open after its ciphertext drained");
-    }
     requireServer(fixture.context.prev_finish == 1 && fixture.context.next_finish == 1 &&
                       fixture.context.captured_close_notify && fixture.context.captured_length == sizeof(plaintext) &&
                       memcmp(fixture.context.captured_plaintext, plaintext, sizeof(plaintext)) == 0 &&
                       fixture.context.next_resume == 0 && serverStateIsZero(&fixture),
                   "peer close_notify lost response bytes, reciprocal alert, or final frontend Finish");
-    requireServer(lineIsAlive(fixture.line) != kill_on_finish, "server continued after frontend owner death");
+    requireServer(! lineIsAlive(fixture.line) && fixture.loops[0]->ntimers == 0,
+                  "peer close_notify returned before owner destruction or timer retirement");
     serverFixtureTeardown(&fixture);
 }
 
@@ -903,21 +945,27 @@ static void testServerPeerCloseNotifyWithoutProtectedBranch(void)
     serverFixtureTeardown(&fixture);
 }
 
-static void testServerPeerCloseNotifySurvivesFrontendClose(bool kill_owner)
+static void testServerPeerCloseNotifySurvivesFrontendClose(bool shape_records)
 {
     server_delay_fixture_t fixture;
-    serverFixtureSetupWithShaping(&fixture, false);
+    serverFixtureSetupWithShaping(&fixture, shape_records);
+    if (shape_records)
+    {
+        static const uint8_t plaintext[] = "accepted-before-wire-close";
+        tlsserver_lstate_t  *ls          = lineGetState(fixture.line, fixture.tls);
+        requireServer(tlsserverEncryptAndSendApplicationData(
+                          fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, plaintext, sizeof(plaintext))),
+                      "server could not queue ciphertext before reentrant wire close");
+    }
     fixture.context.finish_on_prev_payload = true;
-    fixture.context.kill_on_close_callback = kill_owner;
     tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
     requireServer(fixture.context.next_finish == 1 && fixture.context.prev_finish == 0 &&
-                      fixture.context.prev_payload == 1 && serverStateIsZero(&fixture) &&
-                      lineIsAlive(fixture.line) != kill_owner,
+                      fixture.context.prev_payload == 1 && serverStateIsZero(&fixture) && ! lineIsAlive(fixture.line),
                   "peer close_notify continued through reentrant source Finish or reflected closure");
     serverFixtureTeardown(&fixture);
 }
 
-static void testServerPeerCloseNotifyFatalWhileDeferred(void)
+static void testServerPeerCloseNotifyFatalDuringFinalOutput(void)
 {
     static const uint8_t   plaintext[] = "accepted-before-terminal-failure";
     server_delay_fixture_t fixture;
@@ -925,14 +973,13 @@ static void testServerPeerCloseNotifyFatalWhileDeferred(void)
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     requireServer(tlsserverEncryptAndSendApplicationData(
                       fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, plaintext, sizeof(plaintext))),
-                  "server could not queue output before deferred peer-close failure");
+                  "server could not queue output before final-write failure");
+    fixture.context.fatal_on_prev_payload = true;
     tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, serverMakePeerCloseNotify(&fixture));
-    requireServer(ls->downstream_finish_deferred && ls->shaping_output_timer != NULL &&
-                      fixture.context.next_finish == 1 && fixture.context.prev_finish == 0,
-                  "server did not defer peer-close completion before terminal failure");
-    tlsserverCloseLineFatal(fixture.tls, fixture.line);
-    requireServer(fixture.context.next_finish == 1 && fixture.context.prev_finish == 1 && serverStateIsZero(&fixture),
-                  "terminal failure during peer close_notify stranded the frontend or finished the backend twice");
+    requireServer(! lineIsAlive(fixture.line) && fixture.context.next_finish == 1 && fixture.context.prev_finish == 1 &&
+                      fixture.context.prev_payload == 1 && fixture.loops[0]->ntimers == 0 &&
+                      serverStateIsZero(&fixture),
+                  "fatal final-write reentry stranded the frontend, reflected Finish or leaked output");
     serverFixtureTeardown(&fixture);
 }
 
@@ -1019,16 +1066,18 @@ int main(void)
     testServerRetiredCloseNotifyOrdering();
     testServerPausedRetiredCloseNotifyFinishes();
     testServerCombinesWireAndShapingPressure();
-    testServerDeferredFinishSuppressesIncomingPayload();
+    testServerSynchronousFinishSuppressesIncomingPayload();
+    testServerDueTimerFinishRetiresExactLine(false);
+    testServerDueTimerFinishRetiresExactLine(true);
     testServerReadyDrainContinuesThroughReentrantPause();
     testServerPeerFinishSuppressesBackpressureCallbacks();
-    testServerPeerCloseNotifyFinishes(false, 0, false, true);
-    testServerPeerCloseNotifyFinishes(true, 0, true, false);
-    testServerPeerCloseNotifyFinishes(true, 1000, true, false);
+    testServerPeerCloseNotifyFinishes(false, 0, false);
+    testServerPeerCloseNotifyFinishes(true, 0, true);
+    testServerPeerCloseNotifyFinishes(true, 1000, true);
     testServerPeerCloseNotifyWithoutProtectedBranch();
     testServerPeerCloseNotifySurvivesFrontendClose(false);
     testServerPeerCloseNotifySurvivesFrontendClose(true);
-    testServerPeerCloseNotifyFatalWhileDeferred();
+    testServerPeerCloseNotifyFatalDuringFinalOutput();
     testServerReentrantCloseNotifySuppressesDecryptedPayload();
     testServerKeyUpdateFlushSurvivesReentrantCloseNotify();
     wCryptoGlobalCleanup();

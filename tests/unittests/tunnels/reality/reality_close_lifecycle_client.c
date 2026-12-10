@@ -130,6 +130,7 @@ typedef struct client_lifecycle_context_s
     char           events[16];
     size_t         events_len;
     bool           kill_on_payload;
+    bool           owner_finish_on_payload;
     bool           reenter_peer_close;
     bool           send_data_after_close;
     bool           advance_kind_after_confirm;
@@ -482,6 +483,23 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (context->kill_on_payload)
     {
         tunnelPrevDownStreamFinish(t, l);
+        requireClient(! lineIsAlive(l), "client nested wire Finish deferred exact owner notification");
+    }
+    if (context->owner_finish_on_payload)
+    {
+        realityclientHandleUpstreamFinish(context->reality, l);
+        requireClient(lineIsAlive(l), "client destroyed the borrowed line during owner-initiated Finish");
+        requireClient(strcmp(context->events, "PU") == 0,
+                      "client nested owner Finish deferred or reflected its wire notification");
+        lineDestroy(l);
+    }
+    if (context->kill_on_payload || context->owner_finish_on_payload)
+    {
+        const uint8_t *state = lineGetState(l, context->reality);
+        for (uint32_t i = 0; i < context->reality->lstate_size; ++i)
+        {
+            requireClient(state[i] == 0, "client nested Finish returned before local state retirement");
+        }
     }
 }
 
@@ -1090,6 +1108,17 @@ static void testClientTerminalReentry(void)
                   "client fatal terminal re-entry emitted duplicate callbacks");
     requireClient(fixture.context.observed_alert == kRealityV2AlertBadRecordMac,
                   "client orderly close displaced an in-progress fatal alert");
+    clientFixtureDestroy(&fixture);
+}
+
+static void testClientOwnerFinishDuringFinalPayload(void)
+{
+    client_lifecycle_fixture_t fixture;
+    clientFixtureInitialize(&fixture);
+    fixture.context.owner_finish_on_payload = true;
+    realityclientFailAuthenticated(fixture.reality, fixture.line);
+    requireClient(! lineIsAlive(fixture.line) && strcmp(fixture.context.events, "PU") == 0,
+                  "client final alert continued after the owner's synchronous terminal close");
     clientFixtureDestroy(&fixture);
 }
 
@@ -1752,6 +1781,7 @@ void realityTestClientCloseLifecycle(void)
     testClientCompletionDrainsThroughAdvisoryPause(5);
     testClientCompletionDrainsThroughAdvisoryPause(6);
     testClientTerminalReentry();
+    testClientOwnerFinishDuringFinalPayload();
     testClientFastRandomIsIndependentOfOsProvider();
     testClientHandoffRequestAndQueue();
     testClientNestedAckIsDeferredDuringCoverConsume();

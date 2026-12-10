@@ -834,37 +834,43 @@ void realityclientCloseLineBidirectional(tunnel_t *t, line_t *l)
     lineUnref(l);
 }
 
+static void realityclientFinishOpenSides(tunnel_t *t, line_t *l, realityclient_lstate_t *ls)
+{
+    const bool close_next = ! ls->next_finished;
+    const bool close_prev = ! ls->prev_finished;
+    realityclientLinestateDestroy(ls);
+
+    if (close_next)
+    {
+        tunnelNextUpStreamFinish(t, l);
+        if (! lineIsAlive(l))
+        {
+            return;
+        }
+    }
+    if (close_prev)
+    {
+        tunnelPrevDownStreamFinish(t, l);
+    }
+}
+
 static void realityclientFinishFromSide(tunnel_t *t, line_t *l, bool received_prev_finish)
 {
     lineRef(l);
     realityclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_closing)
-    {
-        /* The frame sending the final alert will finish each side still open. */
-        if (received_prev_finish)
-        {
-            ls->prev_finished = true;
-        }
-        else
-        {
-            ls->next_finished = true;
-        }
-        lineUnref(l);
-        return;
-    }
-
-    ls->terminal_closing = true;
-    ls->phase            = kRealityClientPhaseTerminal;
-    realityclientLinestateDestroy(ls);
-
     if (received_prev_finish)
     {
-        tunnelNextUpStreamFinish(t, l);
+        ls->prev_finished = true;
     }
     else
     {
-        tunnelPrevDownStreamFinish(t, l);
+        ls->next_finished = true;
     }
+    /* A Finish nested in the final alert must settle this exact line before
+     * returning; the outer sender retains only its physical reference. */
+    ls->terminal_closing = true;
+    ls->phase            = kRealityClientPhaseTerminal;
+    realityclientFinishOpenSides(t, l, ls);
     lineUnref(l);
 }
 
@@ -894,32 +900,21 @@ static void realityclientSendFatalAndClose(tunnel_t *t, line_t *l)
             tunnelNextUpStreamPayload(t, l, frame);
             if (! lineIsAlive(l))
             {
-                /* This close frame owns cleanup; terminal re-entry deliberately defers to it. */
-                realityclientLinestateDestroy(lineGetState(l, t));
                 lineUnref(l);
                 return;
             }
             ls = lineGetState(l, t);
+            if (! ls->terminal_closing)
+            {
+                /* Owner-originated Finish can retire this slot while its
+                 * creator's close frame still holds the logical line alive. */
+                lineUnref(l);
+                return;
+            }
         }
     }
 
-    bool close_next = ! ls->next_finished;
-    bool close_prev = ! ls->prev_finished;
-    realityclientLinestateDestroy(ls);
-
-    if (close_next)
-    {
-        tunnelNextUpStreamFinish(t, l);
-        if (! lineIsAlive(l))
-        {
-            lineUnref(l);
-            return;
-        }
-    }
-    if (close_prev)
-    {
-        tunnelPrevDownStreamFinish(t, l);
-    }
+    realityclientFinishOpenSides(t, l, ls);
     lineUnref(l);
 }
 

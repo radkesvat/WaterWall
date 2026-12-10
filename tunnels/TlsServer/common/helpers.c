@@ -478,12 +478,6 @@ static void tlsserverShapingOutputTimerCallback(wtimer_t *timer)
     }
 
     ls = lineGetState(l, t);
-    if (! tlsserverTryCompleteDeferredFinish(t, l, ls))
-    {
-        lineUnref(l);
-        return;
-    }
-
     if (! tlsserverScheduleShapedOutput(t, l, ls))
     {
         if (lineIsAlive(l))
@@ -548,25 +542,6 @@ bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
         ls->shaping_timer_failure_logged = true;
     }
     return tlsserverDrainShapedOutput(t, l, ls, true);
-}
-
-bool tlsserverTryCompleteDeferredFinish(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
-{
-    bool output_drained = tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output);
-    if (output_drained && ls->shaping_retired)
-    {
-        assert(ls->ssl != NULL);
-        output_drained = BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) == 0;
-    }
-
-    if (! ls->downstream_finish_deferred || ! output_drained)
-    {
-        return true;
-    }
-
-    tlsserverLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
-    return false;
 }
 
 bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
@@ -642,7 +617,9 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
         ls->shaping_state.maximum_queued_ciphertext_bytes = queued;
     }
 
-    bool force = queued >= kTlsRecordShapingQueueHardLimit;
+    /* Terminal handoff preserves FIFO and record bytes, but never waits for a
+     * shaping deadline after the cleartext side has finished. */
+    bool force = ls->upstream_finished || queued >= kTlsRecordShapingQueueHardLimit;
     if (! tlsserverDrainShapedOutput(t, l, ls, force))
     {
         return false;
@@ -982,6 +959,7 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l)
     }
 
     ls->upstream_finished = true;
+    tlsserverCancelShapedOutputTimer(ls);
 
     bool notified = tlsserverSendCloseNotify(t, l, ls);
     if (! lineIsAlive(l))
@@ -1002,23 +980,6 @@ void tlsserverFinishTlsOutput(tunnel_t *t, line_t *l)
         tlsserverPrintSSLState(ls->ssl);
         tlsserverLinestateDestroy(ls);
         tunnelPrevDownStreamFinish(t, l);
-        lineUnref(l);
-        return;
-    }
-
-    bool output_pending = ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output);
-    if (ls->shaping_retired)
-    {
-        assert(ls->ssl != NULL);
-        output_pending = BIO_ctrl_pending(SSL_get_wbio(ls->ssl)) != 0;
-    }
-    if (output_pending)
-    {
-        ls->downstream_finish_deferred = true;
-        if (ls->verbose)
-        {
-            LOGD("TlsServer: deferring downstream Finish until queued TLS ciphertext drains");
-        }
         lineUnref(l);
         return;
     }
@@ -1060,8 +1021,8 @@ void tlsserverCloseLineFatal(tunnel_t *t, line_t *l)
         }
     }
 
-    /* A pending graceful output close still has a live frontend. An actual
-     * frontend Finish destroys this TLS association before returning. */
+    /* Final TLS output may re-enter this terminal path while its frontend
+     * remains live. Raw frontend Finish retires the association synchronously. */
     if (lineIsAlive(l))
     {
         tunnelPrevDownStreamFinish(t, l);

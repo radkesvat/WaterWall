@@ -68,7 +68,6 @@ typedef struct tlsserver_lstate_s
     bool fallback_close_draining;
     bool prev_est_sent;
     bool upstream_finished;
-    bool downstream_finish_deferred;
     bool pending_branch_pause; /* Latest receiver Pause before selected branch Init. */
     bool prev_paused;
     bool shaping_producer_paused;
@@ -160,7 +159,6 @@ bool   tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force);
 bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);
-bool   tlsserverTryCompleteDeferredFinish(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverSendFallbackPayload(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf);

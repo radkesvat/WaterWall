@@ -277,10 +277,6 @@ bool mxbTlsServerForceReadyOutput(mxb_fixture_t *fixture)
         return false;
     }
     mxbRequire(output_ok, "TlsServer could not force-drain ready shaped output");
-    if (! tlsserverTryCompleteDeferredFinish(fixture->tls, fixture->child, ls))
-    {
-        return lineIsAlive(fixture->child);
-    }
     return true;
 }
 

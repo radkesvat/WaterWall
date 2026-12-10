@@ -282,9 +282,11 @@ local pressure cannot release a received Pause. Repeated received notifications 
 blocks them. Due ciphertext drains keep their existing timing and FIFO order without
 waiting for Resume; Pause does not cancel the release timer. After peer `close_notify` finishes the cleartext side, `TlsServer` sends no Payload, Pause, or Resume
 toward it; application bytes received later or already decrypted by an outer callback are discarded. On either peer
-`close_notify` or cleartext-side finish, already accepted server ciphertext and an unpadded `close_notify` drain before downstream
-`Finish`; a wire-side finish cancels and discards queued output and is propagated only toward cleartext. Timer allocation
-failure drains immediately in order.
+`close_notify` or cleartext-side finish, the pending shaping timer is canceled and already accepted server ciphertext
+followed by an unpadded `close_notify` is handed downstream synchronously before `Finish`. Terminal handoff bypasses any
+remaining record delay, including during advisory Pause; ordinary traffic keeps its configured shaping schedule. A
+wire-side finish cancels and discards queued output and is propagated only toward cleartext. Timer allocation failure
+drains immediately in order.
 
 After the configured application-record scope is consumed, the current shaping queue first drains completely so no later
 TLS record can overtake delayed ciphertext. While that ordering barrier is active, the node retains its local shaping
@@ -524,14 +526,17 @@ If the next node sends payload before the handshake is finished, `TlsServer` que
 
 #### Finish behavior
 
-For clean downstream closes, `TlsServer` sends a TLS `close_notify` alert when the handshake completed. Already
-accepted ciphertext drains before the alert, preserving any configured record delay even during advisory Pause.
-The node then destroys local TLS state and propagates WaterWall `Finish` downstream.
+`TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation. A clean downstream
+`Finish` synchronously hands already accepted ciphertext to the wire side, followed by a TLS `close_notify` alert when
+the handshake completed. It cancels the shaping timer and bypasses any remaining record delay during this final handoff,
+including during advisory Pause. Normal traffic still uses the configured record delays. The node then destroys local
+TLS state and propagates WaterWall `Finish` downstream before its handler returns. This handoff does not wait for peer
+acknowledgement or TCP delivery.
 
-Peer `close_notify` starts the same local graceful termination: `TlsServer` first sends upstream `Finish` once to the
-initialized cleartext branch, then sends its own `close_notify` and completes downstream `Finish` after queued output
-drains. It does not wait for the client to close TCP or for an idle timeout after retiring the cleartext branch. No
-further callbacks go toward that branch, and new application bytes are discarded during closure.
+Peer `close_notify` starts the same synchronous local graceful termination: `TlsServer` first sends upstream `Finish`
+once to the initialized cleartext branch, then sends its own `close_notify` after accepted ciphertext and completes
+downstream `Finish`. It does not wait for the client to close TCP or for an idle timeout after retiring the cleartext
+branch. No further callbacks go toward that branch, and reentrant application bytes are discarded during closure.
 
 Raw upstream `Finish` instead cancels pending output and destroys TLS state without sending an alert or reflecting
 callbacks toward the finished wire side. Raw fallback continues to relay the selected service's bytes and closure.

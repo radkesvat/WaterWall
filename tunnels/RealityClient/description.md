@@ -108,6 +108,11 @@ From takeover onward, upstream payload is AEAD-encrypted and framed as TLS appli
 
 Shutdown is role-specific. Before an authenticated TLS 1.3 ACK, local finish, cover TLS close, malformed cover input, or raw wire finish closes without a synthetic Reality alert. After handoff, a local upstream finish destroys Reality state and finishes only the wire side; it never synthesizes `close_notify`. An authenticated server `close_notify` is consumed without a response, then RealityClient immediately destroys its state and closes both still-open sides. It never waits for a later TCP FIN, so an authenticated peer cannot pin the connection open by withholding FIN. Authenticated record corruption detected locally is the client's only alert-producing path and emits at most one TLS-shaped fatal `bad_record_mac` before both sides close; a received fatal alert likewise closes both sides immediately without a response. No setting controls this policy.
 
+All these paths borrow the original normal line, including TLS handshake and takeover. A terminal WaterWall `Finish`
+received during the final alert handoff immediately retires local state and finishes the still-open direction before
+returning. A wire-side Finish reaches the line owner synchronously; an owner-side Finish never reflects back to it.
+The suspended alert sender stops when the exact line or its Reality association has retired.
+
 Reality automatically limits each application plaintext fragment to `16384` bytes and immediately splits larger WaterWall payload callbacks without buffering across callbacks. The visible takeover layout follows the negotiated cover TLS profile:
 
 - TLS 1.3 uses `Reality-AEAD(payload | encrypted inner type 0x17) | 16-byte tag`, with no visible nonce or prefix. The body is `payload + 17` bytes and reaches `16401` bytes for a full fragment.
