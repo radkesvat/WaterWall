@@ -882,12 +882,8 @@ typedef enum
     kSiblingTimerQuiesced,
 } server_sibling_mode_t;
 
-static void caseServerSiblingFinish(server_sibling_mode_t mode)
+static void installServerMiddle(void)
 {
-    twfSetCase(mode == kSiblingNormal ? "server Stripe defers sibling Finish and skips an already-finished line"
-               : mode == kSiblingAdmissionClosed ? "server Stripe drains siblings when close cannot queue a turn"
-                                                 : "server Stripe drains siblings when an admitted turn is quiesced");
-    setup(3);
     f.server_middle = tunnelCreate(NULL, 0, 0);
     twfRequire(f.server_middle != NULL, "failed to create the test transport middle");
     f.server_middle->fnInitU    = tunnelNextUpStreamInit;
@@ -898,6 +894,15 @@ static void caseServerSiblingFinish(server_sibling_mode_t mode)
     f.server_middle->fnFinD     = tunnelPrevDownStreamFinish;
     tunnelBind(f.server_transport, f.server_middle);
     tunnelBind(f.server_middle, f.server_wrapper);
+}
+
+static void caseServerSiblingFinish(server_sibling_mode_t mode)
+{
+    twfSetCase(mode == kSiblingNormal ? "server Stripe defers sibling Finish and skips an already-finished line"
+               : mode == kSiblingAdmissionClosed ? "server Stripe drains siblings when close cannot queue a turn"
+                                                 : "server Stripe drains siblings when an admitted turn is quiesced");
+    setup(3);
+    installServerMiddle();
     start(SIZE_MAX);
 
     f.original_server_close = f.lanes[1].server;
@@ -937,6 +942,83 @@ static void caseServerSiblingFinish(server_sibling_mode_t mode)
     teardown();
     twfRequire(f.lanes[0].server_finishes == 1 && f.lanes[2].server_finishes == 1 && f.backend_finishes == 1,
                "sibling close did not settle the surviving lanes and service exactly once");
+}
+
+static void caseServerExpectedTransportFinish(bool close_control)
+{
+    twfSetCase(close_control
+                   ? "server Stripe emits no pump callbacks and defers siblings when control lane closes after CLOSE"
+                   : "server Stripe emits no pump callbacks when a non-control lane closes after CLOSE");
+    setup(3);
+    installServerMiddle();
+    start(SIZE_MAX);
+
+    const size_t up_length   = 3 * 16384 + 17;
+    const size_t down_length = 2 * 16384 + 19;
+    sendPattern(true, up_length, 41);
+    sendPattern(false, down_length, 43);
+    pump(SIZE_MAX);
+    requirePattern(true, up_length, 41);
+    requirePattern(false, down_length, 43);
+
+    /* Deliver only the client's CLOSE so the server reaches remote_acked && close_sent
+     * without having received the client's final CLOSE_ACK yet. */
+    tunnelNextUpStreamFinish(f.application, f.client_main);
+    lineDestroy(f.client_main);
+    while (deliver(0, true, SIZE_MAX) || deliver(1, true, SIZE_MAX) || deliver(2, true, SIZE_MAX))
+        ;
+    twfRequire(f.backend_finishes == 1 && ! lineIsAlive(f.server_main) && f.lanes[0].server_finishes == 0 &&
+                   f.lanes[1].server_finishes == 0 && f.lanes[2].server_finishes == 0,
+               "fixture did not enter server expected transport Finish state");
+
+    size_t         dl_bytes[3]     = {f.lanes[0].download_bytes, f.lanes[1].download_bytes, f.lanes[2].download_bytes};
+    const unsigned backend_pauses  = f.backend_pauses;
+    const unsigned backend_resumes = f.backend_resumes;
+    const size_t   upload_length   = f.upload_length;
+
+    line_t *target          = close_control ? f.lanes[0].server : f.lanes[2].server;
+    f.original_server_close = close_control ? target : NULL;
+    f.server_close_active   = close_control;
+    tunnelNextUpStreamFinish(f.server_middle, target);
+    twfRequire(lineIsAlive(target), "server Stripe destroyed its borrowed transport");
+    for (unsigned i = 0; i < f.lane_count; ++i)
+        twfRequire(f.lanes[i].download_bytes == dl_bytes[i],
+                   "expected transport Finish emitted wire bytes inside stripePump");
+    twfRequire(f.backend_inits == 1 && f.backend_finishes == 1 && f.upload_length == upload_length &&
+                   f.backend_pauses == backend_pauses && f.backend_resumes == backend_resumes,
+               "expected transport Finish emitted backend callbacks inside stripePump");
+
+    tunnelPrevDownStreamFinish(f.server_middle, target);
+    f.server_close_active = false;
+    twfRequire(! lineIsAlive(target) && f.lanes[close_control ? 0 : 2].server_finishes == 1,
+               "expected transport Finish did not settle the closing lane");
+    if (close_control)
+    {
+        twfRequire(f.lanes[1].server_finishes == 0 && f.lanes[2].server_finishes == 0,
+                   "expected control close notified siblings before its originating close unwound");
+        for (unsigned turn = 0; turn < 10 && f.lanes[1].server_finishes == 0; ++turn)
+            discard wloopProcessEvents(f.env.loop, 2);
+        twfRequire(f.lanes[1].server_finishes == 1 && f.lanes[2].server_finishes == 1,
+                   "deferred control abort did not notify surviving sibling transports");
+    }
+    else
+    {
+        twfRequire(f.lanes[0].server_finishes == 0 && f.lanes[1].server_finishes == 0,
+                   "closing a non-control lane after CLOSE aborted the surviving control group");
+        /* Let the client receive CLOSE and send its CLOSE_ACK on lane zero before transport Finishes arrive. */
+        while (deliver(0, false, SIZE_MAX))
+            ;
+        twfRequire(deliver(0, true, SIZE_MAX), "expected client CLOSE_ACK on surviving control lane");
+    }
+
+    pump(SIZE_MAX);
+    twfRequire(f.app_finishes == 0 && f.backend_finishes == 1 && ! lineIsAlive(f.client_main) &&
+                   ! lineIsAlive(f.server_main),
+               "expected transport close altered application settlement");
+    teardown();
+    for (unsigned i = 0; i < f.lane_count; ++i)
+        twfRequire(f.lanes[i].server_finishes == 1 && ! lineIsAlive(f.lanes[i].server),
+                   "expected transport Finish did not settle every transport lane once");
 }
 
 static void caseCloseOvertakesData(bool upload)
@@ -1479,6 +1561,8 @@ static void runCases(void)
     caseServerSiblingFinish(kSiblingNormal);
     caseServerSiblingFinish(kSiblingAdmissionClosed);
     caseServerSiblingFinish(kSiblingTimerQuiesced);
+    caseServerExpectedTransportFinish(false);
+    caseServerExpectedTransportFinish(true);
     for (unsigned mode = 0; mode < 6; ++mode)
         caseInvalidJoin(mode);
     for (unsigned mode = 0; mode < 5; ++mode)
