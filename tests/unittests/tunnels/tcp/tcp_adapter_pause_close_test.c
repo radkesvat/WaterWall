@@ -769,6 +769,10 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
     makeCloseLoopbackSockets(sockets);
     tcp_progress_fixture_t fixture;
     progressSetupWithSockets(&fixture, false, sockets);
+    /* Match runtime wake preparation while the TCP descriptor is still open.
+     * A first dispatch after close could otherwise reuse its cached WIO slot
+     * for the wake descriptor, invalidating this fixture's socket observation. */
+    twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare loopback close fixture wakeup");
     configureCloseFixture(&fixture, linger_enabled);
     if (peer_write_shutdown)
     {
