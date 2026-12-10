@@ -18,8 +18,9 @@ void muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
             abortProgramNow(1);
         }
         const buffer_budget_cost_t pending = bufferbudgetGetUsage(&worker_state->pending_close_budget);
-        if (UNLIKELY(worker_state->deferred_closes.head != NULL || worker_state->deferred_closes.timer != NULL ||
-                     pending.bytes != 0 || pending.charge != 0))
+        if (UNLIKELY(worker_state->deferred_closes.head != NULL ||
+                     wloopDeferPending(&worker_state->deferred_closes.wakeup) || pending.bytes != 0 ||
+                     pending.charge != 0))
         {
             LOGF("MuxServer: destroy observed deferred close work on worker %u", wid);
             abortProgramNow(1);

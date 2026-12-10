@@ -718,7 +718,7 @@ static void caseWorkerStopSettlesDeferredParentLoss(bool timer_refused)
     requireLiveChildResources(&fixture, 2, "pending siblings lost their owned child resources early");
     muxserver_tstate_t       *ts     = tunnelGetState(fixture.mux);
     muxserver_worker_state_t *worker = &ts->worker_states[0];
-    twfRequire((worker->deferred_closes.timer == NULL) == timer_refused,
+    twfRequire((! wloopDeferPending(&worker->deferred_closes.wakeup)) == timer_refused,
                "fixture did not exercise the requested timer admission outcome");
     const size_t queued_charge = 2U * pooledBufferCharge(&fixture, true);
     requireEqualCharge(bufferqueueGetCharge(&paused_child->pending_child_data),

@@ -84,18 +84,19 @@ typedef struct halfduplexserver_lstate_s
 
     halfduplex_pair_id_t pair_id;
     // Only the owned main line attaches/owns startup resources.
-    sbuf_t         *startup_initial;
-    buffer_pool_t  *startup_pool;
-    buffer_budget_t startup_budget;
-    buffer_queue_t  startup_pending;
-    bool            startup_active;
-    bool            startup_initializing;
-    bool            startup_dispatching;
-    bool            next_paused;
-    bool            source_paused;
-    bool            close_start_pending;
-    unsigned        handoff_depth;
-    close_drain_t   close_drain;
+    sbuf_t          *startup_initial;
+    buffer_pool_t   *startup_pool;
+    buffer_budget_t  startup_budget;
+    buffer_queue_t   startup_pending;
+    bool             startup_active;
+    bool             startup_initializing;
+    bool             startup_dispatching;
+    bool             next_paused;
+    bool             source_paused;
+    bool             close_start_pending;
+    unsigned         handoff_depth;
+    close_drain_t    close_drain;
+    wloop_deferred_t close_deferred;
 } halfduplexserver_lstate_t;
 
 typedef struct halfduplexserver_detached_upload_s

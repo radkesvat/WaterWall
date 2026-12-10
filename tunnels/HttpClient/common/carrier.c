@@ -128,11 +128,9 @@ void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     httpclient_tstate_t       *ts       = tunnelGetState(t);
     httpclient_worker_state_t *ws       = &ts->workers[wid];
     const bool                 graceful = context != NULL && context->close_policy == kWwLifecycleCloseGraceful;
-    if (ws->split_close_timer != NULL)
-    {
-        wtimerDelete(ws->split_close_timer);
-        ws->split_close_timer = NULL;
-    }
+    ws->split_stopping                  = true;
+    if (wloopDeferPending(&ws->split_close_deferred))
+        discard wloopDeferCancel(getWorkerLoop(wid), &ws->split_close_deferred);
     while (ws->owned_lines != NULL)
     {
         httpclientSplitDrainCloses(ws, graceful);

@@ -25,6 +25,8 @@ static line_t *muxDeferredCloseTake(mux_deferred_closes_t *queue, mux_deferred_c
 {
     line_t *line = item->line;
     assert(line != NULL && lineIsOnCurrentWorker(line));
+    if (queue->batch_end == item)
+        queue->batch_end = item->prev;
     if (item->prev != NULL)
         item->prev->next = item->next;
     else
@@ -43,33 +45,32 @@ void muxDeferredCloseRemove(mux_deferred_closes_t *queue, mux_deferred_close_t *
         return;
 
     lineUnref(muxDeferredCloseTake(queue, item));
-    if (queue->head == NULL && queue->timer != NULL)
-    {
-        wtimerDelete(queue->timer);
-        queue->timer = NULL;
-    }
+    if (queue->head == NULL && wloopDeferPending(&queue->wakeup))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
 static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, wloop_t *loop, bool stopping)
 {
     assert(! queue->running);
-    queue->running = true;
-    while (queue->head != NULL && (stopping || (! queue->quiesced && wloopNormalDispatchAllowed(loop))))
+    queue->running   = true;
+    queue->batch_end = queue->tail;
+    while (queue->head != NULL &&
+           (stopping || (queue->batch_end != NULL && ! queue->quiesced && wloopNormalDispatchAllowed(loop))))
     {
         line_t *line = muxDeferredCloseTake(queue, queue->head);
         if (lineIsAlive(line))
             queue->deliver(queue->tunnel, line, stopping);
         lineUnref(line);
     }
-    queue->running = false;
+    queue->batch_end = NULL;
+    queue->running   = false;
 }
 
-static void muxDeferredClosesOnTimer(wtimer_t *timer)
+static void muxDeferredClosesOnWake(void *userdata)
 {
-    mux_deferred_closes_t *queue = weventGetUserdata(timer);
-    assert(queue->timer == timer);
-    queue->timer = NULL;
-    muxDeferredClosesDrain(queue, weventGetLoop(timer), false);
+    mux_deferred_closes_t *queue = userdata;
+    muxDeferredClosesDrain(queue, getCurrentWorkerLoop(), false);
+    muxDeferredClosesSchedule(queue, queue->tunnel, getCurrentWorkerWID(), queue->deliver);
 }
 
 void muxDeferredClosesSchedule(mux_deferred_closes_t *queue, tunnel_t *t, wid_t wid, MuxDeferredCloseFn deliver)
@@ -78,24 +79,19 @@ void muxDeferredClosesSchedule(mux_deferred_closes_t *queue, tunnel_t *t, wid_t 
     assert(queue->tunnel == NULL || (queue->tunnel == t && queue->deliver == deliver));
     queue->tunnel  = t;
     queue->deliver = deliver;
-    if (queue->head == NULL || queue->timer != NULL || queue->running || queue->quiesced)
+    if (queue->head == NULL || wloopDeferPending(&queue->wakeup) || queue->running || queue->quiesced)
         return;
 
     wloop_t *loop = getWorkerLoop(wid);
     assert(loop != NULL);
-    queue->timer = wtimerAddDeadline(loop, muxDeferredClosesOnTimer, 1);
-    if (queue->timer != NULL)
-        weventSetUserData(queue->timer, queue);
+    discard wloopDefer(loop, &queue->wakeup, muxDeferredClosesOnWake, queue);
 }
 
 void muxDeferredClosesQuiesce(mux_deferred_closes_t *queue)
 {
     queue->quiesced = true;
-    if (queue->timer != NULL)
-    {
-        wtimerDelete(queue->timer);
-        queue->timer = NULL;
-    }
+    if (wloopDeferPending(&queue->wakeup))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
 void muxDeferredClosesStop(mux_deferred_closes_t *queue)

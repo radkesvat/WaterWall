@@ -196,11 +196,13 @@ static void fixtureTeardown(httpserver_split_callback_fixture_t *fixture)
 
 static void dispatchSplitClose(httpserver_split_callback_fixture_t *fixture)
 {
-    for (unsigned i = 0; i < 4 && wloopNTimers(fixture->env.loop) != 0; ++i)
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    for (unsigned i = 0; i < 4 && wloopDeferPending(&ts->split_workers[0].close_deferred); ++i)
     {
-        twfRequire(wloopProcessEvents(fixture->env.loop, 5) >= 0, "split close dispatch failed");
+        twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "split close dispatch failed");
     }
-    twfRequire(wloopNTimers(fixture->env.loop) == 0, "split close timer did not settle");
+    twfRequire(! wloopDeferPending(&ts->split_workers[0].close_deferred) && wloopNTimers(fixture->env.loop) == 0,
+               "split close continuation did not settle");
 }
 
 static line_t *createObservedTransport(httpserver_split_callback_fixture_t *fixture)
@@ -721,7 +723,10 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
         capture.originating_close = false;
         twfRequire(lineIsAlive(main) && capture.download_finishes == 0,
                    "upload Finish closed another line while its callback was active");
-        twfRequire(wloopNTimers(fixture.env.loop) == ! timer_refused, "unexpected split timer admission result");
+        httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+        twfRequire(wloopDeferPending(&ts->split_workers[0].close_deferred) == ! timer_refused &&
+                       wloopNTimers(fixture.env.loop) == 0,
+                   "unexpected split continuation admission result");
         if (! timer_refused)
             twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
         tunnelPrevDownStreamPause(fixture.next, main);

@@ -110,7 +110,7 @@ struct stripe_session_s
     buffer_budget_reservation_t tx_reservation;
     local_idle_item_t          *setup_deadline;
     local_idle_item_t          *drain_deadline;
-    wtimer_t                   *finish_timer;
+    wloop_deferred_t            finish_deferred;
     uint64_t                    tx_accepted;
     uint64_t                    tx_offset;
     uint64_t                    tx_index;
@@ -272,7 +272,7 @@ static void stripeNotifyRetiredLine(tunnel_t *t, line_t **slot, stripe_line_role
 
 static void stripeDrainFinish(stripe_session_t *s)
 {
-    assert(currentThreadOwnsWorker(s->wid) && s->closed && ! s->finish_timer);
+    assert(currentThreadOwnsWorker(s->wid) && s->closed && ! wloopDeferPending(&s->finish_deferred));
     for (unsigned i = 0; i < s->count; ++i)
         stripeNotifyRetiredLine(s->tunnel, &s->lanes[i], kStripeTransportLine);
     stripeNotifyRetiredLine(s->tunnel, &s->application, kStripeApplicationLine);
@@ -291,12 +291,9 @@ static void stripeDrainFinish(stripe_session_t *s)
     stripeUnref(s); /* inventory */
 }
 
-static void stripeFinishTimer(wtimer_t *timer)
+static void stripeFinishDeferred(void *userdata)
 {
-    stripe_session_t *s = weventGetUserdata(timer);
-    assert(s->finish_timer == timer);
-    s->finish_timer = NULL;
-    stripeDrainFinish(s);
+    stripeDrainFinish(userdata);
 }
 
 static void stripeAbort(stripe_session_t *s, const char *reason)
@@ -338,12 +335,10 @@ static void stripeAbort(stripe_session_t *s, const char *reason)
     /* A server transport can send Finish upstream before closing its owner
      * downstream. Finishing another lane may cause that owner to call back
      * into the first transport. Let the owner loop unwind before notifying
-     * siblings. Worker Stop drains the inventory if the timer cannot run. */
+     * siblings. Worker Stop drains the inventory if the continuation cannot run. */
     if (! s->worker->quiesced)
     {
-        s->finish_timer = wtimerAddDeadline(getWorkerLoop(s->wid), stripeFinishTimer, 1);
-        if (s->finish_timer)
-            weventSetUserData(s->finish_timer, s);
+        discard wloopDefer(getWorkerLoop(s->wid), &s->finish_deferred, stripeFinishDeferred, s);
     }
 }
 
@@ -1252,11 +1247,8 @@ static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
         localidletableQuiesce(w->timers);
     for (stripe_session_t *s = w->head; s; s = s->next)
     {
-        if (s->finish_timer)
-        {
-            wtimerDelete(s->finish_timer);
-            s->finish_timer = NULL;
-        }
+        if (wloopDeferPending(&s->finish_deferred))
+            discard wloopDeferCancel(getWorkerLoop(wid), &s->finish_deferred);
     }
 }
 

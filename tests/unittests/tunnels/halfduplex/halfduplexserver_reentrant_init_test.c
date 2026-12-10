@@ -85,12 +85,9 @@ typedef struct halfduplexserver_fixture_s
     transport_close_case_t close_case;
     bool                   closed_upload_ref_held;
     bool                   in_service_finish;
-    LineTaskFnNoBuf        scheduled_close;
 } halfduplexserver_fixture_t;
 
 static halfduplexserver_fixture_t *g_fixture = NULL;
-static bool                        g_protocol_schedule_mode;
-static bool                        g_protocol_real_scheduler;
 
 typedef struct pending_rendezvous_probe_s
 {
@@ -157,12 +154,10 @@ static WTHREAD_ROUTINE(pendingClaimThreadMain)
     return 0;
 }
 
-line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel);
-line_task_submit_result_e __real_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel);
-sbuf_t                   *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
-sbuf_t                   *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
+bool    __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata);
+bool    __real_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata);
+sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
+sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
 
 sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2)
 {
@@ -182,35 +177,21 @@ sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t 
     return merged;
 }
 
-line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel)
+bool __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata)
 {
-    if (g_fixture == NULL)
+    if (g_fixture != NULL)
     {
-        twfRequire(g_protocol_schedule_mode, "HalfDuplexServer scheduled a close outside an active fixture");
-        twfRequire(line != NULL, "HalfDuplexServer scheduled a NULL transport close");
-        twfRequire(on_cancel == NULL, "HalfDuplexServer unexpectedly requested cancellation notification");
-        if (g_protocol_real_scheduler)
-            return __real_lineScheduleTask(line, task, t, on_cancel);
-        return kLineTaskSubmitRejectedSettled;
+        halfduplexserver_fixture_t *fixture = g_fixture;
+        halfduplexserver_lstate_t  *ls      = lineGetState(fixture->upload_line, fixture->upload_tunnel);
+        twfRequire(userdata == ls && item == &ls->close_deferred, "scheduled the wrong upload ingress");
+        twfRequireEqualU32(twfLineRefCount(fixture->upload_line),
+                           3,
+                           "the upload transport was not retained across the re-entrant main Init");
+        ++fixture->scheduled_closes;
+        if (fixture->close_case == kTransportCloseRefused)
+            return false;
     }
-
-    halfduplexserver_fixture_t *fixture = g_fixture;
-    twfRequire(fixture != NULL, "HalfDuplexServer scheduled a close outside the active fixture");
-    twfRequire(line == fixture->upload_line, "HalfDuplexServer scheduled the wrong transport for closure");
-    twfRequire(t == fixture->upload_tunnel, "scheduled close selected the wrong upload ingress");
-    twfRequireEqualU32(
-        twfLineRefCount(line), 3, "the upload transport was not retained across the re-entrant main Init");
-    twfRequire(on_cancel == NULL, "HalfDuplexServer unexpectedly requested cancellation notification");
-    ++fixture->scheduled_closes;
-    lineRef(line);
-    if (fixture->close_case == kTransportCloseRefused)
-    {
-        lineUnref(line);
-        return kLineTaskSubmitRejectedSettled;
-    }
-    fixture->scheduled_close = task;
-    return kLineTaskSubmitAcceptedAsync;
+    return __real_wloopDefer(loop, item, run, userdata);
 }
 
 static void transportOwnerDownstreamFinish(tunnel_t *prev, line_t *line)
@@ -445,11 +426,16 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
                        "intro buffers and materialized outputs were not recycled exactly once");
     twfRequire(lineIsAlive(fixture.upload_line) != refused,
                "the upload transport had the wrong logical-life result after task admission");
-    twfRequireEqualU32(twfLineRefCount(fixture.upload_line),
-                       refused ? 1 : 2,
-                       "HalfDuplexServer leaked its upload transport reference");
+    twfRequireEqualU32(
+        twfLineRefCount(fixture.upload_line), 1, "HalfDuplexServer leaked its upload transport reference");
 
     tunnel_t *upload_ingress = fixture.upload_tunnel;
+    if (! refused)
+    {
+        lineRef(fixture.upload_line); /* Independent observer, not scheduler ownership. */
+        halfduplexserver_lstate_t *ls = lineGetState(fixture.upload_line, upload_ingress);
+        twfRequire(wloopDeferPending(&ls->close_deferred), "accepted transport close has no continuation");
+    }
     if (close_case == kTransportCloseSuperseded)
     {
         /* An upstream middle can retire its downstream attachment before the transport owner closes. */
@@ -458,15 +444,13 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
     }
     if (! refused)
     {
-        twfRequire(fixture.scheduled_close != NULL, "accepted transport close has no task");
         if (close_case == kTransportCloseCanceled)
             halfduplexserverQuiesceDrains(fixture.halfduplex, 0, NULL);
         else
-            fixture.scheduled_close(upload_ingress, fixture.upload_line);
-        lineUnref(fixture.upload_line);
+            twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0, "deferred close did not dispatch");
         if (close_case == kTransportCloseCanceled)
         {
-            /* A canceled queued task settles its reference before the pending close drains. */
+            /* Cancel the wakeup; Stop still owns the pending Finish. */
             halfduplexserverStopDrains(fixture.halfduplex, 0, NULL);
         }
     }
@@ -474,6 +458,8 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
     twfRequireEqualText(fixture.trace.seq, notified ? "eeIff" : "eeIf", "upload Finish was lost or reflected");
     twfRequire(lineIsAlive(fixture.upload_line) != notified, "upload transport had the wrong terminal owner");
     twfRequireLineStateZeroed(fixture.upload_line, upload_ingress, "upload retirement left a live association");
+    if (! refused)
+        lineUnref(fixture.upload_line);
     fixtureTeardown(&fixture);
 }
 
@@ -663,8 +649,7 @@ static void protocolFixtureSetup(halfduplexserver_protocol_fixture_t *fixture)
     tunnelchainFinalize(fixture->chain);
     fixture->halfduplex->chain = fixture->chain;
 
-    g_protocol_fixture       = fixture;
-    g_protocol_schedule_mode = true;
+    g_protocol_fixture = fixture;
 }
 
 static line_t *protocolCreateTransport(halfduplexserver_protocol_fixture_t *fixture)
@@ -716,20 +701,16 @@ static void protocolCloseMain(halfduplexserver_protocol_fixture_t *fixture)
 
 static void protocolDispatchPendingTransport(halfduplexserver_protocol_fixture_t *fixture)
 {
-    close_clock_offset_us = 2000;
-    twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "pending transport Finish timer did not dispatch");
-    close_clock_offset_us = 0;
+    twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "pending transport Finish did not dispatch");
 }
 
 static void protocolDispatchServiceAndTransport(halfduplexserver_protocol_fixture_t *fixture)
 {
-    /* Starting a service drain can register a later transport Finish timer. */
+    /* Starting a service drain can register a later transport continuation. */
     for (unsigned turn = 1; turn <= 2; ++turn)
     {
-        close_clock_offset_us = 2000U * turn;
         twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "deferred close work did not dispatch");
     }
-    close_clock_offset_us = 0;
 }
 
 static void protocolFixtureTeardown(halfduplexserver_protocol_fixture_t *fixture)
@@ -757,8 +738,7 @@ static void protocolFixtureTeardown(halfduplexserver_protocol_fixture_t *fixture
         halfduplexserverTunnelDestroy(fixture->peer, wwLifecycleStartupRollback());
         tunnelDestroy(fixture->peer_prev);
     }
-    g_protocol_fixture       = NULL;
-    g_protocol_schedule_mode = false;
+    g_protocol_fixture = NULL;
     twfWorkerEnvTeardown(&fixture->env);
 }
 
@@ -1519,7 +1499,6 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     mutexInit(&f.env.worker.control_mutex);
     workerMessagesInit(&f.env.worker);
     twfRequire(workerMessagesOpenAdmission(&f.env.worker), "transport close worker admission did not open");
-    g_protocol_real_scheduler = true;
 
     order.upload   = protocolCreateTransport(&f);
     order.download = protocolCreateTransport(&f);
@@ -1534,7 +1513,7 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     lineRef(order.download);
 
     if (close_case == kTransportCloseRefused)
-        workerMessagesCloseAdmission(&f.env.worker);
+        twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close normal event admission");
 
     // The upload middle closes from an internal failure. Send Finish up first
     // while the same upload is still attached to its paired owner below.
@@ -1547,8 +1526,11 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     twfRequire(! lineIsAlive(order.upload) && lineIsAlive(order.download) && f.transport_finish_count == 1,
                "paired owner did not retire only the finished upload");
     if (close_case != kTransportCloseRefused)
-        twfRequire(masterpoolGetCheckedOut(messages) == 1 && wloopNTimers(f.env.loop) == 0,
-                   "transport close was not queued on the owner worker");
+        twfRequire(wloopDeferPending(&((halfduplexserver_lstate_t *) lineGetState(order.download,
+                                                                                  protocolIngress(&f, order.download)))
+                                          ->close_deferred) &&
+                       masterpoolGetCheckedOut(messages) == 0 && wloopNTimers(f.env.loop) == 0,
+                   "transport close was not deferred locally without a message or timer");
 
     if (close_case == kTransportCloseCanceled)
     {
@@ -1561,8 +1543,8 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     }
     else if (close_case == kTransportCloseRefused)
     {
-        twfRequire(wloopNTimers(f.env.loop) == 1, "scheduler refusal did not arm a fallback timer");
-        protocolDispatchPendingTransport(&f);
+        twfRequire(wloopNTimers(f.env.loop) == 0, "scheduler refusal armed a fallback timer");
+        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
     }
     else
     {
@@ -1592,7 +1574,6 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     GSTATE.masterpool_messages = NULL;
     masterpoolMakeEmpty(messages);
     masterpoolDestroy(messages);
-    g_protocol_real_scheduler = false;
     protocolFixtureTeardown(&f);
     tunnelDestroy(f.paired_owner);
 }
@@ -1876,6 +1857,9 @@ static void caseEarlyTransportPressure(void)
                 twfRequire(transport_pressure.resumes == 1, "download Resume did not reach the primary application");
                 transport_pressure.close_on_pause = true;
                 halfduplexserverTunnelUpStreamPause(download, transport_pressure.download);
+                twfRequire(fixture.main_line == NULL && fixture.transport_finish_count == 1,
+                           "application close must defer the surviving sibling");
+                protocolDispatchPendingTransport(&fixture);
                 twfRequire(fixture.main_line == NULL && fixture.transport_finish_count == 2,
                            "application close during download Pause leaked a paired half");
                 protocolFixtureTeardown(&fixture);

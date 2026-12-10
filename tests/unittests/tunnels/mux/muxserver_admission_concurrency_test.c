@@ -18,6 +18,7 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "wevent.h"
 
+#include "wloop_internal.h"
 #include "wthread.h"
 
 enum
@@ -299,7 +300,7 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture)
                                            kMuxFrameLength * 2U,
                                            kMuxFrameLength * 2U);
         testWorkerBindWID(wid);
-        fixture->loops[wid] = wloopCreate(WLOOP_FLAG_AUTO_FREE, fixture->pools[wid], wid);
+        fixture->loops[wid] = wloopCreateWorker(WLOOP_FLAG_AUTO_FREE, fixture->pools[wid], wid);
         require(fixture->loops[wid] != NULL, "failed to create race worker loop");
         fixture->workers[wid]      = (worker_t) {.wid         = wid,
                                                  .loop        = fixture->loops[wid],

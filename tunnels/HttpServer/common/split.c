@@ -35,7 +35,7 @@ void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts)
     {
         const httpserver_split_worker_t *worker = &ts->split_workers[wid];
         if (UNLIKELY(! list_empty(&worker->main_lines) || ! list_empty(&worker->pending_close) ||
-                     worker->close_timer != NULL))
+                     wloopDeferPending(&worker->close_deferred)))
         {
             LOGF("HttpServer: split worker stopped with live close work");
             abortProgramNow(1);
@@ -648,10 +648,13 @@ static void splitCloseMain(tunnel_t *t, line_t *main_line, bool send_next_finish
     lineUnref(main_line);
 }
 
-static void splitRunPendingClose(struct list_head *pending)
+static void splitRunPendingClose(struct list_head *pending, wloop_t *loop)
 {
     while (! list_empty(pending))
     {
+        if (loop != NULL && UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+            break;
+
         httpserver_lstate_t *ls = list_first_entry(pending, httpserver_lstate_t, split_entry);
         tunnel_t            *t  = ls->tunnel;
         line_t              *l  = ls->line;
@@ -704,15 +707,15 @@ static void splitRunPendingClose(struct list_head *pending)
     }
 }
 
-static void splitCloseTimer(wtimer_t *timer)
+static void splitCloseDeferred(void *userdata)
 {
-    httpserver_split_worker_t *worker = weventGetUserdata(timer);
-    assert(worker->close_timer == timer);
-    worker->close_timer = NULL;
-    struct list_head pending;
+    httpserver_split_worker_t *worker = userdata;
+    struct list_head           pending;
     list_init(&pending);
     list_splice_init(&worker->pending_close, &pending);
-    splitRunPendingClose(&pending);
+    splitRunPendingClose(&pending, getCurrentWorkerLoop());
+    /* Stop must see older entries before any appended during this drain. */
+    list_splice_init(&pending, &worker->pending_close);
 }
 
 void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
@@ -745,13 +748,9 @@ void httpserverQueueClose(tunnel_t *t, line_t *l, httpserver_split_close_t how)
         list_add_tail(&ls->split_entry, &worker->pending_close);
     }
 
-    if (worker->close_timer == NULL && ! worker->stopping)
+    if (! wloopDeferPending(&worker->close_deferred) && ! worker->stopping)
     {
-        worker->close_timer = wtimerAddDeadline(getWorkerLoop(wid), splitCloseTimer, 1);
-        if (worker->close_timer != NULL)
-        {
-            weventSetUserData(worker->close_timer, worker);
-        }
+        discard wloopDefer(getWorkerLoop(wid), &worker->close_deferred, splitCloseDeferred, worker);
         /* Closed admission leaves the list for owner-worker Stop. */
     }
 }
@@ -780,11 +779,8 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
     assert(currentThreadOwnsWorker(wid) && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];
     worker->stopping                  = true;
-    if (worker->close_timer != NULL)
-    {
-        wtimerDelete(worker->close_timer);
-        worker->close_timer = NULL;
-    }
+    if (wloopDeferPending(&worker->close_deferred))
+        discard wloopDeferCancel(getWorkerLoop(wid), &worker->close_deferred);
 
     /* Stop begins outside an originating Finish. Own every remaining main
      * regardless of whether the transport owners have run their hooks. */
@@ -800,7 +796,7 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
         httpserverQueueClose(t, ls->split_upload_line, kHttpServerSplitCloseFinish);
         httpserverQueueClose(t, ls->line, kHttpServerSplitCloseFinish);
     }
-    splitRunPendingClose(&worker->pending_close);
+    splitRunPendingClose(&worker->pending_close, NULL);
 }
 
 static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)

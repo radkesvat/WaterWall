@@ -18,7 +18,8 @@ typedef struct mux_deferred_closes_s
 {
     mux_deferred_close_t *head;
     mux_deferred_close_t *tail;
-    wtimer_t             *timer;
+    mux_deferred_close_t *batch_end;
+    wloop_deferred_t      wakeup;
     tunnel_t             *tunnel;
     MuxDeferredCloseFn    deliver;
     bool                  running;

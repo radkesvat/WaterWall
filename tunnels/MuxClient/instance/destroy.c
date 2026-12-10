@@ -11,7 +11,8 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     {
         const buffer_budget_cost_t pending_loss =
             bufferbudgetGetUsage(&ts->worker_states[wid].pending_loss_queue_budget);
-        if (UNLIKELY(ts->worker_states[wid].deferred_closes.head != NULL || pending_loss.bytes != 0 ||
+        if (UNLIKELY(ts->worker_states[wid].deferred_closes.head != NULL ||
+                     wloopDeferPending(&ts->worker_states[wid].deferred_closes.wakeup) || pending_loss.bytes != 0 ||
                      pending_loss.charge != 0))
         {
             LOGF("MuxClient: destroy observed undelivered child notifications on worker %u", wid);

@@ -230,6 +230,13 @@ static void splitFixtureInitializeLine(tunnel_t *http, line_t *line, line_t *mai
     }
 }
 
+static void splitFixtureInitializeGroup(tunnel_t *http, line_t *main, line_t *upload, line_t *download)
+{
+    splitFixtureInitializeLine(http, main, main, upload, download, kHttpClientSplitRoleMain);
+    splitFixtureInitializeLine(http, upload, main, upload, download, kHttpClientSplitRoleUpload);
+    splitFixtureInitializeLine(http, download, main, upload, download, kHttpClientSplitRoleDownload);
+}
+
 static void splitFixtureInitializeWorker(httpclient_split_fixture_t *fixture)
 {
     httpclient_tstate_t *ts = tunnelGetState(fixture->http);
@@ -242,9 +249,9 @@ static void splitFixtureInitializeWorker(httpclient_split_fixture_t *fixture)
 static void splitFixtureDispatchCloses(httpclient_split_fixture_t *fixture)
 {
     twfRequire(! lineIsAlive(fixture->main_line), "split main owner left its line alive before deferred close");
-    twfRequire(wloopProcessEvents(fixture->env.loop, 10) >= 0, "split close timer dispatch failed");
-    twfRequire(fixture->worker.split_close_timer == NULL && list_empty(&fixture->worker.split_closes),
-               "split close timer did not settle the queued transports");
+    twfRequire(wloopProcessEvents(fixture->env.loop, 0) >= 0, "split close continuation dispatch failed");
+    twfRequire(! wloopDeferPending(&fixture->worker.split_close_deferred) && list_empty(&fixture->worker.split_closes),
+               "split close continuation did not settle the queued transports");
 }
 
 static void splitFixtureSetup(httpclient_split_fixture_t *fixture)
@@ -270,24 +277,7 @@ static void splitFixtureSetup(httpclient_split_fixture_t *fixture)
     fixture->upload_line   = twfLinePoolCreateLine(&fixture->transport_lines);
     fixture->download_line = twfLinePoolCreateLine(&fixture->transport_lines);
 
-    splitFixtureInitializeLine(fixture->http,
-                               fixture->main_line,
-                               fixture->main_line,
-                               fixture->upload_line,
-                               fixture->download_line,
-                               kHttpClientSplitRoleMain);
-    splitFixtureInitializeLine(fixture->http,
-                               fixture->upload_line,
-                               fixture->main_line,
-                               fixture->upload_line,
-                               fixture->download_line,
-                               kHttpClientSplitRoleUpload);
-    splitFixtureInitializeLine(fixture->http,
-                               fixture->download_line,
-                               fixture->main_line,
-                               fixture->upload_line,
-                               fixture->download_line,
-                               kHttpClientSplitRoleDownload);
+    splitFixtureInitializeGroup(fixture->http, fixture->main_line, fixture->upload_line, fixture->download_line);
 
     httpclient_split_observer_t *observer = tunnelGetState(fixture->next);
     *observer                             = (httpclient_split_observer_t) {
@@ -548,7 +538,7 @@ static void caseSplitDownloadFinishDefersUpload(bool upload_finishes)
 static void caseSplitShutdownSettlesDeferredClose(bool accepted)
 {
     twfSetCase(accepted ? "HttpClient quiescence hands accepted split closes to worker stop"
-                        : "HttpClient worker stop settles refused split close timer");
+                        : "HttpClient worker stop settles refused split close continuation");
 
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
@@ -559,15 +549,60 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
     observer->origin_active               = true;
     finishSplitMainFromOwner(fixture.prev, fixture.main_line);
     observer->origin_active = false;
-    twfRequire((fixture.worker.split_close_timer != NULL) == accepted && lineIsAlive(fixture.upload_line) &&
-                   lineIsAlive(fixture.download_line),
+    twfRequire((wloopDeferPending(&fixture.worker.split_close_deferred)) == accepted &&
+                   lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line),
                "split close settlement ran inside the main Finish");
 
     wloopCloseNormalAdmission(fixture.env.loop);
     wloopQuiesceNormalWork(fixture.env.loop);
     httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
     twfRequireEqualText(fixture.trace.seq, "PPPFF", "worker stop skipped or reordered pending final output");
-    twfRequire(wloopNTimers(fixture.env.loop) == 0, "worker stop retained the split close timer");
+    twfRequire(wloopNTimers(fixture.env.loop) == 0, "worker stop retained the split close continuation");
+    splitFixtureTeardown(&fixture);
+}
+
+static void closeAdmissionOnFirstSplitPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+{
+    twfNextPayload(next, line, buf);
+    if (twfTrace(next)->next_payload == 1)
+    {
+        twfRequire(wloopCloseNormalAdmission(getCurrentWorkerLoop()), "failed to close admission during final output");
+    }
+}
+
+static void caseSplitClosesHandOffToAbortiveStop(void)
+{
+    twfSetCase("HttpClient leaves unstarted split closes for abortive Stop");
+    httpclient_split_fixture_t fixture;
+    splitFixtureSetup(&fixture);
+    fixture.trace.capture    = NULL;
+    fixture.next->fnPayloadU = closeAdmissionOnFirstSplitPayload;
+    fixture.next->fnFinU     = twfNextFinish;
+
+    twf_line_pool_t second_lines;
+    twfLinePoolSetup(&second_lines, fixture.http->lstate_size, 3);
+    line_t *main     = twfLinePoolCreateLine(&second_lines);
+    line_t *upload   = twfLinePoolCreateLine(&second_lines);
+    line_t *download = twfLinePoolCreateLine(&second_lines);
+    splitFixtureInitializeGroup(fixture.http, main, upload, download);
+    lineRef(upload);
+    lineRef(download);
+
+    finishSplitMainFromOwner(fixture.prev, fixture.main_line);
+    finishSplitMainFromOwner(fixture.prev, main);
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0, "split close dispatch failed");
+    twfRequireEqualText(fixture.trace.seq, "PPPF", "split close drain ran more than its admitted entry");
+    twfRequire(! lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line) && lineIsAlive(upload) &&
+                   lineIsAlive(download),
+               "normal dispatch did not leave the unstarted lines for Stop");
+
+    wloopQuiesceNormalWork(fixture.env.loop);
+    httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
+    twfRequireEqualText(fixture.trace.seq, "PPPFFFF", "abortive Stop sent final output or missed a pending Finish");
+    twfRequire(! lineIsAlive(upload) && ! lineIsAlive(download), "Stop retained the second split pair");
+    lineUnref(upload);
+    lineUnref(download);
+    twfLinePoolTeardown(&second_lines);
     splitFixtureTeardown(&fixture);
 }
 
@@ -714,7 +749,7 @@ static void caseSplitRetiringDownloadRecyclesLateInput(void)
     finishSplitMainFromOwner(fixture.prev, fixture.main_line);
     twfRequire(! lineIsAlive(fixture.main_line), "main line remained alive after owner Finish");
     twfRequire(lineIsAlive(fixture.download_line), "download line died before deferred close");
-    twfRequire(fixture.worker.split_close_timer != NULL && ! list_empty(&fixture.worker.split_closes),
+    twfRequire(wloopDeferPending(&fixture.worker.split_close_deferred) && ! list_empty(&fixture.worker.split_closes),
                "split transports were not queued for deferred close");
     twfRequireEqualU32(fixture.trace.len, 0, "main Finish emitted callbacks before deferred close");
 
@@ -901,7 +936,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at)
     wloopQuiesceNormalWork(base->env.loop);
     base->http->onWorkerStop(base->http, 0, wwLifecycleStartupRollback());
     httpclient_tstate_t *ts = tunnelGetState(base->http);
-    twfRequire(ts->workers[0].owned_lines == NULL && ts->workers[0].split_close_timer == NULL &&
+    twfRequire(ts->workers[0].owned_lines == NULL && ! wloopDeferPending(&ts->workers[0].split_close_deferred) &&
                    list_empty(&ts->workers[0].split_closes),
                "startup cleanup retained HTTP owned work");
     if (lineIsAlive(base->main_line))
@@ -949,6 +984,7 @@ int main(void)
     caseSplitDownloadFinishDefersUpload(true);
     caseSplitShutdownSettlesDeferredClose(false);
     caseSplitShutdownSettlesDeferredClose(true);
+    caseSplitClosesHandOffToAbortiveStop();
     caseSplitShutdownClosesActiveTrio();
     TEST_RUN_CASE(caseSplitUploadFinishDuringDownloadInit);
     TEST_RUN_CASE(caseSplitPayloadDistinguishesUploadAndDownloadRoles);

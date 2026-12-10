@@ -71,14 +71,15 @@ typedef struct httpclient_worker_state_s
 {
     struct httpclient_lstate_s *owned_lines;
     struct list_head            split_closes;
-    wtimer_t                   *split_close_timer;
+    wloop_deferred_t            split_close_deferred;
+    bool                        split_stopping;
 } httpclient_worker_state_t;
 
 typedef struct httpclient_tstate_s
 {
-    httpclient_worker_state_t   *workers;
-    uint32_t                     close_drain_timeout_ms;
-    wid_t                        worker_count;
+    httpclient_worker_state_t *workers;
+    uint32_t                   close_drain_timeout_ms;
+    wid_t                      worker_count;
     nghttp2_session_callbacks *cbs;
     nghttp2_option            *ngoptions;
 

@@ -12,7 +12,7 @@ void httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     {
         assert(ts->workers[wid].owned_lines == NULL);
         assert(list_empty(&ts->workers[wid].split_closes));
-        assert(ts->workers[wid].split_close_timer == NULL);
+        assert(! wloopDeferPending(&ts->workers[wid].split_close_deferred));
     }
     memoryFree(ts->workers);
 

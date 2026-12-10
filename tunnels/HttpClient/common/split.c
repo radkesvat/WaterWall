@@ -102,11 +102,14 @@ static void httpclientSplitDestroyCreatedLine(tunnel_t *t, line_t *l, bool send_
     lineDestroy(l);
 }
 
-void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful)
+static void splitDrainCloses(struct list_head *pending, wloop_t *loop, bool graceful)
 {
-    while (! list_empty(&ws->split_closes))
+    while (! list_empty(pending))
     {
-        httpclient_lstate_t *ls = list_first_entry(&ws->split_closes, httpclient_lstate_t, split_close_node);
+        if (loop != NULL && UNLIKELY(! wloopNormalDispatchAllowed(loop)))
+            break;
+
+        httpclient_lstate_t *ls = list_first_entry(pending, httpclient_lstate_t, split_close_node);
         list_del_init(&ls->split_close_node);
         tunnel_t *t = ls->tunnel;
         line_t   *l = ls->line;
@@ -119,15 +122,20 @@ void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful)
     }
 }
 
-static void splitCloseTimer(wtimer_t *timer)
+void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful)
 {
-    tunnel_t                  *t   = weventGetUserdata(timer);
-    httpclient_tstate_t       *ts  = tunnelGetState(t);
-    const wid_t                wid = getLoopWorkerWID(weventGetLoop(timer));
-    httpclient_worker_state_t *ws  = &ts->workers[wid];
-    assert(ws->split_close_timer == timer);
-    httpclientSplitDrainCloses(ws, true);
-    ws->split_close_timer = NULL;
+    splitDrainCloses(&ws->split_closes, NULL, graceful);
+}
+
+static void splitCloseDeferred(void *userdata)
+{
+    httpclient_worker_state_t *ws = userdata;
+    struct list_head           pending;
+    list_init(&pending);
+    list_splice_init(&ws->split_closes, &pending);
+    splitDrainCloses(&pending, getCurrentWorkerLoop(), true);
+    /* Stop must see older entries before any appended during this drain. */
+    list_splice_init(&pending, &ws->split_closes);
 }
 
 static void splitQueueClose(tunnel_t *t, line_t *l, bool send_final_chunk)
@@ -145,13 +153,10 @@ static void splitQueueClose(tunnel_t *t, line_t *l, bool send_final_chunk)
     const wid_t                wid = lineGetWID(l);
     httpclient_worker_state_t *ws  = &ts->workers[wid];
     list_add_tail(&ls->split_close_node, &ws->split_closes);
-    if (ws->split_close_timer == NULL)
+    if (! ws->split_stopping && ! wloopDeferPending(&ws->split_close_deferred))
     {
-        /* Timer refusal means normal dispatch closed. Worker stop drains the same
-         * inventory after the active callback returns. Never close inline here. */
-        ws->split_close_timer = wtimerAddDeadline(getWorkerLoop(wid), splitCloseTimer, 1);
-        if (ws->split_close_timer != NULL)
-            weventSetUserData(ws->split_close_timer, t);
+        /* Refused admission leaves the close inventory for worker Stop. */
+        discard wloopDefer(getWorkerLoop(wid), &ws->split_close_deferred, splitCloseDeferred, ws);
     }
 }
 

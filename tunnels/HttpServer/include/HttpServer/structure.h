@@ -82,7 +82,7 @@ typedef struct httpserver_split_worker_s
 {
     struct list_head main_lines;
     struct list_head pending_close;
-    wtimer_t        *close_timer;
+    wloop_deferred_t close_deferred;
     bool             stopping;
 } httpserver_split_worker_t;
 
