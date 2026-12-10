@@ -399,6 +399,7 @@ static bool initializeNghttp2State(httpserver_tstate_t *ts)
         LOGF("HttpServer: nghttp2_session_callbacks_new failed");
         return false;
     }
+    httpserverTransportInitializeHttp2Callbacks(ts->cbs);
 
     if (nghttp2_option_new(&ts->ngoptions) != 0)
     {

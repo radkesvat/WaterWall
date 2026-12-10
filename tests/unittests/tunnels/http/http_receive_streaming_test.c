@@ -393,6 +393,7 @@ static void prepareHttp2(void)
     http_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "HTTP/2 callbacks allocation failed");
 #ifdef TEST_HTTP_CLIENT
+    httpclientTransportInitializeHttp2Callbacks(ts->cbs);
     ts->method = (char *) "POST";
     ts->path   = (char *) "/";
     ts->scheme = (char *) "http";
@@ -403,6 +404,7 @@ static void prepareHttp2(void)
     receiveBytes(response, sizeof(response));
     twfRequire(state()->h2_headers_received, "HTTP/2 response stream did not open");
 #else
+    httpserverTransportInitializeHttp2Callbacks(ts->cbs);
     ts->status_code = 200;
     twfRequire(httpserverTransportPrepareHttp2Session(f.http, f.line, state()), "HTTP/2 server preparation failed");
     state()->runtime_proto               = kHttpServerRuntimeHttp2;

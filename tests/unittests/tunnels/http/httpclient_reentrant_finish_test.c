@@ -736,6 +736,205 @@ static void caseSplitRetiringDownloadRecyclesLateInput(void)
     splitFixtureTeardown(&fixture);
 }
 
+typedef struct httpclient_startup_fixture_s
+{
+    httpclient_split_fixture_t base;
+    char                       wire[2048];
+    size_t                     wire_length;
+    unsigned                   finish_at;
+    bool                       in_init, injected, transport_finished;
+} httpclient_startup_fixture_t;
+
+static httpclient_startup_fixture_t *startup_fixture;
+
+static sbuf_t *startupPayload(line_t *line, const char *text)
+{
+    size_t  length = strlen(text);
+    sbuf_t *buf    = bufferpoolGetBestFit(lineGetBufferPool(line), (uint32_t) length, kHttpClientRequiredPaddingLeft);
+    sbufSetLength(buf, (uint32_t) length);
+    sbufWrite(buf, text, (uint32_t) length);
+    return buf;
+}
+
+static void startupEst(tunnel_t *prev, line_t *line)
+{
+    httpclient_startup_fixture_t *f = startup_fixture;
+    twfRequire(f->in_init, "HttpClient postponed the transport Est until after Init");
+    twfPrevEst(prev, line);
+    tunnelNextUpStreamPayload(prev, line, startupPayload(line, "first"));
+}
+
+static void startupInit(tunnel_t *next, line_t *line)
+{
+    httpclient_startup_fixture_t *f  = startup_fixture;
+    httpclient_lstate_t          *ls = lineGetState(line, next->prev);
+    twfNextInit(next, line);
+    if (ls->split_role == kHttpClientSplitRoleDownload)
+        f->base.download_line = line;
+    else
+        f->base.upload_line = line;
+    if (line != f->base.main_line)
+        lineRef(line);
+    f->in_init = true;
+    tunnelPrevDownStreamEst(next, line);
+    f->in_init = false;
+}
+
+static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
+{
+    httpclient_startup_fixture_t *f = startup_fixture;
+    twfRequire(! f->transport_finished || (f->finish_at == 3 && f->base.download_line != NULL),
+               "HttpClient sent startup output after the exact transport finished");
+    if (line == f->base.download_line)
+    {
+        lineReuseBuffer(line, buf);
+        return;
+    }
+    twfRequire(line == f->base.upload_line, "startup output used an unexpected line");
+    const bool body   = strstr(f->wire, "\r\n\r\n") != NULL;
+    size_t     length = sbufGetLength(buf);
+    twfRequire(length < sizeof(f->wire) - f->wire_length, "startup wire capture overflow");
+    memoryCopy(f->wire + f->wire_length, sbufGetRawPtr(buf), length);
+    f->wire_length += length;
+    f->wire[f->wire_length] = '\0';
+    lineReuseBuffer(line, buf);
+
+    if (! f->injected)
+    {
+        /* The two-byte seam makes this callback interrupt the request header. */
+        f->injected = true;
+        tunnelNextUpStreamPayload(f->base.prev, f->base.main_line, startupPayload(f->base.main_line, "later"));
+    }
+    if ((f->finish_at == 1 && ! body) || (f->finish_at == 2 && body))
+    {
+        f->transport_finished = true;
+        tunnelPrevDownStreamFinish(next, line);
+        twfRequire(! lineIsAlive(line), "startup receiver Finish did not settle the exact line before returning");
+        twfRequireLineStateZeroed(line, next->prev, "startup receiver Finish retained HTTP state");
+    }
+    else if (f->finish_at == 3 && ! body && ! f->transport_finished)
+    {
+        f->transport_finished = true;
+        tunnelNextUpStreamFinish(f->base.prev, f->base.main_line);
+        twfRequire(lineIsAlive(f->base.main_line), "startup source Finish destroyed a borrowed application");
+        twfRequireLineStateZeroed(f->base.main_line, f->base.http, "startup source Finish retained HTTP state");
+        lineDestroy(f->base.main_line);
+    }
+}
+
+static void caseStartupOrdering(bool split, unsigned finish_at)
+{
+    const char *finish_names[] = {"FIFO payload", "header peer Finish", "body peer Finish", "header source Finish"};
+    char        case_name[128];
+    snprintf(
+        case_name, sizeof(case_name), "HttpClient %s startup: %s", split ? "split" : "direct", finish_names[finish_at]);
+    twfSetCase(case_name);
+    httpclient_startup_fixture_t f   = {0};
+    startup_fixture                  = &f;
+    f.finish_at                      = finish_at;
+    httpclient_split_fixture_t *base = &f.base;
+    twfWorkerEnvSetup(&base->env, kTestLargeBufferSize, 96);
+    cJSON *settings = cJSON_Parse(split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
+                                        : "{\"host\":\"unit.test\",\"http-version\":1,\"method\":\"POST\"}");
+    twfRequire(settings != NULL, "invalid startup fixture settings");
+    static char node_name[] = "http-startup-test";
+    static char node_type[] = "HttpClient";
+    node_t      node        = {.name = node_name, .type = node_type, .node_settings_json = settings};
+    base->prev              = twfCreatePrevTunnel(&base->trace);
+    base->http              = httpclientTunnelCreate(&node);
+    base->next              = twfCreateNextTunnel(&base->trace);
+    twfRequire(base->http != NULL, "startup fixture construction failed");
+    base->prev->fnFinD     = finishSplitMainAtOwner;
+    base->prev->fnEstD     = startupEst;
+    base->next->fnInitU    = startupInit;
+    base->next->fnPayloadU = startupCapture;
+    tunnelBind(base->prev, base->http);
+    tunnelBind(base->http, base->next);
+    twfLinePoolSetup(&base->transport_lines, base->http->lstate_size, 4);
+    tunnel_chain_t *chain = memoryAllocateZero(sizeof(tunnel_chain_t) + sizeof(generic_pool_t *));
+    chain->workers_count  = 1;
+    chain->line_pools[0]  = base->transport_lines.pools[0];
+    base->http->chain     = chain;
+    base->main_line       = twfLinePoolCreateLine(&base->transport_lines);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(base->main_line), IP_PROTO_TCP);
+    lineRef(base->main_line);
+
+    httpclientTunnelUpStreamInit(base->http, base->main_line);
+
+    twfRequireEqualU32(base->trace.prev_est, 1, "startup did not forward the mapped Est exactly once");
+    twfRequire(f.injected, "startup did not exercise header-output reentry");
+    if (finish_at == 0)
+    {
+        twfRequire(lineIsAlive(base->main_line), "startup closed a valid application");
+        twfRequire(strncmp(f.wire, "POST ", 5) == 0, "HTTP body preceded its opening request header");
+        const char *body = strstr(f.wire, "\r\n\r\n");
+        twfRequire(body != NULL && strcmp(body + 4, "5\r\nfirst\r\n5\r\nlater\r\n") == 0,
+                   "startup payload interleaved with the header, remained queued, or lost FIFO order");
+    }
+    else
+    {
+        twfRequire(f.transport_finished, "startup did not exercise the requested terminal callback");
+        twfRequire(! lineIsAlive(base->main_line), "startup failure did not finish its application");
+        twfRequireEqualU32(base->trace.prev_finish,
+                           finish_at == 3 ? 0 : 1,
+                           "startup failure duplicated or reflected application Finish");
+        twfRequireEqualU32(base->trace.next_finish,
+                           finish_at == 3 && ! split ? 1 : 0,
+                           "startup failure duplicated or reflected transport Finish");
+    }
+
+    if (finish_at == 3)
+    {
+        const char *body = strstr(f.wire, "\r\n\r\n");
+        twfRequire(body == NULL || body[4] == '\0', "source Finish allowed queued body output after retirement");
+        if (split)
+        {
+            httpclient_lstate_t *upload_ls = lineGetState(base->upload_line, base->http);
+            twfRequire(upload_ls->split_retiring && ! upload_ls->split_send_final_chunk,
+                       "partial opening header scheduled an invalid final chunk");
+        }
+        else
+            twfRequire(f.wire_length == 2, "source Finish appended output to a partial opening header");
+    }
+
+    wloopCloseNormalAdmission(base->env.loop);
+    wloopQuiesceNormalWork(base->env.loop);
+    base->http->onWorkerStop(base->http, 0, wwLifecycleStartupRollback());
+    httpclient_tstate_t *ts = tunnelGetState(base->http);
+    twfRequire(ts->workers[0].owned_lines == NULL && ts->workers[0].split_close_timer == NULL &&
+                   list_empty(&ts->workers[0].split_closes),
+               "startup cleanup retained HTTP owned work");
+    if (lineIsAlive(base->main_line))
+    {
+        tunnelNextUpStreamFinish(base->prev, base->main_line);
+        lineDestroy(base->main_line);
+    }
+    twfRequireLineStateZeroed(base->main_line, base->http, "startup cleanup retained application state");
+    twfRequireEqualU32(twfLineRefCount(base->main_line), 1, "startup retained an application reference");
+    lineUnref(base->main_line);
+    line_t *transports[] = {split ? base->upload_line : NULL, base->download_line};
+    for (size_t i = 0; i < ARRAY_SIZE(transports); ++i)
+    {
+        line_t *line = transports[i];
+        if (line == NULL)
+            continue;
+        twfRequire(! lineIsAlive(line), "startup cleanup retained an owned transport");
+        twfRequireLineStateZeroed(line, base->http, "startup cleanup retained transport state");
+        twfRequireEqualU32(twfLineRefCount(line), 1, "startup retained a transport reference");
+        lineUnref(line);
+    }
+    twfRequireNoLeakedBuffers();
+    twfRequire(wloopNTimers(base->env.loop) == 0, "startup cleanup retained a timer");
+    twfLinePoolTeardown(&base->transport_lines);
+    httpclientTunnelDestroy(base->http, wwLifecycleStartupRollback());
+    tunnelDestroy(base->prev);
+    tunnelDestroy(base->next);
+    memoryFree(chain);
+    cJSON_Delete(settings);
+    twfWorkerEnvTeardown(&base->env);
+    startup_fixture = NULL;
+}
+
 int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "fixture random initialization failed");
@@ -754,5 +953,10 @@ int main(void)
     TEST_RUN_CASE(caseSplitUploadFinishDuringDownloadInit);
     TEST_RUN_CASE(caseSplitPayloadDistinguishesUploadAndDownloadRoles);
     TEST_RUN_CASE(caseSplitRetiringDownloadRecyclesLateInput);
+    for (unsigned finish_at = 0; finish_at < 4; ++finish_at)
+    {
+        caseStartupOrdering(true, finish_at);
+        caseStartupOrdering(false, finish_at);
+    }
     return 0;
 }

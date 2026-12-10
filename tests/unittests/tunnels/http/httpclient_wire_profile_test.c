@@ -58,11 +58,33 @@ typedef struct fixture_s
     unsigned         request_streams, end_streams;
 } fixture_t;
 
-static fixture_t *active;
-static uint64_t   now_us;
-static unsigned   timer_add_calls, timer_reset_calls;
-static uint32_t   timer_reset_ms;
-static bool       close_admission_before_timer_add, refuse_timer_reset;
+static fixture_t                 *active;
+static uint64_t                   now_us;
+static unsigned                   timer_add_calls, timer_reset_calls;
+static uint32_t                   timer_reset_ms;
+static bool                       close_admission_before_timer_add, refuse_timer_reset;
+static nghttp2_session_callbacks *published_callbacks;
+
+/* Session creation may read the published node table, but must never rewrite it.
+ * Peer sessions in this fixture own different, unpublished callback tables. */
+#define CHECK_IMMUTABLE_CALLBACK_SETTER(name, callback_type)                                                           \
+    void __real_##name(nghttp2_session_callbacks *, callback_type);                                                    \
+    void __wrap_##name(nghttp2_session_callbacks *, callback_type);                                                    \
+    void __wrap_##name(nghttp2_session_callbacks *callbacks, callback_type callback)                                   \
+    {                                                                                                                  \
+        twfRequire(callbacks != published_callbacks, "HttpClient changed its published HTTP/2 callback table");        \
+        __real_##name(callbacks, callback);                                                                            \
+    }
+
+CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_header_callback, nghttp2_on_header_callback)
+CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_data_chunk_recv_callback,
+                                nghttp2_on_data_chunk_recv_callback)
+CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_frame_recv_callback, nghttp2_on_frame_recv_callback)
+CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_stream_close_callback,
+                                nghttp2_on_stream_close_callback)
+CHECK_IMMUTABLE_CALLBACK_SETTER(nghttp2_session_callbacks_set_on_frame_send_callback, nghttp2_on_frame_send_callback)
+
+#undef CHECK_IMMUTABLE_CALLBACK_SETTER
 
 uint64_t __wrap_getHRTimeUs(void);
 uint64_t __wrap_getHRTimeUs(void)
@@ -252,8 +274,9 @@ static void setupFixture(fixture_t *f, const char *json)
     static char node_name[] = "http-wire-test";
     static char node_type[] = "HttpClient";
     memoryZero(f, sizeof(*f));
-    active = f;
-    now_us          = UINT64_C(1000123456);
+    active              = f;
+    published_callbacks = NULL;
+    now_us              = UINT64_C(1000123456);
     timer_add_calls = timer_reset_calls = 0;
     close_admission_before_timer_add = refuse_timer_reset = false;
     twfWorkerEnvSetup(&f->env, 65536, 96);
@@ -267,6 +290,7 @@ static void setupFixture(fixture_t *f, const char *json)
     f->http = httpclientTunnelCreate(&f->node);
     f->next = twfCreateNextTunnel(&f->trace);
     twfRequire(f->http != NULL, "HttpClient construction failed");
+    published_callbacks = ((httpclient_tstate_t *) tunnelGetState(f->http))->cbs;
     f->prev->fnFinD     = ownerFinish;
     f->next->fnPayloadU = capture;
     f->next->fnInitU    = captureInit;
@@ -403,6 +427,40 @@ static void checkChunks(const fixture_t *f, uint32_t body_length, bool nested)
     }
     twfRequire(body_offset == body_length + (nested ? 7U : 0U), "chunking lost payload bytes");
     twfRequire(wire_offset == f->wire_length, "unaccounted chunk bytes");
+}
+
+static void submitPayloadFromEst(tunnel_t *prev, line_t *line)
+{
+    twfPrevEst(prev, line);
+    tunnelNextUpStreamPayload(prev, line, textPayload(active, "first"));
+}
+
+static void establishDuringInit(tunnel_t *next, line_t *line)
+{
+    captureInit(next, line);
+    tunnelPrevDownStreamEst(next, line);
+}
+
+static void caseHttp1PayloadFromInit(void)
+{
+    twfSetCase("HttpClient H1 drains synchronous Init/Est payload after its request header without a response");
+    fixture_t f;
+    setupFixture(&f, "{\"host\":\"unit.test\",\"http-version\":1}");
+    f.prev->fnEstD  = submitPayloadFromEst;
+    f.next->fnInitU = establishDuringInit;
+    httpclientTunnelUpStreamInit(f.http, f.line);
+
+    twfRequireEqualU32(f.trace.prev_est, 1, "HttpClient delayed or duplicated startup Est");
+    twfRequire(f.wire_length < sizeof(f.wire), "startup capture has no terminator room");
+    f.wire[f.wire_length] = '\0';
+    const char *body      = strstr((const char *) f.wire, "\r\n\r\n");
+    twfRequire(body != NULL, "HttpClient did not finish its opening request header");
+    body += 4;
+    twfRequire(strcmp(body, "5\r\nfirst\r\n") == 0,
+               "HttpClient stranded Init/Est payload until a response instead of sending it after the request header");
+    httpclient_lstate_t *ls = lineGetState(f.line, f.http);
+    twfRequire(bufferqueueGetEntryCount(&ls->pending_up) == 0, "startup body retained a pending reservation");
+    teardown(&f);
 }
 
 static void caseHttp1Chunks(uint32_t length, bool no_tail)
@@ -841,6 +899,17 @@ static void caseH2cSettings(void)
                "h2c settings drifted from direct H2 settings");
     twfRequire(f.wire_length > 0 && memoryCompare(f.wire, "POST ", 5) == 0,
                "h2c no longer begins with an HTTP/1 request");
+
+    resetWire(&f);
+    httpclientTunnelDownStreamPayload(
+        f.http,
+        f.carrier,
+        textPayload(&f, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"));
+    httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+    twfRequire(ls->session != NULL && ls->runtime_proto == kHttpClientRuntimeHttp2 && ls->h2_stream_id == 3,
+               "h2c did not construct a session with the published callback table");
+    twfRequire(f.wire_length >= sizeof(kPreface) - 1 && memoryEqual(f.wire, kPreface, sizeof(kPreface) - 1),
+               "h2c session did not emit its HTTP/2 preface");
     teardown(&f);
 }
 
@@ -1404,6 +1473,7 @@ int main(void)
         caseHttp1Chunks(sizes[i], false);
         caseHttp1Chunks(sizes[i], true);
     }
+    caseHttp1PayloadFromInit();
     caseHttp1NestedPayload();
     caseHttp1FinishDuringBody();
     for (unsigned mode = 0; mode < 4; ++mode)

@@ -21,7 +21,13 @@ if(TARGET HttpClient)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   waterwall_line_failure_test_use_tunnel(httpclient_wire_profile_test HttpClient)
   target_link_options(httpclient_wire_profile_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wtimerReset")
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wtimerReset"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_header_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_data_chunk_recv_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_recv_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_stream_close_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_send_callback"
+  )
   target_link_libraries(httpclient_wire_profile_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests httpclient_wire_profile_test)
   add_waterwall_unit_test(
@@ -95,6 +101,11 @@ if(TARGET HttpServer)
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=bufferpoolGetLargeBufferSize"
     "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=wtimerReset"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_header_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_data_chunk_recv_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_recv_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_stream_close_callback"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_send_callback"
   )
   target_link_libraries(httpserver_reentrant_finish_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests httpserver_reentrant_finish_test)

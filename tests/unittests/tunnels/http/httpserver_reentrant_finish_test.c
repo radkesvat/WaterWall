@@ -5,7 +5,8 @@
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: Reentrant final writes, deferred carrier close/reset, later DATA and queued DATA after service Finish;
  * graceful GOAWAY on the accepted stream, fixed drain deadlines, timer refusal and quiesced cleanup; service context
- * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement.
+ * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement;
+ * constructor callback registration and immutable callback tables during direct HTTP/2 and h2c session creation.
  * Checks: Assertion labels include: HttpServer sent payload after the previous direction finished;
  * HttpServer emitted a callback after re-entrant Finish; HttpServer did not stop after the first
  * payload; HttpServer did not use the forced first chunk
@@ -41,6 +42,76 @@ static uint64_t now_us;
 static unsigned timer_add_calls, timer_reset_calls;
 static uint32_t timer_reset_ms;
 static bool     refuse_timer_add, refuse_timer_reset;
+
+static nghttp2_session_callbacks *published_http2_callbacks;
+static unsigned                   http2_callback_setter_calls;
+
+static void recordHttp2CallbackRegistration(nghttp2_session_callbacks *callbacks)
+{
+    twfRequire(callbacks != published_http2_callbacks, "session creation mutated the published HTTP/2 callback table");
+    ++http2_callback_setter_calls;
+}
+
+void __real_nghttp2_session_callbacks_set_on_header_callback(nghttp2_session_callbacks *, nghttp2_on_header_callback);
+void __wrap_nghttp2_session_callbacks_set_on_header_callback(nghttp2_session_callbacks *callbacks,
+                                                             nghttp2_on_header_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_header_callback(nghttp2_session_callbacks *callbacks,
+                                                             nghttp2_on_header_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_header_callback(callbacks, callback);
+}
+
+void __real_nghttp2_session_callbacks_set_on_data_chunk_recv_callback(nghttp2_session_callbacks *,
+                                                                      nghttp2_on_data_chunk_recv_callback);
+void __wrap_nghttp2_session_callbacks_set_on_data_chunk_recv_callback(nghttp2_session_callbacks          *callbacks,
+                                                                      nghttp2_on_data_chunk_recv_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_data_chunk_recv_callback(nghttp2_session_callbacks          *callbacks,
+                                                                      nghttp2_on_data_chunk_recv_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, callback);
+}
+
+void __real_nghttp2_session_callbacks_set_on_frame_recv_callback(nghttp2_session_callbacks *,
+                                                                 nghttp2_on_frame_recv_callback);
+void __wrap_nghttp2_session_callbacks_set_on_frame_recv_callback(nghttp2_session_callbacks     *callbacks,
+                                                                 nghttp2_on_frame_recv_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_frame_recv_callback(nghttp2_session_callbacks     *callbacks,
+                                                                 nghttp2_on_frame_recv_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, callback);
+}
+
+void __real_nghttp2_session_callbacks_set_on_stream_close_callback(nghttp2_session_callbacks *,
+                                                                   nghttp2_on_stream_close_callback);
+void __wrap_nghttp2_session_callbacks_set_on_stream_close_callback(nghttp2_session_callbacks       *callbacks,
+                                                                   nghttp2_on_stream_close_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_stream_close_callback(nghttp2_session_callbacks       *callbacks,
+                                                                   nghttp2_on_stream_close_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, callback);
+}
+
+void __real_nghttp2_session_callbacks_set_on_frame_send_callback(nghttp2_session_callbacks *,
+                                                                 nghttp2_on_frame_send_callback);
+void __wrap_nghttp2_session_callbacks_set_on_frame_send_callback(nghttp2_session_callbacks     *callbacks,
+                                                                 nghttp2_on_frame_send_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_frame_send_callback(nghttp2_session_callbacks     *callbacks,
+                                                                 nghttp2_on_frame_send_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, callback);
+}
+
+static void fixtureInitializeHttp2Callbacks(httpserver_tstate_t *ts)
+{
+    twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+    httpserverTransportInitializeHttp2Callbacks(ts->cbs);
+    published_http2_callbacks = ts->cbs;
+}
 
 uint64_t __wrap_getHRTimeUs(void);
 uint64_t __wrap_getHRTimeUs(void)
@@ -198,6 +269,7 @@ static void fixtureTeardown(httpserver_fixture_t *fixture)
         nghttp2_session_del(fixture->peer);
     }
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    published_http2_callbacks = NULL;
     if (ts->cbs != NULL)
     {
         nghttp2_session_callbacks_del(ts->cbs);
@@ -238,7 +310,7 @@ static void fixtureStartCapable(httpserver_fixture_t *fixture, httpserver_versio
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     ts->version_mode        = mode;
     ts->status_code         = 200;
-    twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+    fixtureInitializeHttp2Callbacks(ts);
     /* A real ingress offers TCP before initializing this stream transport. */
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
     httpserverTunnelUpStreamInit(fixture->http, fixture->line);
@@ -418,7 +490,7 @@ static void fixturePrepareHttp2(httpserver_fixture_t *fixture, bool blocked_resp
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     ts->status_code         = 200;
-    twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+    fixtureInitializeHttp2Callbacks(ts);
     twfRequire(httpserverTransportPrepareHttp2Session(fixture->http, fixture->line, ls),
                "HTTP/2 session preparation failed");
 
@@ -1018,8 +1090,62 @@ static void caseHttp2QuiescedDrainCleanup(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseHttp2CallbacksInitializedAtConstruction(const char *version)
+{
+    twfSetCase("HttpServer initializes its HTTP/2 callback table before worker publication");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, kTestLargeBufferSize, 0);
+    cJSON *settings = cJSON_CreateObject();
+    cJSON_AddStringToObject(settings, "http-version", version);
+    node_t node = {.node_settings_json = settings};
+
+    const unsigned before = http2_callback_setter_calls;
+    tunnel_t      *http   = httpserverTunnelCreate(&node);
+    twfRequire(http != NULL, "HTTP/2-capable server construction failed");
+    httpserver_tstate_t *ts = tunnelGetState(http);
+    twfRequire(ts->cbs != NULL, "server construction did not allocate its HTTP/2 callback table");
+    twfRequireEqualU32(http2_callback_setter_calls - before,
+                       5,
+                       "server construction did not register every HTTP/2 callback exactly once");
+
+    httpserverTunnelDestroy(http, wwLifecycleStartupRollback());
+    cJSON_Delete(settings);
+    twfWorkerEnvTeardown(&env);
+}
+
+static void caseHttp2UpgradeKeepsCallbacksImmutable(void)
+{
+    twfSetCase("HttpServer h2c upgrade reads the already-published HTTP/2 callback table");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixture.prev->fnPayloadD = discardSetupWire;
+    fixtureStartCapable(&fixture, kHttpServerVersionModeBoth);
+    forced_send_chunk_size  = kTestLargeBufferSize;
+    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+    ts->enable_upgrade      = true;
+    const unsigned before   = http2_callback_setter_calls;
+
+    static const char request[] = "GET / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+                                  "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+    sbuf_t           *buf       = bufferpoolGetBestFit(fixture.env.pool, sizeof(request) - 1, 0);
+    sbufWriteLarge(buf, request, sizeof(request) - 1);
+    sbufSetLength(buf, sizeof(request) - 1);
+    httpserverTunnelUpStreamPayload(fixture.http, fixture.line, buf);
+
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    twfRequire(lineIsAlive(fixture.line) && ls->session != NULL && ls->runtime_proto == kHttpServerRuntimeHttp2,
+               "h2c upgrade did not create its HTTP/2 session");
+    twfRequireEqualU32(http2_callback_setter_calls, before, "h2c upgrade changed the shared callback table");
+    httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
+    fixtureTeardown(&fixture);
+}
+
 int main(void)
 {
+    caseHttp2CallbacksInitializedAtConstruction("2");
+    caseHttp2CallbacksInitializedAtConstruction("both");
+    caseHttp2UpgradeKeepsCallbacksImmutable();
     caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeHttp2);
     caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeBoth);
     caseCapableInitRefusesClosedAdmission();

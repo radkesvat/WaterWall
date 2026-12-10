@@ -43,6 +43,8 @@ static void httpclientSplitInitTransportState(tunnel_t *t, line_t *transport, li
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(transport), IP_PROTO_TCP);
     ls->runtime_proto       = kHttpClientRuntimeHttp1;
     ls->split_role          = role;
+    /* Download Init can establish the application before the upload header is sent. */
+    ls->h1_write_in_progress = role == kHttpClientSplitRoleUpload;
     ls->split_main_line     = main_line;
     ls->split_upload_line   = upload_line;
     ls->split_download_line = download_line;
@@ -276,8 +278,7 @@ void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
     }
 
     lineUnref(upload_line);
-    upload_ls->split_upload_started = true;
-    bool ok                         = httpclientTransportSendHttp1SplitRequestHeaders(t, upload_line);
+    bool ok = httpclientTransportSendHttp1SplitRequestHeaders(t, upload_line);
 
     if (ok && lineIsAlive(l) && ls->split_role == kHttpClientSplitRoleMain)
     {

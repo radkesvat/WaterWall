@@ -247,6 +247,7 @@ static void caseMethodMismatchDiagnostics(bool http2, const char *method, const 
     if (http2)
     {
         twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+        httpserverTransportInitializeHttp2Callbacks(ts->cbs);
         twfRequire(httpserverTransportPrepareHttp2Session(fixture.http, fixture.line, ls),
                    "HTTP/2 session preparation failed");
         nghttp2_session_callbacks *callbacks = NULL;

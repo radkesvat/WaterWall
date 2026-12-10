@@ -36,7 +36,7 @@ void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
             goto failed;
         }
     }
-    else if (! ts->websocket_enabled && ls->runtime_proto == kHttpClientRuntimeHttp1)
+    else if (! ts->websocket_enabled && ls->runtime_proto == kHttpClientRuntimeHttp1 && ! ls->startup_in_progress)
     {
         if (! httpclientTransportSendHttp1FinalChunk(t, l))
         {

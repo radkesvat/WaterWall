@@ -357,6 +357,8 @@ static bool initializeNghttp2State(httpclient_tstate_t *ts)
         return false;
     }
 
+    httpclientTransportInitializeHttp2Callbacks(ts->cbs);
+
     if (nghttp2_option_new(&ts->ngoptions) != 0)
     {
         LOGF("HttpClient: nghttp2_option_new failed");

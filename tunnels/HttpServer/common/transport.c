@@ -1204,6 +1204,16 @@ static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls)
     return result;
 }
 
+void httpserverTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks)
+{
+    assert(callbacks != NULL);
+    nghttp2_session_callbacks_set_on_header_callback(callbacks, httpserverOnHeaderCallback);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, httpserverOnDataChunkRecvCallback);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, httpserverOnFrameRecvCallback);
+    nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, httpserverOnStreamClosedCallback);
+    nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, httpserverOnFrameSendCallback);
+}
+
 static bool httpserverTransportEnsureHttp2SessionInternal(tunnel_t *t, line_t *l, httpserver_lstate_t *ls,
                                                           bool flush_outbound)
 {
@@ -1214,12 +1224,6 @@ static bool httpserverTransportEnsureHttp2SessionInternal(tunnel_t *t, line_t *l
     }
 
     httpserver_tstate_t *ts = tunnelGetState(t);
-
-    nghttp2_session_callbacks_set_on_header_callback(ts->cbs, httpserverOnHeaderCallback);
-    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(ts->cbs, httpserverOnDataChunkRecvCallback);
-    nghttp2_session_callbacks_set_on_frame_recv_callback(ts->cbs, httpserverOnFrameRecvCallback);
-    nghttp2_session_callbacks_set_on_stream_close_callback(ts->cbs, httpserverOnStreamClosedCallback);
-    nghttp2_session_callbacks_set_on_frame_send_callback(ts->cbs, httpserverOnFrameSendCallback);
 
     if (nghttp2_session_server_new3(&ls->session, ts->cbs, ls, ts->ngoptions, NULL) != 0)
     {
