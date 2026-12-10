@@ -249,18 +249,11 @@ void udplistenerDynamicEndpointClose(tunnel_t *t, udplistener_dynamic_endpoint_h
         line_t *l = ep->line;
         ep->line  = NULL;
 
-        /* The provider owns this normal line. Keep a temporary reference
-         * across the callback so a broken downstream implementation cannot
-         * turn the diagnostic below into a use-after-free. */
+        /* The provider owns this detached normal line. Retain its allocation
+         * across the callback until owner destruction. */
         lineRef(l);
         udplistenerLinestateDestroy(lineGetState(l, t));
         tunnelNextUpStreamFinish(t, l);
-        if (UNLIKELY(! lineIsAlive(l)))
-        {
-            lineUnref(l);
-            LOGF("UdpListener: a downstream tunnel destroyed a provider-owned dynamic UDP line during Finish");
-            abortProgramNow(1);
-        }
         lineDestroy(l);
         lineUnref(l);
     }

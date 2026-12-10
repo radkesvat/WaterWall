@@ -532,10 +532,7 @@ void testerclientFailOwnedLine(tunnel_t *t, line_t *l, const char *reason, bool 
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     testerclientFail(t, l, reason);
 
@@ -944,10 +941,7 @@ void testerclientCloseCompletedOwnedLine(tunnel_t *t, line_t *l, bool send_upstr
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     unsigned int closed = (unsigned int) atomicIncRelaxed(&ts->closed_workers) + 1U;
     if (closed == (unsigned int) tc->workers_count)

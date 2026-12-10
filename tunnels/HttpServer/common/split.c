@@ -644,10 +644,7 @@ static void splitCloseMain(tunnel_t *t, line_t *main_line, bool send_next_finish
     {
         tunnelNextUpStreamFinish(t, main_line);
     }
-    if (lineIsAlive(main_line))
-    {
-        lineDestroy(main_line);
-    }
+    lineDestroy(main_line);
     lineUnref(main_line);
 }
 

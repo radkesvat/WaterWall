@@ -1052,10 +1052,7 @@ static void speedtestclientFinishLine(tunnel_t *t, line_t *l, bool success, bool
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
     lineUnref(l);
 
     if (all_done)

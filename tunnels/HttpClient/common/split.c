@@ -97,10 +97,7 @@ static void httpclientSplitDestroyCreatedLine(tunnel_t *t, line_t *l, bool send_
     {
         tunnelNextUpStreamFinish(t, l);
     }
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 }
 
 void httpclientSplitDrainCloses(httpclient_worker_state_t *ws, bool graceful)

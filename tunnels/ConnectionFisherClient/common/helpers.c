@@ -333,10 +333,7 @@ static void connectionfisherclientCloseChildLineInternal(tunnel_t *t, line_t *ch
     {
         tunnelNextUpStreamFinish(t, child_l);
     }
-    if (lineIsAlive(child_l))
-    {
-        lineDestroy(child_l);
-    }
+    lineDestroy(child_l);
     lineUnref(child_l);
 
     if (should_close_main && main_l != NULL)

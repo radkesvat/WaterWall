@@ -136,8 +136,7 @@ static void clientTerminal(void *user, kcp_result_t result)
      * callbacks still resolve this terminal context until its own Finish below. */
     if (application != NULL)
     {
-        if (lineIsAlive(application))
-            tunnelPrevDownStreamFinish(t, application);
+        tunnelPrevDownStreamFinish(t, application);
         lineUnref(application);
     }
     if (transport != NULL)

@@ -207,11 +207,6 @@ static void socks5serverFinishUdpRemote(tunnel_t *t, line_t *remote)
 {
     socks5serverLinestateDestroy(lineGetState(remote, t));
     tunnelNextUpStreamFinish(t, remote);
-    if (UNLIKELY(! lineIsAlive(remote)))
-    {
-        LOGF("Socks5Server: next/upstream tunnel destroyed a Socks5Server-owned UDP remote during Finish");
-        abortProgramNow(1);
-    }
     lineDestroy(remote);
 }
 

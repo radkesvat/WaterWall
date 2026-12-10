@@ -22,6 +22,8 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
 
+#include <signal.h>
+
 #if defined(OS_LINUX)
 #include <dirent.h>
 #endif
@@ -838,12 +840,33 @@ static void illegalEndpointFinishBody(void *argument)
     twfRequire(false, "provider close accepted downstream destruction of its owned line");
 }
 
+/* lineDestroy asserts in Debug and uses the fatal process hook with NDEBUG. */
+static void requireOwnedLineDestructionFailure(const char *what, void (*body)(void *), void *argument)
+{
+#if defined(NDEBUG)
+    tosRequireChildExit(what, body, argument, kTosChildDirectAbort);
+#else
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    twfRequire(child >= 0, "failed to fork owner destruction invariant case");
+    if (child == 0)
+    {
+        body(argument);
+        _Exit(kTosChildReturned);
+    }
+    int status = 0;
+    twfRequire(waitpid(child, &status, 0) == child, "failed to collect owner destruction invariant case");
+    twfRequire(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, what);
+#endif
+}
+
 static void testDynamicEndpointOwnerRejectsDownstreamLineDestruction(void)
 {
     twfSetCase("udplistener dynamic endpoint owner rejects downstream line destruction");
     tosResetProcessApi(true);
-    tosRequireChildExit(
-        "downstream destruction during dynamic endpoint close", illegalEndpointFinishBody, NULL, kTosChildDirectAbort);
+    requireOwnedLineDestructionFailure(
+        "downstream destruction during dynamic endpoint close", illegalEndpointFinishBody, NULL);
     tosResetProcessApi(true);
 }
 

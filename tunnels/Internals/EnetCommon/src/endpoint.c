@@ -220,7 +220,7 @@ static void associationTerminal(void *user, enet_session_result_t result)
         endpointLinestateDestroy(lineGetState(application, t));
         /* An owned service enters Init before any callout after publication. */
         output->application_finish(t, application);
-        if (! client && lineIsAlive(application))
+        if (! client)
         {
             lineDestroy(application);
         }

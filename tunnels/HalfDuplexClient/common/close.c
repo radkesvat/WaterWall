@@ -14,8 +14,7 @@ void halfduplexclientCloseChild(halfduplexclient_pair_t *pair, line_t **slot, bo
     lineRef(child);
     if (notify)
         tunnelUpStreamFin(entry, child);
-    if (lineIsAlive(child))
-        lineDestroy(child);
+    lineDestroy(child);
     lineUnref(child);
 }
 

@@ -45,17 +45,14 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
     ls->recreation = kPacketsToStreamRecreationIdle;
     packetstostreamResetOutputLineState(t, packet_line, ls);
 
-    if (stream_line == NULL || ! lineIsAlive(stream_line))
+    if (stream_line == NULL)
     {
         return;
     }
 
     lineRef(stream_line);
     tunnelNextUpStreamFinish(t, stream_line);
-    if (lineIsAlive(stream_line))
-    {
-        lineDestroy(stream_line);
-    }
+    lineDestroy(stream_line);
     lineUnref(stream_line);
 }
 

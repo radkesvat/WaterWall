@@ -235,14 +235,11 @@ void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *pack
 
     packetstostreamResetOutputLineState(t, packet_line, ls);
 
-    if (stream_line != NULL && lineIsAlive(stream_line))
+    if (stream_line != NULL)
     {
         lineRef(stream_line);
         tunnelNextUpStreamFinish(t, stream_line);
-        if (lineIsAlive(stream_line))
-        {
-            lineDestroy(stream_line);
-        }
+        lineDestroy(stream_line);
         lineUnref(stream_line);
     }
 
@@ -271,7 +268,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 {
     *created = false;
 
-    if (ls->line != NULL && lineIsAlive(ls->line))
+    if (ls->line != NULL)
     {
         return ls->line;
     }

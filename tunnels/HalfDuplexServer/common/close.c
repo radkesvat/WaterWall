@@ -187,8 +187,7 @@ void halfduplexserverCloseService(tunnel_t *t, line_t *main, bool send_finish, c
     halfduplexserverLinestateDestroy(ls);
     if (send_finish)
         tunnelNextUpStreamFinish(t, main);
-    if (lineIsAlive(main))
-        lineDestroy(main);
+    lineDestroy(main);
     if (download != NULL)
     {
         /* The client may react to download Finish by finishing the original upload

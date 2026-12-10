@@ -184,10 +184,7 @@ static void ptcCloseOwnedLine(tunnel_t *t, line_t *l, bool graceful_tcp, bool fi
         tunnelNextUpStreamFinish(t, l);
     }
 
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
 
     lineUnref(l);
 }

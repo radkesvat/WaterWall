@@ -55,7 +55,7 @@ static void quicDetachSide(quic_context_t *context, bool application, bool notif
         else
             tunnelPrevDownStreamFinish(t, line);
     }
-    if (owned && lineIsAlive(line))
+    if (owned)
         lineDestroy(line);
     lineUnref(line);
 }

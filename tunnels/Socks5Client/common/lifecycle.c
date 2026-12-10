@@ -1,7 +1,5 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 void socks5clientTunnelstateDestroy(socks5client_tstate_t *ts)
 {
     assert(ts != NULL);
@@ -36,11 +34,6 @@ static void finishOwnedLine(tunnel_t *t, line_t *l, bool close_next)
 
     lineRef(l);
     tunnelNextUpStreamFinish(t, l);
-    if (UNLIKELY(! lineIsAlive(l)))
-    {
-        LOGF("Socks5Client: next tunnel destroyed an owned UDP association line during Finish");
-        abortProgramNow(1);
-    }
     lineDestroy(l);
     lineUnref(l);
 }

@@ -68,9 +68,6 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     testerclient_lstate_t *ls = lineGetState(l, t);
     testerclientLinestateDestroy(ls);
     tunnelNextUpStreamFinish(t, l);
-    if (lineIsAlive(l))
-    {
-        lineDestroy(l);
-    }
+    lineDestroy(l);
     lineUnref(l);
 }

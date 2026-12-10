@@ -181,10 +181,7 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     {
         tunnelPrevDownStreamFinish(t, d);
     }
-    if (lineIsAlive(u))
-    {
-        lineDestroy(u);
-    }
+    lineDestroy(u);
 
     memoryFree(spare);
     if (! taken)

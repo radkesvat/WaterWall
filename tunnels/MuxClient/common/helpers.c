@@ -458,10 +458,7 @@ void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, 
     muxclientLinestateDestroy(parent_ls);
     tunnelNextUpStreamFinish(t, parent_l);
 
-    if (lineIsAlive(parent_l))
-    {
-        lineDestroy(parent_l);
-    }
+    lineDestroy(parent_l);
     lineUnref(parent_l);
 }
 
@@ -1428,8 +1425,7 @@ void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent
     muxclientLinestateDestroy(parent_ls);
     if (notify_parent_next)
         tunnelNextUpStreamFinish(t, parent_l);
-    if (lineIsAlive(parent_l))
-        lineDestroy(parent_l);
+    lineDestroy(parent_l);
     lineUnref(parent_l);
 
     if (immediate_child != NULL)

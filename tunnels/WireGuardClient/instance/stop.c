@@ -35,7 +35,6 @@ void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     memoryZeroAligned32(lineGetState(line, t), t->lstate_size);
     lineRef(line);
     tunnelNextUpStreamFinish(t, line);
-    if (lineIsAlive(line))
-        lineDestroy(line);
+    lineDestroy(line);
     lineUnref(line);
 }

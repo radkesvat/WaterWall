@@ -57,10 +57,7 @@ static void retireService(kcpserver_session_t *session, bool notify_service)
     {
         tunnelNextUpStreamFinish(t, service);
     }
-    if (lineIsAlive(service))
-    {
-        lineDestroy(service);
-    }
+    lineDestroy(service);
     lineUnref(service);
 }
 
@@ -159,7 +156,7 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
         kcpSessionAbort(session->engine, kKcpAborted);
     }
     /* The carrier's UDP owner closes its read admission before service Finish. */
-    if (notify_owner && lineIsAlive(line))
+    if (notify_owner)
     {
         tunnelPrevDownStreamFinish(t, line);
     }

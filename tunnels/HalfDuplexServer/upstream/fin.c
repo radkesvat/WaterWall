@@ -29,10 +29,7 @@ void halfduplexserverAbortDirectTransportPair(tunnel_t *t, line_t *current_line,
     if (main_line != NULL)
     {
         tunnelNextUpStreamFinish(owner, main_line);
-        if (lineIsAlive(main_line))
-        {
-            lineDestroy(main_line);
-        }
+        lineDestroy(main_line);
     }
 
     if (sibling_line != NULL)

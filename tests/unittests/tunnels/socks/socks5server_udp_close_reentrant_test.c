@@ -27,6 +27,8 @@
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 
+#include <signal.h>
+
 enum
 {
     kSocks5ServerCloseTestLargeBuffer = 8192,
@@ -640,19 +642,38 @@ static void illegalRemoteFinishBody(void *argument)
     socks5serverCloseUdpRemoteLine(fixture.server, fixture.remote);
 }
 
+/* lineDestroy asserts in Debug and uses the fatal process hook with NDEBUG. */
+static void requireOwnedLineDestructionFailure(const char *what, void (*body)(void *), void *argument)
+{
+#if defined(NDEBUG)
+    tosRequireChildExit(what, body, argument, kTosChildDirectAbort);
+#else
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    twfRequire(child >= 0, "failed to fork owner destruction invariant case");
+    if (child == 0)
+    {
+        body(argument);
+        _Exit(kTosChildReturned);
+    }
+    int status = 0;
+    twfRequire(waitpid(child, &status, 0) == child, "failed to collect owner destruction invariant case");
+    twfRequire(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, what);
+#endif
+}
+
 static void caseOwnerCloseRejectsNextLineDestruction(void)
 {
     twfSetCase("socks5server UDP remote owner rejects next/upstream line destruction");
     tosResetProcessApi(true);
 
-    tosRequireChildExit("next/upstream destruction during direct remote close",
-                        illegalRemoteFinishBody,
-                        (void *) (uintptr_t) kIllegalRemoteFinishDirectClose,
-                        kTosChildDirectAbort);
-    tosRequireChildExit("next/upstream destruction during client remote drain",
-                        illegalRemoteFinishBody,
-                        (void *) (uintptr_t) kIllegalRemoteFinishClientDrain,
-                        kTosChildDirectAbort);
+    requireOwnedLineDestructionFailure("next/upstream destruction during direct remote close",
+                                       illegalRemoteFinishBody,
+                                       (void *) (uintptr_t) kIllegalRemoteFinishDirectClose);
+    requireOwnedLineDestructionFailure("next/upstream destruction during client remote drain",
+                                       illegalRemoteFinishBody,
+                                       (void *) (uintptr_t) kIllegalRemoteFinishClientDrain);
 
     tosResetProcessApi(true);
 }
