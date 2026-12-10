@@ -33,7 +33,7 @@ void kcpclientSignalApplication(kcpclient_session_t *session, LineTaskFnNoBuf si
 void kcpclientSetCarrierPaused(kcpclient_session_t *session, bool paused)
 {
     session->carrier_paused = paused;
-    if (session->application != NULL && ! touSessionIsPressured(session->driver))
+    if (session->application != NULL && ! kcpSessionIsPressured(session->driver))
     {
         kcpclientSignalApplication(session, paused ? tunnelPrevDownStreamPause : tunnelPrevDownStreamResume);
     }
@@ -87,7 +87,7 @@ void kcpclientReleaseReadHold(void *user)
         tunnelNextUpStreamResume(session->tunnel, transport);
     if (lineIsAlive(transport) &&
         (atomicLoadRelaxed(&ts->stopping) || ts->workers[session->wid].quiescing || ! wloopNormalDispatchAllowed(loop)))
-        touSessionAbort(session->driver, kTouAborted);
+        kcpSessionAbort(session->driver, kKcpAborted);
     lineUnref(transport);
 }
 
@@ -100,16 +100,16 @@ static void clientPressure(void *user, bool paused)
     }
 }
 
-static void clientTerminal(void *user, tou_result_t result)
+static void clientTerminal(void *user, kcp_result_t result)
 {
     kcpclient_session_t *session     = user;
     tunnel_t            *t           = session->tunnel;
     kcpclient_tstate_t  *ts          = tunnelGetState(t);
     line_t              *transport   = session->transport;
     line_t              *application = session->application;
-    tou_session_t       *driver      = session->driver;
+    kcp_session_t       *driver      = session->driver;
 
-    if (result != kTouConfirmed && result != kTouPeerDrained)
+    if (result != kKcpConfirmed && result != kKcpPeerDrained)
         LOGD("KcpClient: session aborted (reason %d)", (int) result);
 
     if (transport != NULL)
@@ -150,7 +150,7 @@ static void clientTerminal(void *user, tou_result_t result)
         }
         lineUnref(transport);
     }
-    touSessionRelease(driver);
+    kcpSessionRelease(driver);
 }
 
 static void clientDestroyUser(void *user)
@@ -194,7 +194,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     session->application         = application;
     session->transport           = transport;
     session->wid                 = wid;
-    tou_config_t config          = {
+    kcp_config_t config          = {
                  .send_mtu                  = ts->send_mtu,
                  .fec_enabled               = ts->fec_enabled,
                  .fec_data_shards           = ts->fec_data_shards,
@@ -215,7 +215,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
                  .pool                      = lineGetBufferPool(transport),
                  .loop                      = getWorkerLoop(wid),
     };
-    const tou_callbacks_t callbacks = {
+    const kcp_callbacks_t callbacks = {
         .emit         = clientEmit,
         .payload      = clientPayload,
         .peer_close   = clientPeerClose,
@@ -223,10 +223,10 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
         .terminal     = clientTerminal,
         .destroy_user = clientDestroyUser,
     };
-    uint8_t       client_nonce[kTouNonceSize];
-    const uint8_t server_nonce[kTouNonceSize] = {0};
-    touNonceGenerate(client_nonce);
-    session->driver = touSessionCreate(&config, &callbacks, session, true, client_nonce, server_nonce, NULL);
+    uint8_t       client_nonce[kKcpNonceSize];
+    const uint8_t server_nonce[kKcpNonceSize] = {0};
+    kcpNonceGenerate(client_nonce);
+    session->driver = kcpSessionCreate(&config, &callbacks, session, true, client_nonce, server_nonce, NULL);
     if (session->driver == NULL)
     {
         memoryFree(session);
@@ -242,15 +242,15 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
         session->next->prev = session;
     worker->sessions = session;
 
-    tou_session_t *driver = session->driver;
-    touSessionRetain(driver);
+    kcp_session_t *driver = session->driver;
+    kcpSessionRetain(driver);
     lineRef(transport);
     /* No callback can reach the published driver before carrier Init is entered. */
     tunnelNextUpStreamInit(t, transport);
     if (lineIsAlive(transport))
-        touSessionStart(driver);
+        kcpSessionStart(driver);
     lineUnref(transport);
-    touSessionRelease(driver);
+    kcpSessionRelease(driver);
     /* Successful publication; reentry may already have closed the borrowed application. */
     return true;
 }

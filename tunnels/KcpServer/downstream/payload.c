@@ -10,5 +10,5 @@ void kcpserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     assert(ls->kind == kKcpServerService && ls->session != NULL);
     /* The common driver admits the complete input before pressure/output callbacks can reenter. */
-    touSessionSend(ls->session->engine, buf);
+    kcpSessionSend(ls->session->engine, buf);
 }

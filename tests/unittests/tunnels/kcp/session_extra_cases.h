@@ -11,15 +11,15 @@ static void extraDiscardQueuedWire(void)
 
 static const uint8_t *extraKcpBody(sbuf_t *packet, size_t *size)
 {
-    tou_wire_t wire;
-    if (! touWireDecode(sbufGetRawPtr(packet), sbufGetLength(packet), &wire))
+    kcp_wire_t wire;
+    if (! kcpWireDecode(sbufGetRawPtr(packet), sbufGetLength(packet), &wire))
         return NULL;
-    if (wire.kind == kTouKcp)
+    if (wire.kind == kKcpWirePacket)
     {
         *size = wire.body_len;
         return wire.body;
     }
-    if (wire.kind == kTouFec && wire.body_len >= 8 && wire.body[4] == 0xf1 && wire.body[5] == 0)
+    if (wire.kind == kKcpWireFec && wire.body_len >= 8 && wire.body[4] == 0xf1 && wire.body[5] == 0)
     {
         *size = wire.body_len - 8;
         return wire.body + 8;
@@ -56,36 +56,36 @@ static void casePendingChallengeBound(void)
     setup(&fixture, false, 1000, 1000, 1500);
     endpoint_t *anchor = openApp();
     established(anchor); /* Keep the borrowed carrier alive after pending expiry. */
-    fixture.drop_kind      = kTouConfirm;
+    fixture.drop_kind      = kKcpConfirm;
     fixture.drop_direction = 0;
     fixture.drop_remaining = 100;
     endpoint_t    *first   = openApp();
     const uint64_t origin  = clock_us / 1000;
     flushWire(); /* HELLO publishes the pending challenge. */
     flushWire(); /* CHALLENGE reaches the client; its CONFIRM is deliberately lost. */
-    require(! touNonceIsZero(touSessionServerNonce(first->client_session)) && first->service == NULL,
+    require(! kcpNonceIsZero(kcpSessionServerNonce(first->client_session)) && first->service == NULL,
             "pending fixture did not stop between CHALLENGE and confirmation");
-    const tou_settings_t settings = *touSessionSettings(first->client_session);
-    uint8_t              first_server[kTouNonceSize];
-    memcpy(first_server, touSessionServerNonce(first->client_session), sizeof(first_server));
-    uint8_t zero[kTouNonceSize] = {0};
-    sbuf_t *hello               = touControlCreate(
-        getCurrentWorkerBufferPool(), kTouHello, touSessionClientNonce(first->client_session), zero, &settings);
-    sbuf_t *old_confirm = touControlCreate(getCurrentWorkerBufferPool(),
-                                           kTouConfirm,
-                                           touSessionClientNonce(first->client_session),
+    const kcp_settings_t settings = *kcpSessionSettings(first->client_session);
+    uint8_t              first_server[kKcpNonceSize];
+    memcpy(first_server, kcpSessionServerNonce(first->client_session), sizeof(first_server));
+    uint8_t zero[kKcpNonceSize] = {0};
+    sbuf_t *hello               = kcpControlCreate(
+        getCurrentWorkerBufferPool(), kKcpHello, kcpSessionClientNonce(first->client_session), zero, &settings);
+    sbuf_t *old_confirm = kcpControlCreate(getCurrentWorkerBufferPool(),
+                                           kKcpConfirm,
+                                           kcpSessionClientNonce(first->client_session),
                                            first_server,
                                            &settings);
     require(hello && old_confirm, "pending control fixture geometry failed");
     endpoint_t *other = openApp();
     flushWire();
-    require(other->service == NULL && touNonceIsZero(touSessionServerNonce(other->client_session)),
+    require(other->service == NULL && kcpNonceIsZero(kcpSessionServerNonce(other->client_session)),
             "a different HELLO replaced the unexpired pending challenge");
     clock_us = (origin + 1900) * 1000;
     wloopUpdateTime(getWorkerLoop(0));
     deliver((packet_t) {copyPacket(hello), first, 0});
     flushWire();
-    require(! memcmp(first_server, touSessionServerNonce(first->client_session), kTouNonceSize) &&
+    require(! memcmp(first_server, kcpSessionServerNonce(first->client_session), kKcpNonceSize) &&
                 fixture.service_inits == 1,
             "repeated HELLO changed the pending identity or initialized a service");
     /* At equality, the old CONFIRM must already be invalid even if the repeating
@@ -100,11 +100,11 @@ static void casePendingChallengeBound(void)
     bool fresh_challenge = false;
     for (size_t i = 0; i < fixture.count_packets; ++i)
     {
-        tou_wire_t wire;
+        kcp_wire_t wire;
         packet_t  *packet = &fixture.queue[i];
         if (packet->direction == 1 && packet->endpoint == first &&
-            touWireDecode(sbufGetRawPtr(packet->buffer), sbufGetLength(packet->buffer), &wire) &&
-            wire.kind == kTouChallenge && memcmp(wire.server_nonce, first_server, kTouNonceSize) != 0)
+            kcpWireDecode(sbufGetRawPtr(packet->buffer), sbufGetLength(packet->buffer), &wire) &&
+            wire.kind == kKcpChallenge && memcmp(wire.server_nonce, first_server, kKcpNonceSize) != 0)
             fresh_challenge = true;
     }
     require(fresh_challenge, "post-expiry HELLO reused the retired challenge nonce");
@@ -124,70 +124,71 @@ static void caseTrafficCannotExtendDeadline(bool fec)
     established(ep);
     sendBytes(ep, 0, 70001);
     closeApp(ep);
-    const uint64_t deadline = touSessionSendDeadline(ep->client_session);
+    const uint64_t deadline = kcpSessionSendDeadline(ep->client_session);
     clock_us += 10000;
     wloopUpdateTime(getWorkerLoop(0));
-    touSessionTick(ep->client_session, clock_us / 1000);
+    kcpSessionTick(ep->client_session, clock_us / 1000);
     flushDirection(0); /* Receiver accepts data; its ACKs remain captured. */
     sbuf_t *ack = extraFindRecord(ep, 1, 82, -1);
     require(ack != NULL, "deadline fixture did not capture real KCP ACK progress");
-    int before = ikcp_waitsnd(touSessionKcp(ep->client_session));
+    int before = ikcp_waitsnd(kcpSessionControlBlock(ep->client_session));
     deliver((packet_t) {copyPacket(ack), ep, 1});
-    int after = ikcp_waitsnd(touSessionKcp(ep->client_session));
+    int after = ikcp_waitsnd(kcpSessionControlBlock(ep->client_session));
     require(after > 0 && after < before, "selected ACK did not make partial send progress");
-    require(touSessionSendDeadline(ep->client_session) == deadline, "ACK progress extended the send deadline");
+    require(kcpSessionSendDeadline(ep->client_session) == deadline, "ACK progress extended the send deadline");
     extraDiscardQueuedWire();
 
     clock_us += 150000;
     wloopUpdateTime(getWorkerLoop(0));
-    touSessionTick(ep->server_session, clock_us / 1000);
-    sbuf_t *ping = extraFindRecord(ep, 1, 81, kTouFramePing);
+    kcpSessionTick(ep->server_session, clock_us / 1000);
+    sbuf_t *ping = extraFindRecord(ep, 1, 81, kKcpFramePing);
     require(ping != NULL, "deadline fixture did not emit a real ping");
     deliver((packet_t) {copyPacket(ping), ep, 1});
-    require(touSessionSendDeadline(ep->client_session) == deadline, "ping traffic extended the send deadline");
+    require(kcpSessionSendDeadline(ep->client_session) == deadline, "ping traffic extended the send deadline");
     extraDiscardQueuedWire();
 
-    sbuf_t *ready = touControlCreate(getCurrentWorkerBufferPool(),
-                                     kTouReady,
-                                     touSessionClientNonce(ep->client_session),
-                                     touSessionServerNonce(ep->client_session),
-                                     touSessionSettings(ep->client_session));
+    sbuf_t *ready = kcpControlCreate(getCurrentWorkerBufferPool(),
+                                     kKcpReady,
+                                     kcpSessionClientNonce(ep->client_session),
+                                     kcpSessionServerNonce(ep->client_session),
+                                     kcpSessionSettings(ep->client_session));
     require(ready != NULL, "duplicate READY fixture geometry failed");
     clock_us += 100000;
     wloopUpdateTime(getWorkerLoop(0));
     deliver((packet_t) {copyPacket(ready), ep, 1});
     deliver((packet_t) {copyPacket(ack), ep, 1});
-    require(touSessionSendDeadline(ep->client_session) == deadline,
+    require(kcpSessionSendDeadline(ep->client_session) == deadline,
             "duplicate control or ACK changed the original send deadline");
     extraDiscardQueuedWire();
 
     fixture.direct    = true;
     endpoint_t *fresh = openApp();
-    require(fresh->service != NULL && touSessionIsReady(fresh->client_session),
+    require(fresh->service != NULL && kcpSessionIsReady(fresh->client_session),
             "unrelated session could not establish on the retained carrier");
     sendBytes(fresh, 0, 4097);
     clock_us += 100000;
     wloopUpdateTime(getWorkerLoop(0));
-    touSessionTick(fresh->client_session, clock_us / 1000);
-    require(fresh->received[0] == 4097 && touSessionSendDeadline(ep->client_session) == deadline,
+    kcpSessionTick(fresh->client_session, clock_us / 1000);
+    require(fresh->received[0] == 4097 && kcpSessionSendDeadline(ep->client_session) == deadline,
             "unrelated session traffic changed another session's close budget");
     fixture.direct = false;
-    require(ikcp_waitsnd(touSessionKcp(ep->client_session)) > 0, "deadline fixture lost its outstanding obligation");
+    require(ikcp_waitsnd(kcpSessionControlBlock(ep->client_session)) > 0,
+            "deadline fixture lost its outstanding obligation");
 
     clock_us = (deadline - 1) * 1000;
     wloopUpdateTime(getWorkerLoop(0));
     deliver((packet_t) {copyPacket(ack), ep, 1});
     deliver((packet_t) {copyPacket(ping), ep, 1});
     deliver((packet_t) {copyPacket(ready), ep, 1});
-    require(touSessionIsAlive(ep->client_session) && touSessionSendDeadline(ep->client_session) == deadline,
+    require(kcpSessionIsAlive(ep->client_session) && kcpSessionSendDeadline(ep->client_session) == deadline,
             "valid traffic before expiry moved the original deadline");
     clock_us = deadline * 1000;
     wloopUpdateTime(getWorkerLoop(0));
-    touSessionTick(ep->client_session, deadline);
-    require(! touSessionIsAlive(ep->client_session) && ! touSessionCloseConfirmed(ep->client_session),
+    kcpSessionTick(ep->client_session, deadline);
+    require(! kcpSessionIsAlive(ep->client_session) && ! kcpSessionCloseConfirmed(ep->client_session),
             "traffic extended a fixed unconfirmed send budget past equality");
     deliver((packet_t) {copyPacket(ack), ep, 1});
-    require(! touSessionCloseConfirmed(ep->client_session), "late duplicate ACK rewrote an expired outcome");
+    require(! kcpSessionCloseConfirmed(ep->client_session), "late duplicate ACK rewrote an expired outcome");
     bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ack);
     bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ping);
     bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ready);
@@ -214,19 +215,19 @@ static ack_batch_counts_t extraAckBatchTransfer(bool fec, unsigned direction, un
     setupWithSettings(&fixture, fec, 3000, 3000, 1500, 1500, extra);
     endpoint_t *ep = openApp();
     established(ep);
-    fixture.drop_kind             = fec ? kTouFec : kTouKcp;
+    fixture.drop_kind             = fec ? kKcpWireFec : kKcpWirePacket;
     fixture.drop_direction        = direction;
     fixture.drop_remaining        = drops;
     const unsigned sender_start   = fixture.emitted[direction];
     const unsigned receiver_start = fixture.emitted[1 - direction];
     sendBytes(ep, direction, kTransferBytes);
-    tou_session_t *sender = direction ? ep->server_session : ep->client_session;
+    kcp_session_t *sender = direction ? ep->server_session : ep->client_session;
     for (unsigned time = 0;
-         time < 2000 && (ep->received[direction] < kTransferBytes || touSessionKcp(sender)->nsnd_buf != 0);
+         time < 2000 && (ep->received[direction] < kTransferBytes || kcpSessionControlBlock(sender)->nsnd_buf != 0);
          time += 10)
         advance(10);
     require(ep->received[direction] == kTransferBytes, "batched ACKs stalled the transfer");
-    require(touSessionKcp(sender)->nsnd_buf == 0, "batched ACKs left sent segments unacknowledged");
+    require(kcpSessionControlBlock(sender)->nsnd_buf == 0, "batched ACKs left sent segments unacknowledged");
     const ack_batch_counts_t counts = {
         fixture.emitted[direction] - sender_start, fixture.emitted[1 - direction] - receiver_start, fixture.dropped};
     teardown();
@@ -264,8 +265,8 @@ static void caseAckBatchFirstClose(bool fec, unsigned ack_batch, bool draining)
     advance(1);
     if (draining)
         sendBytes(ep, 1, 1);
-    const ikcpcb *receiver = touSessionKcp(ep->server_session);
-    const ikcpcb *sender   = touSessionKcp(ep->client_session);
+    const ikcpcb *receiver = kcpSessionControlBlock(ep->server_session);
+    const ikcpcb *sender   = kcpSessionControlBlock(ep->client_session);
     const IUINT32 now      = (IUINT32) (clock_us / 1000);
     require(ikcp_waitsnd(receiver) == (draining ? 1 : 0), "receiver has unexpected queued data before CLOSE");
     require(receiver->ackcount == 0 && ikcp_check(receiver, now) - now > close_ms &&
@@ -276,7 +277,7 @@ static void caseAckBatchFirstClose(bool fec, unsigned ack_batch, bool draining)
     flushDirection(0);
     require(fixture.close_transmissions == 1 && ep->service_finishes == 1, "fixture did not deliver the first CLOSE");
     flushDirection(1);
-    require(touSessionCloseConfirmed(ep->client_session), "first CLOSE ACK did not confirm before any retry");
+    require(kcpSessionCloseConfirmed(ep->client_session), "first CLOSE ACK did not confirm before any retry");
     if (draining)
     {
         /* The peer sent data with the CLOSE ACK. The sender owes a data ACK as its CLOSE settles. */
@@ -296,10 +297,10 @@ static void caseAckBatchRetention(bool fec)
     sendBytes(ep, 0, 4096);
     closeApp(ep);
     pump(1800);
-    require(ep->received[0] == 4096 && ep->service_finishes == 1 && touSessionCloseConfirmed(ep->client_session) &&
+    require(ep->received[0] == 4096 && ep->service_finishes == 1 && kcpSessionCloseConfirmed(ep->client_session) &&
                 fixture.saved_close != NULL,
             "batched close did not confirm before the retention check");
-    require(touSessionIsAlive(ep->server_session), "CLOSE receiver left ACK-only retention early");
+    require(kcpSessionIsAlive(ep->server_session), "CLOSE receiver left ACK-only retention early");
     /* The update timer no longer runs here, so only input can flush. Two copies at one instant put
      * the second inside the interval that the first one's flush started. */
     const unsigned before = fixture.emitted[1];
@@ -325,15 +326,15 @@ static void caseAckBatchDuplicateCloseDuringDrain(bool fec, unsigned ack_batch)
     closeApp(ep);
     flushDirection(0);
     flushDirection(1);
-    require(fixture.dropped_close_ack && fixture.saved_close && ! touSessionCloseConfirmed(ep->client_session),
+    require(fixture.dropped_close_ack && fixture.saved_close && ! kcpSessionCloseConfirmed(ep->client_session),
             "fixture did not lose the first CLOSE acknowledgment");
-    require(touSessionKcp(ep->server_session)->nsnd_buf == 1 && ep->service_finishes == 1,
+    require(kcpSessionControlBlock(ep->server_session)->nsnd_buf == 1 && ep->service_finishes == 1,
             "receiver must still have one reverse data segment to drain after CLOSE");
 
     /* Deliver the network duplicate at the same instant, before any KCP timer can flush it. */
     deliver((packet_t) {copyPacket(fixture.saved_close), ep, 0});
     flushDirection(1);
-    require(touSessionCloseConfirmed(ep->client_session), "duplicate CLOSE during drain got no immediate ACK");
+    require(kcpSessionCloseConfirmed(ep->client_session), "duplicate CLOSE during drain got no immediate ACK");
     teardown();
 }
 

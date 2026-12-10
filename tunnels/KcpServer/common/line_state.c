@@ -102,7 +102,7 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
                      (buffer_budget_cost_t) {.bytes = 2U * 1024U * 1024U, .charge = 8U * 1024U * 1024U});
     bufferqueueAttachBudget(&carrier->input, &carrier->input_budget);
     uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
-    if (! kcpserverArmPending(carrier, touDeadline(now, ts->no_recv_timeout_ms)))
+    if (! kcpserverArmPending(carrier, kcpDeadline(now, ts->no_recv_timeout_ms)))
     {
         carrier->active = false;
         bufferqueueDestroy(&carrier->input);

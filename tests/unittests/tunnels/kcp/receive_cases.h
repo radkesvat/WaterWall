@@ -25,10 +25,10 @@ static void receiveWrite32(uint8_t *bytes, uint32_t value)
 static void receivePush(endpoint_t *ep, bool server, uint32_t sequence, uint8_t fragments, uint32_t length,
                         uint8_t first, size_t data_offset)
 {
-    tou_session_t *receiver = server ? ep->server_session : ep->client_session;
+    kcp_session_t *receiver = server ? ep->server_session : ep->client_session;
     uint8_t       *body     = memoryAllocate(24U + length);
     memoryZero(body, 24);
-    receiveWrite32(body, touSessionKcp(receiver)->conv);
+    receiveWrite32(body, kcpSessionControlBlock(receiver)->conv);
     body[4] = 81;
     body[5] = fragments;
     body[6] = 128;
@@ -38,10 +38,10 @@ static void receivePush(endpoint_t *ep, bool server, uint32_t sequence, uint8_t 
         body[24U + i] = (uint8_t) ((data_offset + i - 1U) * 29U + 17U);
     if (length && data_offset == 0)
         body[24] = first;
-    sbuf_t *packet = touWireCreate(getCurrentWorkerBufferPool(),
-                                   kTouKcp,
-                                   touSessionClientNonce(receiver),
-                                   touSessionServerNonce(receiver),
+    sbuf_t *packet = kcpWireCreate(getCurrentWorkerBufferPool(),
+                                   kKcpWirePacket,
+                                   kcpSessionClientNonce(receiver),
+                                   kcpSessionServerNonce(receiver),
                                    body,
                                    24U + length);
     require(packet != NULL, "raw receive fixture exceeded buffer geometry");
@@ -58,8 +58,8 @@ static void caseReceiveMessages(bool server)
             setup(&fixture, false, 1000, 1000, 65535);
             endpoint_t *ep = openApp();
             established(ep);
-            tou_session_t *receiver = server ? ep->server_session : ep->client_session;
-            uint32_t       sequence = touSessionKcp(receiver)->rcv_nxt;
+            kcp_session_t *receiver = server ? ep->server_session : ep->client_session;
+            uint32_t       sequence = kcpSessionControlBlock(receiver)->rcv_nxt;
             if (closing)
             {
                 if (server)
@@ -79,28 +79,28 @@ static void caseReceiveMessages(bool server)
             do
             {
                 uint32_t length = min(remaining, 60000U);
-                uint8_t first = kind == kReceiveUnknown ? 0x7f : kind == kReceiveClose ? kTouFrameClose : kTouFrameData;
+                uint8_t first = kind == kReceiveUnknown ? 0x7f : kind == kReceiveClose ? kKcpFrameClose : kKcpFrameData;
                 receivePush(
                     ep, server, sequence++, (uint8_t) ((remaining - length + 59999U) / 60000U), length, first, offset);
                 remaining -= length;
                 offset += length;
                 if (remaining)
                 {
-                    require(touSessionIsAlive(receiver), "incomplete KCP message closed the session");
+                    require(kcpSessionIsAlive(receiver), "incomplete KCP message closed the session");
                     require(ep->received[server ? 0 : 1] == 0, "incomplete KCP message was delivered");
                 }
             } while (remaining);
             if (kind == kReceiveControls)
             {
-                receivePush(ep, server, sequence++, 0, 1, kTouFramePing, 0);
-                receivePush(ep, server, sequence++, 0, 2, kTouFrameData, 0);
+                receivePush(ep, server, sequence++, 0, 1, kKcpFramePing, 0);
+                receivePush(ep, server, sequence++, 0, 2, kKcpFrameData, 0);
             }
             if (! closing)
             {
                 bool accepted = kind == kReceiveExactCapacity || kind == kReceiveControls;
                 if (accepted)
                 {
-                    require(touSessionIsAlive(receiver), "valid receive closed the session");
+                    require(kcpSessionIsAlive(receiver), "valid receive closed the session");
                     require(ep->received[server ? 0 : 1] == (kind == kReceiveControls ? 1U : total - 1U),
                             "valid receive lost exact-capacity/control payload");
                 }

@@ -363,7 +363,7 @@ MANIFEST = [
     ("tunnels/Internals/KcpCommon/src/session.c", "sendRecord", 1,
      ("Kcp: KCP refused a validated record (length %d, result %d)",),
      "session output invariant: KCP refused a validated record"),
-    ("tunnels/Internals/KcpCommon/src/session.c", "touSessionCreate", 1,
+    ("tunnels/Internals/KcpCommon/src/session.c", "kcpSessionCreate", 1,
      ("Kcp: KCP rejected validated packet geometry",),
      "session initialization invariant: Kcp impossible KCP geometry rejection"),
     ("tunnels/Router/common/geoip.c", "routerGeoipLookupCountry", 1,

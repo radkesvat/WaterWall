@@ -5,10 +5,10 @@ Exercises the KCP ACK batch disturber roundtrip scenario with the topology in th
 
 Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
 
-- `tester-client`: `TesterClient` → `tou-client`
-- `tou-client`: `KcpClient` → `disturber`
-- `disturber`: `Disturber` → `tou-server`
-- `tou-server`: `KcpServer` → `tester-server`
+- `tester-client`: `TesterClient` → `kcp-client`
+- `kcp-client`: `KcpClient` → `disturber`
+- `disturber`: `Disturber` → `kcp-server`
+- `kcp-server`: `KcpServer` → `tester-server`
 - `tester-server`: `TesterServer` (terminal or independently bound endpoint)
 
 CTest selections and overrides:

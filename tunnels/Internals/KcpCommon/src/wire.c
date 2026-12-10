@@ -13,36 +13,36 @@ static void write32(uint8_t *p, uint32_t n)
     p[3] = (uint8_t) n;
 }
 
-bool touNonceIsZero(const uint8_t nonce[kTouNonceSize])
+bool kcpNonceIsZero(const uint8_t nonce[kKcpNonceSize])
 {
     uint8_t value = 0;
-    for (size_t i = 0; i < kTouNonceSize; ++i)
+    for (size_t i = 0; i < kKcpNonceSize; ++i)
     {
         value |= nonce[i];
     }
     return value == 0;
 }
 
-void touNonceGenerate(uint8_t nonce[kTouNonceSize])
+void kcpNonceGenerate(uint8_t nonce[kKcpNonceSize])
 {
     do
     {
-        getRandomBytes(nonce, kTouNonceSize);
-    } while (touNonceIsZero(nonce));
+        getRandomBytes(nonce, kKcpNonceSize);
+    } while (kcpNonceIsZero(nonce));
 }
 
-uint64_t touDeadline(uint64_t start, uint32_t interval)
+uint64_t kcpDeadline(uint64_t start, uint32_t interval)
 {
     return start > UINT64_MAX - interval ? UINT64_MAX : start + interval;
 }
 
-bool touSettingsDecode(const uint8_t *body, size_t size, tou_settings_t *settings)
+bool kcpSettingsDecode(const uint8_t *body, size_t size, kcp_settings_t *settings)
 {
-    if (body == NULL || size != kTouSettingsSize || body[6] != 0 || body[7] != 0)
+    if (body == NULL || size != kKcpSettingsSize || body[6] != 0 || body[7] != 0)
     {
         return false;
     }
-    tou_settings_t s = {.close_ms = read32(body), .data_shards = body[4], .parity_shards = body[5]};
+    kcp_settings_t s = {.close_ms = read32(body), .data_shards = body[4], .parity_shards = body[5]};
     if (s.close_ms == 0 || s.close_ms > INT_MAX || (s.data_shards == 0) != (s.parity_shards == 0) ||
         (unsigned) s.data_shards + s.parity_shards > 255U)
     {
@@ -52,7 +52,7 @@ bool touSettingsDecode(const uint8_t *body, size_t size, tou_settings_t *setting
     return true;
 }
 
-void touSettingsEncode(uint8_t body[kTouSettingsSize], const tou_settings_t *settings)
+void kcpSettingsEncode(uint8_t body[kKcpSettingsSize], const kcp_settings_t *settings)
 {
     write32(body, settings->close_ms);
     body[4] = settings->data_shards;
@@ -60,81 +60,81 @@ void touSettingsEncode(uint8_t body[kTouSettingsSize], const tou_settings_t *set
     body[6] = body[7] = 0;
 }
 
-bool touSettingsEqual(const tou_settings_t *a, const tou_settings_t *b)
+bool kcpSettingsEqual(const kcp_settings_t *a, const kcp_settings_t *b)
 {
     return a->close_ms == b->close_ms && a->data_shards == b->data_shards && a->parity_shards == b->parity_shards;
 }
 
-bool touWireDecode(const uint8_t *packet, size_t size, tou_wire_t *wire)
+bool kcpWireDecode(const uint8_t *packet, size_t size, kcp_wire_t *wire)
 {
-    if (packet == NULL || size < kTouEnvelopeSize || size - kTouEnvelopeSize > UINT16_MAX ||
-        read32(packet) != kTouWireMagic || packet[4] < kTouHello || packet[4] > kTouFec || packet[5] != 0 ||
-        (((size_t) packet[6] << 8U) | packet[7]) != size - kTouEnvelopeSize)
+    if (packet == NULL || size < kKcpEnvelopeSize || size - kKcpEnvelopeSize > UINT16_MAX ||
+        read32(packet) != kKcpWireMagic || packet[4] < kKcpHello || packet[4] > kKcpWireFec || packet[5] != 0 ||
+        (((size_t) packet[6] << 8U) | packet[7]) != size - kKcpEnvelopeSize)
     {
         return false;
     }
-    *wire = (tou_wire_t) {.kind = packet[4], .body = packet + kTouEnvelopeSize, .body_len = size - kTouEnvelopeSize};
-    memoryCopy(wire->client_nonce, packet + 8, kTouNonceSize);
-    memoryCopy(wire->server_nonce, packet + 24, kTouNonceSize);
-    if (touNonceIsZero(wire->client_nonce) ||
-        (wire->kind == kTouHello ? ! touNonceIsZero(wire->server_nonce) : touNonceIsZero(wire->server_nonce)))
+    *wire = (kcp_wire_t) {.kind = packet[4], .body = packet + kKcpEnvelopeSize, .body_len = size - kKcpEnvelopeSize};
+    memoryCopy(wire->client_nonce, packet + 8, kKcpNonceSize);
+    memoryCopy(wire->server_nonce, packet + 24, kKcpNonceSize);
+    if (kcpNonceIsZero(wire->client_nonce) ||
+        (wire->kind == kKcpHello ? ! kcpNonceIsZero(wire->server_nonce) : kcpNonceIsZero(wire->server_nonce)))
     {
         return false;
     }
-    if (wire->kind <= kTouReady)
+    if (wire->kind <= kKcpReady)
     {
-        tou_settings_t settings;
-        return touSettingsDecode(wire->body, wire->body_len, &settings);
+        kcp_settings_t settings;
+        return kcpSettingsDecode(wire->body, wire->body_len, &settings);
     }
     return wire->body_len > 0;
 }
 
-bool touWireEncode(uint8_t *packet, size_t capacity, uint8_t kind, const uint8_t client[kTouNonceSize],
-                   const uint8_t server[kTouNonceSize], const uint8_t *body, size_t body_len)
+bool kcpWireEncode(uint8_t *packet, size_t capacity, uint8_t kind, const uint8_t client[kKcpNonceSize],
+                   const uint8_t server[kKcpNonceSize], const uint8_t *body, size_t body_len)
 {
-    if (body_len > UINT16_MAX || capacity < body_len + kTouEnvelopeSize)
+    if (body_len > UINT16_MAX || capacity < body_len + kKcpEnvelopeSize)
     {
         return false;
     }
     uint8_t *p = packet;
-    write32(p, kTouWireMagic);
+    write32(p, kKcpWireMagic);
     p[4] = kind;
     p[5] = 0;
     p[6] = (uint8_t) (body_len >> 8U);
     p[7] = (uint8_t) body_len;
-    memoryCopy(p + 8, client, kTouNonceSize);
-    memoryCopy(p + 24, server, kTouNonceSize);
+    memoryCopy(p + 8, client, kKcpNonceSize);
+    memoryCopy(p + 24, server, kKcpNonceSize);
     if (body_len != 0)
     {
-        memoryCopyLarge(p + kTouEnvelopeSize, body, body_len);
+        memoryCopyLarge(p + kKcpEnvelopeSize, body, body_len);
     }
     return true;
 }
 
-sbuf_t *touWireCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kTouNonceSize],
-                      const uint8_t server[kTouNonceSize], const uint8_t *body, size_t body_len)
+sbuf_t *kcpWireCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kKcpNonceSize],
+                      const uint8_t server[kKcpNonceSize], const uint8_t *body, size_t body_len)
 {
     if (body_len > UINT16_MAX)
     {
         return NULL;
     }
-    const size_t size = body_len + kTouEnvelopeSize;
+    const size_t size = body_len + kKcpEnvelopeSize;
     sbuf_t      *buf  = bufferpoolTryGetBestFit(pool, size, 0);
     if (buf == NULL)
     {
         return NULL;
     }
     sbufSetLength(buf, size);
-    const bool encoded = touWireEncode(sbufGetMutablePtr(buf), size, kind, client, server, body, body_len);
+    const bool encoded = kcpWireEncode(sbufGetMutablePtr(buf), size, kind, client, server, body, body_len);
     assert(encoded);
     discard encoded;
     return buf;
 }
 
-sbuf_t *touControlCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kTouNonceSize],
-                         const uint8_t server[kTouNonceSize], const tou_settings_t *settings)
+sbuf_t *kcpControlCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kKcpNonceSize],
+                         const uint8_t server[kKcpNonceSize], const kcp_settings_t *settings)
 {
-    uint8_t body[kTouSettingsSize];
-    touSettingsEncode(body, settings);
-    return touWireCreate(pool, kind, client, server, body, sizeof(body));
+    uint8_t body[kKcpSettingsSize];
+    kcpSettingsEncode(body, settings);
+    return kcpWireCreate(pool, kind, client, server, body, sizeof(body));
 }

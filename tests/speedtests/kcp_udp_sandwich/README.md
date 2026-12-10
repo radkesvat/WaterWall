@@ -5,11 +5,11 @@ Exercises the KCP udp sandwich scenario with the topology in this directory.
 
 Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
 
-- `speedtest-client`: `SpeedTestClient` → `tou-client`
-- `tou-client`: `KcpClient` → `udp-connector`
+- `speedtest-client`: `SpeedTestClient` → `kcp-client`
+- `kcp-client`: `KcpClient` → `udp-connector`
 - `udp-connector`: `UdpConnector` (terminal or independently bound endpoint)
-- `udp-listener`: `UdpListener` → `tou-server`
-- `tou-server`: `KcpServer` → `speedtest-server`
+- `udp-listener`: `UdpListener` → `kcp-server`
+- `kcp-server`: `KcpServer` → `speedtest-server`
 - `speedtest-server`: `SpeedTestServer` (terminal or independently bound endpoint)
 
 Scenario choices: `speedtest-client.verify-payload=true`, `speedtest-client.mode="tcp"`, `speedtest-client.direction="bidirectional"`, `speedtest-client.duration-ms=2000`, `speedtest-client.warmup-ms=250`, `speedtest-client.connection-count=1`, `speedtest-client.payload-size=32768`, `speedtest-client.json-summary=true`, `speedtest-client.terminate-on-complete=true`, `udp-connector.balance-mode="packet"`, `speedtest-server.json-summary=true`. These values define the workload/edge case and are not tuning advice.

@@ -22,7 +22,7 @@ static bool kcpclientParseSettings(kcpclient_tstate_t *ts, node_t *node)
         .kcp_send_buffer_limit     = kKcpClientKcpSendBufferLimitDefault,
         .ping_interval_ms          = kKcpClientPingintervalMsDefault,
         .no_recv_timeout_ms        = kKcpClientNoRecvTimeOutDefault,
-        .close_drain_timeout_ms    = kTouDefaultCloseMs,
+        .close_drain_timeout_ms    = kKcpDefaultCloseMs,
     };
 
     if (! cJSON_IsObject(settings))
@@ -130,7 +130,7 @@ static bool kcpclientParseSettings(kcpclient_tstate_t *ts, node_t *node)
     }
 
 validate_send_mtu:;
-    int64_t close_ms = kTouDefaultCloseMs;
+    int64_t close_ms = kKcpDefaultCloseMs;
     if (jsonGetObjectIntegerInRange(settings, "close-drain-timeout-ms", 1, INT_MAX, &close_ms) == kJsonValueInvalid)
     {
         LOGF("JSON Error: KcpClient->settings->close-drain-timeout-ms must be an integer in 1..2147483647");
@@ -139,7 +139,7 @@ validate_send_mtu:;
     ts->close_drain_timeout_ms = (uint32_t) close_ms;
     int64_t       send_mtu     = CORE_DEFAULT_MTU;
     const int64_t minimum      = kKcpClientKcpMinimumMtu + kKcpClientIpv4HeaderSize + kKcpClientUdpHeaderSize +
-                            kTouEnvelopeSize + (int64_t) kcpclientGetOuterFecOverhead(ts);
+                            kKcpEnvelopeSize + (int64_t) kcpclientGetOuterFecOverhead(ts);
     const json_value_status_t status =
         jsonGetObjectIntegerInRange(settings, "send-mtu", minimum, UINT16_MAX, &send_mtu);
     if (status == kJsonValueInvalid || send_mtu < minimum || send_mtu > UINT16_MAX)

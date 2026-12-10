@@ -4,44 +4,44 @@
 
 /* Library callbacks only stage output. User callbacks run with an engine reference
  * and a serialized driver; nested inputs become ordered, bounded work. */
-typedef struct tou_work_s
+typedef struct kcp_work_s
 {
     sbuf_t                     *buffer;
     bool                        wire;
     buffer_budget_reservation_t reservation;
-} tou_work_t;
-#define i_type tou_work_queue_t
-#define i_key  tou_work_t
+} kcp_work_t;
+#define i_type kcp_work_queue_t
+#define i_key  kcp_work_t
 #include "stc/deque.h"
 
-typedef struct tou_packet_s
+typedef struct kcp_packet_s
 {
     uint8_t *bytes;
     size_t   size;
-} tou_packet_t;
-#define i_type tou_packet_queue_t
-#define i_key  tou_packet_t
+} kcp_packet_t;
+#define i_type kcp_packet_queue_t
+#define i_key  kcp_packet_t
 #include "stc/deque.h"
 
-struct tou_session_s
+struct kcp_session_s
 {
-    tou_config_t       config;
-    tou_callbacks_t    callbacks;
+    kcp_config_t       config;
+    kcp_callbacks_t    callbacks;
     void              *user;
     size_t             references;
     ikcpcb            *kcp;
     kcp_fec_encoder_t *encoder;
     kcp_fec_decoder_t *decoder;
     wtimer_t          *timer;
-    tou_work_queue_t   work;
-    tou_packet_queue_t output;
+    kcp_work_queue_t   work;
+    kcp_packet_queue_t output;
     size_t             output_bytes;
     size_t             output_byte_limit;
     size_t             output_packet_limit;
     buffer_budget_t    budget;
-    tou_settings_t     settings;
-    uint8_t            client_nonce[kTouNonceSize];
-    uint8_t            server_nonce[kTouNonceSize];
+    kcp_settings_t     settings;
+    uint8_t            client_nonce[kKcpNonceSize];
+    uint8_t            server_nonce[kKcpNonceSize];
     uint64_t           last_recv;
     uint64_t           handshake_deadline;
     uint64_t           retry_at;
@@ -70,26 +70,26 @@ struct tou_session_s
     bool               output_failed : 1;
 };
 
-static uint64_t sessionNow(tou_session_t *s)
+static uint64_t sessionNow(kcp_session_t *s)
 {
     return s->config.now != NULL    ? s->config.now(s->config.clock_user)
            : s->config.loop != NULL ? wloopNowMonotonicMS(s->config.loop)
                                     : s->current_now;
 }
 
-int touKcpMtu(const tou_config_t *c)
+int kcpProtocolMtu(const kcp_config_t *c)
 {
-    return min((int) c->send_mtu - 20 - 8 - kTouEnvelopeSize - (c->fec_enabled ? kKcpFecOuterHeaderSize : 0),
-               kTouMaximumKcpPacketSize);
+    return min((int) c->send_mtu - 20 - 8 - kKcpEnvelopeSize - (c->fec_enabled ? kKcpFecOuterHeaderSize : 0),
+               kKcpMaximumPacketSize);
 }
 
-void touSessionRetain(tou_session_t *s)
+void kcpSessionRetain(kcp_session_t *s)
 {
     assert(s != NULL && s->references > 0);
     ++s->references;
 }
 
-void touSessionRelease(tou_session_t *s)
+void kcpSessionRelease(kcp_session_t *s)
 {
     assert(s != NULL && s->references > 0);
     if (--s->references != 0)
@@ -102,19 +102,19 @@ void touSessionRelease(tou_session_t *s)
         weventSetUserData(s->timer, NULL);
         wtimerDelete(s->timer);
     }
-    while (! tou_work_queue_t_is_empty(&s->work))
+    while (! kcp_work_queue_t_is_empty(&s->work))
     {
-        tou_work_t event = tou_work_queue_t_pull_front(&s->work);
+        kcp_work_t event = kcp_work_queue_t_pull_front(&s->work);
         bufferbudgetReservationRelease(&event.reservation);
         bufferpoolReuseBuffer(s->config.pool, event.buffer);
     }
-    tou_work_queue_t_drop(&s->work);
-    while (! tou_packet_queue_t_is_empty(&s->output))
+    kcp_work_queue_t_drop(&s->work);
+    while (! kcp_packet_queue_t_is_empty(&s->output))
     {
-        tou_packet_t packet = tou_packet_queue_t_pull_front(&s->output);
+        kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
         memoryFree(packet.bytes);
     }
-    tou_packet_queue_t_drop(&s->output);
+    kcp_packet_queue_t_drop(&s->output);
     bufferbudgetAssertEmpty(&s->budget);
     kcpFecEncoderDestroy(&s->encoder);
     kcpFecDecoderDestroy(&s->decoder);
@@ -126,9 +126,9 @@ void touSessionRelease(tou_session_t *s)
     memoryFree(s);
 }
 
-void touSessionAbort(tou_session_t *s, tou_result_t result)
+void kcpSessionAbort(kcp_session_t *s, kcp_result_t result)
 {
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     if (! s->dead)
     {
         s->dead = true;
@@ -143,10 +143,10 @@ void touSessionAbort(tou_session_t *s, tou_result_t result)
             s->callbacks.terminal(s->user, result);
         }
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-static bool stagePacket(tou_session_t *s, uint8_t kind, const uint8_t *body, size_t length)
+static bool stagePacket(kcp_session_t *s, uint8_t kind, const uint8_t *body, size_t length)
 {
     if (length > UINT16_MAX)
     {
@@ -159,9 +159,9 @@ static bool stagePacket(tou_session_t *s, uint8_t kind, const uint8_t *body, siz
         s->output_failed = true;
         return false;
     }
-    const size_t size = kTouEnvelopeSize + length;
+    const size_t size = kKcpEnvelopeSize + length;
     if (s->output_bytes > s->output_byte_limit || size > s->output_byte_limit - s->output_bytes ||
-        (size_t) tou_packet_queue_t_size(&s->output) >= s->output_packet_limit)
+        (size_t) kcp_packet_queue_t_size(&s->output) >= s->output_packet_limit)
     {
         if (! s->output_failed)
             LOGW("Kcp%s: aborting session: encoded output staging admission refused "
@@ -170,29 +170,29 @@ static bool stagePacket(tou_session_t *s, uint8_t kind, const uint8_t *body, siz
                  s->output_bytes,
                  size,
                  s->output_byte_limit,
-                 (size_t) tou_packet_queue_t_size(&s->output),
+                 (size_t) kcp_packet_queue_t_size(&s->output),
                  s->output_packet_limit);
         s->output_failed = true;
         return false;
     }
     uint8_t   *bytes   = memoryAllocate(size);
-    const bool encoded = touWireEncode(bytes, size, kind, s->client_nonce, s->server_nonce, body, length);
+    const bool encoded = kcpWireEncode(bytes, size, kind, s->client_nonce, s->server_nonce, body, length);
     assert(encoded);
     discard encoded;
-    tou_packet_queue_t_push_back(&s->output, (tou_packet_t) {.bytes = bytes, .size = size});
+    kcp_packet_queue_t_push_back(&s->output, (kcp_packet_t) {.bytes = bytes, .size = size});
     s->output_bytes += size;
     return true;
 }
 
 static bool stageOuter(void *user, const uint8_t *packet, size_t length)
 {
-    tou_session_t *s = user;
-    return stagePacket(s, s->config.fec_enabled ? kTouFec : kTouKcp, packet, length);
+    kcp_session_t *s = user;
+    return stagePacket(s, s->config.fec_enabled ? kKcpWireFec : kKcpWirePacket, packet, length);
 }
 
-static bool beginOutputBatch(tou_session_t *s)
+static bool beginOutputBatch(kcp_session_t *s)
 {
-    assert(tou_packet_queue_t_is_empty(&s->output) && s->output_bytes == 0);
+    assert(kcp_packet_queue_t_is_empty(&s->output) && s->output_bytes == 0);
     /* One driver batch performs update plus an optional explicit flush.
      * Each call can emit at most the existing flight plus one send-window of
      * queued PUSHes, ackcount ACKs and two probes. Every datagram contains at
@@ -202,7 +202,7 @@ static bool beginOutputBatch(tou_session_t *s)
     const uint64_t window    = min(s->kcp->snd_wnd, s->kcp->rmt_wnd);
     const uint64_t pushes    = (uint64_t) s->kcp->nsnd_buf + min((uint64_t) s->kcp->nsnd_que, window);
     const uint64_t records   = 2U * (pushes + s->kcp->ackcount + 2U);
-    const uint64_t mtu       = (uint64_t) touKcpMtu(&s->config);
+    const uint64_t mtu       = (uint64_t) kcpProtocolMtu(&s->config);
     const uint64_t raw_bytes = 2U * (pushes * mtu + (uint64_t) s->kcp->ackcount * 24U + 48U);
     const uint64_t parity =
         s->config.fec_enabled
@@ -210,8 +210,8 @@ static bool beginOutputBatch(tou_session_t *s)
             : 0;
     const uint64_t packets = records + parity;
     const uint64_t bytes   = raw_bytes +
-                           records * (kTouEnvelopeSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0)) +
-                           parity * (mtu + kTouEnvelopeSize + kKcpFecOuterHeaderSize);
+                           records * (kKcpEnvelopeSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0)) +
+                           parity * (mtu + kKcpEnvelopeSize + kKcpFecOuterHeaderSize);
     if (packets > SIZE_MAX || bytes > SIZE_MAX)
     {
         LOGW("Kcp%s: aborting session: encoded output batch geometry is unrepresentable "
@@ -250,7 +250,7 @@ static bool validKcp(const uint8_t *packet, size_t size, bool *has_ping)
             return false;
         }
         /* Only PUSH carries a payload. A PING is one byte with no following fragments. */
-        if (length == 1 && packet[5] == 0 && packet[24] == kTouFramePing)
+        if (length == 1 && packet[5] == 0 && packet[24] == kKcpFramePing)
         {
             *has_ping = true;
         }
@@ -262,7 +262,7 @@ static bool validKcp(const uint8_t *packet, size_t size, bool *has_ping)
 
 static bool inputKcp(void *user, const uint8_t *packet, size_t size)
 {
-    tou_session_t *s        = user;
+    kcp_session_t *s        = user;
     bool           has_ping = false;
     if (! validKcp(packet, size, &has_ping))
     {
@@ -285,9 +285,9 @@ static bool inputKcp(void *user, const uint8_t *packet, size_t size)
 static int outputKcp(const char *data, int length, ikcpcb *kcp, void *user)
 {
     discard        kcp;
-    tou_session_t *s      = user;
+    kcp_session_t *s      = user;
     const uint8_t *packet = (const uint8_t *) data;
-    uint8_t        filtered[kTouMaximumKcpPacketSize];
+    uint8_t        filtered[kKcpMaximumPacketSize];
     size_t         output_size = 0;
     if (s->send_settled)
     {
@@ -322,37 +322,37 @@ static int outputKcp(const char *data, int length, ikcpcb *kcp, void *user)
     return ok ? 0 : -1;
 }
 
-static void beginClose(tou_session_t *s, uint64_t now)
+static void beginClose(kcp_session_t *s, uint64_t now)
 {
     if (! s->closing)
     {
         s->closing       = true;
         s->close_started = now;
-        s->send_deadline = touDeadline(now, s->settings.close_ms);
+        s->send_deadline = kcpDeadline(now, s->settings.close_ms);
     }
     s->dirty = true;
 }
 
-static void discardOutput(tou_session_t *s)
+static void discardOutput(kcp_session_t *s)
 {
-    while (! tou_packet_queue_t_is_empty(&s->output))
+    while (! kcp_packet_queue_t_is_empty(&s->output))
     {
-        tou_packet_t packet = tou_packet_queue_t_pull_front(&s->output);
+        kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
         memoryFree(packet.bytes);
     }
     s->output_bytes = 0;
 }
 
-static bool expire(tou_session_t *s, uint64_t now);
+static bool expire(kcp_session_t *s, uint64_t now);
 
-static void emitOutput(tou_session_t *s)
+static void emitOutput(kcp_session_t *s)
 {
-    if (s->dead || s->quiesced || tou_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
-        tou_packet_queue_t_is_empty(&s->output))
+    if (s->dead || s->quiesced || kcp_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
+        kcp_packet_queue_t_is_empty(&s->output))
     {
         return;
     }
-    tou_packet_t packet = tou_packet_queue_t_pull_front(&s->output);
+    kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
     s->output_bytes -= packet.size;
     sbuf_t *buffer = bufferpoolTryGetBestFit(s->config.pool, packet.size, 0);
     if (buffer == NULL)
@@ -361,7 +361,7 @@ static void emitOutput(tou_session_t *s)
              s->client ? "Client" : "Server",
              packet.size);
         memoryFree(packet.bytes);
-        touSessionAbort(s, kTouCapacityFailure);
+        kcpSessionAbort(s, kKcpCapacityFailure);
         return;
     }
     sbufSetLength(buffer, packet.size);
@@ -370,7 +370,7 @@ static void emitOutput(tou_session_t *s)
     s->callbacks.emit(s->user, buffer);
 }
 
-static bool expire(tou_session_t *s, uint64_t now)
+static bool expire(kcp_session_t *s, uint64_t now)
 {
     if (s->client && ! s->ready && now >= s->handshake_deadline)
     {
@@ -378,7 +378,7 @@ static bool expire(tou_session_t *s, uint64_t now)
              "(overdue_ms=%" PRIu64 ", no-recv-timeout-ms=%u)",
              now - s->handshake_deadline,
              s->config.no_recv_timeout_ms);
-        touSessionAbort(s, kTouHandshakeTimeout);
+        kcpSessionAbort(s, kKcpHandshakeTimeout);
         return true;
     }
     if (s->closing)
@@ -398,80 +398,80 @@ static bool expire(tou_session_t *s, uint64_t now)
                      now - s->close_started,
                      s->settings.close_ms,
                      (unsigned) ikcp_waitsnd(s->kcp));
-            touSessionAbort(s, s->confirmed ? kTouConfirmed : s->send_completed ? kTouPeerDrained : kTouUnconfirmed);
+            kcpSessionAbort(s, s->confirmed ? kKcpConfirmed : s->send_completed ? kKcpPeerDrained : kKcpUnconfirmed);
             return true;
         }
     }
-    else if (s->ready && now >= touDeadline(s->last_recv, s->config.no_recv_timeout_ms))
+    else if (s->ready && now >= kcpDeadline(s->last_recv, s->config.no_recv_timeout_ms))
     {
         LOGW("Kcp%s: closing session: receive idle deadline expired "
              "(idle_ms=%" PRIu64 ", no-recv-timeout-ms=%u)",
              s->client ? "Client" : "Server",
              now - s->last_recv,
              s->config.no_recv_timeout_ms);
-        touSessionAbort(s, kTouIdleTimeout);
+        kcpSessionAbort(s, kKcpIdleTimeout);
         return true;
     }
     return s->dead;
 }
 
-static void stageHandshake(tou_session_t *s)
+static void stageHandshake(kcp_session_t *s)
 {
-    assert(tou_packet_queue_t_is_empty(&s->output));
-    s->output_byte_limit   = kTouEnvelopeSize + kTouSettingsSize;
+    assert(kcp_packet_queue_t_is_empty(&s->output));
+    s->output_byte_limit   = kKcpEnvelopeSize + kKcpSettingsSize;
     s->output_packet_limit = 1;
-    uint8_t body[kTouSettingsSize];
-    touSettingsEncode(body, &s->settings);
+    uint8_t body[kKcpSettingsSize];
+    kcpSettingsEncode(body, &s->settings);
     /* HELLO's server nonce is initially zero; once challenged this becomes CONFIRM. */
-    stagePacket(s, s->challenge_received ? kTouConfirm : kTouHello, body, sizeof(body));
+    stagePacket(s, s->challenge_received ? kKcpConfirm : kKcpHello, body, sizeof(body));
 }
 
-static bool matchingNonces(const tou_session_t *s, const tou_wire_t *wire)
+static bool matchingNonces(const kcp_session_t *s, const kcp_wire_t *wire)
 {
-    return memoryCompare(s->client_nonce, wire->client_nonce, kTouNonceSize) == 0 &&
-           memoryCompare(s->server_nonce, wire->server_nonce, kTouNonceSize) == 0;
+    return memoryCompare(s->client_nonce, wire->client_nonce, kKcpNonceSize) == 0 &&
+           memoryCompare(s->server_nonce, wire->server_nonce, kKcpNonceSize) == 0;
 }
 
-static void processWire(tou_session_t *s, sbuf_t *buffer, uint64_t now)
+static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
 {
-    tou_wire_t wire;
-    if (! touWireDecode(sbufGetRawPtr(buffer), sbufGetLength(buffer), &wire))
+    kcp_wire_t wire;
+    if (! kcpWireDecode(sbufGetRawPtr(buffer), sbufGetLength(buffer), &wire))
     {
         return;
     }
-    if (s->client && ! s->ready && wire.kind == kTouChallenge &&
-        memoryCompare(s->client_nonce, wire.client_nonce, kTouNonceSize) == 0)
+    if (s->client && ! s->ready && wire.kind == kKcpChallenge &&
+        memoryCompare(s->client_nonce, wire.client_nonce, kKcpNonceSize) == 0)
     {
-        tou_settings_t accepted;
-        if (! touSettingsDecode(wire.body, wire.body_len, &accepted) || accepted.close_ms > s->settings.close_ms ||
+        kcp_settings_t accepted;
+        if (! kcpSettingsDecode(wire.body, wire.body_len, &accepted) || accepted.close_ms > s->settings.close_ms ||
             accepted.data_shards != s->settings.data_shards || accepted.parity_shards != s->settings.parity_shards ||
             (s->challenge_received && ! matchingNonces(s, &wire)))
         {
             return;
         }
-        memoryCopy(s->server_nonce, wire.server_nonce, kTouNonceSize);
+        memoryCopy(s->server_nonce, wire.server_nonce, kKcpNonceSize);
         s->settings           = accepted;
         s->challenge_received = true;
         if (s->closing)
         {
-            s->send_deadline = touDeadline(s->close_started, accepted.close_ms);
+            s->send_deadline = kcpDeadline(s->close_started, accepted.close_ms);
             if (now >= s->send_deadline)
             {
                 return;
             }
         }
         stageHandshake(s);
-        s->retry_at = touDeadline(now, kTouHandshakeRetryMs);
+        s->retry_at = kcpDeadline(now, kKcpHandshakeRetryMs);
         return;
     }
     if (! matchingNonces(s, &wire))
     {
         return;
     }
-    if (s->client && ! s->ready && s->challenge_received && wire.kind == kTouReady)
+    if (s->client && ! s->ready && s->challenge_received && wire.kind == kKcpReady)
     {
-        tou_settings_t accepted;
-        if (touSettingsDecode(wire.body, wire.body_len, &accepted) && touSettingsEqual(&accepted, &s->settings))
+        kcp_settings_t accepted;
+        if (kcpSettingsDecode(wire.body, wire.body_len, &accepted) && kcpSettingsEqual(&accepted, &s->settings))
         {
             s->ready     = true;
             s->last_recv = now;
@@ -479,13 +479,13 @@ static void processWire(tou_session_t *s, sbuf_t *buffer, uint64_t now)
         }
         return;
     }
-    if (! s->ready || wire.kind != (s->config.fec_enabled ? kTouFec : kTouKcp))
+    if (! s->ready || wire.kind != (s->config.fec_enabled ? kKcpWireFec : kKcpWirePacket))
     {
         return;
     }
     /* Each peer chooses its own sending budget. Receive against the protocol
      * maximum, not this endpoint's potentially smaller outgoing packet size. */
-    if (wire.body_len > (size_t) kTouMaximumKcpPacketSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0))
+    if (wire.body_len > (size_t) kKcpMaximumPacketSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0))
     {
         return;
     }
@@ -525,7 +525,7 @@ static void processWire(tou_session_t *s, sbuf_t *buffer, uint64_t now)
     }
 }
 
-static void sendRecord(tou_session_t *s, const char *record, int length)
+static void sendRecord(kcp_session_t *s, const char *record, int length)
 {
     const int result = ikcp_send(s->kcp, record, length);
     if (result != length)
@@ -535,17 +535,17 @@ static void sendRecord(tou_session_t *s, const char *record, int length)
     }
 }
 
-static void processApplication(tou_session_t *s, sbuf_t *buffer)
+static void processApplication(kcp_session_t *s, sbuf_t *buffer)
 {
     if (s->send_settled)
     {
         return;
     }
-    const size_t   chunk_size = (size_t) touKcpMtu(&s->config) - 24U - 1U;
+    const size_t   chunk_size = (size_t) kcpProtocolMtu(&s->config) - 24U - 1U;
     const uint8_t *data       = sbufGetRawPtr(buffer);
     size_t         remaining  = sbufGetLength(buffer);
-    uint8_t        frame[kTouMaximumKcpPacketSize];
-    frame[0] = kTouFrameData;
+    uint8_t        frame[kKcpMaximumPacketSize];
+    frame[0] = kKcpFrameData;
     while (remaining > 0)
     {
         size_t chunk = min(remaining, chunk_size);
@@ -557,7 +557,7 @@ static void processApplication(tou_session_t *s, sbuf_t *buffer)
     s->dirty = true;
 }
 
-static void receiveRecords(tou_session_t *s, uint64_t now)
+static void receiveRecords(kcp_session_t *s, uint64_t now)
 {
     while (! s->dead && ! s->quiesced)
     {
@@ -578,7 +578,7 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                  s->client ? "Client" : "Server",
                  peek,
                  (unsigned) bufferpoolGetLargeBufferSize(s->config.pool));
-            touSessionAbort(s, kTouProtocolFailure);
+            kcpSessionAbort(s, kKcpProtocolFailure);
             return;
         }
         /* Small records must not pin a large allocation in the next node's queue.
@@ -593,13 +593,13 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                  peek,
                  count);
             bufferpoolReuseBuffer(s->config.pool, buffer);
-            touSessionAbort(s, kTouProtocolFailure);
+            kcpSessionAbort(s, kKcpProtocolFailure);
             return;
         }
         sbufSetLength(buffer, count);
         const uint8_t flag = (sbufGetRawPtr(buffer))[0];
         sbufShiftRight(buffer, 1);
-        if (flag == kTouFrameData)
+        if (flag == kKcpFrameData)
         {
             if (! s->closing && sbufGetLength(buffer) != 0 && s->callbacks.payload != NULL)
             {
@@ -607,7 +607,7 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                 continue;
             }
         }
-        else if (flag == kTouFrameClose && count == 1)
+        else if (flag == kKcpFrameClose && count == 1)
         {
             if (! s->peer_closed)
             {
@@ -617,7 +617,7 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                 s->peer_closed = true;
                 if (! s->confirmed)
                 {
-                    s->retention_deadline = touDeadline(now, s->settings.close_ms);
+                    s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
                 }
                 /* Let the driver acknowledge the first CLOSE after application retirement. */
                 s->flush = true;
@@ -629,7 +629,7 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                 continue;
             }
         }
-        else if (flag != kTouFramePing || count != 1)
+        else if (flag != kKcpFramePing || count != 1)
         {
             LOGW("Kcp%s: closing session: invalid record flag or control length "
                  "(flag=%u, record_bytes=%d, control_length_bytes=1)",
@@ -637,16 +637,16 @@ static void receiveRecords(tou_session_t *s, uint64_t now)
                  (unsigned) flag,
                  count);
             bufferpoolReuseBuffer(s->config.pool, buffer);
-            touSessionAbort(s, kTouProtocolFailure);
+            kcpSessionAbort(s, kKcpProtocolFailure);
             return;
         }
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }
 }
 
-static void closeProgress(tou_session_t *s, uint64_t now)
+static void closeProgress(kcp_session_t *s, uint64_t now)
 {
-    if (! s->closing || s->send_settled || ! s->ready || ! tou_work_queue_t_is_empty(&s->work))
+    if (! s->closing || s->send_settled || ! s->ready || ! kcp_work_queue_t_is_empty(&s->work))
     {
         return;
     }
@@ -656,7 +656,7 @@ static void closeProgress(tou_session_t *s, uint64_t now)
     }
     if (s->local_finish && ! s->close_enqueued)
     {
-        const uint8_t close = kTouFrameClose;
+        const uint8_t close = kKcpFrameClose;
         s->close_enqueued   = true;
         sendRecord(s, (const char *) &close, 1);
         s->dirty = true;
@@ -670,12 +670,12 @@ static void closeProgress(tou_session_t *s, uint64_t now)
         if (s->close_enqueued)
         {
             s->confirmed          = true;
-            s->retention_deadline = touDeadline(now, s->settings.close_ms);
+            s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
         }
     }
 }
 
-static void reconcilePressure(tou_session_t *s)
+static void reconcilePressure(kcp_session_t *s)
 {
     if (s->closing || s->callbacks.pressure == NULL)
     {
@@ -693,13 +693,13 @@ static void reconcilePressure(tou_session_t *s)
     }
 }
 
-static uint64_t nextKcpUpdate(const tou_session_t *s, uint64_t now)
+static uint64_t nextKcpUpdate(const kcp_session_t *s, uint64_t now)
 {
     const IUINT32 current = (IUINT32) now;
-    return touDeadline(now, ikcp_check(s->kcp, current) - current);
+    return kcpDeadline(now, ikcp_check(s->kcp, current) - current);
 }
 
-static void armTimer(tou_session_t *s, uint64_t now)
+static void armTimer(kcp_session_t *s, uint64_t now)
 {
     if (s->timer == NULL || s->dead || s->quiesced || ! s->started)
     {
@@ -719,9 +719,9 @@ static void armTimer(tou_session_t *s, uint64_t now)
         next = nextKcpUpdate(s, now);
         if (! s->closing)
         {
-            next = min(next, touDeadline(s->last_recv, s->config.no_recv_timeout_ms));
+            next = min(next, kcpDeadline(s->last_recv, s->config.no_recv_timeout_ms));
             if (! s->ping_sent)
-                next = min(next, touDeadline(s->last_recv, s->config.ping_interval_ms));
+                next = min(next, kcpDeadline(s->last_recv, s->config.ping_interval_ms));
         }
     }
     if (s->closing && ! s->send_settled)
@@ -732,13 +732,13 @@ static void armTimer(tou_session_t *s, uint64_t now)
     wtimerReset(s->timer, delay > UINT32_MAX ? UINT32_MAX : (uint32_t) delay);
 }
 
-static void drive(tou_session_t *s)
+static void drive(kcp_session_t *s)
 {
     if (s->driving || s->dead || s->quiesced)
     {
         return;
     }
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     s->driving = true;
     for (;;)
     {
@@ -747,15 +747,15 @@ static void drive(tou_session_t *s)
         {
             break;
         }
-        while (! s->dead && ! s->quiesced && ! tou_work_queue_t_is_empty(&s->work))
+        while (! s->dead && ! s->quiesced && ! kcp_work_queue_t_is_empty(&s->work))
         {
             now = sessionNow(s);
             if (expire(s, now))
                 break;
-            const tou_work_t *front = tou_work_queue_t_front(&s->work);
+            const kcp_work_t *front = kcp_work_queue_t_front(&s->work);
             if (front->wire && ! s->client && ! s->ready)
                 break;
-            tou_work_t event = tou_work_queue_t_pull_front(&s->work);
+            kcp_work_t event = kcp_work_queue_t_pull_front(&s->work);
             if (event.wire)
                 processWire(s, event.buffer, now);
             else
@@ -764,7 +764,7 @@ static void drive(tou_session_t *s)
             bufferbudgetReservationRelease(&event.reservation);
             if (! s->dead && s->ready)
                 receiveRecords(s, now);
-            if (s->dead || s->quiesced || expire(s, sessionNow(s)) || ! tou_packet_queue_t_is_empty(&s->output))
+            if (s->dead || s->quiesced || expire(s, sessionNow(s)) || ! kcp_packet_queue_t_is_empty(&s->output))
                 break;
         }
         if (s->dead || s->quiesced)
@@ -782,7 +782,7 @@ static void drive(tou_session_t *s)
         /* Nested ACK/input work is consumed between handoffs to release its
          * sbuf budget. The immutable older output batch retains FIFO priority;
          * no new update/flush may append another library batch before it drains. */
-        if (! tou_packet_queue_t_is_empty(&s->output))
+        if (! kcp_packet_queue_t_is_empty(&s->output))
         {
             if (! s->started)
                 break;
@@ -792,12 +792,12 @@ static void drive(tou_session_t *s)
         if (s->started && s->client && ! s->ready && now >= s->retry_at)
         {
             stageHandshake(s);
-            s->retry_at = touDeadline(now, kTouHandshakeRetryMs);
+            s->retry_at = kcpDeadline(now, kKcpHandshakeRetryMs);
         }
         if (s->started && s->ready && ! s->closing && ! s->ping_sent &&
-            now >= touDeadline(s->last_recv, s->config.ping_interval_ms))
+            now >= kcpDeadline(s->last_recv, s->config.ping_interval_ms))
         {
-            const uint8_t ping = kTouFramePing;
+            const uint8_t ping = kKcpFramePing;
             sendRecord(s, (const char *) &ping, 1);
             s->ping_sent = true;
             s->dirty     = true;
@@ -810,10 +810,10 @@ static void drive(tou_session_t *s)
         if (s->started && s->ready &&
             (s->dirty || flush_close_acks || (! s->send_settled && now >= nextKcpUpdate(s, now))))
         {
-            assert(tou_packet_queue_t_is_empty(&s->output));
+            assert(kcp_packet_queue_t_is_empty(&s->output));
             if (! beginOutputBatch(s))
             {
-                touSessionAbort(s, kTouCapacityFailure);
+                kcpSessionAbort(s, kKcpCapacityFailure);
                 break;
             }
             const IUINT32 current = (IUINT32) now;
@@ -830,36 +830,36 @@ static void drive(tou_session_t *s)
         }
         if (s->output_failed)
         {
-            touSessionAbort(s, kTouCapacityFailure);
+            kcpSessionAbort(s, kKcpCapacityFailure);
             break;
         }
         if (s->started)
             emitOutput(s);
         if (s->dead || s->quiesced)
             break;
-        if (tou_work_queue_t_is_empty(&s->work) && tou_packet_queue_t_is_empty(&s->output))
+        if (kcp_work_queue_t_is_empty(&s->work) && kcp_packet_queue_t_is_empty(&s->output))
             reconcilePressure(s);
         if (s->dead || s->quiesced || ! s->started || (! s->client && ! s->ready))
             break;
-        if (tou_work_queue_t_is_empty(&s->work) && ! (s->ready && s->dirty) && tou_packet_queue_t_is_empty(&s->output))
+        if (kcp_work_queue_t_is_empty(&s->work) && ! (s->ready && s->dirty) && kcp_packet_queue_t_is_empty(&s->output))
             break;
     }
     s->driving = false;
     if (! s->dead)
         armTimer(s, sessionNow(s));
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-static void queueWork(tou_session_t *s, sbuf_t *buffer, bool wire)
+static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
 {
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     if (s->dead || s->quiesced || (! wire && s->closing))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }
     else
     {
-        tou_work_t event = {.buffer = buffer, .wire = wire};
+        kcp_work_t event = {.buffer = buffer, .wire = wire};
         if (! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
         {
             const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
@@ -882,45 +882,45 @@ static void queueWork(tou_session_t *s, sbuf_t *buffer, bool wire)
                      s->client ? "Client" : "Server",
                      sbufGetLength(buffer));
             bufferpoolReuseBuffer(s->config.pool, buffer);
-            touSessionAbort(s, kTouCapacityFailure);
+            kcpSessionAbort(s, kKcpCapacityFailure);
         }
         else
         {
-            tou_work_queue_t_push_back(&s->work, event);
+            kcp_work_queue_t_push_back(&s->work, event);
             drive(s);
         }
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-void touSessionSend(tou_session_t *s, sbuf_t *payload)
+void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
 {
     /* An outer call can copy its entire accepted input directly into KCP before
      * any callback. Only nested work needs the retained-buffer admission budget. */
-    if (! s->driving && ! s->dead && ! s->quiesced && ! s->closing && tou_work_queue_t_is_empty(&s->work))
+    if (! s->driving && ! s->dead && ! s->quiesced && ! s->closing && kcp_work_queue_t_is_empty(&s->work))
     {
-        touSessionRetain(s);
+        kcpSessionRetain(s);
         processApplication(s, payload);
         bufferpoolReuseBuffer(s->config.pool, payload);
         drive(s);
-        touSessionRelease(s);
+        kcpSessionRelease(s);
         return;
     }
     queueWork(s, payload, false);
 }
 
-void touSessionInput(tou_session_t *s, sbuf_t *packet)
+void kcpSessionInput(kcp_session_t *s, sbuf_t *packet)
 {
     queueWork(s, packet, true);
 }
 
-void touSessionAppFinish(tou_session_t *s, void (*before_drain)(void *user))
+void kcpSessionAppFinish(kcp_session_t *s, void (*before_drain)(void *user))
 {
     assert(before_drain != NULL && ! s->local_finish);
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     if (s->quiesced)
     {
-        touSessionAbort(s, kTouAborted);
+        kcpSessionAbort(s, kKcpAborted);
     }
     else if (! s->dead)
     {
@@ -929,46 +929,46 @@ void touSessionAppFinish(tou_session_t *s, void (*before_drain)(void *user))
         before_drain(s->user);
         drive(s);
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-void touSessionStart(tou_session_t *s)
+void kcpSessionStart(kcp_session_t *s)
 {
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     if (! s->dead && ! s->quiesced)
     {
         s->started = true;
         s->dirty   = true;
         drive(s);
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-void touSessionSetReady(tou_session_t *s)
+void kcpSessionSetReady(kcp_session_t *s)
 {
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     if (! s->dead && ! s->quiesced)
     {
         s->ready = true;
         s->dirty = true;
         drive(s);
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-void touSessionTick(tou_session_t *s, uint64_t now)
+void kcpSessionTick(kcp_session_t *s, uint64_t now)
 {
-    touSessionRetain(s);
+    kcpSessionRetain(s);
     s->current_now = now;
     if (! s->dead && ! s->quiesced && s->started)
     {
         s->dirty = ! s->send_settled;
         drive(s);
     }
-    touSessionRelease(s);
+    kcpSessionRelease(s);
 }
 
-void touSessionQuiesce(tou_session_t *s)
+void kcpSessionQuiesce(kcp_session_t *s)
 {
     s->quiesced = true;
     if (s->timer != NULL)
@@ -981,19 +981,19 @@ void touSessionQuiesce(tou_session_t *s)
 
 static void timerCallback(wtimer_t *timer)
 {
-    tou_session_t *s = weventGetUserdata(timer);
+    kcp_session_t *s = weventGetUserdata(timer);
     assert(s != NULL && s->timer == timer);
-    touSessionTick(s, sessionNow(s));
+    kcpSessionTick(s, sessionNow(s));
 }
 
-tou_session_t *touSessionCreate(const tou_config_t *config, const tou_callbacks_t *callbacks, void *user, bool client,
-                                const uint8_t client_nonce[kTouNonceSize], const uint8_t server_nonce[kTouNonceSize],
-                                const tou_settings_t *accepted)
+kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_t *callbacks, void *user, bool client,
+                                const uint8_t client_nonce[kKcpNonceSize], const uint8_t server_nonce[kKcpNonceSize],
+                                const kcp_settings_t *accepted)
 {
     assert(config != NULL && callbacks != NULL && callbacks->emit != NULL && config->pool != NULL);
-    assert(touKcpMtu(config) >= 50 && config->close_drain_timeout_ms > 0);
-    tou_session_t *s = memoryAllocate(sizeof(*s));
-    *s               = (tou_session_t) {.config     = *config,
+    assert(kcpProtocolMtu(config) >= 50 && config->close_drain_timeout_ms > 0);
+    kcp_session_t *s = memoryAllocate(sizeof(*s));
+    *s               = (kcp_session_t) {.config     = *config,
                                         .callbacks  = *callbacks,
                                         .user       = user,
                                         .references = 1,
@@ -1005,10 +1005,10 @@ tou_session_t *touSessionCreate(const tou_config_t *config, const tou_callbacks_
     {
         s->settings = *accepted;
     }
-    memoryCopy(s->client_nonce, client_nonce, kTouNonceSize);
-    memoryCopy(s->server_nonce, server_nonce, kTouNonceSize);
+    memoryCopy(s->client_nonce, client_nonce, kKcpNonceSize);
+    memoryCopy(s->server_nonce, server_nonce, kKcpNonceSize);
     s->last_recv          = sessionNow(s);
-    s->handshake_deadline = touDeadline(s->last_recv, config->no_recv_timeout_ms);
+    s->handshake_deadline = kcpDeadline(s->last_recv, config->no_recv_timeout_ms);
     s->retry_at           = s->last_recv;
     bufferbudgetInit(&s->budget, (buffer_budget_cost_t) {.bytes = 2U * 1024U * 1024U, .charge = 8U * 1024U * 1024U});
     s->kcp = ikcp_create(0, s);
@@ -1019,7 +1019,7 @@ tou_session_t *touSessionCreate(const tou_config_t *config, const tou_callbacks_
                  config->kcp_resend,
                  config->kcp_no_congestion_control ? 1 : 0);
     ikcp_wndsize(s->kcp, config->kcp_send_window, config->kcp_recv_window);
-    const int mtu_result = ikcp_setmtu(s->kcp, touKcpMtu(config));
+    const int mtu_result = ikcp_setmtu(s->kcp, kcpProtocolMtu(config));
     if (mtu_result != 0)
     {
         LOGF("Kcp: KCP rejected validated packet geometry");
@@ -1041,7 +1041,7 @@ tou_session_t *touSessionCreate(const tou_config_t *config, const tou_callbacks_
     {
         s->callbacks.destroy_user = NULL;
         s->dead                   = true;
-        touSessionRelease(s);
+        kcpSessionRelease(s);
         return NULL;
     }
     if (s->timer != NULL)
@@ -1051,43 +1051,43 @@ tou_session_t *touSessionCreate(const tou_config_t *config, const tou_callbacks_
     return s;
 }
 
-bool touSessionIsAlive(const tou_session_t *s)
+bool kcpSessionIsAlive(const kcp_session_t *s)
 {
     return ! s->dead;
 }
-bool touSessionIsReady(const tou_session_t *s)
+bool kcpSessionIsReady(const kcp_session_t *s)
 {
     return s->ready && ! s->dead;
 }
-bool touSessionIsPressured(const tou_session_t *s)
+bool kcpSessionIsPressured(const kcp_session_t *s)
 {
     return s->pressure;
 }
-const tou_settings_t *touSessionSettings(const tou_session_t *s)
+const kcp_settings_t *kcpSessionSettings(const kcp_session_t *s)
 {
     return &s->settings;
 }
-const uint8_t *touSessionClientNonce(const tou_session_t *s)
+const uint8_t *kcpSessionClientNonce(const kcp_session_t *s)
 {
     return s->client_nonce;
 }
-const uint8_t *touSessionServerNonce(const tou_session_t *s)
+const uint8_t *kcpSessionServerNonce(const kcp_session_t *s)
 {
     return s->server_nonce;
 }
-ikcpcb *touSessionKcp(tou_session_t *s)
+ikcpcb *kcpSessionControlBlock(kcp_session_t *s)
 {
     return s->kcp;
 }
-uint64_t touSessionSendDeadline(const tou_session_t *s)
+uint64_t kcpSessionSendDeadline(const kcp_session_t *s)
 {
     return s->send_deadline;
 }
-uint64_t touSessionRetentionDeadline(const tou_session_t *s)
+uint64_t kcpSessionRetentionDeadline(const kcp_session_t *s)
 {
     return s->retention_deadline;
 }
-bool touSessionCloseConfirmed(const tou_session_t *s)
+bool kcpSessionCloseConfirmed(const kcp_session_t *s)
 {
     return s->confirmed;
 }

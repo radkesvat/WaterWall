@@ -17,15 +17,15 @@
         "terminate-on-complete": true,
         "verify-payload": true
       },
-      "next": "tou-client"
+      "next": "kcp-client"
     },
     {
-      "name": "tou-client",
+      "name": "kcp-client",
       "type": "KcpClient",
-      "next": "tou-server"
+      "next": "kcp-server"
     },
     {
-      "name": "tou-server",
+      "name": "kcp-server",
       "type": "KcpServer",
       "next": "speedtest-server"
     },

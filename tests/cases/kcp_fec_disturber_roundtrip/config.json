@@ -7,10 +7,10 @@
       "settings": {
         "chunk-count": 9
       },
-      "next": "tou-client"
+      "next": "kcp-client"
     },
     {
-      "name": "tou-client",
+      "name": "kcp-client",
       "type": "KcpClient",
       "settings": {
         "fec": true,
@@ -32,10 +32,10 @@
         "delay_min_ms": 1,
         "delay_max_ms": 8
       },
-      "next": "tou-server"
+      "next": "kcp-server"
     },
     {
-      "name": "tou-server",
+      "name": "kcp-server",
       "type": "KcpServer",
       "settings": {
         "fec": true,

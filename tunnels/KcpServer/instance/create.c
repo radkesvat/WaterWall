@@ -140,7 +140,7 @@ static bool kcpserverParseSettings(kcpserver_tstate_t *ts, node_t *node)
 validate_send_mtu:;
     int64_t       send_mtu = CORE_DEFAULT_MTU;
     const int64_t minimum  = kKcpServerKcpMinimumMtu + kKcpServerIpv4HeaderSize + kKcpServerUdpHeaderSize +
-                            kTouEnvelopeSize + (int64_t) kcpserverGetOuterFecOverhead(ts);
+                            kKcpEnvelopeSize + (int64_t) kcpserverGetOuterFecOverhead(ts);
     const json_value_status_t status =
         jsonGetObjectIntegerInRange(settings, "send-mtu", minimum, UINT16_MAX, &send_mtu);
     if (status == kJsonValueInvalid || send_mtu < minimum || send_mtu > UINT16_MAX)

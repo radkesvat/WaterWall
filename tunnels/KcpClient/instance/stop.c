@@ -16,7 +16,7 @@ void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     ts->workers[wid].quiescing = true;
     for (kcpclient_session_t *s = ts->workers[wid].sessions; s != NULL; s = s->next)
-        touSessionQuiesce(s->driver);
+        kcpSessionQuiesce(s->driver);
 }
 
 void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -24,7 +24,7 @@ void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     kcpclientTunnelOnWorkerQuiesce(t, wid, context);
     kcpclient_tstate_t *ts = tunnelGetState(t);
     while (ts->workers[wid].sessions != NULL)
-        touSessionAbort(ts->workers[wid].sessions->driver, kTouAborted);
+        kcpSessionAbort(ts->workers[wid].sessions->driver, kKcpAborted);
 }
 
 void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)

@@ -26,7 +26,7 @@ void kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         }
         for (kcpserver_session_t *session = carrier->sessions; session != NULL; session = session->next)
         {
-            touSessionQuiesce(session->engine);
+            kcpSessionQuiesce(session->engine);
         }
     }
 }

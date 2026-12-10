@@ -547,7 +547,7 @@ if(TARGET KcpClient AND TARGET KcpServer)
     endif()
     target_link_options(${kcp_test} PRIVATE
       "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd"
-      "-Wl,--wrap=touSessionCreate" "-Wl,--wrap=ikcp_create" "-Wl,--wrap=ikcp_release"
+      "-Wl,--wrap=kcpSessionCreate" "-Wl,--wrap=ikcp_create" "-Wl,--wrap=ikcp_release"
       "-Wl,--wrap=kcpFecEncoderCreate" "-Wl,--wrap=kcpFecDecoderCreate"
       "-Wl,--wrap=kcpFecDecodePacket"
       "-Wl,--wrap=kcpFecEncoderDestroy" "-Wl,--wrap=kcpFecDecoderDestroy")

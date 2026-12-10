@@ -4,20 +4,20 @@
     {
       "name": "tester-client",
       "type": "TesterClient",
-      "next": "tou-client"
+      "next": "kcp-client"
     },
     {
-      "name": "tou-client",
+      "name": "kcp-client",
       "type": "KcpClient",
       "settings": {
         "fec": true,
         "fec-data-shards": 4,
         "fec-parity-shards": 2
       },
-      "next": "tou-server"
+      "next": "kcp-server"
     },
     {
-      "name": "tou-server",
+      "name": "kcp-server",
       "type": "KcpServer",
       "settings": {
         "fec": true,
