@@ -725,10 +725,16 @@ static int wloopCreateEventFDS(wloop_t *loop)
     return 0;
 }
 
+static bool wloopHasWakePools(const wloop_t *loop)
+{
+    return loop->bufpool != NULL && GSTATE.flag_initialized && GSTATE.shortcut_wios_pools != NULL && loop->wid >= 0 &&
+           loop->wid < getWorkersCount() && GSTATE.shortcut_wios_pools[loop->wid] != NULL;
+}
+
 static bool wloopEnsureWakeDescriptorsLocked(wloop_t *loop)
 {
     return loop->eventfds[EVENTFDS_WRITE_INDEX] != -1 ||
-           (loop->control_admission_open && loop->bufpool != NULL && wloopCreateEventFDS(loop) == 0);
+           (loop->control_admission_open && wloopHasWakePools(loop) && wloopCreateEventFDS(loop) == 0);
 }
 
 // The queue lock serializes pre-dispatch wake construction and the dispatch
@@ -914,11 +920,12 @@ static bool wloopPrepareDispatchLocked(wloop_t *loop)
 
 int wloopProcessEvents(wloop_t *loop, int timeout_ms)
 {
-    // The exported single-step entry also hands off standalone loops to their
-    // dispatcher. Timer-only loops without a buffer pool have no wake channel.
+    // A standalone timer loop can dispatch without a wake channel. If a
+    // producer already prepared descriptors, the owner must register the reader.
     mutexLock(&loop->custom_events_mutex);
     loop->dispatch_started = true;
-    const bool ready       = loop->bufpool == NULL || wloopPrepareDispatchLocked(loop);
+    const bool needs_wake  = loop->eventfds[EVENTFDS_READ_INDEX] != -1 || wloopHasWakePools(loop);
+    const bool ready       = ! needs_wake || wloopPrepareDispatchLocked(loop);
     mutexUnlock(&loop->custom_events_mutex);
 
     return ready ? wloopProcessEventsOnOwner(loop, timeout_ms) : kWLoopRunErrorWakeupInit;
@@ -1715,6 +1722,18 @@ void wtimerTestMakePendingOneShot(wtimer_t *timer)
     assert(timer->repeat == 1);
     __wtimer_del(timer);
     EVENT_PENDING(timer);
+}
+#endif
+
+#ifdef WW_IDLE_TABLE_TEST_SEAM
+void wtimerTestDispatchRepeating(wtimer_t *timer)
+{
+    assert(timer != NULL && timer->active && ! timer->destroy && ! timer->pending);
+    assert(timer->repeat == INFINITE);
+    wloop_t *loop = timer->loop;
+    assert(loop->npendings == 0);
+    EVENT_PENDING(timer);
+    discard wloopProcessPendings(loop);
 }
 #endif
 

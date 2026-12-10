@@ -1,21 +1,12 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-local_idle_table_t *tcplistenerGetWorkerIdleTable(tcplistener_tstate_t *ts)
+static local_idle_table_t *tryEnsureWorkerIdleTable(tcplistener_tstate_t *ts, wloop_t *loop, wid_t wid)
 {
-    assert(ts != NULL);
-    assert(ts->idle_tables != NULL);
-
-    // Worker-local table: one checked identity for both the per-worker array and
-    // the loop it is armed on. A non-event thread fails loudly instead of
-    // silently creating a table on worker 0's loop.
-    const wid_t wid = getCurrentWorkerWID();
-    assert(wid < getWorkersCount());
-
     local_idle_table_t *table = ts->idle_tables[wid];
     if (table == NULL)
     {
-        table                = localIdleTableCreate(getWorkerLoop(wid));
+        table                = localIdleTableTryCreate(loop);
         ts->idle_tables[wid] = table;
     }
     return table;
@@ -23,11 +14,14 @@ local_idle_table_t *tcplistenerGetWorkerIdleTable(tcplistener_tstate_t *ts)
 
 local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l)
 {
-    assert(l != NULL);
     assert(lineIsOnCurrentWorker(l));
-    discard l;
-
-    return tcplistenerGetWorkerIdleTable(ts);
+    local_idle_table_t *table = ts->idle_tables[lineGetWID(l)];
+    if (UNLIKELY(table == NULL))
+    {
+        LOGF("TcpListener: missing idle table for a registered line");
+        abortProgramNow(1);
+    }
+    return table;
 }
 
 static void onRecv(wio_t *io, sbuf_t *buf)
@@ -85,16 +79,15 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     wloop_t                *loop = weventGetLoop(ev);
     socket_accept_result_t *data = (socket_accept_result_t *) weventGetUserdata(ev);
     wio_t                  *io   = data->io;
-    wid_t                   wid  = data->wid;
+    const wid_t             wid  = getLoopWorkerWID(loop);
     tunnel_t               *t    = data->tunnel;
     tcplistener_tstate_t   *ts   = tunnelGetState(t);
 
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
+    assert(wid == data->wid);
+    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(loop)))
     {
         LOGD("TcpListener: rejecting accepted FD:%x because tunnel is stopping", wioGetFD(io));
-        wioFree(io);
-        socketacceptresultDestroy(data);
-        return;
+        goto refuse_socket;
     }
 
     wioAttach(loop, io);
@@ -105,11 +98,13 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
         if (UNLIKELY(wioEnableSplice(io) != 0))
         {
             LOGE("TcpListener: failed to enable splice for FD:%x (errno:%d)", wioGetFD(io), errno);
-            wioFree(io);
-            socketacceptresultDestroy(data);
-            return;
+            goto refuse_socket;
         }
     }
+
+    local_idle_table_t *table = tryEnsureWorkerIdleTable(ts, loop, wid);
+    if (UNLIKELY(table == NULL))
+        goto refuse_socket;
 
     line_t               *l     = lineCreate(tunnelchainGetLinePools(chain), wid);
     tcplistener_lstate_t *ls    = lineGetState(l, t);
@@ -148,11 +143,8 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     wioSetCallBackClose(io, onClose);
     // wioSetReadTimeout(io, 1600 * 1000);
 
-    ls->idle_handle = localidletableCreateItem(tcplistenerGetLineIdleTable(ts, l),
-                                               tcplistenerIdleKey(io),
-                                               ls,
-                                               tcplistenerOnIdleConnectionExpire,
-                                               ts->initial_idle_timeout_ms);
+    ls->idle_handle = localidletableCreateItem(
+        table, tcplistenerIdleKey(io), ls, tcplistenerOnIdleConnectionExpire, ts->initial_idle_timeout_ms);
     if (UNLIKELY(ls->idle_handle == NULL))
     {
         LOGE("TcpListener: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
@@ -174,6 +166,11 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     tcplistenerApplyReadPreference(ls);
     if (! ls->read_paused)
         discard wioRead(io);
+    return;
+
+refuse_socket:
+    wioFree(io);
+    socketacceptresultDestroy(data);
 }
 
 void tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate)

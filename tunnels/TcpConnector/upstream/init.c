@@ -173,7 +173,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
         }
     }
 
-    wloop_t *loop = getCurrentWorkerLoop();
+    wloop_t *loop = getWorkerLoop(lineGetWID(l));
 
     assert(dest_ctx->ip_address.type == IPADDR_TYPE_V4 || dest_ctx->ip_address.type == IPADDR_TYPE_V6);
     int addr_type = dest_ctx->ip_address.type == IPADDR_TYPE_V4 ? AF_INET : AF_INET6;
@@ -278,40 +278,35 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, tcpconnector_lstate
         if (UNLIKELY(wioEnableSplice(io) != 0))
         {
             LOGE("TcpConnector: failed to enable splice for FD:%x (errno:%d)", wioGetFD(io), errno);
-            wioClose(io);
-            goto fail;
+            goto fail_io;
         }
     }
 
-    sockaddr_u addr = addresscontextToSockAddr(dest_ctx);
-
-    wioSetPeerAddr(io, (struct sockaddr *) &(addr), (int) sockaddrLen(&(addr)));
-    ls->io = io;
-    weventSetUserData(io, ls);
-
-    ls->idle_handle = localidletableCreateItem(tcpconnectorGetLineIdleTable(ts, l),
-                                               tcpconnectorIdleKey(io),
-                                               ls,
-                                               tcpconnectorOnIdleConnectionExpire,
-                                               kReadWriteTimeoutMs);
+    local_idle_table_t *table = tcpconnectorTryEnsureLineIdleTable(ts, l);
+    if (UNLIKELY(table == NULL))
+        goto fail_io;
+    ls->idle_handle = localidletableCreateItem(
+        table, tcpconnectorIdleKey(io), ls, tcpconnectorOnIdleConnectionExpire, kReadWriteTimeoutMs);
     if (UNLIKELY(ls->idle_handle == NULL))
     {
         LOGE("TcpConnector: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
-        weventSetUserData(io, NULL);
-        wioClose(io);
-        ls->io = NULL;
-        tcpconnectorLinestateDestroy(ls);
-        tunnelPrevDownStreamFinish(t, l);
-        return;
+        goto fail_io;
     }
 
+    sockaddr_u addr = addresscontextToSockAddr(dest_ctx);
+    wioSetPeerAddr(io, &addr.sa, (int) sockaddrLen(&addr));
+    ls->io = io;
+    weventSetUserData(io, ls);
     wioSetCallBackConnect(io, tcpconnectorOnOutBoundConnected);
     wioSetCallBackClose(io, tcpconnectorOnClose);
     wioSetConnectTimeout(io, kConnectTimeoutMs);
 
-    // Prepared settings are consumed before connect can trigger callbacks.
+    // Connect settles a refused WIO through its close callback and may do so inline.
     discard wioConnect(io);
     return;
+
+fail_io:
+    wioClose(io);
 fail:
     SAFE_CLOSESOCKET(sockfd);
     tcpconnectorLinestateDestroy(ls);

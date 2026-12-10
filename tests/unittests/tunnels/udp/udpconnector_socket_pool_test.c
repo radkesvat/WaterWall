@@ -28,6 +28,7 @@
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
+#include "wloop_internal.h"
 
 #if defined(OS_LINUX)
 #include <dirent.h>
@@ -38,10 +39,36 @@ static uint32_t   g_captured_wio_write_calls;
 static wio_t     *g_captured_wio_write_io;
 static int        g_captured_wio_write_result;
 
+typedef enum idle_timer_stop_e
+{
+    kIdleTimerStopNone,
+    kIdleTimerStopBeforeAdd,
+    kIdleTimerStopAfterAdd,
+} idle_timer_stop_e;
+
+static idle_timer_stop_e g_idle_timer_stop;
+
 int __real_wioRead(wio_t *io);
 int __wrap_wioRead(wio_t *io);
 int __real_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr);
 int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer_addr);
+wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat);
+wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat);
+
+wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat)
+{
+    const idle_timer_stop_e stage = g_idle_timer_stop;
+    g_idle_timer_stop             = kIdleTimerStopNone;
+    if (stage == kIdleTimerStopBeforeAdd)
+        twfRequire(wloopNormalDispatchAllowed(loop) && wloopCloseNormalAdmission(loop),
+                   "failed to race idle timer add");
+    wtimer_t *timer = __real_wtimerAdd(loop, cb, timeout, repeat);
+    if (stage == kIdleTimerStopBeforeAdd)
+        twfRequire(timer == NULL, "timer admission stayed open after refusal checkpoint");
+    if (stage == kIdleTimerStopAfterAdd)
+        twfRequire(timer != NULL && wloopCloseNormalAdmission(loop), "failed to race idle table publication");
+    return timer;
+}
 
 int __wrap_wioRead(wio_t *io)
 {
@@ -263,7 +290,7 @@ static void prevDownStreamFinish(tunnel_t *t, line_t *l)
         fixture->on_finish(fixture, l);
     if (fixture->expiring_key != 0)
     {
-        local_idle_table_t *table = udpconnectorGetWorkerIdleTable(tunnelGetState(fixture->connector));
+        local_idle_table_t *table = udpconnectorGetLineIdleTable(tunnelGetState(fixture->connector), l);
         twfRequire(localidletableGetIdleItemByHash(table, fixture->expiring_key) == NULL,
                    "expired line was still indexed during its Finish");
     }
@@ -426,7 +453,7 @@ static line_t *createAndInitLineIpv4(test_fixture_t *fixture, const char *ip_str
     udpconnector_tstate_t      *ts          = tunnelGetState(fixture->connector);
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
     ls->line_idle_id                        = ++worker_pool->next_line_idle_id;
-    ls->idle_handle                         = localidletableCreateItem(udpconnectorGetWorkerIdleTable(ts),
+    ls->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
                                                (hash_t) ls->line_idle_id,
                                                ls,
                                                udpconnectorOnIdleConnectionExpire,
@@ -454,7 +481,7 @@ static line_t *createAndInitLineIpv6(test_fixture_t *fixture, const char *ip_str
     udpconnector_tstate_t      *ts          = tunnelGetState(fixture->connector);
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
     ls->line_idle_id                        = ++worker_pool->next_line_idle_id;
-    ls->idle_handle                         = localidletableCreateItem(udpconnectorGetWorkerIdleTable(ts),
+    ls->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
                                                (hash_t) ls->line_idle_id,
                                                ls,
                                                udpconnectorOnIdleConnectionExpire,
@@ -475,6 +502,163 @@ static sbuf_t *makeDatagram(test_fixture_t *fixture, const char *msg)
     sbufSetLength(buf, (uint32_t) len);
     return buf;
 }
+
+#if defined(OS_LINUX)
+static bool prepareAdmissionFixture(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
+{
+    discard resolver;
+    discard owner;
+    discard line;
+    discard user_lstate;
+    return true;
+}
+
+static line_t *initAdmissionFixtureLine(test_fixture_t *fixture, tunnel_t *resolver, uint16_t port)
+{
+    line_t            *line = createFixtureNormalLine(fixture);
+    address_context_t *dest = lineGetDestinationAddressContext(line);
+    addresscontextSetIpAddress(dest, "127.0.0.1");
+    addresscontextSetPort(dest, port);
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_UDP);
+    lineRef(line);
+    tunnelUpStreamInit(resolver, line);
+    return line;
+}
+
+static void testInitAdmissionSettlement(void)
+{
+    for (unsigned stage = 0; stage < 4; ++stage)
+    {
+        static const char *const names[] = {
+            "UDP Init refuses with an existing table and binding",
+            "UDP Init settles first idle timer refusal",
+            "UDP Init retains an admitted idle table after binding refusal",
+            "UDP Init settles read registration failure after publishing its idle item"};
+        twfSetCase(names[stage]);
+        test_fixture_t fixture;
+        setupFixtureMode(&fixture, kUdpConnectorBalanceModeConnection);
+        twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare UDP fixture wakeup");
+
+        node_t    resolver_node = nodeDomainResolverGet();
+        tunnel_t *resolver      = resolver_node.createHandle(&resolver_node);
+        twfRequire(resolver != NULL, "failed to create UDP Init resolver fixture");
+        domainresolverTunnelSetPrepareHook(
+            resolver, fixture.connector, sizeof(udpconnector_domain_resolver_lstate_t), prepareAdmissionFixture, NULL);
+        tunnelBind(fixture.prev, resolver);
+        tunnelBind(resolver, fixture.connector);
+        fixture.prev->chain_index        = 0;
+        resolver->chain_index            = 1;
+        fixture.connector->chain_index   = 2;
+        fixture.connector->lstate_offset = resolver->lstate_size;
+        fixture.connector->fnInitU       = udpconnectorTunnelUpStreamInit;
+        tunnelchainDestroy(fixture.chain);
+        fixture.chain                      = tunnelchainCreate(1);
+        fixture.chain->sum_line_state_size = resolver->lstate_size + fixture.connector->lstate_size;
+        tunnelchainFinalize(fixture.chain);
+        fixture.prev->chain = resolver->chain = fixture.connector->chain = fixture.chain;
+
+        udpconnector_tstate_t      *ts   = tunnelGetState(fixture.connector);
+        udpconnector_worker_pool_t *pool = &ts->worker_pools[0];
+        ts->domain_resolver_tunnel       = resolver;
+        line_t             *existing     = stage == 0 ? initAdmissionFixtureLine(&fixture, resolver, 20001) : NULL;
+        local_idle_table_t *old_table    = pool->idle_table;
+        if (existing != NULL)
+        {
+            twfRequire(lineIsAlive(existing) && old_table != NULL && pool->active_bindings_count == 1 &&
+                           fixture.est_calls == 1 && wloopCloseNormalAdmission(fixture.env.loop),
+                       "existing-table fixture did not establish its first borrowed line");
+        }
+        g_idle_timer_stop   = stage == 1   ? kIdleTimerStopBeforeAdd
+                              : stage == 2 ? kIdleTimerStopAfterAdd
+                                           : kIdleTimerStopNone;
+        g_fail_wio_read     = stage == 3;
+        const uint32_t fds  = countOpenFileDescriptors();
+        line_t        *line = initAdmissionFixtureLine(&fixture, resolver, 20002);
+        twfRequire(g_idle_timer_stop == kIdleTimerStopNone && ! g_fail_wio_read,
+                   "UDP Init did not reach its admission checkpoint");
+        twfRequire(! lineIsAlive(line) && fixture.finish_calls == 1 && twfLineRefCount(line) == 1,
+                   "refused UDP Init did not finish its exact borrowed line once");
+        twfRequireLineStateZeroed(line, fixture.connector, "UDP Init refusal retained connector state");
+        twfRequireLineStateZeroed(line, resolver, "UDP Init refusal retained resolver state");
+        twfRequire(
+            fixture.est_calls == (stage == 0 ? 1U : 0U) &&
+                (stage < 2 ? pool->idle_table == old_table : pool->idle_table != NULL) &&
+                (pool->idle_table == NULL || localidletableGetItemCount(pool->idle_table) == (existing != NULL)) &&
+                pool->next_line_idle_id == (stage == 1 ? 0U : 1U) &&
+                pool->active_bindings_count == (existing != NULL) && pool->v4_sockets_count == (existing != NULL) &&
+                pool->v6_sockets_count == 0 && countOpenFileDescriptors() == fds,
+            "refused UDP Init left an unexpected idle ID, table item, binding or fd");
+        lineUnref(line);
+
+        twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close UDP admission before drain");
+        udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, wwLifecycleOwnedChildStop());
+        wloopQuiesceNormalWork(fixture.env.loop);
+        udpconnectorTunnelOnWorkerStop(fixture.connector, 0, wwLifecycleOwnedChildStop());
+        if (existing != NULL)
+        {
+            twfRequire(! lineIsAlive(existing), "UDP Stop omitted the established borrowed line");
+            lineUnref(existing);
+        }
+        twfRequire(pool->idle_table == NULL && pool->active_bindings_count == 0 && pool->next_line_idle_id == 0 &&
+                       wloopNTimers(fixture.env.loop) == 0 && fixture.finish_calls == (stage == 0 ? 2U : 1U) &&
+                       masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0,
+                   "UDP Stop retained an inventory or repeated Finish");
+        resolver->onDestroy(resolver, wwLifecycleStartupRollback());
+        memoryFree(resolver_node.type);
+        teardownFixture(&fixture);
+    }
+}
+
+typedef struct packet_admission_case_s
+{
+    test_fixture_t *fixture;
+    line_t         *line;
+} packet_admission_case_t;
+
+static void sendFinalPacketsAcrossStop(void *context)
+{
+    const packet_admission_case_t *test    = context;
+    test_fixture_t                *fixture = test->fixture;
+    line_t                        *line    = test->line;
+    twfRequire(wloopCloseNormalAdmission(fixture->env.loop), "failed to close packet binding admission");
+    udpconnectorTunnelUpStreamPayload(fixture->connector, line, makeDatagram(fixture, "existing binding"));
+    addresscontextSetPort(lineGetDestinationAddressContext(line), 20002);
+    udpconnectorTunnelUpStreamPayload(fixture->connector, line, makeDatagram(fixture, "no binding yet"));
+}
+
+static void testFinalPacketBindingAdmission(void)
+{
+    twfSetCase("UDP final packet forwards on its existing binding and refuses a new peer");
+    test_fixture_t fixture;
+    setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
+    line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
+    lineRef(line);
+    udpconnector_tstate_t *ts       = tunnelGetState(fixture.connector);
+    udpconnector_lstate_t *ls       = lineGetState(line, fixture.connector);
+    ts->dest_addr_selected.status   = kDvsFromDest;
+    ts->dest_port_selected.status   = kDvsFromDest;
+    udpconnector_binding_t *initial = ls->bindings_head;
+    twfRequire(wloopPrepareWakeup(fixture.env.loop), "failed to prepare packet admission wakeup");
+    const uint32_t          fds  = countOpenFileDescriptors();
+    packet_admission_case_t test = {.fixture = &fixture, .line = line};
+    g_capture_wio_write          = true;
+    twfRequire(wloopInvokeNormalCallback(fixture.env.loop, sendFinalPacketsAcrossStop, &test),
+               "failed to start final packet callback before stop");
+    g_capture_wio_write = false;
+    twfRequire(g_captured_wio_write_calls == 1 && g_captured_wio_write_result == sizeof("existing binding") - 1 &&
+                   g_captured_wio_write_io == initial->socket->io && ls->bindings_head == initial &&
+                   ls->bindings_count == 1 && ts->worker_pools[0].active_bindings_count == 1 &&
+                   countOpenFileDescriptors() == fds,
+               "final payload lost its admitted binding or created a new binding");
+    udpconnectorTunnelOnWorkerQuiesce(fixture.connector, 0, wwLifecycleOwnedChildStop());
+    wloopQuiesceNormalWork(fixture.env.loop);
+    udpconnectorTunnelOnWorkerStop(fixture.connector, 0, wwLifecycleOwnedChildStop());
+    twfRequire(! lineIsAlive(line) && fixture.finish_calls == 1 && ts->worker_pools[0].idle_table == NULL,
+               "UDP Stop omitted the packet-balanced borrowed line");
+    lineUnref(line);
+    teardownFixture(&fixture);
+}
+#endif
 
 // Case 1: Two fixed normal lines to different IPv4 peers on one worker acquire the same WIO/local source port.
 static void testCase1_DifferentPeersShareSocket(void)
@@ -1039,7 +1223,7 @@ static void testCase14_IdleDeadlinesExpireSeparately(void)
     setupFixtureMode(&fixture, kUdpConnectorBalanceModeConnection);
 
     udpconnector_tstate_t *ts    = tunnelGetState(fixture.connector);
-    local_idle_table_t    *table = udpconnectorGetWorkerIdleTable(ts);
+    local_idle_table_t    *table = udpconnectorTryEnsureWorkerIdleTable(&ts->worker_pools[0]);
     localidletableTestSetNowMS(table, 100);
     line_t *l1 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     localidletableTestSetNowMS(table, 200);
@@ -1403,7 +1587,7 @@ static void testCase23_PinnedNormalLineUsesFixedBinding(void)
     udpconnector_tstate_t      *ts          = tunnelGetState(fixture.connector);
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l_pinned);
     ls_pinned->line_idle_id                 = ++worker_pool->next_line_idle_id;
-    ls_pinned->idle_handle                  = localidletableCreateItem(udpconnectorGetWorkerIdleTable(ts),
+    ls_pinned->idle_handle = localidletableCreateItem(udpconnectorTryEnsureWorkerIdleTable(worker_pool),
                                                       (hash_t) ls_pinned->line_idle_id,
                                                       ls_pinned,
                                                       udpconnectorOnIdleConnectionExpire,
@@ -1947,6 +2131,10 @@ int main(int argc, char **argv)
     testDomainSettings();
     testRandomPortSettings();
     testQueueAdmission();
+#if defined(OS_LINUX)
+    testInitAdmissionSettlement();
+    testFinalPacketBindingAdmission();
+#endif
     (void) argc;
     (void) argv;
 

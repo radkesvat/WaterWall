@@ -72,7 +72,6 @@ void tcplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_t *t, line_t *l);
 void tcplistenerLinestateDestroy(tcplistener_lstate_t *ls);
 
-local_idle_table_t *tcplistenerGetWorkerIdleTable(tcplistener_tstate_t *ts);
 local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l);
 void                tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate);
 void                tcplistenerOnInboundConnected(wevent_t *ev);

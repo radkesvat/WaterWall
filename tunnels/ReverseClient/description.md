@@ -130,14 +130,17 @@ This node is neither a pure chain head nor a pure chain end. It behaves like a l
 
 #### Startup behavior
 
-When the tunnel starts, it asks every worker to create reverse connections until that worker has enough spare capacity. The target spare count is controlled by `minimum-unused`.
+When the tunnel starts, it queues a refill command on each worker. Each worker
+creates its own reverse connections until it reaches the `minimum-unused` spare target.
 
 The code tracks two per-worker counters:
 
 - connecting reverse connections
 - established but still unused reverse connections
 
-If the sum is below the configured minimum, the tunnel schedules more reverse connection attempts.
+If the sum is below the configured minimum, the tunnel schedules more reverse
+connection attempts on that worker. Once its loop closes normal admission,
+pending starts are canceled or refused and existing pairs are drained.
 
 #### How a reverse connection is created
 

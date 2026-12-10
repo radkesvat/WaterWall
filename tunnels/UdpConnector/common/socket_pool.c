@@ -374,7 +374,7 @@ udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpco
     }
 
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    if (worker_pool->quiescing)
+    if (worker_pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(worker_pool->wid)))
     {
         return NULL;
     }
@@ -527,7 +527,7 @@ static void udpconnectorRemoveLineIdle(udpconnector_lstate_t *ls)
     {
         local_idle_item_t *item = ls->idle_handle;
         ls->idle_handle         = NULL;
-        if (! localidletableRemoveIdleItem(item->table, item))
+        if (! localidletableRemoveIdleItem(udpconnectorGetLineIdleTable(tunnelGetState(ls->tunnel), ls->line), item))
         {
             LOGF("UdpConnector: failed to remove idle item for line");
             abortProgramNow(1);

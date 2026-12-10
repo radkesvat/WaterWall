@@ -79,7 +79,6 @@ typedef struct httpclient_tstate_s
     httpclient_worker_state_t   *workers;
     uint32_t                     close_drain_timeout_ms;
     wid_t                        worker_count;
-    atomic_bool                  stopping;
     nghttp2_session_callbacks *cbs;
     nghttp2_option            *ngoptions;
 
@@ -266,7 +265,6 @@ void httpclientCarrierClose(tunnel_t *t, line_t *carrier);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
 void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
-void httpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
 void httpclientCancelCloseDrain(httpclient_lstate_t *ls);

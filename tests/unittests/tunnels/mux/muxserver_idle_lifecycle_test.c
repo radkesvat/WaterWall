@@ -16,6 +16,7 @@
 #include "MuxServer/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "mux_idle_timer_admission_fixture.h"
 
 enum
 {
@@ -151,6 +152,99 @@ static muxserver_lstate_t *findChild(muxserver_idle_fixture_t *fixture, mux_cid_
 {
     muxserver_lstate_t *parent_ls = lineGetState(fixture->parent_l, fixture->mux);
     return muxserverFindChildByConnectionId(parent_ls, cid);
+}
+
+static void requireOpenInventory(muxserver_idle_fixture_t *fixture, uint32_t expected)
+{
+    muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
+    twfRequireEqualU32(atomicLoadRelaxed(&ts->live_children_count), expected, "wrong aggregate live-child count");
+    local_idle_table_t *table = ts->worker_states[0].child_idle_table;
+    twfRequire((table == NULL ? 0 : localidletableGetItemCount(table)) == expected, "wrong idle inventory count");
+    twfRequire(masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == expected, "wrong child pool checkout");
+    if (fixture->parent_l != NULL)
+    {
+        muxserver_lstate_t *parent = lineGetState(fixture->parent_l, fixture->mux);
+        twfRequireEqualU32(parent->children_count, expected, "wrong parent child count");
+    }
+}
+
+static void checkTimerAdmissionReservation(void)
+{
+    muxserver_idle_fixture_t *fixture = g_idle_fixture;
+    muxserver_tstate_t       *ts      = tunnelGetState(fixture->mux);
+    muxserver_lstate_t       *parent  = lineGetState(fixture->parent_l, fixture->mux);
+    twfRequire(atomicLoadRelaxed(&ts->live_children_count) == 1 && parent->children_count == 0 &&
+                   masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 0,
+               "idle table admission did not own exactly one unpublished child reservation");
+}
+
+static void finishParentOnRejectedOpen(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
+{
+    muxserver_idle_fixture_t *fixture = g_idle_fixture;
+    twfPrevPayload(prev, parent_l, buf);
+    requireOpenInventory(fixture, 0);
+    muxserverTunnelUpStreamFinish(fixture->mux, parent_l);
+    fixture->parent_l = NULL;
+    lineDestroy(parent_l);
+}
+
+static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool finish_parent_in_rejection)
+{
+    twfSetCase("MuxServer settles a fresh Open reservation at loop timer admission and preserves its parent contract");
+    muxserver_idle_fixture_t fixture;
+    idleFixtureSetup(&fixture);
+    muxserver_tstate_t *ts     = tunnelGetState(fixture.mux);
+    line_t             *parent = fixture.parent_l;
+    lineRef(parent);
+    local_idle_table_t *existing = NULL;
+    if (stop == kMuxIdleTimerNoStop)
+    {
+        sendFrame(&fixture, 121, kMuxFlagOpen, 0, 0);
+        existing = ts->worker_states[0].child_idle_table;
+        requireOpenInventory(&fixture, 1);
+        twfRequire(wloopRequestQuiesce(fixture.env.loop), "failed to close admission with one live child");
+    }
+    stop_during_idle_timer_add  = stop;
+    check_before_idle_timer_add = checkTimerAdmissionReservation;
+    if (finish_parent_in_rejection)
+    {
+        fixture.prev->fnPayloadD = finishParentOnRejectedOpen;
+        sbuf_t *frames           = bufferpoolGetLargeBuffer(fixture.env.pool);
+        sbufSetLength(frames, 2 * kMuxFrameLength);
+        writeFrameHeader(sbufGetMutablePtr(frames), 0, kMuxFlagOpen, 122);
+        writeFrameHeader(sbufGetMutablePtr(frames) + kMuxFrameLength, 0, kMuxFlagOpen, 123);
+        muxserverTunnelUpStreamPayload(fixture.mux, parent, frames);
+    }
+    else
+        sendFrame(&fixture, 122, kMuxFlagOpen, 0, 0);
+    check_before_idle_timer_add = NULL;
+    twfRequire(stop_during_idle_timer_add == kMuxIdleTimerNoStop && ! wloopNormalDispatchAllowed(fixture.env.loop),
+               "Open did not reach the selected timer admission boundary");
+
+    const uint32_t live_children = stop == kMuxIdleTimerStopBeforeAdmission ? 0 : 1;
+    requireOpenInventory(&fixture, live_children);
+    twfRequireEqualU32(fixture.trace.next_init, live_children, "Open issued Init for a refused child");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "Open sent Finish for an uninitialized child");
+    twfRequireEqualU32(fixture.trace.prev_finish, 0, "Open rejection reflected a carrier Finish");
+    twfRequire(lineIsAlive(parent) != finish_parent_in_rejection, "Open rejection changed the wrong parent lifetime");
+    if (stop == kMuxIdleTimerStopAfterAdmission)
+        twfRequireEqualU32(fixture.trace.prev_payload, 0, "admitted Open returned a rejection frame");
+    else
+    {
+        twfRequireEqualU32(fixture.trace.prev_payload, 1, "refused Open did not emit exactly one Close");
+        twfRequire(fixture.trace.capture_len == kMuxFrameLength && fixture.capture[3] == kMuxFlagClose &&
+                       readFrameCid(fixture.capture) == 122,
+                   "refused Open targeted the wrong CID or continued the captured batch after parent Finish");
+        twfRequire(ts->worker_states[0].child_idle_table == existing, "refused Open changed the owner idle table");
+    }
+
+    muxserverTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
+    requireOpenInventory(&fixture, 0);
+    twfRequire(ts->worker_states[0].child_idle_table == NULL && wloopNTimers(fixture.env.loop) == 0,
+               "owner Stop left an armed child table after closure");
+    twfRequireEqualU32(fixture.trace.next_finish, live_children, "owner Stop misdirected or duplicated child Finish");
+    lineUnref(parent);
+    idleFixtureTeardown(&fixture);
 }
 
 static void reenterOpenOnClose(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
@@ -584,6 +678,7 @@ static void caseWorkerDrainIsLocal(void)
         muxserverLinestateInitialize(mux, child, children[wid], true, 1);
         twfRequire(muxserverTryReserveLiveChildSlot(ts, 2), "failed to reserve multi-worker child");
         child->child_slot_reserved = true;
+        twfRequire(muxserverEnsureChildIdleTable(mux, child->l), "failed to create the worker's child idle table");
         muxserverArmChildIdle(mux, child);
         muxserverJoinConnection(parent, child);
     }
@@ -623,6 +718,10 @@ static void caseWorkerDrainIsLocal(void)
 
 int main(void)
 {
+    caseOpenLoopAdmission(kMuxIdleTimerStopBeforeAdmission, false);
+    caseOpenLoopAdmission(kMuxIdleTimerStopBeforeAdmission, true);
+    caseOpenLoopAdmission(kMuxIdleTimerStopAfterAdmission, false);
+    caseOpenLoopAdmission(kMuxIdleTimerNoStop, false);
     casePayloadAfterWorkerStopCannotReopenInventory();
     caseQuiescenceDropsPayload(false, false);
     caseQuiescenceDropsPayload(true, false);

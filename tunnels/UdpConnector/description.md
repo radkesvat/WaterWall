@@ -394,6 +394,9 @@ Idle UDP lines expire automatically, and continuing traffic extends the idle
 deadline. On expiry, connector state is released and downstream `finish` is sent
 to the previous node.
 
+If shutdown refuses the first idle timer on the owner worker, Init finishes the
+borrowed line before it acquires a socket binding.
+
 #### Random destination port selection
 
 If `port` uses `random(x,y)` with `"connection"` balance mode, the destination port is chosen once during line initialization. After that, the line keeps using that selected port for its lifetime.

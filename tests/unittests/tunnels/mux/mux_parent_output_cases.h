@@ -1771,6 +1771,7 @@ static void casePausedSplitFramesRetainWholeEntries(bool splice_input)
 #ifndef MUX_OUTPUT_CLIENT
     atomicStoreRelaxed(&ts->live_children_count, 1);
     child->child_slot_reserved = true;
+    twfRequire(muxserverEnsureChildIdleTable(f.mux, child->l), "failed to create the fixture child idle table");
     muxserverArmChildIdle(f.mux, child);
 #endif
 

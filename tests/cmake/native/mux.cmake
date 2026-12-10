@@ -55,7 +55,7 @@ if(TARGET MuxServer)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES}
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxserver_idle_lifecycle_test MuxServer)
-  target_link_options(muxserver_idle_lifecycle_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  target_link_options(muxserver_idle_lifecycle_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=wtimerAdd")
   target_link_libraries(muxserver_idle_lifecycle_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests muxserver_idle_lifecycle_test)
 
@@ -85,7 +85,7 @@ if(TARGET MuxClient)
     ${WATERWALL_LINE_FAILURE_WW_SOURCES}
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxclient_capacity_dispatch_test MuxClient)
-  target_link_options(muxclient_capacity_dispatch_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  target_link_options(muxclient_capacity_dispatch_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=wtimerAdd")
   target_link_libraries(muxclient_capacity_dispatch_test PRIVATE ww)
   add_dependencies(waterwall_unit_tests muxclient_capacity_dispatch_test)
 

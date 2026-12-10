@@ -473,6 +473,8 @@ static void caseParentProbeSnapshotReentrancy(void)
     healthTime(&f, 1001);
     healthTick(f.mux);
     twfRequire(ts->worker_states[0].owned_parents == NULL, "snapshot retained closed parents");
+    twfRequire(localidletableTestIsQuiesced(ts->worker_states[0].keepalive_table) && wloopNTimers(f.env.loop) == 0,
+               "reentrant quiescence rearmed the retired keepalive timer");
     f.next->fnPayloadU = twfNextPayload;
     fixtureTeardown(&f);
 }
@@ -675,5 +677,61 @@ static void caseKeepaliveTableAdmission(bool quiesce_before_est)
                        localidletableTestGetDeadline(parent->parent_state->ping_item) == deadline,
                    "repeated Est reset the lazy schedule");
     }
+    fixtureTeardown(&f);
+}
+
+static void caseKeepaliveLoopAdmission(mux_idle_timer_stop_t stop)
+{
+    twfSetCase("MuxClient late Est preserves transport and settles keepalive at the exact timer admission boundary");
+    muxclient_capacity_fixture_t f;
+    fixtureSetup(&f, kConcurrencyModeFixedConnectionsCount, 1);
+    muxclient_tstate_t *ts             = tunnelGetState(f.mux);
+    ts->keepalive                      = true;
+    ts->ping_interval_ms               = 1000;
+    ts->pong_timeout_ms                = 10000;
+    line_t                   *child    = fixtureOpenChild(&f);
+    muxclient_lstate_t       *parent   = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
+    muxclient_worker_state_t *worker   = &ts->worker_states[0];
+    local_idle_table_t       *existing = NULL;
+    if (stop == kMuxIdleTimerNoStop)
+    {
+        existing = worker->keepalive_table = localIdleTableCreate(f.env.loop);
+        twfRequire(wloopRequestQuiesce(f.env.loop), "failed to close admission with an existing table");
+    }
+    stop_during_idle_timer_add = stop;
+    muxclientTunnelDownStreamEst(f.mux, parent->l);
+    twfRequire(stop_during_idle_timer_add == kMuxIdleTimerNoStop && ! wloopNormalDispatchAllowed(f.env.loop),
+               "Est did not reach the selected timer admission boundary");
+
+    muxclient_parent_state_t *state = parent->parent_state;
+    twfRequire(state->transport_established && lineIsEstablished(parent->l) && ! state->awaiting_pong &&
+                   state->pong_deadline_item == NULL,
+               "keepalive admission changed transport Est or created an outstanding probe");
+    local_idle_table_t *table = worker->keepalive_table;
+    if (stop == kMuxIdleTimerStopAfterAdmission)
+    {
+        twfRequire(table != NULL && state->ping_item != NULL && localidletableGetItemCount(table) == 1,
+                   "admitted table or ping was lost before owner cleanup");
+        localidletableTestSetNowMS(table, localidletableTestGetDeadline(state->ping_item));
+        localidletableTestRunExpiry(table);
+        twfRequire(state->ping_token == 0 && ! state->awaiting_pong && localidletableGetItemCount(table) == 1,
+                   "closed admission started a pending probe or lost its shutdown inventory");
+    }
+    else
+    {
+        twfRequire(table == existing && state->ping_item == NULL &&
+                       (existing == NULL || localidletableGetItemCount(existing) == 0),
+                   "refused keepalive created an item or changed the existing inventory");
+    }
+    healthSend(&f, child);
+    twfRequireEqualU32(f.trace.next_payload, 1, "late Est dropped the initialized child's synchronous Payload");
+
+    line_t *parent_l = parent->l;
+    lineRef(parent_l);
+    muxclientTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    twfRequire(worker->keepalive_table == NULL && worker->owned_parents == NULL && ! lineIsAlive(parent_l) &&
+                   wloopNTimers(f.env.loop) == 0,
+               "worker Stop left an owned parent or keepalive timer");
+    lineUnref(parent_l);
     fixtureTeardown(&f);
 }

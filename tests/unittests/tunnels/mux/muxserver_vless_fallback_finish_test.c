@@ -105,6 +105,8 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
                "failed to reserve the MuxServer child slot");
     muxserverLinestateInitialize(fixture->mux, child_ls, fixture->child, true, kTestChildCid);
     child_ls->child_slot_reserved = true;
+    twfRequire(muxserverEnsureChildIdleTable(fixture->mux, child_ls->l),
+               "failed to create the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
     muxserverJoinConnection(parent_ls, child_ls);
 

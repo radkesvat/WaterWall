@@ -231,17 +231,18 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     ls->peer_addr   = addr;
 
     udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    if (UNLIKELY(worker_pool->quiescing))
+    if (UNLIKELY(worker_pool->quiescing || ! wloopNormalDispatchAllowed(getWorkerLoop(worker_pool->wid))))
     {
         goto fail;
     }
 
+    local_idle_table_t *table = udpconnectorTryEnsureWorkerIdleTable(worker_pool);
+    if (UNLIKELY(table == NULL))
+        goto fail;
+
     ls->line_idle_id = ++worker_pool->next_line_idle_id;
-    ls->idle_handle  = localidletableCreateItem(udpconnectorGetWorkerIdleTable(ts),
-                                               (hash_t) ls->line_idle_id,
-                                               ls,
-                                               udpconnectorOnIdleConnectionExpire,
-                                               kUdpInitExpireTime);
+    ls->idle_handle  = localidletableCreateItem(
+        table, (hash_t) ls->line_idle_id, ls, udpconnectorOnIdleConnectionExpire, kUdpInitExpireTime);
     if (UNLIKELY(ls->idle_handle == NULL))
     {
         LOGE("UdpConnector: failed to register idle item for line");
@@ -253,8 +254,7 @@ void udpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     if (UNLIKELY(binding == NULL))
     {
         LOGE("UdpConnector: failed to acquire UDP socket binding");
-        udpconnectorLineDetach(t, l, ls, true);
-        return;
+        goto fail;
     }
 
     udpconnectorSeedPacketDestinationCache(ts, ls, dest_ctx);

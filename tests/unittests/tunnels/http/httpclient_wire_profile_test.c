@@ -62,7 +62,7 @@ static fixture_t *active;
 static uint64_t   now_us;
 static unsigned   timer_add_calls, timer_reset_calls;
 static uint32_t   timer_reset_ms;
-static bool       refuse_timer_add, refuse_timer_reset;
+static bool       close_admission_before_timer_add, refuse_timer_reset;
 
 uint64_t __wrap_getHRTimeUs(void);
 uint64_t __wrap_getHRTimeUs(void)
@@ -75,7 +75,12 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_ms, uint32_t repeat)
 {
     ++timer_add_calls;
-    return refuse_timer_add ? NULL : __real_wtimerAdd(loop, callback, timeout_ms, repeat);
+    if (close_admission_before_timer_add)
+    {
+        twfRequire(wloopNormalDispatchAllowed(loop), "timer seam must run after the positive close admission check");
+        wloopCloseNormalAdmission(loop);
+    }
+    return __real_wtimerAdd(loop, callback, timeout_ms, repeat);
 }
 
 bool __real_wtimerReset(wtimer_t *, uint32_t);
@@ -242,7 +247,7 @@ static void capture(tunnel_t *next, line_t *line, sbuf_t *buf)
     }
 }
 
-static void setupWithStartupAction(fixture_t *f, const char *json, unsigned action)
+static void setupFixture(fixture_t *f, const char *json)
 {
     static char node_name[] = "http-wire-test";
     static char node_type[] = "HttpClient";
@@ -250,7 +255,7 @@ static void setupWithStartupAction(fixture_t *f, const char *json, unsigned acti
     active = f;
     now_us          = UINT64_C(1000123456);
     timer_add_calls = timer_reset_calls = 0;
-    refuse_timer_add = refuse_timer_reset = false;
+    close_admission_before_timer_add = refuse_timer_reset = false;
     twfWorkerEnvSetup(&f->env, 65536, 96);
     f->context_master = masterpoolCreateWithCapacity(8);
     f->contexts       = genericpoolCreateWithDefaultAllocatorAndCapacity(f->context_master, sizeof(context_t), 8);
@@ -284,6 +289,11 @@ static void setupWithStartupAction(fixture_t *f, const char *json, unsigned acti
     routing->local_listener_port = 34567;
     routing->peer_source_port    = 45678;
     lineAddAuthenticatedCredentials(f->line, "fixture-user", "fixture-password");
+}
+
+static void setupWithStartupAction(fixture_t *f, const char *json, unsigned action)
+{
+    setupFixture(f, json);
     f->h2_startup_payload = action == 1;
     f->finish_first       = action == 2;
     f->custom_startup_reply = action == 3;
@@ -336,6 +346,26 @@ static void teardown(fixture_t *f)
     masterpoolDestroy(f->context_master);
     twfWorkerEnvTeardown(&f->env);
     active = NULL;
+}
+
+static void caseOwnedTransportInitAfterAdmissionCloses(bool split)
+{
+    twfSetCase(split ? "HttpClient refuses split creation after owner admission closes"
+                     : "HttpClient refuses HTTP/2 carrier creation after owner admission closes");
+    fixture_t f;
+    setupFixture(&f,
+                 split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
+                       : "{\"host\":\"unit.test\",\"http-version\":2}");
+    wloopCloseNormalAdmission(f.env.loop);
+    httpclientTunnelUpStreamInit(f.http, f.line);
+    httpclient_tstate_t *ts = tunnelGetState(f.http);
+    twfRequire(! lineIsAlive(f.line) && f.carrier == NULL && f.trace.next_init == 0 && f.trace.next_finish == 0 &&
+                   f.trace.prev_finish == 1 && ts->workers[0].owned_lines == NULL,
+               "refused Init published a transport or failed to notify the application owner exactly once");
+    f.carrier = f.line;
+    wloopQuiesceNormalWork(f.env.loop);
+    f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
+    teardown(&f);
 }
 
 static void checkChunks(const fixture_t *f, uint32_t body_length, bool nested)
@@ -1029,7 +1059,7 @@ static void caseHttp2DrainTimerFailure(unsigned failure)
                               : "HttpClient early timer reset refusal closes a blocked upload");
     fixture_t f;
     setupBlockedUpload(&f);
-    refuse_timer_add = failure == 0;
+    close_admission_before_timer_add = failure == 0;
     finishApplication(&f);
     if (failure != 0)
     {
@@ -1049,6 +1079,13 @@ static void caseHttp2DrainTimerFailure(unsigned failure)
         }
     }
     requireCarrierClosed(&f, 1);
+    if (failure == 0)
+    {
+        twfRequire(timer_add_calls == 1 && f.trace.prev_finish == 0,
+                   "refused close deadline did not settle the detached application exactly once");
+        wloopQuiesceNormalWork(f.env.loop);
+        f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
+    }
     teardown(&f);
 }
 
@@ -1106,7 +1143,6 @@ static void caseHttp2ShutdownCancelsDrain(bool draining)
     setupBlockedUpload(&f);
     if (draining)
         finishApplication(&f);
-    f.http->onQuiesceRequest(f.http, NULL);
     wloopCloseNormalAdmission(f.env.loop);
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);
@@ -1154,7 +1190,6 @@ static void caseHttp2StayAliveShutdown(void)
     setupDetachedHttp2(&f);
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier), "clean response END_STREAM prematurely closed the session");
-    f.http->onQuiesceRequest(f.http, NULL);
     wloopCloseNormalAdmission(f.env.loop);
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);
@@ -1361,6 +1396,8 @@ int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "fixture random initialization failed");
     frandInit();
+    caseOwnedTransportInitAfterAdmissionCloses(false);
+    caseOwnedTransportInitAfterAdmissionCloses(true);
     const uint32_t sizes[] = {0, 5, kH1BodyLimit, kH1BodyLimit + 1, kLargeBody};
     for (size_t i = 0; i < ARRAY_SIZE(sizes); ++i)
     {

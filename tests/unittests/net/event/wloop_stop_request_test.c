@@ -983,12 +983,23 @@ typedef struct connect_race_s
 } connect_race_t;
 
 static thread_local connect_race_t *connect_race;
+#if HAVE_EVENTFD
+static thread_local int refused_native_connect_fd = -1;
+#endif
 
 int __real_connect(int socket, const struct sockaddr *address, socklen_t address_length);
 int __wrap_connect(int socket, const struct sockaddr *address, socklen_t address_length);
 
 int __wrap_connect(int socket, const struct sockaddr *address, socklen_t address_length)
 {
+#if HAVE_EVENTFD
+    if (socket == refused_native_connect_fd)
+    {
+        refused_native_connect_fd = -1;
+        errno                     = ECONNREFUSED;
+        return -1;
+    }
+#endif
     int result = __real_connect(socket, address, address_length);
     if (connect_race != NULL && connect_race->fd == socket)
     {
@@ -1745,18 +1756,57 @@ typedef struct post_close_race_s
 } post_close_race_t;
 
 static thread_local post_close_race_t *wake_writer_race;
+static thread_local int                refused_wake_write_fd = -1;
 
 ssize_t __real_write(int fd, const void *buffer, size_t count);
 ssize_t __wrap_write(int fd, const void *buffer, size_t count);
 
 ssize_t __wrap_write(int fd, const void *buffer, size_t count)
 {
+    if (fd == refused_wake_write_fd)
+    {
+        refused_wake_write_fd = -1;
+        errno                 = EBADF;
+        return -1;
+    }
     if (wake_writer_race != NULL && fd == wake_writer_race->loop->eventfds[1])
     {
         semaphorePost(&wake_writer_race->wake_entered);
         require(waitForSemaphore(&wake_writer_race->release_wake), "the wake writer was not released");
     }
     return __real_write(fd, buffer, count);
+}
+
+static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
+{
+    wloop_t *loop = wloopCreate(0, env->buffer_pool, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "failed to prepare immediate connect error loop");
+    const uint32_t initial_ios = wloopNIOS(loop);
+    connect_race_t race        = {.fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)};
+    require(race.fd >= 0, "could not allocate immediate connect error socket");
+    wio_t     *io = wioGet(loop, race.fd);
+    sockaddr_u address;
+    require(io != NULL && sockaddrSetIpAddressPort(&address, "127.0.0.1", 1) == 0,
+            "could not prepare immediate connect error WIO");
+    wioSetPeerAddr(io, &address.sa, (int) sockaddrLen(&address));
+    wioSetCallBackConnect(io, unexpectedConnectCallback);
+    wioSetCallBackClose(io, connectRaceCloseCallback);
+    weventSetUserData(io, &race);
+
+    refused_native_connect_fd = race.fd;
+    if (refuse_close_post)
+        refused_wake_write_fd = loop->eventfds[1];
+    require(wioConnect(io) == -1 && refused_native_connect_fd == -1 && refused_wake_write_fd == -1 &&
+                wioGetError(io) == ECONNREFUSED,
+            "immediate connect error or wake refusal did not reach the backend");
+    require(wioIsClosed(io) == refuse_close_post && race.close_callbacks == (refuse_close_post ? 1U : 0U),
+            "immediate connect error did not preserve the accepted or refused close-post ordering");
+    require(wloopCloseNormalAdmission(loop), "failed to close the immediate connect error loop");
+    wloopQuiesceNormalWork(loop);
+    require(wioIsClosed(io) && race.close_callbacks == 1 && wloopNIOS(loop) == initial_ios && wloopNTimers(loop) == 0 &&
+                fcntl(race.fd, F_GETFD) == -1 && errno == EBADF,
+            "immediate connect error retained a descriptor or repeated close");
+    wloopDestroy(&loop);
 }
 
 static void unexpectedNormalQueueCallback(wevent_t *event)
@@ -1868,6 +1918,8 @@ int main(void)
 
     testNullLoop();
 #if HAVE_EVENTFD
+    testImmediateConnectErrorSettles(&env, false);
+    testImmediateConnectErrorSettles(&env, true);
     testOwnerWakePreparationHandlesNativeFailure(&env);
     testFirstStopUsesOwnerStartupWake(&env);
     testNormalPostOrderedWithClosure(&env, true);

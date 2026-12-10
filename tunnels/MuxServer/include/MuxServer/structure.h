@@ -205,6 +205,7 @@ muxserver_memory_admission_t muxserverEvaluateMemoryAdmission(muxserver_tstate_t
 bool                         muxserverTryReserveLiveChildSlot(muxserver_tstate_t *ts, uint32_t effective_ceiling);
 void                         muxserverReleaseLiveChildSlot(muxserver_tstate_t *ts);
 bool                         muxserverConsumeRejectedOpenToken(muxserver_lstate_t *parent_ls, uint64_t now_ms);
+bool                         muxserverEnsureChildIdleTable(tunnel_t *t, line_t *l);
 void                         muxserverArmChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 

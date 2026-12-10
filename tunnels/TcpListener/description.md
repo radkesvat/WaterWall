@@ -294,7 +294,9 @@ close. Platforms without linger support accept the setting and use ordinary clos
 
 #### Idle timeout behavior
 
-Each accepted connection is tracked in an idle table.
+Each admitted connection is tracked in an idle table on its owner worker.
+If shutdown refuses the table timer, the accepted socket is closed before
+the next node is initialized.
 
 - a newly accepted connection starts with the configured initial timeout, `60 seconds` by default
 - active connections are refreshed to the configured active timeout, `600 seconds` by default

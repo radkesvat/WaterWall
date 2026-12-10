@@ -428,8 +428,7 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
     t->fnPauseD   = &httpclientTunnelDownStreamPause;
     t->fnResumeD  = &httpclientTunnelDownStreamResume;
 
-    t->onDestroy = &httpclientTunnelDestroy;
-    t->onQuiesceRequest = httpclientTunnelOnQuiesceRequest;
+    t->onDestroy        = &httpclientTunnelDestroy;
     t->onWorkerStop     = httpclientTunnelOnWorkerStop;
 
     httpclient_tstate_t *ts       = tunnelGetState(t);
@@ -439,7 +438,6 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
     ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
     for (wid_t wid = 0; wid < ts->worker_count; ++wid)
         list_init(&ts->workers[wid].split_closes);
-    atomicStoreRelaxed(&ts->stopping, false);
 
     if (! checkJsonIsObjectAndHasChild(settings))
     {

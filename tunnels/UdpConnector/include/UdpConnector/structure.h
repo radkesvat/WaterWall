@@ -319,7 +319,7 @@ void    udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls);
 bool    udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf);
 sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue);
 
-local_idle_table_t         *udpconnectorGetWorkerIdleTable(udpconnector_tstate_t *ts);
+local_idle_table_t         *udpconnectorTryEnsureWorkerIdleTable(udpconnector_worker_pool_t *pool);
 local_idle_table_t         *udpconnectorGetLineIdleTable(udpconnector_tstate_t *ts, line_t *l);
 udpconnector_worker_pool_t *udpconnectorGetLineWorkerPool(udpconnector_tstate_t *ts, line_t *l);
 

@@ -46,7 +46,8 @@ typedef struct local_idle_table_s local_idle_table_t;
  * or remove itself. A drain callback is terminal: lookup was already removed,
  * so it must only settle its consumer and clear any authoritative owner slot.
  * Other active items may be refreshed or removed under their usual lifetime
- * rules. Neither callback may synchronously drain, quiesce, or destroy its own
+ * rules. A natural-expiration callback may quiesce the table; the current item
+ * settles before dispatch stops. Neither callback may drain or destroy its own
  * table; defer those lifecycle operations until the outer dispatch returns.
  *
  * @param item Expired idle item.
@@ -106,9 +107,9 @@ void localidletableDestroy(local_idle_table_t *self);
 /**
  * @brief Stop the table's expiration timer on its owner worker.
  *
- * This suppresses future natural-expiration callbacks but leaves every active
- * item indexed for owner-worker drain or callback-suppressing destruction.
- * Must not be called from this table's expiration or drain callback.
+ * This suppresses further natural-expiration callbacks and leaves remaining
+ * active items indexed for owner-worker drain or callback-suppressing
+ * destruction. A natural-expiration callback can quiesce its own table.
  */
 void localidletableQuiesce(local_idle_table_t *self);
 

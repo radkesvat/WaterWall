@@ -111,6 +111,8 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
                "failed to reserve the fixture child's aggregate slot");
     muxserverLinestateInitialize(fixture->mux, child_ls, fixture->child_l, true, kTestChildCid);
     child_ls->child_slot_reserved = true;
+    twfRequire(muxserverEnsureChildIdleTable(fixture->mux, child_ls->l),
+               "failed to create the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
     muxserverJoinConnection(parent_ls, child_ls);
     requireLiveChildResources(fixture, 1, "fixture child was not both reserved and armed");
@@ -283,6 +285,8 @@ static line_t *createPausedServerChild(muxserver_fixture_t *fixture, muxserver_l
                "failed to reserve an additional server child slot");
     muxserverLinestateInitialize(fixture->mux, child_ls, child_l, true, cid);
     child_ls->child_slot_reserved = true;
+    twfRequire(muxserverEnsureChildIdleTable(fixture->mux, child_ls->l),
+               "failed to ensure the fixture child idle table");
     muxserverArmChildIdle(fixture->mux, child_ls);
     child_ls->paused = true;
     muxserverJoinConnection(parent_ls, child_ls);

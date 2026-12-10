@@ -1,13 +1,9 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void reverseclientTunnelOnStart(tunnel_t *t)
 {
-    int wc = getWorkersCount();
-
-    for (int i = 0; i < wc; i++)
+    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        reverseclientInitiateConnectOnWorker(t, i);
+        reverseclientQueueInitialRefill(t, wid);
     }
 }

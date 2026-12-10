@@ -21,6 +21,7 @@ typedef struct idle_test_context_s
     local_idle_table_t *table;
     local_idle_item_t  *remove_during_callback;
     unsigned int        id;
+    bool                quiesce_on_expiry;
 } idle_test_context_t;
 
 static unsigned int callback_order[16];
@@ -37,6 +38,11 @@ static void recordExpiry(local_idle_item_t *item)
         require(localidletableRemoveIdleItem(context->table, context->remove_during_callback),
                 "callback could not immediately remove another idle item");
         context->remove_during_callback = NULL;
+    }
+    if (context->quiesce_on_expiry)
+    {
+        require(item->expiring && item->table == context->table, "quiescence fixture ran outside expiry");
+        localidletableQuiesce(context->table);
     }
 }
 
@@ -124,6 +130,26 @@ int main(void)
     localidletableDrainItems(table);
     require(callback_order_len == 1 && callback_order[0] == 5 && localidletableGetItemCount(table) == 0,
             "owner drain did not settle the quiesced item exactly once");
+    localidletableDestroy(table);
+
+    table                         = localIdleTableCreate(loop);
+    idle_test_context_t first_due = {.table = table, .id = 6, .quiesce_on_expiry = true};
+    idle_test_context_t later_due = {.table = table, .id = 7};
+    callback_order_len            = 0;
+    localidletableTestSetNowMS(table, 2000);
+    require(localidletableCreateItem(table, 8, &first_due, recordExpiry, 100) != NULL,
+            "failed to create the reentrant quiescence trigger");
+    local_idle_item_t *retained = localidletableCreateItem(table, 9, &later_due, recordExpiry, 200);
+    require(retained != NULL, "failed to create the second due item");
+    localidletableTestSetNowMS(table, 2200);
+    localidletableTestRunExpiry(table);
+    require(callback_order_len == 1 && callback_order[0] == 6, "expiry dispatched another item after quiescence");
+    require(localidletableTestIsQuiesced(table) && wloopNTimers(loop) == 0, "expiry rearmed a retired timer");
+    require(localidletableGetItemCount(table) == 1 && localidletableGetIdleItemByHash(table, 9) == retained,
+            "expiry lost the active item left for owner drain");
+    localidletableDrainItems(table);
+    require(callback_order_len == 2 && callback_order[1] == 7 && localidletableGetItemCount(table) == 0,
+            "owner drain failed to settle the item preserved by reentrant quiescence");
     localidletableDestroy(table);
     wloopDestroy(&loop);
 

@@ -844,6 +844,8 @@ int wioConnect(wio_t *io)
 {
     if (! wloopNormalDispatchAllowed(io->loop))
     {
+        io->error = ECANCELED;
+        wioClose(io);
         return -1;
     }
     int ret = connect(wioGetFD(io), io->peeraddr, SOCKADDR_LEN(io->peeraddr));
@@ -856,7 +858,11 @@ int wioConnect(wio_t *io)
 #endif
         // printError("connect");
         io->error = socketERRNO();
-        return wioCloseAsync(io) == 0 ? ret : -1;
+        if (UNLIKELY(wioCloseAsync(io) != 0))
+        {
+            wioClose(io);
+        }
+        return ret;
     }
     if (ret == 0)
     {

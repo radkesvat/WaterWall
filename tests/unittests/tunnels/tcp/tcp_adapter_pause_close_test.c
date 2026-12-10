@@ -28,7 +28,9 @@ typedef tcpconnector_tstate_t adapter_tstate_t;
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "loggers/network_logger.h"
 #include "splice_buffer.h"
+#include "wloop_internal.h"
 
+#include <fcntl.h>
 #include <linux/sockios.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -39,6 +41,33 @@ static line_t   *expected_line;
 static bool      close_on_pause;
 static uint32_t  pause_calls;
 static bool      nested_payload;
+
+typedef enum idle_timer_stop_e
+{
+    kIdleTimerStopNone,
+    kIdleTimerStopBeforeAdd,
+    kIdleTimerStopAfterAdd,
+} idle_timer_stop_e;
+
+static idle_timer_stop_e idle_timer_stop;
+
+wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat);
+wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat);
+
+wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32_t repeat)
+{
+    const idle_timer_stop_e stage = idle_timer_stop;
+    idle_timer_stop               = kIdleTimerStopNone;
+    if (stage == kIdleTimerStopBeforeAdd)
+        twfRequire(wloopNormalDispatchAllowed(loop) && wloopCloseNormalAdmission(loop),
+                   "failed to race idle timer add");
+    wtimer_t *timer = __real_wtimerAdd(loop, cb, timeout, repeat);
+    if (stage == kIdleTimerStopBeforeAdd)
+        twfRequire(timer == NULL, "timer admission stayed open after refusal checkpoint");
+    if (stage == kIdleTimerStopAfterAdd)
+        twfRequire(timer != NULL && wloopCloseNormalAdmission(loop), "failed to race idle table publication");
+    return timer;
+}
 
 static int      observed_write_fd = -1;
 static int      observed_send_flags[3];
@@ -1471,6 +1500,22 @@ static void runResolverPreEstCase(bool literal)
 }
 
 static unsigned late_init_finishes;
+static bool     capture_connect_socket;
+static int      created_connect_fd;
+
+int __real_socket(int domain, int type, int protocol);
+int __wrap_socket(int domain, int type, int protocol);
+
+int __wrap_socket(int domain, int type, int protocol)
+{
+    const int fd = __real_socket(domain, type, protocol);
+    if (capture_connect_socket && domain == AF_INET && type == SOCK_STREAM)
+    {
+        twfRequire(created_connect_fd == -1, "late Init created more than one connector socket");
+        created_connect_fd = fd;
+    }
+    return fd;
+}
 
 static bool prepareLateInit(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
 {
@@ -1492,11 +1537,15 @@ static void lateInitFinish(tunnel_t *t, line_t *line)
 
 static void runLateInitCase(void)
 {
-    twfSetCase("TcpConnector refuses late resolver Init before and after worker drain");
-    for (unsigned stage = 0; stage < 3; ++stage)
+    for (unsigned stage = 0; stage < 5; ++stage)
     {
+        twfSetCase(stage < 3
+                       ? "TcpConnector refuses late resolver Init before and after worker drain"
+                       : (stage == 3 ? "TcpConnector settles a refused idle timer after socket setup"
+                                     : "TcpConnector publishes the admitted table and settles a refused connect"));
         twf_worker_env_t env;
         twfWorkerEnvSetup(&env, 4096, 64);
+        twfRequire(wloopPrepareWakeup(env.loop), "failed to prepare connector fixture wakeup");
         adapter                 = tunnelCreate(NULL, sizeof(adapter_tstate_t), sizeof(adapter_lstate_t));
         neighbor                = tunnelCreate(NULL, 0, 0);
         node_t    resolver_node = nodeDomainResolverGet();
@@ -1512,7 +1561,7 @@ static void runLateInitCase(void)
         adapter->fnInitU              = tcpconnectorTunnelUpStreamInit;
         neighbor->fnFinD              = lateInitFinish;
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
-        local_idle_table_t *tables[1] = {stage == 2 ? NULL : localIdleTableCreate(env.loop)};
+        local_idle_table_t *tables[1] = {stage < 2 ? localIdleTableCreate(env.loop) : NULL};
         ts->idle_tables               = tables;
         ts->domain_resolver_tunnel    = resolver;
         adapter->lstate_offset        = resolver->lstate_size;
@@ -1527,24 +1576,42 @@ static void runLateInitCase(void)
         addresscontextSetPort(dest, 443);
         addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
 
-        wloopCloseNormalAdmission(env.loop);
-        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
-        wloopQuiesceNormalWork(env.loop);
-        if (stage == 0)
-            tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+        if (stage < 3)
+        {
+            wloopCloseNormalAdmission(env.loop);
+            tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+            wloopQuiesceNormalWork(env.loop);
+            if (stage == 0)
+                tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+        }
+        else
+        {
+            idle_timer_stop = stage == 3 ? kIdleTimerStopBeforeAdd : kIdleTimerStopAfterAdd;
+        }
         local_idle_table_t *old_table = tables[0];
         uint32_t            ios       = wloopNIOS(env.loop);
         late_init_finishes            = 0;
+        capture_connect_socket        = true;
+        created_connect_fd            = -1;
         // A final protocol replay can initialize this resolver prefix during drain.
         tunnelUpStreamInit(resolver, line);
+        capture_connect_socket = false;
+        twfRequire(idle_timer_stop == kIdleTimerStopNone, "Init did not reach its first idle timer admission");
         twfRequire(! lineIsAlive(line) && late_init_finishes == 1 && twfLineRefCount(line) == 1,
                    "late Init did not finish its borrowed line exactly once");
         twfRequireLineStateZeroed(line, resolver, "late Init left resolver state alive");
-        twfRequire(tables[0] == old_table && (old_table == NULL || localidletableGetItemCount(old_table) == 0) &&
-                       wloopNIOS(env.loop) == ios,
-                   "late Init created an idle table, item or socket");
+        twfRequire((stage == 4 ? tables[0] != NULL : tables[0] == old_table) &&
+                       (tables[0] == NULL || localidletableGetItemCount(tables[0]) == 0) && wloopNIOS(env.loop) == ios,
+                   "late Init retained an unexpected idle table, item or socket watcher");
+        twfRequire(stage < 3 ? created_connect_fd < 0
+                             : created_connect_fd >= 0 && fcntl(created_connect_fd, F_GETFD) == -1 && errno == EBADF,
+                   "late Init created or retained a connector descriptor");
         lineUnref(line);
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+        wloopQuiesceNormalWork(env.loop);
         tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+        twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 && late_init_finishes == 1,
+                   "connector Stop retained a timer or repeated borrowed Finish");
         tunnelchainDestroy(chain);
         resolver->onDestroy(resolver, wwLifecycleStartupRollback());
         memoryFree(resolver_node.type);
@@ -1558,6 +1625,8 @@ static void runLateInitCase(void)
 #ifdef TCP_PAUSE_TEST_LISTENER
 static char   accepted_log[1024];
 static size_t accepted_log_length;
+static unsigned accepted_results_destroyed;
+static unsigned accepted_finishes;
 
 static void captureAcceptedLog(int level, const char *message, int length)
 {
@@ -1573,6 +1642,7 @@ static void captureAcceptedLog(int level, const char *message, int length)
 void __wrap_socketacceptresultDestroy(socket_accept_result_t *result);
 void __wrap_socketacceptresultDestroy(socket_accept_result_t *result)
 {
+    ++accepted_results_destroyed;
     memoryFree(result);
 }
 
@@ -1582,6 +1652,107 @@ static void pauseDuringInit(tunnel_t *t, line_t *line)
     expected_line = line;
     linePreferOrdinaryReadUpstream(line);
     tcplistenerTunnelDownStreamPause(adapter, line);
+}
+
+static void acceptDrainFinish(tunnel_t *t, line_t *line)
+{
+    twfRequire(t == neighbor && line == expected_line, "accept drain finished the wrong line or neighbor");
+    twfRequireLineStateZeroed(line, adapter, "accept drain sent Finish before clearing local state");
+    ++accepted_finishes;
+}
+
+static void runAcceptedAdmissionCase(void)
+{
+    for (idle_timer_stop_e stage = kIdleTimerStopNone; stage <= kIdleTimerStopAfterAdd; ++stage)
+    {
+        twfSetCase(stage == kIdleTimerStopNone        ? "TcpListener refuses a detached socket with an existing table"
+                   : stage == kIdleTimerStopBeforeAdd ? "TcpListener retires an attached socket on timer refusal"
+                                                      : "TcpListener drains a line after admitted table publication");
+        twf_worker_env_t env;
+        twfWorkerEnvSetup(&env, 4096, 64);
+        twfRequire(wloopPrepareWakeup(env.loop), "failed to prepare listener fixture wakeup");
+        adapter  = tunnelCreate(NULL, sizeof(adapter_tstate_t), sizeof(adapter_lstate_t));
+        neighbor = tunnelCreate(NULL, 0, 0);
+        twfRequire(adapter != NULL && neighbor != NULL, "failed to create accept fixture");
+        tunnelBind(adapter, neighbor);
+        neighbor->fnInitU = pauseDuringInit;
+        neighbor->fnFinU  = acceptDrainFinish;
+
+        adapter_tstate_t   *ts        = tunnelGetState(adapter);
+        local_idle_table_t *old_table = stage == kIdleTimerStopNone ? localIdleTableCreate(env.loop) : NULL;
+        local_idle_table_t *tables[1] = {old_table};
+        ts->idle_tables               = tables;
+        ts->initial_idle_timeout_ms   = 60000;
+        tunnel_chain_t *chain         = tunnelchainCreate(1);
+        chain->sum_line_state_size    = adapter->lstate_size;
+        tunnelchainFinalize(chain);
+        adapter->chain     = chain;
+        const size_t lines = masterpoolGetCheckedOut(chain->masterpool_line_pool);
+        const size_t wios  = masterpoolGetCheckedOut(env.wios_master);
+
+        int sockets[2];
+        twfRequire(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "accept socketpair failed");
+        wio_t     *io   = wioGet(env.loop, sockets[0]);
+        sockaddr_u peer = {0};
+        twfRequire(io != NULL && sockaddrSetIpAddressPort(&peer, "127.0.0.1", 1234) == 0,
+                   "failed to adopt accepted WIO");
+        wioSetPeerAddr(io, &peer.sa, (int) sockaddrLen(&peer));
+        wioSetLocaladdr(io, &peer.sa, sockaddrLen(&peer));
+        wioDetach(io);
+
+        socket_accept_result_t *result = memoryAllocateZero(sizeof(*result));
+        *result        = (socket_accept_result_t) {.io = io, .tunnel = adapter, .wid = 0, .real_localport = 1234};
+        wevent_t event = {.loop = env.loop, .userdata = result};
+        expected_line  = NULL;
+        accepted_results_destroyed = 0;
+        accepted_finishes          = 0;
+
+        if (stage == kIdleTimerStopNone)
+            twfRequire(wloopCloseNormalAdmission(env.loop), "failed to close accept admission before delivery");
+        idle_timer_stop = stage;
+        tcplistenerOnInboundConnected(&event);
+        twfRequire(idle_timer_stop == kIdleTimerStopNone && accepted_results_destroyed == 1,
+                   "accept did not settle the transferred result at the requested checkpoint");
+        if (stage == kIdleTimerStopAfterAdd)
+        {
+            twfRequire(expected_line != NULL && tables[0] != NULL && localidletableGetItemCount(tables[0]) == 1 &&
+                           wloopNTimers(env.loop) == 1 && accepted_finishes == 0,
+                       "accepted table or line was lost before worker cleanup");
+            lineRef(expected_line);
+        }
+        else
+        {
+            twfRequire(expected_line == NULL && tables[0] == old_table &&
+                           (old_table == NULL || localidletableGetItemCount(old_table) == 0) &&
+                           masterpoolGetCheckedOut(env.wios_master) == wios,
+                       "accept refusal published a line, table, or retained WIO");
+        }
+
+        tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+        wloopQuiesceNormalWork(env.loop);
+        tcplistenerTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+        if (stage == kIdleTimerStopAfterAdd)
+        {
+            twfRequire(! lineIsAlive(expected_line) && accepted_finishes == 1,
+                       "accept drain failed to destroy its owned line after exactly one next Finish");
+            lineUnref(expected_line);
+            expected_line = NULL;
+        }
+        else
+        {
+            twfRequire(accepted_finishes == 0, "accept refusal finished a neighbor before Init");
+        }
+        twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 &&
+                       masterpoolGetCheckedOut(chain->masterpool_line_pool) == lines &&
+                       fcntl(sockets[0], F_GETFD) == -1 && errno == EBADF,
+                   "listener Stop retained an idle timer, owned line or accepted fd");
+
+        close(sockets[1]);
+        tunnelchainDestroy(chain);
+        tunnelDestroy(adapter);
+        tunnelDestroy(neighbor);
+        twfWorkerEnvTeardown(&env);
+    }
 }
 
 static void runAcceptedInitPauseCase(bool ipv6)
@@ -1760,6 +1931,7 @@ int main(int argc, char **argv)
     runResolverPreEstCase(true);
 #endif
 #ifdef TCP_PAUSE_TEST_LISTENER
+    runAcceptedAdmissionCase();
     runAcceptedInitPauseCase(false);
     runAcceptedInitPauseCase(true);
 #endif

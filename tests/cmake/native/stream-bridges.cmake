@@ -14,7 +14,9 @@ if(TARGET ReverseClient AND UNIX)
   )
   target_link_libraries(reverseclient_owner_drain_test PRIVATE ReverseClient ww)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(reverseclient_owner_drain_test PRIVATE "-Wl,--wrap=sbufDestroy" "-Wl,--wrap=bufferpoolReuseBuffer")
+    target_compile_definitions(reverseclient_owner_drain_test PRIVATE WW_REVERSECLIENT_QUEUE_LINK_WRAP=1)
+    target_link_options(reverseclient_owner_drain_test PRIVATE "-Wl,--wrap=sbufDestroy" "-Wl,--wrap=bufferpoolReuseBuffer"
+      "-Wl,--wrap=wloopPostEvent" "-Wl,--wrap=wloopNormalDispatchAllowed")
   endif()
   add_dependencies(waterwall_unit_tests reverseclient_owner_drain_test)
   add_waterwall_unit_test(

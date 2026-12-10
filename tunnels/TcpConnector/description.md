@@ -434,6 +434,9 @@ and the connector's idle cleanup limit; `TcpConnector` does not have a separate 
 
 Each outbound connection is tracked in an idle table with a timeout of about `600 seconds`. Read and write activity refreshes that timeout. If the connection expires, the socket is closed and downstream `finish` is sent to the previous node.
 
+If shutdown refuses the idle timer or connection start, the connector settles
+the socket and sends Finish to the borrowed line's owner.
+
 This ten-minute cleanup limit matches `TcpListener`'s default active idle timeout. A target that closes sooner still
 causes downstream `finish` without waiting for the idle deadline. The limit is not an NGINX maximum; fallback targets
 allowing longer inactivity require both adapter idle limits to accommodate it.

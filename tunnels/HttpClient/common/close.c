@@ -59,7 +59,7 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
     ls->prev_finished    = true;
     httpclientLinestateDestroy(app_ls);
 
-    if (atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(carrier))))
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(carrier))))
     {
         httpclientCarrierClose(t, carrier);
         lineUnref(carrier);

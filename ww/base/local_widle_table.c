@@ -6,6 +6,9 @@
 #include "local_widle_table.h"
 
 #include "loggers/internal_logger.h"
+#ifdef WW_IDLE_TABLE_TEST_SEAM
+#include "wloop_internal.h"
+#endif
 
 enum
 {
@@ -47,8 +50,7 @@ void localidletableTestSetNowMS(local_idle_table_t *self, uint64_t now_ms)
 void localidletableTestRunExpiry(local_idle_table_t *self)
 {
     localidletableAssertOwner(self);
-    assert(self->idle_handle != NULL);
-    localIdleCallBack(self->idle_handle);
+    wtimerTestDispatchRepeating(self->idle_handle);
 }
 
 uint64_t localidletableTestGetDeadline(const local_idle_item_t *item)
@@ -408,7 +410,7 @@ static void localIdleCallBack(wtimer_t *timer)
     localidletableAssertOwner(self);
 
     const uint64_t now = localidletableNowMS(self);
-    while (self->heap_len > 0)
+    while (self->idle_handle == timer && self->heap_len > 0)
     {
         local_idle_item_t *item = self->heap[0];
         if (item->expire_at_ms > now)
@@ -448,19 +450,17 @@ static void localIdleCallBack(wtimer_t *timer)
         localIdleItemFree(item);
     }
 
-    discard wtimerReset(timer, (uint32_t) next_timeout);
+    if (self->idle_handle == timer)
+    {
+        discard wtimerReset(timer, (uint32_t) next_timeout);
+    }
 }
 
 void localidletableQuiesce(local_idle_table_t *self)
 {
     localidletableAssertOwner(self);
 
-    if (self->idle_handle != NULL)
-    {
-        weventSetUserData(self->idle_handle, NULL);
-        wtimerDelete(self->idle_handle);
-        self->idle_handle = NULL;
-    }
+    wtimerDeleteAndClear(&self->idle_handle);
 }
 
 void localidletableDestroy(local_idle_table_t *self)

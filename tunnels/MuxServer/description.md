@@ -406,6 +406,9 @@ BufferStream remain ordinary-only.
 
 ### Child idle lifetime
 
+If shutdown refuses the worker's child idle timer, the fresh Open is rejected
+before its service line is initialized.
+
 Open-only children expire after `initial-child-idle-timeout-ms`. The first
 nonempty incoming Data chunk or outgoing payload switches to the active timeout,
 and each later nonempty chunk or payload refreshes it. Control frames, Init/Est, and zero-length

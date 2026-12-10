@@ -130,8 +130,8 @@ WW_EXPORT wloop_t *wloopCreate(int flags DEFAULT(WLOOP_FLAG_AUTO_FREE), buffer_p
 // WARN: Forbid to call wloopDestroy if WLOOP_FLAG_AUTO_FREE set.
 WW_EXPORT void wloopDestroy(wloop_t **pp);
 
-/* Single-step dispatch requires exclusive ownership. A loop with a buffer pool
- * prepares its wake watcher before the first step if startup has not done so. */
+/* Single-step dispatch requires exclusive ownership. Wake-capable loops prepare
+ * their watcher if needed. Timer-only loops may dispatch without WIO resources. */
 WW_EXPORT int wloopProcessEvents(wloop_t *loop, int timeout_ms DEFAULT(0));
 
 // NOTE: when no active events, loop will quit if WLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS set.
@@ -427,6 +427,8 @@ WW_EXPORT void wioSetHeartBeat(wio_t *io, int interval_ms, wio_send_heartbeat_fn
 WW_EXPORT int wioAccept(wio_t *io);
 
 // connect => wioAdd(io, WW_WRITE) => wconnect_cb
+// Failure closes the WIO on the owner, possibly through a queued close.
+// The close callback may run before wioConnect returns.
 WW_EXPORT int wioConnect(wio_t *io);
 
 // Buffered reads require a loop with a buffer pool.

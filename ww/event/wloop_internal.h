@@ -64,3 +64,8 @@ static inline void wioUpdateTcpReadCapacity(wio_t *io, uint32_t received, uint32
  * dispatch, so raw-loop destruction can verify its reclamation route. */
 void wtimerTestMakePendingOneShot(wtimer_t *timer);
 #endif
+
+#ifdef WW_IDLE_TABLE_TEST_SEAM
+/* Dispatch a repeating timer through the pending queue without refreshing the test clock. */
+void wtimerTestDispatchRepeating(wtimer_t *timer);
+#endif

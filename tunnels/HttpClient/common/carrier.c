@@ -83,11 +83,10 @@ void httpclientCarrierClose(tunnel_t *t, line_t *carrier)
 
 void httpclientCarrierStart(tunnel_t *t, line_t *application)
 {
-    httpclient_tstate_t *ts     = tunnelGetState(t);
     httpclient_lstate_t *app_ls = lineGetState(application, t);
     const wid_t          wid    = lineGetWID(application);
     httpclientLinestateInitialize(app_ls, t, application);
-    if (atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
     {
         httpclientLinestateDestroy(app_ls);
         tunnelPrevDownStreamFinish(t, application);
@@ -121,13 +120,6 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
             httpclientProgressClose(t, carrier, ls);
     }
     lineUnref(carrier);
-}
-
-void httpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
-{
-    discard              context;
-    httpclient_tstate_t *ts = tunnelGetState(t);
-    atomicStoreRelaxed(&ts->stopping, true);
 }
 
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

@@ -249,16 +249,22 @@ static void muxserverOnChildIdleExpire(local_idle_item_t *item)
     muxserverCloseChildKeepParent(t, parent_ls->l, parent_ls, child_ls, true);
 }
 
+bool muxserverEnsureChildIdleTable(tunnel_t *t, line_t *l)
+{
+    muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, l);
+    if (worker_state->child_idle_table == NULL)
+    {
+        worker_state->child_idle_table = localIdleTableTryCreate(getWorkerLoop(lineGetWID(l)));
+    }
+    return worker_state->child_idle_table != NULL;
+}
+
 void muxserverArmChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls)
 {
     assert(child_ls->is_child && child_ls->child_idle_item == NULL);
     muxserver_tstate_t       *ts           = tunnelGetState(t);
     muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, child_ls->l);
-    if (worker_state->child_idle_table == NULL)
-    {
-        worker_state->child_idle_table = localIdleTableCreate(getWorkerLoop(lineGetWID(child_ls->l)));
-    }
-
+    assert(worker_state->child_idle_table != NULL);
     child_ls->child_idle_item = localidletableCreateItem(worker_state->child_idle_table,
                                                          muxserverChildIdleKey(child_ls->l),
                                                          child_ls,

@@ -2858,6 +2858,29 @@ static void connectTimerClosed(wio_t *io)
     st->closed++;
 }
 
+static void testConnectAdmissionRefusal(env_t *env)
+{
+    wloop_t *loop = createRunningTestLoop(env, 0);
+    require(loop != NULL && wloopPrepareWakeup(loop), "connect admission loop setup failed");
+    const uint32_t        operations = wloopGetIocpLiveOperations(loop);
+    connect_timer_state_t st         = {0};
+    wio_t                *client     = wioCreateSocket(loop, "127.0.0.1", 1, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
+    require(client != NULL, "connect admission client create failed");
+    weventSetUserData(client, &st);
+    wioSetCallBackConnect(client, connectTimerConnected);
+    wioSetCallBackClose(client, connectTimerClosed);
+
+    require(wloopCloseNormalAdmission(loop), "failed to close admission before connect");
+    require(wioConnect(client) == WSA_OPERATION_ABORTED && wioGetError(client) == WSA_OPERATION_ABORTED &&
+                wioIsClosed(client) && wioGetFD(client) == -1 && client->connect_timer == NULL,
+            "connect admission refusal did not close the socket without a timer");
+    require(st.connected == 0 && st.closed == 1 && wloopGetIocpLiveOperations(loop) == operations,
+            "connect admission refusal invoked the wrong callback or posted native work");
+    wloopQuiesceNormalWork(loop);
+    wloopDestroy(&loop);
+    require(st.closed == 1, "connect admission cleanup repeated the close");
+}
+
 static void testConnectTimerLifecycle(env_t *env)
 {
     wloop_t *loop = createRunningTestLoop(env, 0);
@@ -3321,6 +3344,7 @@ int main(int argc, char **argv)
     testCloseDeletesTimers(&env);
     testFreeDuringDeferredClose(&env);
     testWriteCallbackFree(&env);
+    testConnectAdmissionRefusal(&env);
     testConnectTimerLifecycle(&env);
     testReadRestartFromCallback(&env);
     testAcceptExSlotRecovery(&env);

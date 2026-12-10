@@ -46,6 +46,12 @@ static void reverseclientUnregisterPair(reverseclient_pair_t *pair)
     pair->registered = false;
 }
 
+static void reverseclientReleaseConnectingReservation(reverseclient_thread_box_t *box)
+{
+    assert(box->connecting_cons_count > 0);
+    box->connecting_cons_count--;
+}
+
 size_t reverseclientOwnedPairCount(tunnel_t *t, wid_t wid)
 {
     reverseclient_tstate_t *ts    = tunnelGetState(t);
@@ -65,8 +71,7 @@ static void reverseclientReleasePairCounter(reverseclient_pair_t *pair)
     switch (pair->phase)
     {
     case kReverseClientPairConnecting:
-        assert(box->connecting_cons_count > 0);
-        box->connecting_cons_count--;
+        reverseclientReleaseConnectingReservation(box);
         break;
     case kReverseClientPairUnused:
         assert(box->unused_cons_count > 0);
@@ -133,25 +138,51 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     lineDestroy(dl);
 
     memoryFree(pair);
-    if (! atomicLoadRelaxed(&ts->stopping))
+    reverseclientInitiateConnectOnWorker(t, wid);
+}
+
+static void reverseclientReportOpenFailure(wid_t wid, const char *operation)
+{
+    LOGF("ReverseClient: failed to %s on worker %u", operation, (unsigned int) wid);
+    if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
-        reverseclientInitiateConnectOnWorker(t, wid);
+        abortProgramNow(1);
+    }
+}
+
+static void reverseclientReportQueueRefusal(wid_t wid, worker_message_cancel_reason_e reason)
+{
+    switch (reason)
+    {
+    case kWorkerMessageCancelTargetUnavailable:
+    case kWorkerMessageCancelEnqueueFailure:
+        reverseclientReportOpenFailure(wid, "admit required connection-start task");
+        break;
+    case kWorkerMessageCancelAdmissionClosed:
+    case kWorkerMessageCancelQuiesced:
+    case kWorkerMessageCancelTeardown:
+        break;
     }
 }
 
 static void reverseclientBeginConnectMessageCleanup(void *arg1, void *arg2, void *arg3,
                                                     worker_message_cancel_reason_e reason)
 {
-    discard arg3;
-    discard reason;
-
-    tunnel_t               *t   = arg1;
-    reverseclient_tstate_t *ts  = tunnelGetState(t);
+    discard                 arg3;
     const wid_t             wid = (wid_t) (uintptr_t) arg2;
-    if (workerWIDIsRegistered(wid) && ts->threadlocal_pool[wid].connecting_cons_count > 0)
+    /* Only the owner queues reserved opens, so synchronous refusal is
+     * owner-local. Accepted reservations are settled on the owner before
+     * Quiesced. Unstarted worker teardown can only cancel initial refills,
+     * which carry no reservation and have a separate cleanup. */
+    if (UNLIKELY(! currentThreadOwnsWorker(wid)))
     {
-        ts->threadlocal_pool[wid].connecting_cons_count--;
+        LOGF("ReverseClient: connecting reservation canceled outside worker %u", (unsigned int) wid);
+        abortProgramNow(1);
     }
+
+    reverseclient_tstate_t *ts = tunnelGetState(arg1);
+    reverseclientReleaseConnectingReservation(&ts->threadlocal_pool[wid]);
+    reverseclientReportQueueRefusal(wid, reason);
 }
 
 static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -163,13 +194,36 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
     reverseclient_tstate_t *ts  = tunnelGetState(t);
     const wid_t             wid = worker->wid;
 
-    reverseclient_pair_t *pair = memoryAllocateZero(sizeof(*pair));
+    if (! wloopNormalDispatchAllowed(worker->loop))
+    {
+        reverseclientReleaseConnectingReservation(&ts->threadlocal_pool[wid]);
+        return;
+    }
+
+    reverseclient_pair_t *pair = memoryAllocate(sizeof(*pair));
+    /* The fresh allocation supplies a unique key. The shared table can still
+     * refuse index geometry. An expiry can only call back later on this owner. */
+    idle_item_t *idle_handle = idletableCreateItem(ts->starved_connections,
+                                                   (hash_t) (uintptr_t) pair,
+                                                   pair,
+                                                   reverseclientOnStarvedConnectionExpire,
+                                                   wid,
+                                                   (uint64_t) kConnectionStarvationTimeOutSec * 1000U);
+    if (UNLIKELY(idle_handle == NULL))
+    {
+        memoryFree(pair);
+        reverseclientReleaseConnectingReservation(&ts->threadlocal_pool[wid]);
+        reverseclientReportOpenFailure(wid, "index required connection deadline");
+        return;
+    }
+
     line_t *ul = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
     line_t *dl = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(ul), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(dl), IP_PROTO_TCP);
 
-    *pair = (reverseclient_pair_t) {.t = t, .u = ul, .d = dl, .phase = kReverseClientPairConnecting};
+    *pair = (reverseclient_pair_t) {
+        .idle_handle = idle_handle, .t = t, .u = ul, .d = dl, .phase = kReverseClientPairConnecting};
     bufferbudgetInit(&pair->activation_budget,
                      (buffer_budget_cost_t) {.bytes = kReverseClientPendingBytes, .charge = 8U * 1024U * 1024U});
     bufferqueueInitEmpty(&pair->activation_pending);
@@ -177,23 +231,6 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
     reverseclientLinestateInitialize(lineGetState(ul, t), pair);
     reverseclientLinestateInitialize(lineGetState(dl, t), pair);
     reverseclientRegisterPair(pair);
-
-    pair->idle_handle = idletableCreateItem(ts->starved_connections,
-                                            (hash_t) (uintptr_t) pair,
-                                            pair,
-                                            reverseclientOnStarvedConnectionExpire,
-                                            wid,
-                                            (uint64_t) kConnectionStarvationTimeOutSec * 1000U);
-    if (UNLIKELY(pair->idle_handle == NULL))
-    {
-        atomicStoreRelaxed(&ts->stopping, true);
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
-        if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
-        {
-            abortProgramNow(1);
-        }
-        return;
-    }
 
     pair->upstream_init_sent = true;
     if (! lineCallWithRef(ul, tunnelNextUpStreamInit, t))
@@ -210,12 +247,13 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
 
 void reverseclientInitiateConnectOnWorker(tunnel_t *t, wid_t wid)
 {
-    reverseclient_tstate_t *ts = tunnelGetState(t);
-    if (atomicLoadRelaxed(&ts->stopping))
+    assert(currentThreadOwnsWorker(wid));
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(wid)))
     {
         return;
     }
 
+    reverseclient_tstate_t     *ts  = tunnelGetState(t);
     reverseclient_thread_box_t *box = &ts->threadlocal_pool[wid];
     if (box->unused_cons_count + box->connecting_cons_count >= ts->min_unused_cons)
     {
@@ -223,24 +261,41 @@ void reverseclientInitiateConnectOnWorker(tunnel_t *t, wid_t wid)
     }
     box->connecting_cons_count++;
 
-    if (UNLIKELY(
-            sendWorkerMessageForceQueueWithCleanup(wid,
-                                                   (WorkerMessageCallback) reverseclientBeginConnectMessageReceived,
-                                                   reverseclientBeginConnectMessageCleanup,
-                                                   t,
-                                                   (void *) (uintptr_t) wid,
-                                                   NULL) != kWorkerMessageSubmitAccepted))
-    {
-        if (atomicLoadRelaxed(&ts->stopping))
-        {
-            return;
-        }
-        if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
-        {
-            abortProgramNow(1);
-        }
-        LOGF("ReverseClient: failed to admit required connection-start task on worker %u", (unsigned int) wid);
-    }
+    const worker_message_submit_result_e result =
+        sendWorkerMessageForceQueueWithCleanup(wid,
+                                               (WorkerMessageCallback) reverseclientBeginConnectMessageReceived,
+                                               reverseclientBeginConnectMessageCleanup,
+                                               t,
+                                               (void *) (uintptr_t) wid,
+                                               NULL);
+    discard result; /* A refusal has already settled through cleanup. */
+}
+
+static void reverseclientInitialRefillCanceled(void *arg1, void *arg2, void *arg3,
+                                               worker_message_cancel_reason_e reason)
+{
+    discard arg1;
+    discard arg3;
+    reverseclientReportQueueRefusal((wid_t) (uintptr_t) arg2, reason);
+}
+
+static void reverseclientInitialRefillReceived(worker_t *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard arg2;
+    discard arg3;
+    reverseclientInitiateConnectOnWorker(arg1, worker->wid);
+}
+
+void reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid)
+{
+    const worker_message_submit_result_e result =
+        sendWorkerMessageForceQueueWithCleanup(wid,
+                                               (WorkerMessageCallback) reverseclientInitialRefillReceived,
+                                               reverseclientInitialRefillCanceled,
+                                               t,
+                                               (void *) (uintptr_t) wid,
+                                               NULL);
+    discard result; /* Start never reserves another worker's slots. */
 }
 
 void reverseclientOnStarvedConnectionExpire(idle_item_t *idle_con)

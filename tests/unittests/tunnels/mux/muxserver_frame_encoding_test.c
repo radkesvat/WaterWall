@@ -700,6 +700,8 @@ static void caseChildIdlePromotionAndImmediateRemoval(void)
     ts->active_child_idle_timeout_ms  = 100;
     atomicStoreRelaxed(&ts->live_children_count, 1);
     child_ls->child_slot_reserved = true;
+    twfRequire(muxserverEnsureChildIdleTable(fixture.mux, child_ls->l),
+               "failed to create the fixture child idle table");
     muxserverArmChildIdle(fixture.mux, child_ls);
 
     const uint64_t initial_deadline = child_ls->child_idle_item->expire_at_ms;

@@ -370,6 +370,34 @@ static void testPostingCannotPrepareWakeAfterRunFailure(env_t *env)
     runnerDestroy(&runner);
 }
 
+static void countTimerDispatch(wtimer_t *timer)
+{
+    unsigned int *callbacks = weventGetUserdata(timer);
+    ++*callbacks;
+}
+
+static void testTimerOnlyDirectStepWithBufferPool(env_t *env)
+{
+    loop_runner_t runner;
+    runnerCreate(&runner, env);
+    atomicStoreExplicit(&runner.loop->status, WLOOP_STATUS_RUNNING, memory_order_relaxed);
+    GSTATE.shortcut_wios_pools      = NULL;
+    const int    descriptors_before = countOpenDescriptors();
+    unsigned int callbacks          = 0;
+    wtimer_t    *timer              = wtimerAdd(runner.loop, countTimerDispatch, 1, 1);
+    require(timer != NULL, "timer-only loop could not arm a timer");
+    weventSetUserData(timer, &callbacks);
+
+    wevent_t event = {0};
+    require(! wloopPostEvent(runner.loop, &event), "timer-only loop accepted a post without WIO resources");
+    require(wloopProcessEvents(runner.loop, 100) >= 0 && callbacks == 1 && wloopNTimers(runner.loop) == 0,
+            "timer-only step did not dispatch and release its timer");
+    require(countOpenDescriptors() == descriptors_before && runner.loop->intern_nevents == 0,
+            "timer-only loop created a wake channel");
+    runnerDestroy(&runner);
+    GSTATE.shortcut_wios_pools = env->wio_pools;
+}
+
 static void testOwnerCanRetryDirectStepWakePreparation(env_t *env)
 {
     loop_runner_t runner;
@@ -833,6 +861,7 @@ int main(void)
     testDescriptorRegistrationRejection(&env);
     testOwnerPreparesWakeWithoutPosting(&env);
     testPostingCannotPrepareWakeAfterRunFailure(&env);
+    testTimerOnlyDirectStepWithBufferPool(&env);
     testOwnerCanRetryDirectStepWakePreparation(&env);
     testClosingWakeReaderInvalidatesWriter(&env);
     testStopPublicationAfterWakeFailure(&env);

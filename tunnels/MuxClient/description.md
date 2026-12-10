@@ -430,6 +430,8 @@ selectable parents, not children. Expiry has approximately one-second resolution
 so a due probe or timeout may be handled about one second late, including when a
 configured duration is shorter. The first probe is due one `ping-interval` after
 transport Est and is sent at the first eligible expiry at or after that deadline.
+If shutdown refuses keepalive registration, the established parent continues
+without arming a new probe.
 Waiting for it does not make the parent suspect or block new children.
 Later probes obey `ping-interval`, and reply timing starts when a probe is sent. Only one
 probe is outstanding per parent. Ping/Pong has zero payload and uses CID bytes

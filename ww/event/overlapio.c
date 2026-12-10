@@ -1415,6 +1415,11 @@ static void __connect_timeout_cb(wtimer_t *timer)
 int wioConnect(wio_t *io)
 {
     int connect_error = 0;
+    if (! wloopNormalDispatchAllowed(io->loop))
+    {
+        connect_error = WSA_OPERATION_ABORTED;
+        goto error;
+    }
 
     // Family from the actual peer address (Phase 6).
     int family = io->peeraddr->sa_family;

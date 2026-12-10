@@ -18,7 +18,6 @@ typedef struct reverseclient_tstate_s
 {
     idle_table_t *starved_connections;
     atomic_uint   reverse_cons;
-    atomic_bool   stopping;
     uint8_t      *handshake_bytes;
     uint32_t      handshake_length;
     uint32_t      min_unused_cons;
@@ -84,7 +83,6 @@ WW_EXPORT tunnel_t    *reverseclientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t reverseclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void reverseclientTunnelOnStart(tunnel_t *t);
-void reverseclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void reverseclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
@@ -104,6 +102,7 @@ void reverseclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);
 
+void   reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid);
 void   reverseclientInitiateConnectOnWorker(tunnel_t *t, wid_t wid);
 void   reverseclientOnStarvedConnectionExpire(idle_item_t *idle_con);
 void   reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_origin_e origin);

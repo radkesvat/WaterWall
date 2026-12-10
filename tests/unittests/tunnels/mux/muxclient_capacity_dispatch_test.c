@@ -17,6 +17,7 @@
 #include "MuxClient/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "mux_idle_timer_admission_fixture.h"
 
 enum
 {
@@ -963,6 +964,9 @@ int main(void)
     caseTimerRotationIgnoresWallClock();
     caseKeepaliveTableAdmission(false);
     caseKeepaliveTableAdmission(true);
+    caseKeepaliveLoopAdmission(kMuxIdleTimerStopBeforeAdmission);
+    caseKeepaliveLoopAdmission(kMuxIdleTimerStopAfterAdmission);
+    caseKeepaliveLoopAdmission(kMuxIdleTimerNoStop);
     caseSeparatePingAndReplyItems();
     caseCappedTimeoutRetriesWithoutSelection();
     caseReplyDeadlinePrecedesNextPing();

@@ -146,7 +146,7 @@ static void splitQueueClose(tunnel_t *t, line_t *l, bool send_final_chunk)
     const wid_t                wid = lineGetWID(l);
     httpclient_worker_state_t *ws  = &ts->workers[wid];
     list_add_tail(&ls->split_close_node, &ws->split_closes);
-    if (ws->split_close_timer == NULL && ! atomicLoadRelaxed(&ts->stopping))
+    if (ws->split_close_timer == NULL)
     {
         /* Timer refusal means normal dispatch closed. Worker stop drains the same
          * inventory after the active callback returns. Never close inline here. */
@@ -215,7 +215,7 @@ static void splitCloseMain(tunnel_t *t, line_t *main, bool send_final_chunk)
 void httpclientSplitUpStreamInit(tunnel_t *t, line_t *l)
 {
     httpclient_tstate_t *ts = tunnelGetState(t);
-    if (atomicLoadRelaxed(&ts->stopping) || ! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
+    if (! wloopNormalDispatchAllowed(getWorkerLoop(lineGetWID(l))))
     {
         tunnelPrevDownStreamFinish(t, l);
         return;

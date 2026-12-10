@@ -237,7 +237,6 @@ static void splitFixtureInitializeWorker(httpclient_split_fixture_t *fixture)
     ts->worker_count        = 1;
     ts->workers             = &fixture->worker;
     list_init(&fixture->worker.split_closes);
-    atomicStoreRelaxed(&ts->stopping, false);
 }
 
 static void splitFixtureDispatchCloses(httpclient_split_fixture_t *fixture)
@@ -564,7 +563,6 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
                    lineIsAlive(fixture.download_line),
                "split close settlement ran inside the main Finish");
 
-    httpclientTunnelOnQuiesceRequest(fixture.http, wwLifecycleProcessShutdown());
     wloopCloseNormalAdmission(fixture.env.loop);
     wloopQuiesceNormalWork(fixture.env.loop);
     httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
@@ -579,7 +577,6 @@ static void caseSplitShutdownClosesActiveTrio(void)
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
 
-    httpclientTunnelOnQuiesceRequest(fixture.http, wwLifecycleProcessShutdown());
     wloopCloseNormalAdmission(fixture.env.loop);
     wloopQuiesceNormalWork(fixture.env.loop);
     httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());

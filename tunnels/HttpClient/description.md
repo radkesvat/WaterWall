@@ -454,6 +454,10 @@ For HTTP/2-capable configurations, HttpClient creates its own carrier line durin
 
 The first application `Finish` starts a fixed `close-drain-timeout-ms` deadline, default **30000 ms**. Accepted upload bytes remain in order before the WebSocket close frame, when applicable, and HTTP/2 `END_STREAM`. The carrier continues reading `WINDOW_UPDATE` and other control frames; response-body bytes are discarded after the application closes. Traffic, extra credit and upload progress do not restart the deadline. Expiry drops the unsent remainder and closes the carrier. Peer cancellation, carrier loss and program shutdown also settle the retained upload immediately. A normal response `END_STREAM` alone does not cancel an unfinished upload.
 
+During shutdown, the owner loop determines when new HTTP/2 carriers and split
+transports stop opening. Worker Stop settles any split closes still queued after
+the originating Finish returns.
+
 HTTP/2 upload pressure pauses the application above **1 MiB** of pending body bytes and resumes below **256 KiB**, provided the next transport is also ready. The provider queue additionally has hard limits of **16 MiB pending payload** and **16 MiB retained allocation charge**; exceeding either closes that connection. Allocation charge remains counted until its buffer is released, even if part of that buffer has already been sent. These are queue limits, not total upload-size limits. The separate pre-handshake queue retains its **2 MiB payload / 8 MiB allocation-charge** limits.
 
 By default, handing the final HTTP/2 frames to the next node finishes the carrier. A TCP adapter then follows its
