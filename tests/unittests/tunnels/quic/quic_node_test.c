@@ -624,6 +624,57 @@ static void testApplicationBudgets(void)
     }
 }
 
+static void stageCarrierBacklog(est_fixture_t *f, line_t *next)
+{
+    discard next;
+    line_t *carrier = carrierLine(f);
+    /* Each empty datagram exercises one FIFO entry without changing the engine's handshake. */
+    for (unsigned i = 0; i < 2 * kQuicPumpWork + 8; ++i)
+        quicSubmitCarrier(f->node, carrier, estBytes(carrier, "", 0));
+}
+
+static quic_context_t *setupPumpBacklog(est_fixture_t *f, bool client)
+{
+    setupQuicWithBudget(f, client, 2 * 1024 * 1024, 1024);
+    f->on_init = stageCarrierBacklog;
+    tunnelUpStreamInit(f->node, f->line);
+    quic_context_t *context = quicGetContext(f->node, f->line);
+    twfRequire(bufferqueueGetEntryCount(&context->input) > kQuicPumpWork && ! list_empty(&f->env.loop->deferred) &&
+                   wloopNTimers(f->env.loop) == 1,
+               "QUIC pump did not retain both a continuation and its handshake alarm");
+    return context;
+}
+
+static void testPumpContinuation(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        for (unsigned finish_pending = 0; finish_pending < 2; ++finish_pending)
+        {
+            est_fixture_t   f;
+            quic_context_t *context = setupPumpBacklog(&f, client != 0);
+            const size_t    before  = bufferqueueGetEntryCount(&context->input);
+            discard         wloopProcessEvents(f.env.loop, 0);
+            const size_t    after = bufferqueueGetEntryCount(&context->input);
+            twfRequire(after > 0 && after < before && before - after <= kQuicPumpWork &&
+                           ! list_empty(&f.env.loop->deferred),
+                       "QUIC did not resume one bounded batch on the next turn");
+            if (! finish_pending)
+            {
+                discard wloopProcessEvents(f.env.loop, 0);
+                twfRequire(bufferqueueGetEntryCount(&context->input) == 0 && list_empty(&f.env.loop->deferred) &&
+                               wloopNTimers(f.env.loop) == 1,
+                           "QUIC stranded input or lost its independent alarm after draining the batch");
+            }
+            abortCarrier(&f);
+            twfRequire(list_empty(&f.env.loop->deferred), "QUIC carrier Finish left a runnable continuation");
+            destroyQuic(&f);
+        }
+    }
+}
+
 static void testQuiescenceBeforeOwnerDrain(void)
 {
     for (unsigned client = 0; client < 2; ++client)
@@ -633,15 +684,15 @@ static void testQuiescenceBeforeOwnerDrain(void)
             continue;
         }
         est_fixture_t f;
-        setupQuic(&f, client != 0);
-        tunnelUpStreamInit(f.node, f.line);
+        discard        setupPumpBacklog(&f, client != 0);
         quic_tstate_t *state = tunnelGetState(f.node);
         twfRequire(wloopNTimers(f.env.loop) == 1 && state->workers[0] != NULL,
                    "QUIC active handshake has no owner alarm/registry entry");
         f.node->onQuiesceRequest(f.node, NULL);
         f.node->onWorkerQuiesce(f.node, 0, NULL);
-        twfRequire(lineIsAlive(f.line) && state->workers[0] != NULL && wloopNTimers(f.env.loop) == 0,
-                   "QUIC borrowed quiescence destroyed an owned line or retained alarm");
+        twfRequire(lineIsAlive(f.line) && state->workers[0] != NULL && wloopNTimers(f.env.loop) == 0 &&
+                       list_empty(&f.env.loop->deferred),
+                   "QUIC worker quiescence failed to detach wakeups from the live association");
         twfRequire(f.node->onWorkerStop != NULL, "QUIC owner has no worker drain hook");
         f.node->onWorkerStop(f.node, 0, NULL);
         twfRequire(! lineIsAlive(f.line) && ! lineIsAlive(owned_line) && f.up_finish_count == 1 &&
@@ -1281,9 +1332,10 @@ static void testPausedCarrierResumeAbortReentry(void)
                 twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop) &&
                                ! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
                            "stop request interrupted the admitted application Finish");
-                /* Wire output may wait for the protocol's pacing timer. The current
-                 * call still stages FIN and rearms its independently owned drain. */
-                twfRequire(context != NULL && context->final_flush && context->fin_sent && context->timer != NULL,
+                /* The close reconciliation staged FIN after the pump's work loop.
+                 * Both its owner continuation and the independent drain deadline must survive the request. */
+                twfRequire(context != NULL && context->final_flush && context->fin_sent && context->timer != NULL &&
+                               wloopDeferPending(&context->pump_deferred),
                            "stop request prevented admitted final-flush progress");
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(wloopIsQuiescing(f.env.loop), "the next checkpoint did not observe the stop request");
@@ -1499,6 +1551,7 @@ int main(void)
 #endif
     TEST_RUN_CASE(testApplicationBudgets);
     TEST_RUN_CASE(testInitFinishReentryBothRoles);
+    TEST_RUN_CASE(testPumpContinuation);
     TEST_RUN_CASE(testQuiescenceBeforeOwnerDrain);
     TEST_RUN_CASE(testCarrierResourceEntries);
     TEST_RUN_CASE(testCooperativeResourcePressure);

@@ -984,7 +984,9 @@ static void sendNumberedOperation(unsigned index, const char *operation)
 
 static void expectQueuedResponsesDrained(unsigned count, bool large_first)
 {
-    settle(large_first ? 1 : 0);
+    for (unsigned i = 0; i < count && lineIsAlive(line) && state()->requests; ++i)
+        require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0, "queued responses did not advance at fixed time");
+    require(calls == (large_first ? 1U : 0U), "queued response dispatch count");
     require(lineIsAlive(line) && finishes == 0, "queued responses unexpectedly closed the connection");
     require(state()->requests == NULL && state()->requests_tail == NULL && state()->request_count == 0 &&
                 state()->job == NULL && state()->output == NULL && state()->input_head == NULL &&
@@ -1024,20 +1026,89 @@ static void expectQueuedResponsesDrained(unsigned count, bool large_first)
             "queued-response continuation retained request or job reservations");
 }
 
+static void resumeQueuedErrors(wevent_t *event)
+{
+    bool *ran = weventGetUserdata(event);
+    *ran      = true;
+    tunnelUpStreamResume(api, line);
+}
+
 static void queuedErrorsContinueAfterResume(void)
 {
-    openLine();
-    tunnelUpStreamPause(api, line);
-    for (unsigned i = 0; i < 9; ++i)
-        sendNumberedOperation(i, "unlisted");
-    require(calls == 0 && captured_size == 0 && state()->request_count == 9 && state()->input_head == NULL &&
-                state()->input_paused && pauses > 0,
-            "paused immediate-error queue fixture did not reach input pressure");
-    /* One Resume must drain every admitted request across bounded turns, with
-     * no further input or advisory notification to supply accidental progress. */
-    tunnelUpStreamResume(api, line);
-    expectQueuedResponsesDrained(9, false);
-    closeLine();
+    for (unsigned extra_resume = 0; extra_resume < 2; ++extra_resume)
+    {
+        openLine();
+        tunnelUpStreamPause(api, line);
+        for (unsigned i = 0; i < 9; ++i)
+            sendNumberedOperation(i, "unlisted");
+        require(calls == 0 && captured_size == 0 && state()->request_count == 9 && state()->input_head == NULL &&
+                    state()->input_paused && pauses > 0,
+                "paused immediate-error queue fixture did not reach input pressure");
+        tunnelUpStreamResume(api, line);
+        require(writes == kApiTurnFrames && wloopDeferPending(&state()->continuation) && state()->timer &&
+                    state()->timer->next_timeout > now_us + 1000,
+                "ready replies did not yield with their real request deadline intact");
+        if (extra_resume)
+        {
+            /* The event runs after the deferral snapshot is captured and before
+             * it is drained. Its Resume services the backlog and leaves one frame. */
+            bool     ran   = false;
+            wevent_t event = {.cb = resumeQueuedErrors, .userdata = &ran};
+            require(wloopPostEvent(getWorkerLoop(0), &event), "could not post a second Resume");
+            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && ran && writes == 2 * kApiTurnFrames &&
+                        state()->request_count == 1 && wloopDeferPending(&state()->continuation),
+                    "Resume and a superseded continuation spent two output quanta in the same turn");
+        }
+        expectQueuedResponsesDrained(9, false);
+        closeLine();
+    }
+}
+
+static void rawBacklogContinuation(void)
+{
+    const unsigned count = 2 * kApiTurnFrames + 1;
+    char          *text  = changedRequest("operation", "unlisted");
+    size_t         size;
+    uint8_t       *one   = frame(text, &size);
+    uint8_t       *batch = memoryAllocate(count * size);
+    for (unsigned i = 0; i < count; ++i)
+        memcpy(batch + i * size, one, size);
+    memoryFree(one);
+    memoryFree(text);
+
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        openLine();
+        sendBytes(batch, count * size);
+        require(writes == kApiTurnFrames && state()->input_head && ! state()->requests && state()->timer == NULL &&
+                    wloopDeferPending(&state()->continuation),
+                "raw input suffix needs one next-turn wake with no synthetic timer");
+        if (mode == 0)
+        {
+            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 2 * kApiTurnFrames &&
+                        wloopDeferPending(&state()->continuation),
+                    "raw input suffix exceeded or missed its next-turn budget");
+            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == count &&
+                        ! wloopDeferPending(&state()->continuation) && state()->timer && ! state()->input_head,
+                    "fixed-clock parser did not restore its idle deadline after the final frame");
+        }
+        else
+        {
+            if (mode == 1)
+                sourceClose();
+            else
+            {
+                api->onWorkerQuiesce(api, 0, wwLifecycleStartupRollback());
+                require(lineIsAlive(line) && state()->quiesced && state()->input_head,
+                        "quiescence released borrowed session input before its owner closed");
+            }
+            require(list_empty(&getWorkerLoop(0)->deferred) && wloopProcessEvents(getWorkerLoop(0), 0) >= 0 &&
+                        writes == kApiTurnFrames,
+                    "a cancelled parser continuation delivered output");
+        }
+        closeLine();
+    }
+    memoryFree(batch);
 }
 
 static void queuedErrorsContinueAfterAsyncReply(void)
@@ -1510,6 +1581,7 @@ int main(void)
     TEST_RUN_CASE(quietRuntimeRequests);
     TEST_RUN_CASE(pressureAndReentry);
     TEST_RUN_CASE(queuedErrorsContinueAfterResume);
+    TEST_RUN_CASE(rawBacklogContinuation);
     TEST_RUN_CASE(queuedErrorsContinueAfterAsyncReply);
     TEST_RUN_CASE(preparedDescriptor);
     TEST_RUN_CASE(timerReuse);

@@ -64,7 +64,7 @@ void quicRetire(quic_context_t *context)
 {
     assert(context->attached && context->driving);
     context->attached = false;
-    quicCancelTimer(context);
+    quicCancelWakeups(context);
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (context->previous != NULL)
         context->previous->next = context->next;
@@ -372,7 +372,7 @@ void quicQuiesceWorker(tunnel_t *t, wid_t wid)
     for (quic_context_t *session = state->workers[wid]; session != NULL; session = session->next)
     {
         assert(! session->driving);
-        quicCancelTimer(session);
+        quicCancelWakeups(session);
     }
 }
 void quicStopWorker(tunnel_t *t, wid_t wid)

@@ -181,31 +181,37 @@ void packetstostreamForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
     tunnelPrevDownStreamPayload(t, packet_line, packet);
 }
 
+static void recreateOutputLineTask(tunnel_t *t, line_t *packet_line)
+{
+    packetstostream_lstate_t *ls = lineGetState(packet_line, t);
+    if (! ls->recreation_queued)
+        return;
+
+    ls->recreation_queued = false;
+    packetstostreamTunnelUpStreamInit(t, packet_line);
+}
+
+static void retryOutputLine(void *userdata)
+{
+    tunnel_t *t           = userdata;
+    line_t   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
+    packetstostreamTunnelUpStreamInit(t, packet_line);
+}
+
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
-    if (ls->recreation != kPacketsToStreamRecreationIdle)
-    {
-        return;
-    }
-
     assert(lineIsOnCurrentWorker(packet_line));
-    ls->recreation = kPacketsToStreamRecreationQueued;
-    const line_task_submit_result_e result =
-        lineScheduleTask(packet_line, packetstostreamRecreateOutputLineTask, t, NULL);
-    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
+    if (ls->recreation_queued || wloopDeferPending(&ls->recreate_retry))
+        return;
+
+    /* Order replacement with packet deliveries in the worker-message FIFO. */
+    ls->recreation_queued = true;
+    if (lineScheduleTask(packet_line, recreateOutputLineTask, t, NULL) == kLineTaskSubmitRejectedSettled)
     {
-        /* A paused producer cannot supply another packet. A positive delay arms
-         * directly on this worker even if its message post just failed. An
-         * intervening packet or heartbeat can still create the replacement. */
-        const line_task_submit_result_e retry =
-            lineScheduleDelayedTask(packet_line, packetstostreamRecreateOutputLineTask, 1, t, NULL);
-        assert(retry == kLineTaskSubmitTimerArmed || retry == kLineTaskSubmitRejectedSettled);
-        ls->recreation =
-            retry == kLineTaskSubmitTimerArmed ? kPacketsToStreamRecreationRetryArmed : kPacketsToStreamRecreationIdle;
-    }
-    else
-    {
-        assert(result == kLineTaskSubmitAcceptedAsync);
+        ls->recreation_queued = false;
+        /* A paused producer may never send another packet. An intervening packet or
+         * heartbeat can still create the replacement before this owner-local retry. */
+        discard wloopDefer(getWorkerLoop(lineGetWID(packet_line)), &ls->recreate_retry, retryOutputLine, t);
     }
 }
 
@@ -246,24 +252,6 @@ void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *pack
     packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
 }
 
-void packetstostreamRecreateOutputLineTask(tunnel_t *t, line_t *packet_line)
-{
-    packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-
-    if (ls->recreation == kPacketsToStreamRecreationIdle)
-    {
-        return;
-    }
-
-    ls->recreation = kPacketsToStreamRecreationIdle;
-    bool    created;
-    line_t *stream_line = packetstostreamEnsureOutputLine(t, packet_line, ls, &created);
-    if (created)
-    {
-        packetstostreamResumePacketSource(t, packet_line, ls, stream_line);
-    }
-}
-
 line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls, bool *created)
 {
     *created = false;
@@ -275,7 +263,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 
     /* A packet source can still deliver final bytes during drain. It may use
      * the existing stream, but cannot create another after its owner starts quiescing. */
-    if (ls->recreation == kPacketsToStreamRecreationQueued || wloopIsQuiescing(getWorkerLoop(lineGetWID(packet_line))))
+    if (ls->recreation_queued || wloopIsQuiescing(getWorkerLoop(lineGetWID(packet_line))))
     {
         return NULL;
     }

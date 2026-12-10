@@ -119,6 +119,13 @@ static sbuf_t *fallbackReplayTakeBatch(fallback_replay_t *replay, buffer_pool_t 
     return merged;
 }
 
+static void fallbackReplayDeferred(void *userdata)
+{
+    fallback_replay_t *replay = userdata;
+    /* Destroy cancels this embedded wake before the borrowed line state is cleared. */
+    discard lineCallWithRef(replay->deferred_line, replay->deferred_task, replay->deferred_owner);
+}
+
 static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                                        LineTaskFnNoBuf task)
 {
@@ -128,6 +135,15 @@ static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay
         return kFallbackReplayOk;
     if (replay->config->delay_ms == 0 && replay->config->zero_delay_mode == kFallbackReplayCallerDriven)
         return kFallbackReplayOk;
+    if (replay->config->delay_ms == 0 && replay->config->zero_delay_mode == kFallbackReplayDeferred)
+    {
+        replay->deferred_line  = line;
+        replay->deferred_owner = owner;
+        replay->deferred_task  = task;
+        replay->scheduled =
+            wloopDefer(getWorkerLoop(lineGetWID(line)), &replay->deferred, fallbackReplayDeferred, replay);
+        return replay->scheduled ? kFallbackReplayOk : kFallbackReplayRefused;
+    }
 
     const uint32_t delay_ms =
         replay->config->delay_ms == 0 ? 0 : fastRandJittered32(replay->config->delay_ms, replay->config->jitter_ms);
@@ -321,6 +337,8 @@ bool fallbackReplayAbsorbBranchFinish(fallback_replay_t *replay)
 
 void fallbackReplayDestroy(fallback_replay_t *replay, buffer_pool_t *pool)
 {
+    if (wloopDeferPending(&replay->deferred))
+        discard wloopDeferCancel(replay->deferred.loop, &replay->deferred);
     fallbackReplayDiscardPending(replay, pool);
     bufferqueueDestroy(&replay->pending);
     memoryZero(replay, sizeof(*replay));

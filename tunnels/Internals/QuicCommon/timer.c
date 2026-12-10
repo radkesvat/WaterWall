@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void quicCancelTimer(quic_context_t *context)
+static void quicCancelTimer(quic_context_t *context)
 {
     if (context->timer != NULL)
     {
@@ -13,21 +13,30 @@ void quicCancelTimer(quic_context_t *context)
     }
 }
 
+void quicCancelWakeups(quic_context_t *context)
+{
+    if (wloopDeferPending(&context->pump_deferred))
+        discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
+    quicCancelTimer(context);
+}
+
+static void quicWake(void *userdata)
+{
+    quic_context_t *context = userdata;
+    if (! quicEnter(context))
+        return;
+    quicPump(context);
+    quicLeave(context);
+}
+
 static void quicTimer(wtimer_t *timer)
 {
     quic_context_t *context = weventGetUserdata(timer);
-    if (context == NULL)
+    if (context != NULL)
     {
-        return;
+        assert(getLoopWorkerWID(weventGetLoop(timer)) == context->wid);
+        quicWake(context);
     }
-    assert(getLoopWorkerWID(weventGetLoop(timer)) == context->wid);
-    if (! quicEnter(context))
-    {
-        /* A nested loop cannot recursively enter the protocol driver. */
-        return;
-    }
-    quicPump(context);
-    quicLeave(context);
 }
 
 void quicArm(quic_context_t *context, bool more_work)
@@ -35,7 +44,13 @@ void quicArm(quic_context_t *context, bool more_work)
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (atomicLoadRelaxed(&state->stopping))
     {
-        quicCancelTimer(context);
+        quicCancelWakeups(context);
+        return;
+    }
+    wloop_t *loop = getWorkerLoop(context->wid);
+    if (more_work && ! wloopDefer(loop, &context->pump_deferred, quicWake, context))
+    {
+        quicFail(context, "owner pump continuation refused");
         return;
     }
     uint64_t now      = ww_quic_now_us();
@@ -44,12 +59,12 @@ void quicArm(quic_context_t *context, bool more_work)
     {
         deadline = context->final_deadline_us;
     }
-    if (deadline == UINT64_MAX && ! more_work)
+    if (deadline == UINT64_MAX)
     {
         quicCancelTimer(context);
         return;
     }
-    uint64_t wait = more_work || deadline <= now ? 1 : (deadline - now + 999) / 1000;
+    uint64_t wait = deadline <= now ? 1 : (deadline - now + 999) / 1000;
     if (wait > UINT32_MAX)
     {
         wait = UINT32_MAX;
@@ -60,7 +75,6 @@ void quicArm(quic_context_t *context, bool more_work)
     {
         ++wait;
     }
-    wloop_t *loop = getWorkerLoop(context->wid);
     wloopUpdateTime(loop);
     if (context->timer != NULL)
     {

@@ -17,12 +17,7 @@ void apiserverOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context
     for (apiserver_lstate_t *ls = ts->sessions[wid]; ls; ls = ls->next)
     {
         ls->quiesced = true;
-        if (ls->timer)
-        {
-            weventSetUserData(ls->timer, NULL);
-            wtimerDelete(ls->timer);
-            ls->timer = NULL;
-        }
+        apiserverCancelWakeups(ls);
         apiserverAbandonJob(ls);
     }
 }

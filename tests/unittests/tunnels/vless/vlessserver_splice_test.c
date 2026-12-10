@@ -1219,8 +1219,8 @@ static void testReentry(void)
             f.boundary = boundary;
             f.action   = 5;
             tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
-            if (g_fallback_finish_task.pending)
-                fallbackFinishDriveDelayedTask();
+            if (fallback)
+                discard wloopProcessEvents(f.env.loop, 0);
             twfRequire(fallback ? f.replay_len == n + 1 && f.replay[n] == 'C'
                                 : f.up_len == 2 && ! memcmp(f.up, "AC", 2),
                        "nested input overtook original");

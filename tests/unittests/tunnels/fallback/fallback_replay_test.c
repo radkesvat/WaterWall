@@ -388,18 +388,27 @@ static void caseInitialAndReentrantZeroDelay(void)
     twfRequire(initialized(&fixture) == kFallbackReplayOk, "initial zero-delay delivery failed");
     twfRequireEqualU32(fixture.branch.payload_calls, 1, "initial transcript did not run inline as one batch");
     twfRequireEqualText((const char *) fixture.branch.received, "initial-tail", "initial transcript changed");
-    twfRequire(g_fallback_finish_task.pending && g_fallback_finish_task.delay_ms == 0,
-               "nested retained bytes did not schedule asynchronous zero-delay drain");
+    fallback_replay_t *replay = &replayState(&fixture)->replay;
+    twfRequire(wloopDeferPending(&replay->deferred) && ! g_fallback_finish_task.pending,
+               "nested retained bytes did not schedule one owner-local drain");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "owner-local wake retained a line task reference");
     twfRequire(
         fallbackReplaySubmit(
             &replayState(&fixture)->replay, fixture.node, fixture.line, ordinary(&fixture, "-later"), replayTask) ==
             kFallbackReplayOk,
         "later input behind scheduled drain was refused");
     twfRequireEqualU32(fixture.branch.payload_calls, 1, "later input overtook nested retained bytes");
-    fallbackFinishDriveDelayedTask();
+    fixture.inject_payload = true;
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 1, "first deferred drain did not run");
     twfRequireEqualU32(fixture.branch.payload_calls, 2, "retained input was not merged into one later batch");
     twfRequireEqualText((const char *) fixture.branch.received, "initial-tail-nested-later", "nested FIFO changed");
-    twfRequire(! g_fallback_finish_task.pending, "completed FIFO left a spurious drain");
+    twfRequire(wloopDeferPending(&replay->deferred), "input nested during deferred delivery lost its next turn");
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 1, "second deferred drain did not run");
+    twfRequireEqualText((const char *) fixture.branch.received,
+                        "initial-tail-nested-later-nested",
+                        "input queued during deferred delivery changed order");
+    twfRequire(! wloopDeferPending(&replay->deferred) && ! g_fallback_finish_task.pending,
+               "completed FIFO left a spurious drain");
     teardown(&fixture);
 }
 
@@ -511,41 +520,56 @@ static void casePositiveDelayMode(fallback_replay_zero_delay_mode_e mode)
     teardown(&fixture);
 }
 
-static void caseSchedulerRefusal(void)
+static void caseSchedulerRefusal(bool deferred)
 {
     twfSetCase("scheduler refusal preserves owned bytes until node cleanup");
     replay_fixture_t fixture;
     setup(&fixture);
+    if (deferred)
+        fixture.config.delay_ms = 0;
     buffer_queue_t transcript;
     bufferqueueInitEmpty(&transcript);
     bufferqueuePushBack(&transcript, ordinary(&fixture, "retained"));
     twfRequire(begin(&fixture, &transcript) == kFallbackReplayOk, "transcript was refused before scheduling");
     requireMoved(&transcript);
-    g_fallback_finish_task.refuse = true;
+    if (deferred)
+    {
+        fixture.inject_payload = true;
+        wloopBeginQuiesce(fixture.env.loop);
+    }
+    else
+        g_fallback_finish_task.refuse = true;
     twfRequire(initialized(&fixture) == kFallbackReplayRefused, "scheduling refusal was not reported");
-    twfRequireEqualU32(fixture.branch.payload_calls, 0, "refused timer delivered bytes inline");
-    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "refused timer retained its line reference");
-    twfRequire(bufferbudgetGetUsage(&replayState(&fixture)->budget).bytes == 8,
+    twfRequireEqualU32(fixture.branch.payload_calls, deferred ? 1 : 0, "refused work delivered bytes inline");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "refused work retained a line reference");
+    twfRequire(bufferbudgetGetUsage(&replayState(&fixture)->budget).bytes == (deferred ? 7U : 8U),
                "scheduling refusal abandoned owned replay bytes");
     teardown(&fixture);
 }
 
-static void caseJitteredBatch(void)
+static void caseJitteredBatch(bool sample_zero)
 {
     twfSetCase("jitter samples one bounded delay for the complete pending batch");
     replay_fixture_t fixture;
     setup(&fixture);
-    fixture.config.jitter_ms = 2;
+    fixture.config.delay_ms  = sample_zero ? 1 : 7;
+    fixture.config.jitter_ms = sample_zero ? 1 : 2;
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "random initialization failed");
     buffer_queue_t transcript;
     bufferqueueInitEmpty(&transcript);
     bufferqueuePushBack(&transcript, ordinary(&fixture, "jitter"));
     twfRequire(begin(&fixture, &transcript) == kFallbackReplayOk, "jittered transcript was refused");
     requireMoved(&transcript);
+    if (sample_zero)
+    {
+        /* This stream's first draw selects zero from the inclusive 0..2 ms range. */
+        const uint8_t key[32] = {0};
+        wfrandTestReset(key, 2);
+    }
     twfRequire(initialized(&fixture) == kFallbackReplayOk, "jittered batch could not schedule");
     const uint32_t delay = g_fallback_finish_task.delay_ms;
-    twfRequire(g_fallback_finish_task.pending && delay >= 5 && delay <= 9,
-               "scheduled delay exceeded configured jitter");
+    twfRequire(g_fallback_finish_task.pending && (sample_zero ? delay == 0 : (delay >= 5 && delay <= 9)),
+               "configured delay did not schedule its jittered line task");
     twfRequire(
         fallbackReplaySubmit(
             &replayState(&fixture)->replay, fixture.node, fixture.line, ordinary(&fixture, "-later"), replayTask) ==
@@ -684,8 +708,10 @@ int main(void)
     caseNestedInlineZeroDelay();
     casePositiveDelayMode(kFallbackReplayCallerDriven);
     casePositiveDelayMode(kFallbackReplayInlineNested);
-    caseSchedulerRefusal();
-    caseJitteredBatch();
+    caseSchedulerRefusal(false);
+    caseSchedulerRefusal(true);
+    caseJitteredBatch(false);
+    caseJitteredBatch(true);
     caseLateTask(false);
     caseLateTask(true);
 #if WW_HAVE_SPLICE

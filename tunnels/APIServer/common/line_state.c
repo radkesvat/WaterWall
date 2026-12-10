@@ -56,15 +56,17 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
     }
 }
 
+void apiserverCancelWakeups(apiserver_lstate_t *ls)
+{
+    if (wloopDeferPending(&ls->continuation))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
+    wtimerDeleteAndClear(&ls->timer);
+}
+
 void apiserverLinestateDestroy(apiserver_lstate_t *ls)
 {
     apiserver_tstate_t *ts = tunnelGetState(ls->tunnel);
-    if (ls->timer)
-    {
-        weventSetUserData(ls->timer, NULL);
-        wtimerDelete(ls->timer);
-        ls->timer = NULL;
-    }
+    apiserverCancelWakeups(ls);
     apiserverAbandonJob(ls);
     while (ls->input_head)
     {

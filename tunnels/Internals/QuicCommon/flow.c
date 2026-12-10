@@ -231,6 +231,9 @@ static bool quicDrainExpired(quic_context_t *context)
 void quicPump(quic_context_t *context)
 {
     assert(context->driving && context->attached);
+    /* A timer or synchronous input can service the backlog before its queued turn. */
+    if (wloopDeferPending(&context->pump_deferred))
+        discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
     if (quicDrainExpired(context))
         return;
     if (! context->started)

@@ -35,6 +35,10 @@ typedef struct fallback_replay_s
     buffer_queue_t                  pending;
     const fallback_replay_config_t *config;
     tunnel_t                       *branch;
+    wloop_deferred_t                deferred;
+    line_t                         *deferred_line;
+    tunnel_t                       *deferred_owner;
+    LineTaskFnNoBuf                 deferred_task;
     bool                            initializing : 1;
     bool                            startup : 1;
     bool                            dispatching : 1;

@@ -85,23 +85,20 @@ static uint64_t minimum(uint64_t current, uint64_t value)
 bool apiserverArmTimer(apiserver_lstate_t *ls)
 {
     assert(! ls->quiesced);
-    apiserver_tstate_t *ts  = tunnelGetState(ls->tunnel);
-    uint64_t            now = nodeApiNowMs();
-    uint64_t            due = UINT64_MAX;
-    due                     = minimum(due, ls->frame_deadline);
-    due                     = minimum(due, ls->output_deadline);
+    uint64_t now = nodeApiNowMs();
+    uint64_t due = UINT64_MAX;
+    due          = minimum(due, ls->frame_deadline);
+    due          = minimum(due, ls->output_deadline);
     for (api_request_t *r = ls->requests; r; r = r->next)
         due = minimum(due, r->deadline_ms);
     if (! ls->requests && ! ls->input_head && ! ls->frame_deadline && ! ls->output)
         due = minimum(due, ls->idle_deadline);
-    bool parse_more = ls->input_head && ls->request_count < ts->limits.max_queued_requests + 1 &&
-                      ! (ls->requests_tail && ls->requests_tail->close);
-    /* Immediate replies can exhaust the turn before the next parsed request
-     * starts. That runnable head needs a continuation even with no raw input. */
-    bool request_ready = ls->requests && ! ls->job && ! ls->output;
-    if (parse_more || request_ready || (ls->output && ! ls->output_paused))
-        due = minimum(due, now + 1);
-    assert(due != UINT64_MAX);
+    if (due == UINT64_MAX)
+    {
+        /* A bounded turn can leave only raw input for its continuation. */
+        wtimerDeleteAndClear(&ls->timer);
+        return true;
+    }
     uint64_t wait = due > now ? due - now : 1;
     if (wait > UINT32_MAX)
         wait = UINT32_MAX;
@@ -118,6 +115,23 @@ bool apiserverArmTimer(apiserver_lstate_t *ls)
         return false;
     weventSetUserData(ls->timer, ls);
     return true;
+}
+
+static void continueSession(void *userdata)
+{
+    apiserver_lstate_t *ls = userdata;
+    apiserverProgress(ls->tunnel, ls->line);
+}
+
+static bool scheduleRunnableWork(apiserver_lstate_t *ls)
+{
+    const apiserver_tstate_t *ts         = tunnelGetState(ls->tunnel);
+    const bool                parse_more = ls->input_head && ls->request_count < ts->limits.max_queued_requests + 1 &&
+                            ! (ls->requests_tail && ls->requests_tail->close);
+    const bool request_ready = ls->requests && ! ls->job && ! ls->output;
+    if (! parse_more && ! request_ready && ! (ls->output && ! ls->output_paused))
+        return true;
+    return wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation, continueSession, ls);
 }
 
 static bool checkDeadlines(apiserver_lstate_t *ls)
@@ -211,6 +225,10 @@ void apiserverProgress(tunnel_t *t, line_t *line)
     apiserver_lstate_t *ls = lineGetState(line, t);
     if (ls->processing || ls->quiesced)
         return;
+    /* This call services the pending turn. Any remaining work must yield to
+     * a new snapshot, even if the old continuation was already captured. */
+    if (wloopDeferPending(&ls->continuation))
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(line)), &ls->continuation);
     ls->processing = true;
     lineRef(line);
     bool     good         = checkDeadlines(ls) && apiserverParseInput(ls);
@@ -267,7 +285,7 @@ void apiserverProgress(tunnel_t *t, line_t *line)
     {
         if (! pressure(ls))
             goto done;
-        good = apiserverArmTimer(ls);
+        good = apiserverArmTimer(ls) && scheduleRunnableWork(ls);
     }
     if (! good)
         apiserverCloseSession(t, line);

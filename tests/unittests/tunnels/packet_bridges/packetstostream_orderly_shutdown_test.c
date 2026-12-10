@@ -770,7 +770,7 @@ static void caseTimeoutTimerFailure(void)
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     twfRequire(! ls->awaiting_pong, "a failed arm must not publish awaiting_pong");
     twfRequire(ls->ping_sent_at_us == 0 && ls->pong_deadline_us == 0, "a failed arm must not publish timestamps");
-    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle,
+    twfRequire(! ls->recreation_queued && ! wloopDeferPending(&ls->recreate_retry),
                "a timer failure must not schedule an output-line recreation");
     twfRequire(fixture.timeout_timer_slot[0] == NULL, "the timeout timer slot must stay NULL");
     twfRequire(ls->line == fixture.stream_line, "a timer failure must not drop the output line");
@@ -844,9 +844,38 @@ static void caseDueTimeoutTimerRearmAfterStopRequest(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseRecreationOrdersQueuedPackets(void)
+{
+    twfSetCase("stream recreation preserves its place between queued packet deliveries");
+    tosResetProcessApi(true);
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, false);
+    uint8_t captured[IP_HLEN + 1];
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+
+    twfRequire(lineScheduleTaskWithBuf(
+                   fixture.packet_line, packetstostreamTunnelUpStreamPayload, fixture.p2s, flowPacket('A'), NULL) ==
+                   kLineTaskSubmitAcceptedAsync,
+               "first packet submission failed");
+    tunnelPrevDownStreamFinish(fixture.next, fixture.stream_line);
+    fixture.stream_line = NULL;
+    twfRequire(lineScheduleTaskWithBuf(
+                   fixture.packet_line, packetstostreamTunnelUpStreamPayload, fixture.p2s, flowPacket('B'), NULL) ==
+                   kLineTaskSubmitAcceptedAsync,
+               "second packet submission failed");
+    tosPumpWorker(&fixture.env, 0);
+    twfRequire(strcmp(fixture.trace.seq, "IrP") == 0 && fixture.trace.capture_len == sizeof(captured) &&
+                   captured[IP_HLEN] == 'B',
+               "only the packet queued after stream recreation should reach the replacement");
+
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
 static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
 {
-    twfSetCase(stop_before_retry ? "worker shutdown settles a refused-post recreation timer"
+    twfSetCase(stop_before_retry ? "worker shutdown cancels a refused-post recreation deferral"
                                  : "a paused packet source resumes after a refused recreation post");
     tosResetProcessApi(true);
 
@@ -861,19 +890,21 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     twfRequireEqualU32(g_recreate_submissions - submissions, 1, "Finish must submit one recreation attempt");
     twfRequire(g_recreate_refusals == 0 && g_packet_source_paused && ls->line == NULL,
                "the refused post must leave the paused producer waiting for a later turn");
-    twfRequire(ls->recreation == kPacketsToStreamRecreationRetryArmed, "no retry armed on the live worker");
+    twfRequire(wloopDeferPending(&ls->recreate_retry) && wloopNTimers(getWorkerLoop(0)) == 0,
+               "a refused post must schedule an owner-local retry without a timer");
 
     if (stop_before_retry)
     {
         workerMessagesCloseAdmission(getWorker(0));
         twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
         wloopBeginQuiesce(getWorkerLoop(0));
+        packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
+        twfRequire(! wloopDeferPending(&ls->recreate_retry), "worker Quiesce retained the retry");
         workerMessagesCleanupPending(getWorker(0));
         packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
     }
 
-    g_now_us += 1000;
-    tosPumpWorker(&fixture.env, 0);
+    discard wloopProcessEvents(getWorkerLoop(0), 0);
     if (stop_before_retry)
     {
         twfRequire(strcmp(fixture.trace.seq, "u") == 0, "worker shutdown admitted a replacement or resumed the source");
@@ -910,7 +941,8 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
 
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
     twfRequire(ls->line == NULL, "worker stop retained the owned output line in packet-line state");
-    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle, "worker stop left output-line recreation scheduled");
+    twfRequire(! ls->recreation_queued && ! wloopDeferPending(&ls->recreate_retry),
+               "worker stop left output-line recreation scheduled");
     twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "worker stop retained packet-line parser state");
 
     /* onWorkerStop performed the owner's logical and physical release. */
@@ -940,7 +972,7 @@ static void caseShutdownRefusesReplacement(void)
     fixture.stream_line = NULL;
 
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
-    twfRequire(ls->recreation == kPacketsToStreamRecreationIdle,
+    twfRequire(! ls->recreation_queued && ! wloopDeferPending(&ls->recreate_retry),
                "worker refusal must settle the queued recreation attempt");
     tunnelNextUpStreamPayload(fixture.prev, fixture.packet_line, flowPacket('B'));
     twfRequire(ls->line == NULL, "final packet must not open a replacement during drain");
@@ -1285,6 +1317,7 @@ int main(void)
     caseTimeoutTimerFailure();
     caseTimeoutTimerReuseAfterStopRequest();
     caseDueTimeoutTimerRearmAfterStopRequest();
+    caseRecreationOrdersQueuedPackets();
     casePausedRecreationAfterRefusedPost(false);
     casePausedRecreationAfterRefusedPost(true);
     caseWorkerStopClosesOwnedOutputLine();

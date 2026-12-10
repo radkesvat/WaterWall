@@ -228,7 +228,7 @@ static void fixtureSetup(void)
     f.next->fnFinU     = recordFinish;
     packetstostreamLinestateInitialize(parserState(), f.env.pool);
     parserState()->line               = f.stream_line;
-    parserState()->recreation         = kPacketsToStreamRecreationQueued; /* This fixture owns no reconnect producer. */
+    parserState()->recreation_queued  = true; /* This fixture owns no reconnect producer. */
 #else
     f.next->fnPayloadU = recordPacket;
     f.prev->fnFinD     = recordFinish;

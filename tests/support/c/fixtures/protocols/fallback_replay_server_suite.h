@@ -292,7 +292,7 @@ static void injectPauseAndNestedPayload(fallback_finish_fixture_t *fallback, lin
     injectNestedPayload(fallback, line);
 }
 
-static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(void)
+static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(bool finish_before_dispatch)
 {
     twfSetCase("zero-delay fallback is inline without FIFO overtaking");
 
@@ -307,22 +307,23 @@ static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(void)
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback Payload was not delivered inline");
     twfRequireEqualText(fixture.trace.seq, "u", "inline fallback Pause was not forwarded");
     twfRequire(lineIsAlive(fixture.line), "inline fallback Pause unexpectedly closed the line");
-    twfRequire(g_fallback_finish_task.pending, "zero-delay retained output waited for Resume");
-    twfRequireEqualU32(g_fallback_finish_task.delay_ms, 0, "zero-delay retained drain did not use zero delay");
+    twfRequire(wloopDeferPending(&ls->fallback.deferred) && ! g_fallback_finish_task.pending,
+               "zero-delay retained output did not queue its owner-local wake");
 
     twfRequire(fallbackServerSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "-later")),
                "new zero-delay fallback payload was rejected");
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "new zero-delay payload overtook retained bytes");
-    twfRequire(g_fallback_finish_task.pending, "retained zero-delay drain was lost before task drive");
-    fallbackFinishDriveDelayedTask();
+    if (! finish_before_dispatch)
+        twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 1, "retained fallback did not run on the next turn");
+    closeFromPreviousOwner(&fixture);
+    releaseOwnerReference(&fixture);
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 0, "retired fallback retained a deferred callback");
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "retained zero-delay FIFO was not delivered once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "inline-held-later", "zero-delay retained FIFO order changed");
 
-    closeFromPreviousOwner(&fixture);
     twfRequireEqualU32(fixture.fallback.finish_calls, 1, "fallback was not finished after zero-delay test");
-    releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
 
@@ -335,7 +336,8 @@ static void caseZeroDelayWithoutBacklogDoesNotSchedule(void)
         fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "inline"));
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback did not complete inline");
     twfRequireEqualText((const char *) fixture.fallback.received, "inline", "inline fallback changed bytes");
-    twfRequire(! g_fallback_finish_task.pending, "zero-delay fallback without backlog scheduled a task");
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 0 && ! g_fallback_finish_task.pending,
+               "zero-delay fallback without backlog scheduled a task");
     closeFromPreviousOwner(&fixture);
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
@@ -391,14 +393,14 @@ static void caseInitialTranscriptWithNestedInitAndPayload(void)
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay transcript was not one inline batch");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "prefix-tail-init", "initial transcript FIFO changed");
-    twfRequire(g_fallback_finish_task.pending, "nested initial replay input did not schedule a later turn");
     fallbackServerTunnelUpStreamPayload(
         fixture.node, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "-later"));
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "later input overtook retained initial replay input");
-    fallbackFinishDriveDelayedTask();
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 1, "nested initial replay did not drain on a later turn");
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "retained initial replay input was not one batch");
     twfRequireEqualText((const char *) fixture.fallback.received, "prefix-tail-init-held-later", "nested FIFO changed");
-    twfRequire(! g_fallback_finish_task.pending, "empty initial replay scheduled another task");
+    twfRequire(wloopProcessEvents(fixture.env.loop, 0) == 0 && ! g_fallback_finish_task.pending,
+               "empty initial replay scheduled another task");
     closeFromPreviousOwner(&fixture);
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
@@ -544,7 +546,8 @@ static void fallbackReplayRunServerSuite(void)
     caseReentrantNonterminalCallbacksAreAbsorbed();
     caseReentrantBranchFinishIsAbsorbed();
     caseOrdinaryDelayedBatchIgnoresPause();
-    caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake();
+    caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(false);
+    caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(true);
     caseZeroDelayWithoutBacklogDoesNotSchedule();
     caseAlreadyPausedCloseFlushesLocalBatch();
     caseInitialTranscriptWithNestedInitAndPayload();
