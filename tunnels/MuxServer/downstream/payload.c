@@ -6,7 +6,7 @@ void muxserverTunnelDownStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
 {
     muxserver_tstate_t *ts = tunnelGetState(t);
     // Neighbours may flush final bytes before Finish while this worker is draining.
-    if (UNLIKELY(ts->worker_states[lineGetWID(child_l)].quiescing))
+    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(child_l)])))
     {
         lineReuseBuffer(child_l, buf);
         return;

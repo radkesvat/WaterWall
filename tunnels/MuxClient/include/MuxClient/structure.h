@@ -63,8 +63,12 @@ typedef struct muxclient_worker_state_s
     uint64_t              next_parent_id;
     uint64_t              next_child_key;
     uint32_t              stall_retired_parents;
-    bool                  quiescing;
 } muxclient_worker_state_t;
+
+static inline bool muxclientAdmissionClosedOnWorker(const muxclient_worker_state_t *worker)
+{
+    return worker->deferred_closes.quiesced;
+}
 
 typedef struct muxclient_tstate_s
 {

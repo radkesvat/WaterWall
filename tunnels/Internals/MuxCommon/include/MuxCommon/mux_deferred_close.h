@@ -23,7 +23,7 @@ typedef struct mux_deferred_closes_s
     tunnel_t             *tunnel;
     MuxDeferredCloseFn    deliver;
     bool                  running;
-    bool                  quiesced;
+    bool                  quiesced; /* Closes normal Mux work on this worker. Stop still drains queued closes. */
 } mux_deferred_closes_t;
 
 void muxDeferredCloseAdd(mux_deferred_closes_t *queue, mux_deferred_close_t *item, line_t *line);

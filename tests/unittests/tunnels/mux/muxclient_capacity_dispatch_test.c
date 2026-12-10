@@ -799,7 +799,8 @@ static void caseWorkerDrainIsLocal(void)
     twfRequire(lineIsAlive(parents[0][1]), "worker drain closed another worker's parent");
     twfRequire(lineIsAlive(parents[1][0]), "worker drain closed another instance's parent");
     twfRequire(states[0]->worker_states[0].keepalive_table == NULL, "worker drain retained its idle table");
-    twfRequire(states[0]->worker_states[1].owned_parents != NULL && ! states[0]->worker_states[1].quiescing,
+    twfRequire(states[0]->worker_states[1].owned_parents != NULL &&
+                   ! muxclientAdmissionClosedOnWorker(&states[0]->worker_states[1]),
                "worker 0 changed worker 1 state");
     muxclientTunnelOnWorkerStop(muxes[0], 0, wwLifecycleProcessShutdown());
     testWorkerBindWID(1);

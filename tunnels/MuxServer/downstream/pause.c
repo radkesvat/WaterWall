@@ -5,7 +5,7 @@
 void muxserverTunnelDownStreamPause(tunnel_t *t, line_t *child_l)
 {
     muxserver_tstate_t *ts_shutdown = tunnelGetState(t);
-    if (ts_shutdown->worker_states[lineGetWID(child_l)].quiescing)
+    if (muxserverAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))
     {
         return;
     }

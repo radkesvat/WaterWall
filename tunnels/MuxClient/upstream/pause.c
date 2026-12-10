@@ -5,7 +5,7 @@
 void muxclientTunnelUpStreamPause(tunnel_t *t, line_t *child_l)
 {
     muxclient_tstate_t *ts_shutdown = tunnelGetState(t);
-    if (ts_shutdown->worker_states[lineGetWID(child_l)].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts_shutdown->worker_states[lineGetWID(child_l)]))
     {
         return;
     }

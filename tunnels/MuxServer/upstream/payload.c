@@ -60,7 +60,7 @@ static bool handleOpenFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
     }
 
     const wid_t wid = lineGetWID(parent_l);
-    if (UNLIKELY(ts->worker_states[wid].quiescing))
+    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[wid])))
         return false;
 
     if (parent_ls->children_count >= ts->max_children)
@@ -239,7 +239,7 @@ static void processParentPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     }
 
     while (lineIsAlive(parent_l) && parent_ls->parent_state != NULL && ! parent_ls->parent_finishing &&
-           ! ts->worker_states[lineGetWID(parent_l)].quiescing)
+           ! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         muxserver_parent_state_t *state  = parent_ls->parent_state;
         splice_stream_t          *stream = state->read_stream;
@@ -336,7 +336,7 @@ static void receiveParentInput(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    assert(! ts->worker_states[lineGetWID(parent_l)].quiescing && ! parent->parent_finishing);
+    assert(! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) && ! parent->parent_finishing);
     lineRef(parent_l);
     ++parent->parent_state->receive_depth;
     processParentPayload(t, parent_l, buf);
@@ -344,7 +344,7 @@ static void receiveParentInput(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
     {
         assert(parent->parent_state->receive_depth != 0);
         --parent->parent_state->receive_depth;
-        if (! ts->worker_states[lineGetWID(parent_l)].quiescing)
+        if (! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
             discard muxserverEnforceParentReceiveLimit(t, parent_l);
     }
     lineUnref(parent_l);
@@ -354,7 +354,8 @@ void muxserverTunnelUpStreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (UNLIKELY(ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing))
+    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
+                 parent->parent_finishing))
     {
         lineReuseBuffer(parent_l, buf);
         return;
@@ -366,7 +367,7 @@ void muxserverDeliverKeptChildData(tunnel_t *t, line_t *parent_l, muxserver_lsta
 {
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing)
+    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
         return;
     /* An active receive loop rereads the published frame after every callback and
      * delivers kept bytes itself, so a Resume nested in parent input leaves them to it. */

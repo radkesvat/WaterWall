@@ -25,7 +25,6 @@ void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         LOGF("MuxServer: invalid worker %d during child idle-table quiescence", (int) wid);
         abortProgramNow(1);
     }
-    ts->worker_states[wid].quiescing = true;
     muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
     local_idle_table_t *table = ts->worker_states[wid].child_idle_table;
     if (table != NULL)

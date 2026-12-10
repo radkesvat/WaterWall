@@ -585,10 +585,7 @@ static void     pqMutationResume(tunnel_t *t, line_t *l)
     else if (pqResumeMutationMode == 3)
         pqMutationAdded = pqSibling(pqFixture, parent, 102);
     else
-    {
-        pq_tstate_t *ts                = tunnelGetState(pqFixture->mux);
-        ts->worker_states[0].quiescing = true;
-    }
+        pqQuiesce(pqFixture->mux, lineGetWID(l), wwLifecycleProcessShutdown());
 }
 
 static void caseParentResumeMutation(unsigned mode)
@@ -623,10 +620,7 @@ static void caseParentResumeMutation(unsigned mode)
         pqMutationSibling = NULL;
     }
     else if (mode == 4)
-    {
         twfRequire(pqResumes == 1 && pqOutput(&f)->charge == cost, "quiescence allowed payload or further Resume");
-        ts->worker_states[0].quiescing = false; // Fixture cleanup only.
-    }
     else
         twfRequire(pqOutput(&f)->charge == 0, "mutation stranded retained output");
     if (pqMutationAdded)

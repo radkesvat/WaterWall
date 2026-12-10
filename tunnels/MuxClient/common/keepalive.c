@@ -57,7 +57,8 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     assert(lineIsOnCurrentWorker(l));
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(l, t);
-    if (ts->worker_states[lineGetWID(l)].quiescing || parent->parent_finishing || parent->selection_retired)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(l)]) || parent->parent_finishing ||
+        parent->selection_retired)
         return true;
     muxclient_parent_state_t *state = parent->parent_state;
     assert(state != NULL && state->transport_established);
@@ -146,7 +147,7 @@ void muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent)
     muxclient_worker_state_t *worker = &ts->worker_states[lineGetWID(parent->l)];
     muxclient_parent_state_t *state  = parent->parent_state;
     assert(state->transport_established && state->ping_item == NULL);
-    if (! ts->keepalive || worker->quiescing || parent->selection_retired)
+    if (! ts->keepalive || muxclientAdmissionClosedOnWorker(worker) || parent->selection_retired)
         return;
     wloop_t       *loop = getWorkerLoop(lineGetWID(parent->l));
     const uint64_t now  = wloopNowMonotonicMS(loop);

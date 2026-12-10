@@ -328,7 +328,8 @@ static muxserver_lstate_t *muxserverOutputParent(tunnel_t *t, line_t *parent_l)
 static bool muxserverParentActive(tunnel_t *t, line_t *parent_l)
 {
     muxserver_tstate_t *ts = tunnelGetState(t);
-    return muxserverOutputParent(t, parent_l) != NULL && ! ts->worker_states[lineGetWID(parent_l)].quiescing;
+    return muxserverOutputParent(t, parent_l) != NULL &&
+           ! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]);
 }
 
 static bool muxserverLocalReleaseReady(tunnel_t *t, line_t *parent_l)
@@ -465,7 +466,7 @@ static void muxserverCollectParentStats(muxserver_lstate_t *parent_ls, muxserver
 static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 {
     muxserver_tstate_t *ts        = tunnelGetState(t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         return;
     }
@@ -522,7 +523,7 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 void muxserverScheduleParentStatsLog(tunnel_t *t, line_t *parent_l)
 {
     muxserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         return;
     }
@@ -542,7 +543,7 @@ static void muxserverCloseChildKeepParentImpl(tunnel_t *t, line_t *parent_l, mux
                                               muxserver_lstate_t *child_ls, bool notify_child_next,
                                               muxserver_worker_state_t *worker_state)
 {
-    if (worker_state->quiescing)
+    if (muxserverAdmissionClosedOnWorker(worker_state))
     {
         muxserverCloseShutdownChild(t, parent_ls, child_ls, notify_child_next);
         return;
@@ -650,7 +651,7 @@ static void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child)
 {
     muxserver_worker_state_t *worker_state = muxserverGetWorkerState(t, child->l);
     const bool                child_open   = child->close_state == kMuxServerChildCloseOpen;
-    if (worker_state->quiescing || child->deferred_close.line != NULL ||
+    if (muxserverAdmissionClosedOnWorker(worker_state) || child->deferred_close.line != NULL ||
         child->close_state == kMuxServerChildCloseParentGonePending)
         return;
     if (worker_state->close_depth != 0 && ! child->child_flow.source_starting &&
@@ -661,7 +662,12 @@ static void muxserverSyncChildSource(tunnel_t *t, muxserver_lstate_t *child)
         muxserverDeferChild(t, worker_state, child);
         return;
     }
-    muxChildFlowSync(t, child->l, &child->child_flow, child_open, worker_state->quiescing, kMuxChildrenTowardNext);
+    muxChildFlowSync(t,
+                     child->l,
+                     &child->child_flow,
+                     child_open,
+                     muxserverAdmissionClosedOnWorker(worker_state),
+                     kMuxChildrenTowardNext);
 }
 
 bool muxserverPauseChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child, bool peer_flow,
@@ -834,7 +840,7 @@ bool muxserverEnforceParentReceiveLimit(tunnel_t *t, line_t *parent_l)
             return false;
         }
         // Close may re-enter input, remove siblings, quiesce, or destroy this parent.
-        if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+        if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
         {
             state->receive_enforcing = false;
             lineUnref(parent_l);
@@ -1157,7 +1163,12 @@ bool muxserverAdvancePeerClose(tunnel_t *t, line_t *parent_l, muxserver_lstate_t
     if (result == kMuxServerChildDrainReadyToFinish)
         muxserverFinalizeAttachedPeerClose(t, child_ls);
     else if (result == kMuxServerChildDrainBlocked)
-        muxChildFlowSync(t, child_l, &child_ls->child_flow, false, worker_state->quiescing, kMuxChildrenTowardNext);
+        muxChildFlowSync(t,
+                         child_l,
+                         &child_ls->child_flow,
+                         false,
+                         muxserverAdmissionClosedOnWorker(worker_state),
+                         kMuxChildrenTowardNext);
 
     --worker_state->close_depth;
     const bool parent_alive = muxserverOutputParent(t, parent_l) != NULL;
@@ -1330,7 +1341,7 @@ void muxserverHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent
     if (only_child != NULL)
     {
         if (lineIsAlive(only_child))
-            muxserverRunDeferredClose(t, only_child, worker_state->quiescing);
+            muxserverRunDeferredClose(t, only_child, muxserverAdmissionClosedOnWorker(worker_state));
         lineUnref(only_child);
     }
     lineUnref(parent_l);
@@ -1477,7 +1488,7 @@ bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxse
     muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
     buffer_pool_t      *pool   = lineGetBufferPool(parent_l);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing)
+    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
     {
         bufferpoolReuseBuffer(pool, buf);
         return false;

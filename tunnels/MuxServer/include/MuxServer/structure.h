@@ -73,8 +73,12 @@ typedef struct muxserver_worker_state_s
     mux_deferred_closes_t         deferred_closes;
     local_idle_table_t           *child_idle_table;
     unsigned                      close_depth;
-    bool                          quiescing;
 } muxserver_worker_state_t;
+
+static inline bool muxserverAdmissionClosedOnWorker(const muxserver_worker_state_t *worker)
+{
+    return worker->deferred_closes.quiesced;
+}
 
 typedef struct muxserver_tstate_s
 {

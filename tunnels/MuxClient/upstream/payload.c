@@ -33,7 +33,7 @@ void muxclientTunnelUpStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
 {
     muxclient_tstate_t *ts = tunnelGetState(t);
     // Neighbours may flush final bytes before Finish, even after MUX worker drain.
-    if (UNLIKELY(ts->worker_states[lineGetWID(child_l)].quiescing))
+    if (UNLIKELY(muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(child_l)])))
     {
         lineReuseBuffer(child_l, buf);
         return;
@@ -75,7 +75,8 @@ void muxclientTunnelUpStreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     {
         muxclient_lstate_t *parent_ls = lineGetState(parent_l, t);
         child_ls                      = lineGetState(child_l, t);
-        if (! parent_ls->parent_finishing && ! ts->worker_states[lineGetWID(parent_l)].quiescing &&
+        if (! parent_ls->parent_finishing &&
+            ! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) &&
             child_ls->parent == parent_ls && child_ls->close_state == kMuxClientChildCloseOpen && child_ls->paused)
             discard muxclientSendChildFlowPause(t, parent_l, parent_ls, child_l, child_ls);
     }

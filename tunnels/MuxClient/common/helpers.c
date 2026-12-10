@@ -67,7 +67,8 @@ static muxclient_lstate_t *muxclientOutputParent(tunnel_t *t, line_t *parent_l)
 static bool muxclientParentActive(tunnel_t *t, line_t *parent_l)
 {
     muxclient_tstate_t *ts = tunnelGetState(t);
-    return muxclientOutputParent(t, parent_l) != NULL && ! ts->worker_states[lineGetWID(parent_l)].quiescing;
+    return muxclientOutputParent(t, parent_l) != NULL &&
+           ! muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]);
 }
 
 static bool muxclientLocalReleaseReady(tunnel_t *t, line_t *parent_l)
@@ -285,7 +286,7 @@ static void muxclientCollectParentStats(muxclient_lstate_t *parent_ls, muxclient
 static void muxclientParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 {
     muxclient_tstate_t *ts        = tunnelGetState(t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         return;
     }
@@ -342,7 +343,7 @@ static void muxclientParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 void muxclientScheduleParentStatsLog(tunnel_t *t, line_t *parent_l)
 {
     muxclient_tstate_t *ts = tunnelGetState(t);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
     {
         return;
     }
@@ -464,7 +465,7 @@ void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, 
 
 void muxclientRetireUnresponsiveParent(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t **slot)
 {
-    if (*slot == NULL || ts->worker_states[wid].quiescing)
+    if (*slot == NULL || muxclientAdmissionClosedOnWorker(&ts->worker_states[wid]))
         return;
     muxclient_lstate_t       *parent = lineGetState(*slot, t);
     muxclient_worker_state_t *worker = &ts->worker_states[wid];
@@ -509,7 +510,7 @@ static line_t *muxclientGetFixedParentLineForNewChild(tunnel_t *t, muxclient_tst
 {
     assert(ts->fixed_connections_count > 0);
     muxclient_worker_state_t *worker = &ts->worker_states[wid];
-    if (worker->quiescing)
+    if (muxclientAdmissionClosedOnWorker(worker))
         return NULL;
     if (UNLIKELY(++worker->next_child_key == 0))
     {
@@ -524,14 +525,14 @@ static line_t *muxclientGetFixedParentLineForNewChild(tunnel_t *t, muxclient_tst
         muxclientRetireUnresponsiveParent(t, ts, wid, slot);
 
         // Finish/Init may re-enter selection, close another slot, or quiesce.
-        if (worker->quiescing)
+        if (muxclientAdmissionClosedOnWorker(worker))
             return NULL;
         if (*slot == NULL && ! muxclientCreateParentLine(t, wid, slot))
         {
             return NULL;
         }
     }
-    if (worker->quiescing)
+    if (muxclientAdmissionClosedOnWorker(worker))
         return NULL;
 
     const uint64_t now          = wloopNowMonotonicMS(getWorkerLoop(wid));
@@ -581,10 +582,10 @@ line_t *muxclientGetParentLineForNewChild(tunnel_t *t, line_t *child_l)
         return muxclientGetFixedParentLineForNewChild(t, ts, wid);
     }
 
-    if (ts->worker_states[wid].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[wid]))
         return NULL;
     muxclientRetireUnresponsiveParent(t, ts, wid, &ts->worker_states[wid].unsatisfied_line);
-    if (ts->worker_states[wid].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[wid]))
         return NULL;
 
     line_t *candidate_parent_l = ts->worker_states[wid].unsatisfied_line;
@@ -606,7 +607,7 @@ line_t *muxclientGetParentLineForNewChild(tunnel_t *t, line_t *child_l)
         }
     }
 
-    if (ts->worker_states[wid].quiescing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[wid]))
         return NULL;
 
     if (ts->worker_states[wid].unsatisfied_line == NULL)
@@ -723,7 +724,7 @@ static void muxclientSyncChildSourceNow(tunnel_t *t, muxclient_lstate_t *child)
                      child->l,
                      &child->child_flow,
                      child->close_state == kMuxClientChildCloseOpen,
-                     ts->worker_states[lineGetWID(child->l)].quiescing,
+                     muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(child->l)]),
                      kMuxChildrenTowardPrev);
 }
 
@@ -733,7 +734,7 @@ static void muxclientSyncChildSource(tunnel_t *t, muxclient_lstate_t *child)
     if (child->deferred_close.line != NULL || child->close_state == kMuxClientChildCloseParentGonePending ||
         child->close_state == kMuxClientChildCloseLocalPending)
         return;
-    const bool quiescing = ts->worker_states[lineGetWID(child->l)].quiescing;
+    const bool quiescing = muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(child->l)]);
     const bool open      = child->close_state == kMuxClientChildCloseOpen;
     if (! quiescing && ! child->child_flow.source_starting && child->parent != NULL &&
         child->parent->parent_state->child_close_depth != 0)
@@ -920,7 +921,7 @@ bool muxclientEnforceParentReceiveLimit(tunnel_t *t, line_t *parent_l)
             return false;
         }
         // Close may re-enter input, remove siblings, quiesce, or destroy this parent.
-        if (ts->worker_states[lineGetWID(parent_l)].quiescing)
+        if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
         {
             state->receive_enforcing = false;
             lineUnref(parent_l);
@@ -1322,7 +1323,7 @@ static void muxclientDeliverDeferredChild(tunnel_t *t, line_t *child_l, bool sto
     }
     if (child_ls->close_state == kMuxClientChildClosePeerDraining)
     {
-        if (! stopping && ! worker->quiescing)
+        if (! stopping && ! muxclientAdmissionClosedOnWorker(worker))
         {
             muxclient_lstate_t *parent_ls = child_ls->parent;
             discard             muxclientAdvancePeerClose(t, parent_ls->l, ts, parent_ls, child_ls);
@@ -1331,7 +1332,7 @@ static void muxclientDeliverDeferredChild(tunnel_t *t, line_t *child_l, bool sto
     }
     if (child_ls->close_state == kMuxClientChildCloseOpen)
     {
-        if (stopping || worker->quiescing)
+        if (stopping || muxclientAdmissionClosedOnWorker(worker))
             return;
         muxclient_lstate_t *parent   = child_ls->parent;
         line_t             *parent_l = parent->l;
@@ -1346,7 +1347,7 @@ static void muxclientDeliverDeferredChild(tunnel_t *t, line_t *child_l, bool sto
     }
 
     assert(child_ls->close_state == kMuxClientChildCloseParentGonePending);
-    if (stopping || worker->quiescing)
+    if (stopping || muxclientAdmissionClosedOnWorker(worker))
     {
         muxclientFinishPendingChild(t, child_ls, true);
         return;
@@ -1585,7 +1586,7 @@ bool muxclientSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxcl
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
     buffer_pool_t      *pool   = lineGetBufferPool(parent_l);
-    if (ts->worker_states[lineGetWID(parent_l)].quiescing || parent->parent_finishing)
+    if (muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
     {
         bufferpoolReuseBuffer(pool, buf);
         return false;
