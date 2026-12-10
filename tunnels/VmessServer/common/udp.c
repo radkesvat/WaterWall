@@ -192,10 +192,14 @@ bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
     vmessserver_tstate_t *ts = tunnelGetState(t);
     if (ls->request.command == kVmessCmdTcp)
     {
+        line_t *service = ls->tcp_service_line;
+        assert(service != NULL);
         atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-        if (! lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, t, payload))
-            return false;
-        return ((vmessserver_lstate_t *) lineGetState(line, t))->tunnel == t;
+        lineRef(line);
+        discard lineCallWithRefWithBuf(service, tunnelNextUpStreamPayload, t, payload);
+        bool    active = lineIsAlive(line) && ls->tunnel == t && ! ls->next_finished;
+        lineUnref(line);
+        return active;
     }
     address_context_t target = {0};
     if (ls->packetaddr)

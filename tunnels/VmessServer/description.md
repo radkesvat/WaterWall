@@ -274,6 +274,33 @@ external VMess multiplexing interoperability. AES-CTR is also excluded. TLS, Web
 VmessServer does not inspect or configure those transports. It disables splice
 for its chain because parsing and cryptography require ordinary memory buffers.
 
+### TCP service lifetime
+
+The incoming wire line is borrowed. After authentication and destination selection,
+VmessServer creates one owned TCP service line on the same worker, before the protected
+branch receives Init. The service inherits source and observed listener context,
+authenticated identity, the selected destination and the logical request's routing mark.
+An observed name attached to the source IP is explicitly copied into independent service
+storage. The authenticated VMess target replaces the cover transport's destination metadata.
+Its transport establishment, read preferences and tunnel states start independently.
+The extra line represents a lifetime boundary; it adds no socket, dial or user session.
+Managed UserController sees decoded application traffic once, on the service leg.
+
+A service Finish detaches both association links, removes the owner inventory entry,
+clears service state and destroys that exact line before returning. This also applies
+when Finish reenters an active response or Est callback. Accepted response buffers,
+the active response suffix, crypto state and any final framed EOF belong to the separate
+wire line. They drain in FIFO order on that line, then its owner receives Finish once.
+No queued output, pressure signal or decoded request body can target the retired service.
+The existing response byte, allocation-charge and entry limits remain in force.
+
+Wire closure or a terminal protocol/admission failure settles local buffers and any
+still-attached service synchronously. Worker Stop drains the owned service inventory
+alongside UDP backends; it does not depend on source-owner shutdown order. Normal
+UDP destination recreation and same-line raw fallback retain their existing roles.
+The public `applications` counter still counts authenticated logical associations,
+and `backends` retains its UDP-destination meaning.
+
 ### Fallback and replay protection
 
 Raw fallback replays on the borrowed input line. It preserves the source
@@ -304,6 +331,9 @@ in both endpoint directions, with explicit unsupported cells. Long stop-and-wait
 cases force more than 65,536 records over one counted transport connection.
 Native Debug/Release tests drive two real wraps, independent boundary checkpoints,
 packetaddr ownership/bounds, strict policy, parser mutations, stats and replay.
+Service-lifetime cases assert exact-line destruction inside nested response/Est callbacks,
+retention of a partially emitted response and later queued bytes, context publication,
+startup refusal, pressure reentry and owner-worker shutdown.
 See `tests/cases/vmess_interop/README.md` and the Developer Guide Part 6 for commands.
 
 ## Implementation details

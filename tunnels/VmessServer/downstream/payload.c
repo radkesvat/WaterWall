@@ -12,7 +12,7 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->line_kind == kVmessServerLineKindUdpRemote)
+    if (ls->line_kind == kVmessServerLineKindUdpRemote || ls->line_kind == kVmessServerLineKindTcpService)
     {
         line_t *client_l = ls->client_line;
 

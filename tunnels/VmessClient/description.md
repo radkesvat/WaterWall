@@ -372,7 +372,10 @@ a request has started when `send-termination=true`; false omits that record and
 retains the same full-close lifecycle, including on strict exhaustion. Incoming
 valid EOF is always accepted. Raw zero has no explicit framed EOF. These are local
 choices with no handshake negotiation. Finish never creates a fresh request. Owned carrier Finish
-returns with that carrier logically dead. Source-owner drain closes borrowed lines
+returns with that carrier logically dead. On direct borrowed TCP, any owed owner-facing
+Finish also completes synchronously, including Finish received during final-record output.
+An owner-initiated close receives no reflected notification; its owner marks the line dead
+as its original close unwinds. Source-owner drain closes borrowed lines
 and their dependent carriers before chain/pool teardown; quiescence prevents new
 timer output or associations. The node remains active for the whole connection,
 including `none`/`zero`.

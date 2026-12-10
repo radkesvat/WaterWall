@@ -56,6 +56,7 @@ typedef enum vmessserver_line_kind_e
 {
     kVmessServerLineKindNone = 0,
     kVmessServerLineKindClient,
+    kVmessServerLineKindTcpService,
     kVmessServerLineKindUdpRemote
 } vmessserver_line_kind_t;
 
@@ -135,7 +136,8 @@ struct vmessserver_lstate_s
     bool                                  crypto_ready;
     bool                                  closing_output;
     bool                                  next_finished, prev_finished;
-    bool                                  finish_pending;
+    /* The independent wire drain may outlive its detached TCP service. */
+    bool                                  response_finish_pending;
     size_t                                unauth_bytes;
     uint16_t                              request_length;
     vmess_record_reader_t                 record_reader;
@@ -144,6 +146,7 @@ struct vmessserver_lstate_s
     tunnel_t                             *tunnel;
     line_t                               *line;
     line_t                               *client_line;
+    line_t                               *tcp_service_line;
     line_t                               *udp_remote_line;
     address_context_t                     udp_target;
     /* Packetaddr uses a bounded associative table. Keys are the immutable

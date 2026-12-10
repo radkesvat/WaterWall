@@ -69,17 +69,22 @@ void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t ori
     assert(ls->kind != kVmessClientLineKindUdpApplication || origin != kVmessClientCloseFromNext);
     if (ls->phase == kVmessClientPhaseClosed)
     {
-        /* Record Finish during final output without reflecting it to its sender.
-         * The outer frame has already released all protocol ownership. */
+        /* Settle this exact line during final-output reentry. The outer frame
+         * already released protocol ownership; its stack context prevents a
+         * duplicate notification after the synchronous owner-facing close. */
         if (ls->close_context != NULL)
         {
             vmessclient_close_context_t *context = ls->close_context;
             context->next_finished |= origin == kVmessClientCloseFromNext;
             context->prev_finished |= origin == kVmessClientCloseFromPrev;
             bool owned = ls->kind == kVmessClientLineKindUdpCarrier;
+            bool finish_application = ! owned && ! context->prev_finished;
+            context->prev_finished |= finish_application;
             lineZeroState(ls, sizeof(*ls));
             if (owned)
                 lineDestroy(l);
+            else if (finish_application)
+                tunnelPrevDownStreamFinish(t, l);
         }
         return;
     }

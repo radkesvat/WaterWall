@@ -9,7 +9,7 @@ void vmessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
-    assert(ls->line_kind != kVmessServerLineKindUdpRemote);
+    assert(ls->line_kind == kVmessServerLineKindClient);
 
     ls->response_paused = false;
 
@@ -23,7 +23,8 @@ void vmessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
 
     if (ls->phase == kVmessServerPhaseTcpConnecting || ls->phase == kVmessServerPhaseTcpEstablished)
     {
-        tunnelNextUpStreamResume(t, l);
+        assert(ls->tcp_service_line != NULL);
+        tunnelNextUpStreamResume(t, ls->tcp_service_line);
         return;
     }
 

@@ -26,7 +26,8 @@ enum
     kCloseApplication   = 3,
     kCloseTransport     = 4,
     kInitEstWithPayload = 13,
-    kInitQuiesce
+    kInitQuiesce,
+    kFinishDirectDuringTerminal
 };
 typedef struct client_fixture_s
 {
@@ -260,6 +261,13 @@ static void act(unsigned boundary)
     }
     if (action == kInitQuiesce)
         twfRequire(wloopRequestQuiesce(f.env.loop), "fixture failed to quiesce during next Init");
+    if (action == kFinishDirectDuringTerminal)
+    {
+        twfRequire(! f.udp && boundary == 3, "direct terminal regression used the wrong callback");
+        finishTransport();
+        twfRequire(! lineIsAlive(f.application) && f.finishes == 1 && f.transport_finishes == 0,
+                   "nested direct Finish returned before synchronous owner-facing settlement");
+    }
 }
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
@@ -958,6 +966,22 @@ static void terminalReentry(void)
     }
 }
 
+static void directTerminalFinishPostcondition(void)
+{
+    cJSON *settings = configuration("aes-128-gcm", false);
+    cJSON_AddStringToObject(settings, "encrypted-counter-policy", "strict");
+    begin(settings, false);
+    sendApplication("A", 1);
+    vmessclient_lstate_t *state  = lineGetState(f.carrier, f.client);
+    state->output_crypto.counter = UINT16_MAX;
+    f.boundary                   = 3;
+    f.action                     = kFinishDirectDuringTerminal;
+    sendApplication("B", 1); /* Strict exhaustion initiates close and final protocol output. */
+    twfRequire(! lineIsAlive(f.application) && f.up_calls == 2 && f.finishes == 1 && f.transport_finishes == 0,
+               "outer direct close duplicated a nested terminal notification");
+    end();
+}
+
 static void retainedBytesAndAllocation(void)
 {
     for (unsigned action = 10; action <= 12; ++action)
@@ -1370,6 +1394,7 @@ int main(void)
     TEST_RUN_CASE(reservedPacketAddressTarget);
     TEST_RUN_CASE(frameBoundaries);
     TEST_RUN_CASE(terminalReentry);
+    TEST_RUN_CASE(directTerminalFinishPostcondition);
     TEST_RUN_CASE(retainedBytesAndAllocation);
     TEST_RUN_CASE(finalIncomingNonce);
     TEST_RUN_CASE(runtimeCounterWrap);

@@ -62,6 +62,64 @@ static bool initializeCrypto(vmessserver_lstate_t *ls)
     return ok;
 }
 
+static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
+{
+    const wid_t           wid        = lineGetWID(line);
+    line_t               *service    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    vmessserver_lstate_t *service_ls = lineGetState(service, t);
+    vmessserver_tstate_t *ts         = tunnelGetState(t);
+    vmessserverLinestateInitialize(service_ls, t, service, kVmessServerLineKindTcpService);
+    service_ls->client_line          = line;
+    service_ls->client_line_ref_held = true;
+    service_ls->user_handle          = ls->user_handle;
+    service_ls->phase                = kVmessServerPhaseTcpConnecting;
+    lineRef(line); /* Association allocation reference; not logical-life permission. */
+    lineCopyContext(service, line);
+    /* Generic context copying keeps an IP endpoint alone. Preserve its observed
+     * ingress name for this same logical request without changing the selected
+     * VMess destination or sharing owned domain storage between the two lines. */
+    const address_context_t *source = lineGetSourceAddressContext(line);
+    if (source->type_ip && source->domain != NULL)
+    {
+        address_context_t *service_source = lineGetSourceAddressContext(service);
+        const bool         copied =
+            addresscontextSetObservedDomain(service_source, (const uint8_t *) source->domain, source->domain_len);
+        assert(copied);
+        discard copied;
+        service_source->domain_resolved = source->domain_resolved;
+    }
+    /* The service continues this authenticated logical request, including a
+     * mark used by later routing. It starts with fresh transport/read state. */
+    const line_mark_t *mark = lineGetMark(line);
+    if (mark != NULL)
+        lineSetMark(service, mark);
+    ls->tcp_service_line    = service;
+    ls->phase               = kVmessServerPhaseTcpConnecting;
+    ls->branch_initializing = true;
+    service_ls->owned_next  = ts->owned_backends[wid];
+    if (service_ls->owned_next != NULL)
+        service_ls->owned_next->owned_prev = service_ls;
+    ts->owned_backends[wid] = service_ls;
+
+    /* Both roles and the owner inventory precede even an inline Finish at Init. */
+    lineRef(line);
+    lineRef(service);
+    tunnelNextUpStreamInit(t, service);
+    bool active = lineIsAlive(line) && ls->tunnel == t && ls->tcp_service_line == service && lineIsAlive(service);
+    if (active)
+    {
+        ls->branch_initializing = false;
+        if (ls->response_paused)
+        {
+            tunnelNextUpStreamPause(t, service);
+            active = lineIsAlive(line) && ls->tunnel == t && ls->tcp_service_line == service && lineIsAlive(service);
+        }
+    }
+    lineUnref(service);
+    lineUnref(line);
+    return active;
+}
+
 bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 {
     vmessserver_tstate_t *ts = tunnelGetState(t);
@@ -168,17 +226,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
     }
     vmessserverApplyDestinationContext(line, &target, false);
     addresscontextReset(&target);
-    ls->phase               = kVmessServerPhaseTcpConnecting;
-    ls->branch_initializing = true;
-    if (! lineCallWithRef(line, tunnelNextUpStreamInit, t))
-        return false;
-    ls = lineGetState(line, t);
-    if (ls->tunnel != t)
-        return false;
-    ls->branch_initializing = false;
-    if (! ls->response_paused)
-        return true;
-    return lineCallWithRef(line, tunnelNextUpStreamPause, t) && ls->tunnel == t;
+    return startTcpService(t, line, ls);
 failed:
     vmessserverReason(ls, kVmessServerReasonHeader);
     vmessserverCloseLineBidirectional(t, line);

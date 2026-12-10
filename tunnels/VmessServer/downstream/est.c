@@ -9,7 +9,7 @@ void vmessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->line_kind == kVmessServerLineKindUdpRemote)
+    if (ls->line_kind == kVmessServerLineKindUdpRemote || ls->line_kind == kVmessServerLineKindTcpService)
     {
         vmessserverOnSelectedEstablished(t, l, ls);
         return;

@@ -20,5 +20,11 @@ void vmessserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
         return;
     }
 
+    if (ls->line_kind == kVmessServerLineKindTcpService)
+    {
+        assert(ls->client_line != NULL);
+        tunnelPrevDownStreamPause(t, ls->client_line);
+        return;
+    }
     tunnelPrevDownStreamPause(t, l);
 }

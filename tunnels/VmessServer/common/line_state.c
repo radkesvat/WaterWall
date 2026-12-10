@@ -19,15 +19,24 @@ void vmessserverLinestateInitialize(vmessserver_lstate_t *ls, tunnel_t *t, line_
     bufferqueueAttachBudget(&ls->pending_up, &ls->upstream_budget);
     bufferqueueAttachBudget(&ls->pending_down, &ls->response_budget);
     vmessserver_tstate_t *ts = tunnelGetState(t);
-    atomicAddU64(kind == kVmessServerLineKindClient ? &ts->stats.carriers : &ts->stats.backends, 1);
+    if (kind == kVmessServerLineKindClient)
+        atomicAddU64(&ts->stats.carriers, 1);
+    else if (kind == kVmessServerLineKindUdpRemote)
+        atomicAddU64(&ts->stats.backends, 1);
 }
 
 void vmessserverLinestateDestroy(vmessserver_lstate_t *ls)
 {
     vmessserver_tstate_t *ts = tunnelGetState(ls->tunnel);
-    atomicSubU64(ls->line_kind == kVmessServerLineKindClient ? &ts->stats.carriers : &ts->stats.backends, 1);
+    /* The public backends counter keeps its UDP-destination meaning; a TCP
+     * service is a lifetime boundary within the existing application count. */
+    if (ls->line_kind == kVmessServerLineKindClient)
+        atomicSubU64(&ts->stats.carriers, 1);
+    else if (ls->line_kind == kVmessServerLineKindUdpRemote)
+        atomicSubU64(&ts->stats.backends, 1);
     if (ls->crypto_ready)
         atomicSubU64(&ts->stats.applications, 1);
+    assert(ls->tcp_service_line == NULL && ls->client_line == NULL && ! ls->client_line_ref_held);
     assert(ls->udp_destination_count == 0);
     memoryFree(ls->udp_destinations);
     vmessserverAuthLineDetach(ls);

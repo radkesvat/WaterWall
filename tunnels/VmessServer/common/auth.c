@@ -831,7 +831,7 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
     while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
-        vmessserverCloseUdpRemoteLineInternal(t, ts->owned_backends[wid]->line, true);
+        vmessserverCloseLineBidirectional(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
     {
         line_t *line = worker->head->state->line;

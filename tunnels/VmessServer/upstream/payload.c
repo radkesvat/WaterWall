@@ -4,7 +4,7 @@
 void vmessserverTunnelUpStreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
-    assert(ls->line_kind != kVmessServerLineKindUdpRemote);
+    assert(ls->line_kind == kVmessServerLineKindClient);
     if (ls->phase == kVmessServerPhaseClosing || ls->closing_output || ls->next_finished)
     {
         lineReuseBuffer(line, buf);

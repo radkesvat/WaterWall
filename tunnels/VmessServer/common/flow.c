@@ -50,6 +50,27 @@ bool vmessserverSendTermination(tunnel_t *t, line_t *line)
     return ((vmessserver_lstate_t *) lineGetState(line, t))->tunnel == t;
 }
 
+void vmessserverFinishResponse(tunnel_t *t, line_t *line)
+{
+    vmessserver_lstate_t *ls = lineGetState(line, t);
+    assert(ls->line_kind == kVmessServerLineKindClient && ls->tcp_service_line == NULL && ls->next_finished);
+    if (ls->response_dispatching)
+    {
+        /* Only the independent wire's accepted output remains. The service
+         * line and its state have already been destroyed synchronously. */
+        ls->response_finish_pending = true;
+        return;
+    }
+    if (bufferqueueGetEntryCount(&ls->pending_down) != 0)
+    {
+        ls->response_finish_pending = true;
+        discard vmessserverDrainResponse(t, line, true);
+        return;
+    }
+    if (vmessserverSendTermination(t, line))
+        vmessserverCloseLineBidirectional(t, line);
+}
+
 bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
@@ -60,7 +81,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
     ls->response_dispatching  = true;
     const bool tcp            = ls->request.command == kVmessCmdTcp;
     size_t     admitted_count = admitted ? bufferqueueGetEntryCount(&ls->pending_down) : 0;
-    while (tcp || ls->finish_pending || admitted_count != 0 || ! ls->response_paused)
+    while (tcp || ls->response_finish_pending || admitted_count != 0 || ! ls->response_paused)
     {
         sbuf_t *out = bufferqueuePopFrontReserved(&ls->pending_down, &ls->response_reservation);
         if (! out)
@@ -123,10 +144,10 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
         lineReuseBuffer(line, out);
     }
     ls->response_dispatching = false;
-    if (ls->finish_pending)
+    if (ls->response_finish_pending)
     {
-        ls->finish_pending = false;
-        vmessserverCloseLineFromDownstream(t, line);
+        ls->response_finish_pending = false;
+        vmessserverFinishResponse(t, line);
         lineUnref(line);
         return false;
     }
@@ -192,7 +213,8 @@ void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate
 {
     line_t               *client    = l;
     vmessserver_lstate_t *client_ls = ls;
-    if (ls->line_kind == kVmessServerLineKindUdpRemote)
+    const bool            tcp       = ls->line_kind == kVmessServerLineKindTcpService;
+    assert(tcp || ls->line_kind == kVmessServerLineKindUdpRemote);
     {
         client = ls->client_line;
         if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
@@ -204,12 +226,12 @@ void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate
         /* A sibling can first report Est while the carrier drains its backends. */
         if (client_ls->phase == kVmessServerPhaseClosing)
             return;
-        ls->phase = kVmessServerPhaseUdpEstablished;
+        ls->phase = tcp ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
     }
     lineRef(l);
     lineRef(client);
-    client_ls->phase = client == l ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
-    if (client == l || ! client_ls->transport_est_sent)
+    client_ls->phase = tcp ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
+    if (tcp || ! client_ls->transport_est_sent)
     {
         bool was_dispatching            = client_ls->response_dispatching;
         client_ls->transport_est_sent   = true;
