@@ -34,9 +34,6 @@ Use `drop` mode when waiting is not the right behavior:
 - `TunDevice <--> SpeedLimit <--> RawSocket`
 - packet or UDP-datagram chains where dropping is acceptable
 
-`UdpStatelessSocket` must start its own chain; it cannot follow `SpeedLimit`.
-
-
 ## Minimal practical example
 
 The JSON below is a **node fragment**, not a complete config file.

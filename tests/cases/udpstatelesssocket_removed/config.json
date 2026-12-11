@@ -1,0 +1,9 @@
+{
+  "name": "udpstatelesssocket-removed",
+  "nodes": [
+    {
+      "name": "udp",
+      "type": "UdpStatelessSocket"
+    }
+  ]
+}

@@ -2,18 +2,6 @@
 
 #include "wwapi.h"
 
-enum mode_dynamic_value_status
-{
-    kDvsSourceMode = kDvsFirstOption,
-    kDvsDestMode
-};
-
-enum direction_dynamic_value_status
-{
-    kDvsUp = kDvsFirstOption,
-    kDvsDown
-};
-
 enum ipoverrider_direction_index
 {
     kIpOverriderDirectionUp = 0,

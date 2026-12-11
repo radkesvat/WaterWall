@@ -51,7 +51,7 @@ def run(binary, label, nodes, valid=False, dns_options=None, diagnostic_name="Do
 
 CONSUMERS = ("TcpConnector", "UdpConnector", "TcpUdpConnector", "Router", "Socks5Client",
              "TrojanClient", "VlessClient", "VmessClient", "HttpProxyClient",
-             "ConnectionToPackets", "UdpStatelessSocket")
+             "ConnectionToPackets")
 SHARED = {"Router", "Socks5Client", "TrojanClient", "VlessClient", "VmessClient"}
 
 
@@ -69,20 +69,15 @@ def consumer_config(kind, policy="omitted", extra=None):
         settings = {"target-address": "dest_context->address", "port": "dest_context->port"}
     elif kind == "ConnectionToPackets":
         settings = {"source-ipv4": "10.27.0.2"}
-    elif kind == "UdpStatelessSocket":
-        settings = {"listen-address": "127.0.0.1", "listen-port": 26751}
     if policy != "omitted":
         settings["dns-behaviour"] = policy
     settings.update(extra or {})
-    if kind == "UdpStatelessSocket":
-        nodes = [node("consumer", kind, settings, "app-out")]
-    else:
-        listener = "UdpListener" if kind == "UdpConnector" else "TcpListener"
-        nodes = [node("in", listener, {"address": "127.0.0.1", "port": 26750}, "consumer"),
-                 node("consumer", kind, settings)]
-        if kind not in {"TcpConnector", "UdpConnector", "TcpUdpConnector"}:
-            nodes[-1]["next"] = "app-out"
-    if kind in {"ConnectionToPackets", "UdpStatelessSocket"}:
+    listener = "UdpListener" if kind == "UdpConnector" else "TcpListener"
+    nodes = [node("in", listener, {"address": "127.0.0.1", "port": 26750}, "consumer"),
+             node("consumer", kind, settings)]
+    if kind not in {"TcpConnector", "UdpConnector", "TcpUdpConnector"}:
+        nodes[-1]["next"] = "app-out"
+    if kind == "ConnectionToPackets":
         nodes.append(node("app-out", "BlackHole", {"mode": "passive"}))
     elif kind not in {"TcpConnector", "UdpConnector", "TcpUdpConnector"}:
         nodes.append(connector("app-out"))

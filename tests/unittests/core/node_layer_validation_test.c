@@ -74,7 +74,6 @@
 #include "TcpUdpListener/interface.h"
 #include "UdpConnector/interface.h"
 #include "UdpListener/interface.h"
-#include "UdpStatelessSocket/interface.h"
 #endif
 
 #include "managers/node_manager.c" // NOLINT: exercises private validateTunnelChains and initializePacketTunnels
@@ -1566,7 +1565,7 @@ static void testPacketLineInitAndPayloadExecution(void)
 {
     node_t n_head = {
         .name                  = (char *) "head",
-        .type                  = (char *) "UdpStatelessSocket",
+        .type                  = (char *) "TestHead",
         .flags                 = kNodeFlagChainHead,
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
@@ -2151,38 +2150,39 @@ static void testEasyNodeSpliceCapability(void)
 #ifdef WW_TEST_UDP_SPLICE_NODES
 static void testUdpSpliceCapabilities(void)
 {
-    node_t nodes[] = {nodeUdpListenerGet(),
-                      nodeUdpConnectorGet(),
-                      nodeUdpStatelessSocketGet(),
-                      nodeTcpUdpListenerGet(),
-                      nodeTcpUdpConnectorGet()};
-    for (unsigned i = 0; i < sizeof(nodes) / sizeof(nodes[0]); ++i)
+    node_t nodes[] = {nodeUdpListenerGet(), nodeUdpConnectorGet(), nodeTcpUdpListenerGet(), nodeTcpUdpConnectorGet()};
+    for (unsigned i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
-        bool head = i == 0 || i == 2 || i == 3;
+        bool head = i == 0 || i == 2;
         require(nodes[i].flags == ((head ? kNodeFlagChainHead : kNodeFlagChainEnd) | kNodeFlagSupportsSplice),
                 "UDP capability changed placement flags");
         require(nodes[i].required_padding_left == 0 && nodes[i].can_have_next == head && nodes[i].can_have_prev != head,
                 "UDP capability changed padding or placement");
-        require(nodes[i].layer_group == (i == 0 || i == 2 ? kNodeLayerAnything : kNodeLayer4),
-                "UDP capability changed layer");
+        require(nodes[i].layer_group == (i == 0 ? kNodeLayerAnything : kNodeLayer4), "UDP capability changed layer");
     }
     cJSON *settings = cJSON_Parse("{\"enabled\":true}");
     require(settings != NULL, "failed to create child settings fixture");
-    nodes[3].name      = nodes[3].type;
-    nodes[3].hash_name = nodes[3].hash_type;
+    node_t *combined_listener    = &nodes[2];
+    node_t *combined_connector   = &nodes[3];
+    combined_listener->name      = combined_listener->type;
+    combined_listener->hash_name = combined_listener->hash_type;
     node_t children[4];
-    require(
-        nodeConfigureChild(&children[0], nodeTcpListenerGet(), &nodes[3], ".tcp", kNodeChildLinkOwnerSelf, settings) &&
-            nodeConfigureChild(&children[1], nodeUdpListenerGet(), &nodes[3], ".udp", kNodeChildLinkOwnerSelf, NULL) &&
-            nodeConfigureChild(&children[2], nodeTcpConnectorGet(), &nodes[4], ".tcp", kNodeChildLinkNone, NULL) &&
-            nodeConfigureChild(&children[3], nodeUdpConnectorGet(), &nodes[4], ".udp", kNodeChildLinkNone, NULL),
-        "combined wrapper child configuration");
+    require(nodeConfigureChild(
+                &children[0], nodeTcpListenerGet(), combined_listener, ".tcp", kNodeChildLinkOwnerSelf, settings) &&
+                nodeConfigureChild(
+                    &children[1], nodeUdpListenerGet(), combined_listener, ".udp", kNodeChildLinkOwnerSelf, NULL) &&
+                nodeConfigureChild(
+                    &children[2], nodeTcpConnectorGet(), combined_connector, ".tcp", kNodeChildLinkNone, NULL) &&
+                nodeConfigureChild(
+                    &children[3], nodeUdpConnectorGet(), combined_connector, ".udp", kNodeChildLinkNone, NULL),
+            "combined wrapper child configuration");
     require(children[0].next != NULL && children[0].node_settings_json == settings,
             "child configuration did not set a private link and borrow settings");
     for (unsigned blocked = 0; blocked < 2; ++blocked)
         for (unsigned packet = 0; packet < 2; ++packet)
         {
-            node_t   *expanded[] = {&nodes[3], &nodes[4], &children[0], &children[1], &children[2], &children[3]};
+            node_t *expanded[] = {
+                combined_listener, combined_connector, &children[0], &children[1], &children[2], &children[3]};
             tunnel_t *instances[6];
             children[3].flags     = kNodeFlagChainEnd | (blocked ? 0 : kNodeFlagSupportsSplice);
             tunnel_chain_t *chain = tunnelchainCreate(0);
@@ -2216,7 +2216,7 @@ static void testUdpSpliceCapabilities(void)
     require(partial.type == NULL, "partial child cleanup did not clear its type");
     nodeClearChild(&partial);
 
-    for (unsigned i = 0; i < 5; ++i)
+    for (unsigned i = 0; i < ARRAY_SIZE(nodes); ++i)
         memoryFree(nodes[i].type);
 }
 #endif

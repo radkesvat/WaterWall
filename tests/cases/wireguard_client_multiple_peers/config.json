@@ -3,10 +3,10 @@
   "nodes": [
     {
       "name": "udp-prev",
-      "type": "UdpStatelessSocket",
+      "type": "UdpListener",
       "settings": {
-        "listen-address": "127.0.0.1",
-        "listen-port": 26761
+        "address": "127.0.0.1",
+        "port": 26761
       },
       "next": "wireguard"
     },

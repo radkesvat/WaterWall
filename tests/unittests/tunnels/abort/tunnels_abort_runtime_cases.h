@@ -34,7 +34,6 @@ enum
  * and kLineStateSize enumerators exported by those headers would otherwise
  * collide.
  */
-int tunnelsAbortUdpStatelessSocketDestroyCase(void);
 int tunnelsAbortPacketsToStreamPacketFinish(void);
 int tunnelsAbortWireGuardServerPacketFinish(void);
 int tunnelsAbortKcpClientMtuCase(void);

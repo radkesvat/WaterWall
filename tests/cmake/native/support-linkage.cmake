@@ -37,7 +37,6 @@ foreach(fixture_target IN ITEMS
   muxserver_vless_fallback_finish_test
   obfuscator_large_stream_test
   owned_line_finish_muxserver_test
-  owned_line_finish_udpstatelesssocket_test
   packetgenerator_orderly_shutdown_test
   packetstoconnection_receive_batch_test
   packetstoconnection_schedule_rejection_test

@@ -240,8 +240,8 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 
   When active, `TunDevice` snapshots the current physical default interface
   before installing TUN routes and publishes it as a process-wide egress pin.
-  Outbound adapter sockets such as `TcpConnector`, `UdpConnector`, and
-  `UdpStatelessSocket` apply that pin unless their own `interface` setting is
+  Outbound adapter sockets such as `TcpConnector` and `UdpConnector`
+  apply that pin unless their own `interface` setting is
   explicitly configured.
 
 - `post-up-script` `(string)`

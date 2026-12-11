@@ -258,9 +258,6 @@ static const abort_case_t kAbortCases[] = {
 #if defined(WATERWALL_ABORT_TEST_HAS_TESTERCLIENT)
     {"testerclient_disabled_upstream_finish", caseTesterClientDisabledUpstreamFinish},
 #endif
-#if defined(WATERWALL_ABORT_TEST_HAS_UDPSTATELESSSOCKET)
-    {"udpstatelesssocket_active_worker_idle_table_destroy", tunnelsAbortUdpStatelessSocketDestroyCase},
-#endif
 #if defined(WATERWALL_ABORT_TEST_HAS_KCPCLIENT)
     {"kcpclient_impossible_kcp_mtu_rejection", tunnelsAbortKcpClientMtuCase},
 #endif

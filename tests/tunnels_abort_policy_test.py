@@ -29,7 +29,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 200
+EXPECTED_TOTAL_ABORTS = 197
 
 
 # ---------------------------------------------------------------------------
@@ -348,12 +348,6 @@ MANIFEST = [
     ("tunnels/UdpConnector/instance/destroy.c", "udpconnectorTunnelDestroy", 1,
      ("UdpConnector: destroy reached undrained worker resources for worker %u",),
      "shutdown invariant: UdpConnector destroy requires empty worker-local pools"),
-    ("tunnels/UdpStatelessSocket/common/helpers.c", "udpstatelesssocketCloseOwnedLineFromAdjacent", 1,
-     ("UdpStatelessSocket: failed to remove idle item for peer line",),
-     "helper/line-state invariant: UdpStatelessSocket helpers worker idle entry"),
-    ("tunnels/UdpStatelessSocket/common/line_state.c", "udpstatelesssocketLinestateDestroy", 1,
-     ("UdpStatelessSocket: idle item still exists while destroying peer line state",),
-     "helper/line-state invariant: UdpStatelessSocket line_state live idle entry"),
     ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartOnWorker0", 1,
      ("AuthenticationClient: startup control task ran on worker %u",),
      "worker-task invariant: AuthClient start worker 0"),
@@ -373,9 +367,6 @@ MANIFEST = [
      ("DomainResolver: prepare hook must be configured before chaining",
       "DomainResolver: prepare hook line state is too large"),
      "internal API / unsafe destruction: DomainResolver prepare-hook order and line-state arithmetic"),
-    ("tunnels/UdpStatelessSocket/instance/destroy.c", "udpstatelesssocketTunnelDestroy", 1,
-     ("UdpStatelessSocket: destroying with active worker-local idle table for worker %u",),
-     "internal API / unsafe destruction: UdpStatelessSocket destroy active idle tables"),
     # ------------------------------------------------------------------
     # Tester internal invariants. A failed integrity test is a runtime verdict
     # that requests an orderly shutdown (see EXCLUSIONS), but a payload

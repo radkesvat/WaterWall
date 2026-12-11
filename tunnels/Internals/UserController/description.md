@@ -235,7 +235,7 @@ traffic arriving at the user. The user always sits on the side the line started 
 
 | Line origin | Initiated by | Upstream payload counts as | Downstream payload counts as |
 |---|---|---|---|
-| From `prev` (upstream `Init`) | a head/prev adapter (e.g. `UdpStatelessSocket` at the front) | upload | download |
+| From `prev` (upstream `Init`) | a head/prev adapter such as `UdpListener` | upload | download |
 | From `next` (downstream `Init`) | a next-side normal-line creator | download | upload |
 
 The forward row applies to authenticated servers and WireGuardServer's inner

@@ -239,7 +239,6 @@ option(INCLUDE_LOGGER_TUNNEL            "link LoggerTunnel staticly to the core"
 option(INCLUDE_TCP_UDP_CONNECTOR        "link TcpUdpConnector staticly to the core"                                 TRUE)
 option(INCLUDE_TCPCONNECTOR             "link TcpConnector staticly to the core"                                    TRUE)
 option(INCLUDE_UDP_CONNECTOR            "link UdpConnector staticly to the core"                                    TRUE)
-option(INCLUDE_UDP_STATELESS_SOCKET     "link UdpStatelessSocket staticly to the core"                              TRUE)
 option(INCLUDE_UDP_OVER_TCP_CLIENT      "link UdpOverTcpClient staticly to the core"                                TRUE)
 option(INCLUDE_UDP_OVER_TCP_SERVER      "link UdpOverTcpServer staticly to the core"                                TRUE)
 option(INCLUDE_KCP_CLIENT               "link KcpClient staticly to the core"                                       TRUE)
@@ -314,8 +313,7 @@ endif()
 
 if((INCLUDE_HTTP_PROXY_CLIENT OR INCLUDE_TCPCONNECTOR OR INCLUDE_UDP_CONNECTOR OR
     INCLUDE_SOCKS5_CLIENT OR INCLUDE_VLESS_CLIENT OR INCLUDE_TROJAN_CLIENT OR
-    INCLUDE_VMESS_CLIENT OR INCLUDE_ROUTER OR INCLUDE_CONNECTION_TO_PACKETS OR
-    INCLUDE_UDP_STATELESS_SOCKET) AND NOT INCLUDE_DOMAIN_RESOLVER)
+    INCLUDE_VMESS_CLIENT OR INCLUDE_ROUTER OR INCLUDE_CONNECTION_TO_PACKETS) AND NOT INCLUDE_DOMAIN_RESOLVER)
   message(STATUS "Forcing DomainResolver because connector/client/router tunnels use it internally")
   set(INCLUDE_DOMAIN_RESOLVER TRUE CACHE BOOL "link DomainResolver staticly to the core" FORCE)
 endif()
@@ -973,14 +971,6 @@ if(INCLUDE_WIREGUARD_SERVER)
   target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_WIREGUARD_SERVER=1)
   add_subdirectory(tunnels/WireGuardServer)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} WireGuardServer)
-endif()
-
-#udp stateless socket
-if(INCLUDE_UDP_STATELESS_SOCKET)
-  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_UDP_STATELESS_SOCKET=1)
-  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/UdpStatelessSocket)
-  target_link_directories(${WATERWALL_APPLICATION_TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tunnels/UdpStatelessSocket)
-  target_link_libraries(${WATERWALL_APPLICATION_TARGET} UdpStatelessSocket)
 endif()
 
 #udp over tcp client

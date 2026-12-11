@@ -157,34 +157,19 @@ static void ipoverriderCreateWorkerGates(ipoverrider_tstate_t *state)
     }
 }
 
-static bool ipoverriderParseLegacySettings(ipoverrider_tstate_t *state, const cJSON *settings)
+static bool ipoverriderValidateRootSettings(const cJSON *settings)
 {
-    dynamic_value_t directon_dv = parseDynamicNumericValueFromJsonObject(settings, "direction", 2, "up", "down");
-    if (directon_dv.status != kDvsUp && directon_dv.status != kDvsDown)
+    const char *const legacy_keys[] = {"direction", "mode", "ipv4", "ipv6"};
+    for (size_t i = 0; i < ARRAY_SIZE(legacy_keys); ++i)
     {
-        LOGF("IpOverrider: IpOverrider->settings->direction (string field)  must be either up or down ");
-        dynamicvalueDestroy(directon_dv);
-        startupFailureRecord(1);
-        return false;
+        if (cJSON_GetObjectItemCaseSensitive(settings, legacy_keys[i]) != NULL)
+        {
+            LOGF("JSON Error: IpOverrider->settings->%s is unsupported. Use up/down source-ip or dest-ip rules",
+                 legacy_keys[i]);
+            return false;
+        }
     }
-
-    dynamic_value_t mode_dv = parseDynamicNumericValueFromJsonObject(settings, "mode", 2, "source-ip", "dest-ip");
-    if (mode_dv.status != kDvsDestMode && mode_dv.status != kDvsSourceMode)
-    {
-        LOGF("IpOverrider: IpOverrider->settings->mode (string field)  mode is not set or invalid, do you "
-             "want to override source ip or dest ip?");
-        dynamicvalueDestroy(directon_dv);
-        dynamicvalueDestroy(mode_dv);
-        startupFailureRecord(1);
-        return false;
-    }
-
-    uint8_t direction_index = (directon_dv.status == kDvsUp) ? kIpOverriderDirectionUp : kIpOverriderDirectionDown;
-    uint8_t mode_index      = (mode_dv.status == kDvsSourceMode) ? kIpOverriderModeSource : kIpOverriderModeDest;
-
-    dynamicvalueDestroy(directon_dv);
-    dynamicvalueDestroy(mode_dv);
-    return ipoverriderParseRule(&(state->rules[direction_index][mode_index]), settings, "IpOverrider->settings");
+    return true;
 }
 
 static bool ipoverriderParseDirectionalSettings(ipoverrider_tstate_t *state, const cJSON *settings)
@@ -279,22 +264,8 @@ tunnel_t *ipoverriderCreate(node_t *node)
         return NULL;
     }
 
-    if (! ipoverriderParseOnly120(state, settings) || ! ipoverriderParseChance(state, settings))
-    {
-        ipoverriderDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (cJSON_GetObjectItemCaseSensitive(settings, "up") != NULL ||
-        cJSON_GetObjectItemCaseSensitive(settings, "down") != NULL)
-    {
-        if (! ipoverriderParseDirectionalSettings(state, settings))
-        {
-            ipoverriderDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-    }
-    else if (! ipoverriderParseLegacySettings(state, settings))
+    if (! ipoverriderValidateRootSettings(settings) || ! ipoverriderParseOnly120(state, settings) ||
+        ! ipoverriderParseChance(state, settings) || ! ipoverriderParseDirectionalSettings(state, settings))
     {
         ipoverriderDestroy(t, wwLifecycleStartupRollback());
         return NULL;

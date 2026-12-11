@@ -169,29 +169,7 @@ if(TARGET MuxClient AND TARGET UdpListener)
   )
 endif()
 
-# Owned-line Finish postcondition. One executable per tunnel, for the same reason
-# as every other block here, and one tunnel per ownership shape: an endpoint owner
-# that registers its lines in a lookup table, and an internal owner that owns its
-# children while borrowing their parent.
-if(TARGET UdpStatelessSocket)
-  waterwall_add_native_executable(owned_line_finish_udpstatelesssocket_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/owned_line_finish_udpstatelesssocket_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-  waterwall_line_failure_test_use_tunnel(owned_line_finish_udpstatelesssocket_test UdpStatelessSocket)
-  target_link_options(owned_line_finish_udpstatelesssocket_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  if(LINUX)
-    target_link_options(owned_line_finish_udpstatelesssocket_test PRIVATE "-Wl,--wrap=udpSendBuffer"
-      "-Wl,--wrap=workerResolveDomainServiceAsync" "-Wl,--wrap=workerResolveDomainServiceFamilyAsync")
-  endif()
-  target_link_libraries(owned_line_finish_udpstatelesssocket_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests owned_line_finish_udpstatelesssocket_test)
-
-  add_waterwall_unit_test(
-    waterwall.owned_line_finish_udpstatelesssocket_unit
-    owned_line_finish_udpstatelesssocket_test
-    "unit;tunnels;udpstatelesssocket;line;ownership;lifetime"
-  )
-endif()
-
+# Owned-line Finish for a MuxServer that owns its children and borrows their parent.
 if(TARGET MuxServer)
   waterwall_add_native_executable(owned_line_finish_muxserver_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/owned_line_finish_muxserver_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES}

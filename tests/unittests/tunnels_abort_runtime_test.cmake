@@ -118,16 +118,6 @@ if(TARGET ww)
     list(APPEND tunnels_abort_runtime_cases speedlimit_disabled_downstream_init)
   endif()
 
-  if(TARGET UdpStatelessSocket)
-    list(APPEND tunnels_abort_runtime_sources
-      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_udpstatelesssocket_case.c"
-    )
-    list(APPEND tunnels_abort_runtime_libraries UdpStatelessSocket)
-    list(APPEND tunnels_abort_runtime_includes ${CMAKE_SOURCE_DIR}/tunnels/UdpStatelessSocket/include)
-    list(APPEND tunnels_abort_runtime_definitions WATERWALL_ABORT_TEST_HAS_UDPSTATELESSSOCKET=1)
-    list(APPEND tunnels_abort_runtime_cases udpstatelesssocket_active_worker_idle_table_destroy)
-  endif()
-
   if(TARGET KcpClient)
     list(APPEND tunnels_abort_runtime_sources
       "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/abort/tunnels_abort_kcpclient_case.c"

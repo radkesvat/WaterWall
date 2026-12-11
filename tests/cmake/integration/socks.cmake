@@ -111,7 +111,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
       list(APPEND dns_behaviour_config_consumers UdpConnector)
     endif()
     foreach(consumer IN ITEMS Socks5Client TrojanClient VlessClient VmessClient HttpProxyClient
-        ConnectionToPackets UdpStatelessSocket)
+        ConnectionToPackets)
       if(TARGET ${consumer})
         list(APPEND dns_behaviour_config_consumers ${consumer})
       endif()

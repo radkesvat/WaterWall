@@ -7,7 +7,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 ## Overview
 
-`IpOverrider` rewrites packet IP addresses as traffic passes through the chain. A single instance can now apply independent overrides for upstream and downstream traffic, and for source and destination IP fields within each direction.
+`IpOverrider` rewrites packet IP addresses as traffic passes through the chain. A single instance can apply independent overrides for upstream and downstream traffic, and for source and destination IP fields within each direction.
 
 This node is a layer-3 packet tunnel. It does not create connections or sockets. It only inspects packets already flowing through the chain and rewrites configured address fields in place.
 
@@ -71,37 +71,19 @@ Both directions are independent; this node does not infer inverse NAT rules.
 
 #### `settings`
 
-The current implementation supports two configuration styles:
-
-- the new nested multi-rule format using `up` and/or `down`
-- the legacy single-rule format using `direction` and `mode`
-
-For the new format, you must provide at least one of:
+Provide at least one rewrite rule in `settings.up` or `settings.down`:
 
 - `settings.up.source-ip`
 - `settings.up.dest-ip`
 - `settings.down.source-ip`
 - `settings.down.dest-ip`
 
-Each present rule object must contain one of:
-
-- `ipv4` `(string)`
-- `ipv6` `(string)`
+Each rule object must contain its replacement address in `ipv4` (an address
+string or array of address strings) or `ipv6` (an address string).
 
 Important note: the current packet rewrite implementation only applies IPv4 changes at runtime. IPv6 values are parsed and stored, but the actual IPv6 header rewrite path is still disabled in code.
 
 The `ipv6` value must be an IPv6 address literal. Empty strings, IPv4 addresses, hostnames, and CIDR notation are rejected.
-
-For the legacy format, required fields are:
-
-- `direction` `(string)`
-  Must be `"up"` or `"down"`.
-
-- `mode` `(string)`
-  Must be `"source-ip"` or `"dest-ip"`.
-
-- `ipv4` or `ipv6` `(string)`
-  The replacement IP address for the selected rule.
 
 ### Optional `settings` Fields
 
@@ -112,34 +94,16 @@ The root `settings` object may include:
 | `chance` | integer from `0` through `100` | `100` | Percentage chance that the node's complete rewrite action applies to an eligible packet. |
 | `only120` | boolean | `false` | Restricts the complete rewrite action to IPv4 packets whose total IP length is `120` bytes or less. |
 
-Both options belong directly inside `settings` in the new and legacy formats.
+Both options belong directly inside `settings`, alongside `up` and `down`.
 `chance` or `only120` inside a nested source or destination rule is invalid;
 move it to `settings.chance` or `settings.only120`.
 
 ## Usage and troubleshooting
 
-### Legacy Configuration Example
-
-The old single-operation format is still accepted:
-
-```json
-{
-  "name": "ip-rewrite-old",
-  "type": "IpOverrider",
-  "settings": {
-    "direction": "up",
-    "mode": "dest-ip",
-    "ipv4": "198.51.100.10"
-  }
-}
-```
-
 ### Notes And Caveats
 
 - The current runtime rewrite path only modifies IPv4 packets.
 - IPv6 addresses are parsed and stored, but IPv6 header rewriting is not enabled yet.
-- A single tunnel instance can now replace what previously required multiple chained `IpOverrider` nodes.
-- The legacy `direction` plus `mode` configuration is still supported for backward compatibility.
 
 ## Implementation details
 
@@ -157,7 +121,7 @@ The old single-operation format is still accepted:
 
 #### Direction and field selection
 
-The new configuration format lets one `IpOverrider` instance hold up to four independent rewrite rules:
+One `IpOverrider` instance can hold up to four independent rewrite rules:
 
 - upstream source IP
 - upstream destination IP

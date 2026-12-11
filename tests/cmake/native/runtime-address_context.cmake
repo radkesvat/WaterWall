@@ -725,9 +725,8 @@
         target_link_libraries(node_layer_validation_test PRIVATE HeaderClient Bridge UserController BlackHole ReverseClient JunkDatagramSender)
         target_compile_definitions(node_layer_validation_test PRIVATE WW_TEST_EASY_SPLICE_NODES=1)
       endif()
-      if(TARGET UdpListener AND TARGET UdpConnector AND TARGET UdpStatelessSocket
-         AND TARGET TcpUdpListener AND TARGET TcpUdpConnector)
-        target_link_libraries(node_layer_validation_test PRIVATE UdpListener UdpConnector UdpStatelessSocket
+      if(TARGET UdpListener AND TARGET UdpConnector AND TARGET TcpUdpListener AND TARGET TcpUdpConnector)
+        target_link_libraries(node_layer_validation_test PRIVATE UdpListener UdpConnector
           TcpUdpListener TcpUdpConnector TcpListener TcpConnector)
         target_compile_definitions(node_layer_validation_test PRIVATE WW_TEST_UDP_SPLICE_NODES=1)
       endif()
@@ -754,9 +753,8 @@
         target_link_libraries(node_layer_validation_no_splice_test PRIVATE HeaderClient Bridge UserController BlackHole ReverseClient JunkDatagramSender)
         target_compile_definitions(node_layer_validation_no_splice_test PRIVATE WW_TEST_EASY_SPLICE_NODES=1)
       endif()
-      if(TARGET UdpListener AND TARGET UdpConnector AND TARGET UdpStatelessSocket
-         AND TARGET TcpUdpListener AND TARGET TcpUdpConnector)
-        target_link_libraries(node_layer_validation_no_splice_test PRIVATE UdpListener UdpConnector UdpStatelessSocket
+      if(TARGET UdpListener AND TARGET UdpConnector AND TARGET TcpUdpListener AND TARGET TcpUdpConnector)
+        target_link_libraries(node_layer_validation_no_splice_test PRIVATE UdpListener UdpConnector
           TcpUdpListener TcpUdpConnector TcpListener TcpConnector)
         target_compile_definitions(node_layer_validation_no_splice_test PRIVATE WW_TEST_UDP_SPLICE_NODES=1)
       endif()

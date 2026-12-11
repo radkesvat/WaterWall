@@ -38,20 +38,22 @@ add_waterwall_expected_failure_integration_test(
   "Bridge: pair configuration for node \"bridge-a\" is not reciprocal"
 )
 add_waterwall_expected_failure_integration_test(
-  waterwall.udpstatelesssocket_tail_rejected
-  udpstatelesssocket_tail_rejected
-  "only chain-head placement is supported"
+  waterwall.udpstatelesssocket_removed
+  udpstatelesssocket_removed
+  "node creation failure: library \"UdpStatelessSocket\""
 )
 add_waterwall_expected_failure_integration_test(
   waterwall.wireguard_server_missing_mode
   wireguard_server_missing_mode
   "WireGuardServer: invalid mode"
 )
-add_waterwall_expected_failure_integration_test(
-  waterwall.wireguard_client_multiple_peers
-  wireguard_client_multiple_peers
-  "WireGuardClient: requires privatekey"
-)
+if(TARGET UdpListener AND TARGET WireGuardClient AND TARGET BlackHole)
+  add_waterwall_expected_failure_integration_test(
+    waterwall.wireguard_client_multiple_peers
+    wireguard_client_multiple_peers
+    "WireGuardClient: requires privatekey"
+  )
+endif()
 add_waterwall_privileged_probe_integration_test(waterwall.ping_direct_real_adapters_roundtrip ping_direct_real_adapters_roundtrip 15)
 add_waterwall_test_labels(waterwall.ping_direct_real_adapters_roundtrip "ping")
 add_waterwall_privileged_probe_integration_test(waterwall.ping6_direct_real_adapters_roundtrip ping6_direct_real_adapters_roundtrip 15)

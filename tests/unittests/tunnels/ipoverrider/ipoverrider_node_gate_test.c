@@ -7,7 +7,7 @@
  * Cases: testChanceZeroSkipsEntireNodeAction, testChanceGateStateIsIndependentPerWorkerAndDirection,
  * testCleanTcpRewriteComposition, testCleanUdpRewriteAndZeroChecksum,
  * testExistingFullRecalculationRequestPreserved, testOnly120GatesEntireNodeAction,
- * testUnchangedAddressHandling, testRejectionAndMalformedPackets
+ * testUnchangedAddressHandling, testRejectionAndMalformedPackets, invalid constructor settings
  * Checks: Assertion labels include: IPv4 TCP test packet is shorter than headers; IPv4 UDP test packet is
  * shorter than headers; root-level chance=0 was not parsed; root-level only120=false was not parsed
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -671,6 +671,27 @@ static void testRejectionAndMalformedPackets(void)
     cJSON_Delete(settings);
 }
 
+static void testLegacySettingsRejected(void)
+{
+    const char *const cases[] = {
+        "{\"direction\":\"up\",\"mode\":\"source-ip\",\"ipv4\":\"192.0.2.1\"}",
+        "{\"direction\":\"up\",\"up\":{\"source-ip\":{\"ipv4\":\"192.0.2.1\"}}}",
+        "{\"mode\":\"source-ip\",\"up\":{\"source-ip\":{\"ipv4\":\"192.0.2.1\"}}}",
+        "{\"ipv4\":\"192.0.2.2\",\"up\":{\"source-ip\":{\"ipv4\":\"192.0.2.1\"}}}",
+        "{\"ipv6\":\"2001:db8::1\",\"up\":{\"source-ip\":{\"ipv4\":\"192.0.2.1\"}}}",
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet(cases[i]);
+        cJSON *settings = cJSON_Parse(cases[i]);
+        require(settings != NULL, "parse legacy constructor fixture");
+        node_t node = {.node_settings_json = settings};
+        require(ipoverriderCreate(&node) == NULL, "legacy settings should be rejected");
+        cJSON_Delete(settings);
+    }
+}
+
 static void testIpv6LiteralSettings(void)
 {
     const struct
@@ -678,38 +699,27 @@ static void testIpv6LiteralSettings(void)
         const char *address;
         bool        accepted;
     } cases[] = {{"127.0.0.1", false}, {"2001:db8:::1", false}, {"2001:db8::1", true}};
-    for (unsigned legacy = 0; legacy < 2; ++legacy)
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
     {
-        for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+        testCaseSet(cases[i].address);
+        char json[256];
+        snprintf(json, sizeof(json), "{\"up\":{\"source-ip\":{\"ipv6\":\"%s\"}}}", cases[i].address);
+        cJSON *settings = cJSON_Parse(json);
+        require(settings != NULL, "parse IPv6 constructor fixture");
+        node_t    node = {.node_settings_json = settings};
+        tunnel_t *t    = ipoverriderCreate(&node);
+        require((t != NULL) == cases[i].accepted, "IPv6 setting accepted malformed or wrong-family address");
+        if (t != NULL)
         {
-            testCaseSet(cases[i].address);
-            char json[256];
-            snprintf(json,
-                     sizeof(json),
-                     legacy ? "{\"direction\":\"up\",\"mode\":\"source-ip\",\"ipv6\":\"%s\"}"
-                            : "{\"up\":{\"source-ip\":{\"ipv6\":\"%s\"}}}",
-                     cases[i].address);
-            cJSON *settings = cJSON_Parse(json);
-            require(settings != NULL, "parse IPv6 constructor fixture");
-            node_t     node        = {.node_settings_json = settings};
-            tunnel_t  *t           = ipoverriderCreate(&node);
-            const bool constructed = t != NULL;
-            if (constructed)
-            {
-                if (cases[i].accepted)
-                {
-                    const ipoverrider_tstate_t *state = tunnelGetState(t);
-                    const ipoverrider_rule_t   *rule  = &state->rules[kIpOverriderDirectionUp][kIpOverriderModeSource];
-                    struct in6_addr             expected;
-                    require(inet_pton(AF_INET6, cases[i].address, &expected) == 1, "parse expected IPv6 bytes");
-                    require(rule->support6 && memoryEqual(&rule->ov_6, &expected, sizeof(expected)),
-                            "valid IPv6 literal was not stored exactly");
-                }
-                ipoverriderDestroy(t, wwLifecycleStartupRollback());
-            }
-            cJSON_Delete(settings);
-            require(constructed == cases[i].accepted, "IPv6 setting accepted malformed or wrong-family address");
+            const ipoverrider_tstate_t *state = tunnelGetState(t);
+            const ipoverrider_rule_t   *rule  = &state->rules[kIpOverriderDirectionUp][kIpOverriderModeSource];
+            struct in6_addr             expected;
+            require(inet_pton(AF_INET6, cases[i].address, &expected) == 1, "parse expected IPv6 bytes");
+            require(rule->support6 && memoryEqual(&rule->ov_6, &expected, sizeof(expected)),
+                    "valid IPv6 literal was not stored exactly");
+            ipoverriderDestroy(t, wwLifecycleStartupRollback());
         }
+        cJSON_Delete(settings);
     }
 
     testCaseSet("IpOverrider retains IPv4 precedence when both address keys are present");
@@ -736,6 +746,7 @@ int main(void)
     frandInit();
 
     checkSumInit();
+    testLegacySettingsRejected();
     testIpv6LiteralSettings();
     testChanceZeroSkipsEntireNodeAction();
     testChanceGateStateIsIndependentPerWorkerAndDirection();

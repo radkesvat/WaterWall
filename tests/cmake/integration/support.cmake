@@ -32,12 +32,6 @@ add_test(
 set_tests_properties(waterwall.device_reader_retire_order_policy PROPERTIES LABELS "unit;policy;source-policy;devices;lifetime;fragments")
 
 add_test(
-  NAME waterwall.udpstatelesssocket_io_owner_policy
-  COMMAND "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/udpstatelesssocket_io_owner_policy_test.py"
-)
-set_tests_properties(waterwall.udpstatelesssocket_io_owner_policy PROPERTIES LABELS "unit;policy;source-policy;tunnels;udpstatelesssocket;worker;ownership")
-
-add_test(
   NAME waterwall.tunnel_callback_dispatch_policy
   COMMAND "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tunnel_callback_dispatch_policy_test.py"
 )

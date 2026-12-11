@@ -264,10 +264,6 @@ static IMPORTED_TUNNEL_REGISTRATION_BOUNDARY void registerImportedTunnel(node_t 
 #include "GnsServer/interface.h"
 #endif
 
-#ifdef INCLUDE_UDP_STATELESS_SOCKET
-#include "UdpStatelessSocket/interface.h"
-#endif
-
 #ifdef INCLUDE_RAWSOCKET
 #include "RawSocket/interface.h"
 #endif
@@ -693,10 +689,6 @@ ww_startup_result_t loadImportedTunnelsIntoCore(void)
 
 #ifdef INCLUDE_GNS_SERVER
     USING(GnsServer);
-#endif
-
-#ifdef INCLUDE_UDP_STATELESS_SOCKET
-    USING(UdpStatelessSocket);
 #endif
 
 #ifdef INCLUDE_RAWSOCKET

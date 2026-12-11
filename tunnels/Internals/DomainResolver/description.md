@@ -520,7 +520,6 @@ and datagram endpoints reject unresolved targets without OS/native fallback.
 | SOCKS5, Trojan, VLESS and VMess clients | Its logical inlet with owned-DNS preparation; selected framing must carry UDP and TCP. |
 | TcpConnector, UdpConnector and HttpProxyClient | Explicit `dns-next` required. HTTP resolution is CONNECT-only. |
 | TcpUdpConnector and ConnectionToPackets | Explicit `dns-next` required. CTP remains IPv4-only. |
-| UdpStatelessSocket | Explicit `dns-next` required; its ordinary `next` serves its peer/line role. |
 
 For embedded policies, explicitly naming the owner is rejected. Omit the name for
 a supported shared entry, or bind a separate, otherwise unowned branch. The
@@ -699,9 +698,8 @@ because it uses port 53.
 
 Each policy controls lookups owned by its consumer. TcpConnector, UdpConnector,
 TcpUdpConnector, Router, SOCKS5/Trojan/VLESS/VMess clients, HttpProxyClient,
-ConnectionToPackets and UdpStatelessSocket share this parser and backend.
-UdpConnector's packet-balanced destinations and UdpStatelessSocket's asynchronous
-outbound datagrams use their selected provider too. Omitted policies preserve
+and ConnectionToPackets share this parser and backend. UdpConnector's
+packet-balanced destinations use their selected provider too. Omitted policies preserve
 existing defaults; proxy-local resolution and Router resolution remain disabled.
 There is no automatic transport-policy inheritance between nodes.
 
