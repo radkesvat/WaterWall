@@ -4,7 +4,7 @@
  * Setup: The included implementation/API and the deterministic inputs shown below; no integration
  * topology is implied.
  * Cases: registration and construction failures; endpoint sharing, registry growth,
- * setup failure, retirement and delivery settlement.
+ * setup failure, port collision diagnostics, retirement and delivery settlement.
  * Checks: Assertion labels include: manager mutex acquisition/destruction is unbalanced; real manager
  * create failed; successful create did not publish the singleton; successful create did not acquire
  * exactly one manager mutex
@@ -32,6 +32,7 @@ static int          g_watched_fd = -1;
 static unsigned int g_watched_closes;
 static unsigned int g_deliveries;
 static unsigned int g_idle_drains;
+static char         g_listen_failure[512];
 
 void *__real_memoryAllocateZero(size_t size);
 int   __real_setsockopt(int fd, int level, int name, const void *value, socklen_t length);
@@ -314,6 +315,90 @@ static void caseEndpointSetupFailure(twf_worker_env_t *env)
     require(wwStartupSucceeded(wwStartupContextEnd(&setup)), "endpoint setup failure cleanup failed");
 }
 
+static void captureListenFailure(int log_level, const char *message, int length)
+{
+    if (log_level != LOG_LEVEL_FATAL || length <= 0)
+        return;
+    const size_t count = min((size_t) length, sizeof(g_listen_failure) - 1);
+    memoryCopy(g_listen_failure, message, count);
+    g_listen_failure[count] = '\0';
+}
+
+static void caseListenerBindCollision(twf_worker_env_t *env, bool tcp)
+{
+    socket_manager_state_t *manager = socketmanagerCreate();
+    require(manager != NULL, "collision manager construction failed");
+    endpoint_registry_t *endpoints = &manager->endpoints;
+    socket_filter_t      filter    = endpointFilter(tcp ? IPPROTO_TCP : IPPROTO_UDP, NULL);
+    const int            blocker   = socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    require(blocker >= 0, "could not open collision fixture socket");
+    sockaddr_u local  = {.sin = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}};
+    socklen_t  length = sizeof(local.sin);
+    require(bind(blocker, &local.sa, length) == 0, "could not reserve an ephemeral loopback port");
+    if (tcp)
+        require(listen(blocker, 1) == 0, "could not listen on the reserved port");
+    require(getsockname(blocker, &local.sa, &length) == 0, "could not query the reserved port");
+    const uint16_t port = sockaddrPort(&local);
+    require(port != 0, "collision fixture socket has no assigned port");
+
+    logger_t            *logger           = loggerGetDefaultLogger();
+    const logger_handler previous_handler = loggerGetHandle(logger);
+    loggerSetHandler(logger, captureListenFailure);
+    g_listen_failure[0]          = '\0';
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    if (tcp)
+        listenTcpSinglePort(env->loop, &filter, filter.option.host, port, endpoints);
+    else
+        listenUdpSinglePort(env->loop, &filter, filter.option.host, port, endpoints);
+    require(wwStartupContextEnd(&startup).exit_code == 1, "single-port collision did not fail startup");
+
+    const char *protocol = tcp ? "TCP" : "UDP";
+    char        expected[128];
+    snprintf(expected, sizeof(expected), "SocketManager: could not listen on %s port %u at 127.0.0.1", protocol, port);
+    require(strstr(g_listen_failure, expected) != NULL, "single-port collision did not identify the listener");
+
+    testCaseSet(tcp ? "socket_manager_tcp_redirect_port_collision" : "socket_manager_udp_redirect_port_collision");
+    g_listen_failure[0] = '\0';
+    wwStartupContextBegin(&startup);
+    if (tcp)
+    {
+        require(selectMainPortForIptables(&filter, env->loop, filter.option.host, port, port, endpoints) == 0,
+                "redirect port selection accepted an occupied port");
+    }
+    else
+    {
+        /* UDP redirects require a wildcard bind. Failure precedes rule installation. */
+        filter.option.host         = (char *) "0.0.0.0";
+        filter.bind_endpoint_ready = false;
+        computeFilterBindEndpoint(&filter);
+        const bool iptables_installed  = manager->iptables_installed;
+        const bool ip6tables_installed = manager->ip6tables_installed;
+        manager->iptables_installed    = true;
+        manager->ip6tables_installed   = true;
+        listenUdpMultiPortIptables(env->loop, &filter, filter.option.host, port, endpoints, port);
+        manager->iptables_used       = false;
+        manager->iptables_installed  = iptables_installed;
+        manager->ip6tables_installed = ip6tables_installed;
+    }
+    require(wwStartupContextEnd(&startup).exit_code == 1, "redirect port exhaustion did not fail startup");
+    snprintf(expected,
+             sizeof(expected),
+             "SocketManager: could not listen on any %s port from %u to %u at %s for iptables redirection",
+             protocol,
+             port,
+             port,
+             filter.option.host);
+    require(strstr(g_listen_failure, expected) != NULL, "redirect port exhaustion did not identify the port range");
+
+    loggerSetHandler(logger, previous_handler);
+    require(endpoint_registry_t_size(endpoints) == 0, "port collision published a phantom endpoint");
+    require(pending_rules_t_size(&manager->pending_rules) == 0, "port collision queued a redirect rule");
+    require(close(blocker) == 0, "could not close the collision fixture socket");
+    socketfilteroptionDeInit(&filter.option);
+    socketmanagerDestroy();
+}
+
 static void caseEndpointRetirement(twf_worker_env_t *env)
 {
     ww_startup_context_t setup = {0};
@@ -518,6 +603,10 @@ int main(void)
     caseEndpointRegistryGrowth(&env);
     testCaseSet("socket_manager_endpoint_setup_failure");
     caseEndpointSetupFailure(&env);
+    testCaseSet("socket_manager_tcp_port_collision");
+    caseListenerBindCollision(&env, true);
+    testCaseSet("socket_manager_udp_port_collision");
+    caseListenerBindCollision(&env, false);
     testCaseSet("socket_manager_endpoint_retirement");
     caseEndpointRetirement(&env);
     testCaseSet("socket_manager_delivery_settlement");

@@ -1995,7 +1995,10 @@ static uint16_t selectMainPortForIptables(socket_filter_t *filter, wloop_t *loop
         return (uint16_t) main_port;
     }
 
-    LOGF("SocketManager: stopping due to null socket handle");
+    LOGF("SocketManager: could not listen on any TCP port from %u to %u at %s for iptables redirection",
+         port_min,
+         port_max,
+         host);
     startupFailureRecord(1);
     return 0;
 }
@@ -2148,7 +2151,7 @@ static void listenTcpSinglePort(wloop_t *loop, socket_filter_t *filter, char *ho
         return;
     if (endpoint == NULL)
     {
-        LOGF("SocketManager: stopping due to null socket handle");
+        LOGF("SocketManager: could not listen on TCP port %u at %s", port, host);
         startupFailureRecord(1);
         return;
     }
@@ -2428,7 +2431,7 @@ static void listenUdpSinglePort(wloop_t *loop, socket_filter_t *filter, char *ho
         return;
     if (endpoint == NULL)
     {
-        LOGF("SocketManager: could not start UDP listener on %s:[%u]", host, port);
+        LOGF("SocketManager: could not listen on UDP port %u at %s", port, host);
         startupFailureRecord(1);
         return;
     }
@@ -2479,7 +2482,10 @@ static void listenUdpMultiPortIptables(wloop_t *loop, socket_filter_t *filter, c
     }
     if (main_port < 0)
     {
-        LOGF("SocketManager: stopping due to null UDP socket handle");
+        LOGF("SocketManager: could not listen on any UDP port from %u to %u at %s for iptables redirection",
+             port_min,
+             port_max,
+             host);
         startupFailureRecord(1);
         return;
     }
