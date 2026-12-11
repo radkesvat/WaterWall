@@ -11,6 +11,7 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
 #include "devices/device_flow_affinity.h"
+#include "devices/device_reader_private.h"
 #include "devices/tun/tun_linux_gso_limits.h"
 #include "devices/tun/tun_linux_gso_write.h"
 #include "devices/tun/tun_linux_internal.h"
@@ -1730,7 +1731,7 @@ static void testReaderMessageCapacity(void)
                                                    kDeviceOpaqueFlowSpread);
         require(tdev != NULL, "reader capacity device creation");
         const device_reader_session_t *session = tunLinuxReaderSession(tdev);
-        require(session->batch_capacity == 1, "single-packet Linux posts need exactly one message slot");
+        require(session->batch_capacity == 32, "ordinary Linux TUN messages must hold a full 32-packet run");
         require(session->output_packet_limit == 512 && session->output_charge_limit == 8U * 1024U * 1024U,
                 "message size must not reduce the independent reader admission limits");
         destroyDevice(tdev);
@@ -2322,21 +2323,22 @@ static void testNormalStopDoesNotRequestShutdown(void)
     destroyDevice(tdev);
 }
 
+static void makeOpaqueReaderPacket(uint8_t packet[40], uint8_t protocol, uint16_t id);
+
 /*
- * A permanent read error must stop receive readiness, publish FAILED and
+ * A permanent read error must flush earlier packets, stop receive readiness, publish FAILED and
  * request orderly shutdown.
  *
  * Before this, the drain helper reported "other error" and the reader loop
  * ignored it: on a dead-but-readable handle that became an unbounded spin that
  * discarded every packet while tundeviceIsUp() still advertised the device.
  */
-static void testPermanentReadErrorFailsTheDevice(int io_errno, const char *label)
+static void testPermanentReadErrorFailsTheDevice(int io_errno)
 {
-    discard label;
-
     resetReaderFixture(0);
     resetShutdownRequests();
     resetIoInjection();
+    resetCapturedMessages();
 
     tun_device_t *tdev =
         createRawDevice("ww-lifetime-test", false, 1500, NULL, observeReadCallback, kDeviceFragmentPreserve);
@@ -2344,14 +2346,20 @@ static void testPermanentReadErrorFailsTheDevice(int io_errno, const char *label
     require(bringUpDevice(tdev), "read-error device bring-up failed");
     require(tundeviceIsUp(tdev), "bring-up did not publish the device as up");
 
-    // Exactly one device read is expected. A reader that swallows the error
-    // asks for a second one and trips the wrap's own assertion.
-    const injected_io_result_t reads[] = {{.result = -1, .error = io_errno}};
+    uint8_t packet[40];
+    makeOpaqueReaderPacket(packet, IPPROTO_UDP, 1);
+    const injected_io_result_t reads[] = {{.result = sizeof(packet), .bytes = packet},
+                                          {.result = io_errno == 0 ? 0 : -1, .error = io_errno}};
     armDeviceReads(reads, ARRAY_SIZE(reads));
 
     runReaderUntilIdle();
 
-    require(observed_read_calls == 1, "a permanent read error did not end the read routine immediately");
+    require(observed_read_calls == ARRAY_SIZE(reads), "terminal read did not end the receive turn immediately");
+    require(captured_message_count == 1, "terminal read stranded the preceding ordinary packet");
+    const unsigned delivered_before = callback_count;
+    deliverMessage(0, getCurrentWorker());
+    require(callback_count == delivered_before + 1, "terminal read lost the pending ordinary packet");
+    resetCapturedMessages();
     require(! tundeviceIsUp(tdev), "a permanent read error left the device advertised as up");
     require(tunLinuxLifecycleState(tdev) == kTunLifecycleFailed, "a permanent read error did not publish FAILED");
     require(shutdown_request_calls == 1, "a permanent read error did not request exactly one shutdown");
@@ -2486,8 +2494,9 @@ static void testRecoverableWriteErrorsKeepTheDeviceUp(void)
 
 static void testPermanentIoErrorsReachTheShutdownWrapper(void)
 {
-    testPermanentReadErrorFailsTheDevice(EIO, "EIO");
-    testPermanentReadErrorFailsTheDevice(EBADF, "EBADF");
+    testPermanentReadErrorFailsTheDevice(EIO);
+    testPermanentReadErrorFailsTheDevice(EBADF);
+    testPermanentReadErrorFailsTheDevice(0);
     testTransientReadErrorKeepsTheDeviceUp();
 
     testPermanentWriteErrorFailsTheDevice(EIO, "EIO");
@@ -3444,10 +3453,11 @@ static void testTrustedChecksumOnlyFallback(void)
                                           {.result = sizeof(corrupt), .bytes = corrupt},
                                           {.result = sizeof(contradictory), .bytes = contradictory},
                                           {.result = sizeof(fragment), .bytes = fragment},
+                                          {.result = -1, .error = EAGAIN},
                                           {.result = -1, .error = EIO}};
     armDeviceReads(reads, ARRAY_SIZE(reads));
     drive_worker_delivery        = true;
-    gso_deliver_after_read_calls = 7;
+    gso_deliver_after_read_calls = ARRAY_SIZE(reads) - 1;
     gso_probe_session            = tunLinuxReaderSession(tdev);
     runReaderUntilIdle();
     require(fixture.delivered == 5 && receive_checksum_completions == 1 && queued_checksum_completions == 0 &&
@@ -3475,17 +3485,18 @@ static void testChecksumOnlyRejectsGso(void)
                                      5 /* UDP_L4, absent from older headers */,
                                      VIRTIO_NET_HDR_GSO_ECN,
                                      VIRTIO_NET_HDR_GSO_TCPV4 | VIRTIO_NET_HDR_GSO_ECN};
-    injected_io_result_t reads[8] = {0};
+    injected_io_result_t reads[ARRAY_SIZE(records) + 2] = {0};
     for (unsigned i = 0; i < ARRAY_SIZE(records); ++i)
     {
         makeSmallGsoRecord(records[i]);
         records[i][1] = i < ARRAY_SIZE(types) ? types[i] : VIRTIO_NET_HDR_GSO_NONE;
         reads[i]      = (injected_io_result_t) {.result = sizeof(records[i]), .bytes = records[i]};
     }
-    reads[7] = (injected_io_result_t) {.result = -1, .error = EIO};
+    reads[ARRAY_SIZE(records)]     = (injected_io_result_t) {.result = -1, .error = EAGAIN};
+    reads[ARRAY_SIZE(records) + 1] = (injected_io_result_t) {.result = -1, .error = EIO};
     armDeviceReads(reads, ARRAY_SIZE(reads));
     drive_worker_delivery        = true;
-    gso_deliver_after_read_calls = 7;
+    gso_deliver_after_read_calls = ARRAY_SIZE(reads) - 1;
     gso_probe_session            = tunLinuxReaderSession(tdev);
     callback_count               = 0;
     runReaderUntilIdle();
@@ -3514,11 +3525,12 @@ static void testGsoWorkerSegmentationOwnsAggregate(void)
     memoryZero(ordinary, 10); /* GSO_NONE, no deferred checksum request. */
     const injected_io_result_t reads[] = {{.result = kGsoFixtureRecordLength, .bytes = aggregate},
                                           {.result = kGsoFixtureRecordLength, .bytes = ordinary},
+                                          {.result = -1, .error = EAGAIN},
                                           {.result = -1, .error = EIO}};
     armDeviceReads(reads, ARRAY_SIZE(reads));
     drive_worker_delivery         = true;
     verify_gso_aggregate_transfer = true;
-    gso_deliver_after_read_calls  = 2;
+    gso_deliver_after_read_calls  = 3;
     gso_probe_session             = tunLinuxReaderSession(tdev);
     callback_count                = 0;
 
@@ -3526,8 +3538,8 @@ static void testGsoWorkerSegmentationOwnsAggregate(void)
 
     require(callback_count == 3 && prepared_gso_segments == 3 && ordinary_after_gso_deliveries == 1,
             "worker did not segment and deliver its owned aggregate before ordinary traffic");
-    require(observed_read_calls == 3 && receive_attempts == 3 && capacity_resumes == 0,
-            "scratch-overwrite fixture did not defer worker delivery until after the second read");
+    require(observed_read_calls == ARRAY_SIZE(reads) && receive_attempts == ARRAY_SIZE(reads) && capacity_resumes == 0,
+            "scratch-overwrite fixture did not deliver after the complete read burst");
     require(atomic_load_explicit(&gso_probe_session->output_packets, memory_order_acquire) == 0 &&
                 atomic_load_explicit(&gso_probe_session->output_charge, memory_order_acquire) == 0,
             "worker segmentation leaked aggregate reservations");
@@ -3640,11 +3652,12 @@ static void testGsoSmallMssContinuationPreservesOrdinaryFifo(void)
     memoryZero(ordinary, 10);
     const injected_io_result_t reads[] = {{.result = sizeof(aggregate), .bytes = aggregate},
                                           {.result = sizeof(ordinary), .bytes = ordinary},
+                                          {.result = -1, .error = EAGAIN},
                                           {.result = -1, .error = EIO}};
     armDeviceReads(reads, ARRAY_SIZE(reads));
     drive_worker_delivery         = true;
     verify_gso_aggregate_transfer = true;
-    gso_deliver_after_read_calls  = 2;
+    gso_deliver_after_read_calls  = 3;
     gso_probe_session             = tunLinuxReaderSession(tdev);
     callback_count                = 0;
     runReaderUntilIdle();
@@ -4163,10 +4176,10 @@ static void observeSingleQueueWorkerOne(tun_device_t *tdev, void *userdata, sbuf
 
 typedef struct opaque_reader_case_s
 {
-    uint8_t  packets[8][64];
-    uint32_t lengths[8];
-    wid_t    workers[8];
-    unsigned seen[8], count;
+    uint8_t  packets[37][64];
+    uint32_t lengths[37];
+    wid_t    workers[37];
+    unsigned seen[37], count;
 } opaque_reader_case_t;
 
 static void observeOpaqueReader(tun_device_t *device, void *userdata, sbuf_t *buffer, wid_t wid)
@@ -4242,6 +4255,141 @@ static void stopOpaqueReader(tun_device_t *device)
     require(tundeviceRequestStop(device), "opaque reader stop request failed");
     runReaderMessages();
     require(bringDownDevice(device), "opaque reader shutdown failed");
+}
+
+static void observeOrderedPacket(tun_device_t *device, void *userdata, sbuf_t *buf, wid_t wid)
+{
+    discard               device;
+    opaque_reader_case_t *test = userdata;
+    unsigned              i    = 0;
+    while (i < test->count && (test->workers[i] != wid || test->seen[i]))
+        ++i;
+    require(i < test->count && sbufGetLength(buf) == test->lengths[i] &&
+                memoryEqual(sbufGetRawPtr(buf), test->packets[i], test->lengths[i]),
+            "ordinary batch changed this destination's packet bytes or FIFO order");
+    require(currentThreadOwnsWorker(wid), "ordinary packet delivered outside its destination worker");
+    ++test->seen[i];
+    bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
+}
+
+/* The fixture controls the submitted worker tokens. Inspect the actual FIFO
+ * before running them, since a single coalesced wake can also represent many
+ * one-packet messages. */
+static void requireOrdinaryMessages(device_reader_session_t *session, wid_t wid, const unsigned *sizes, size_t count)
+{
+    const device_reader_message_t *message = session->worker_queues[wid].head;
+    for (size_t i = 0; i < count; ++i)
+    {
+        require(message != NULL && message->work == NULL && message->count == sizes[i] && message->consumed == 0,
+                "ordinary TUN FIFO has an unexpected message type or packet count");
+        message = message->next;
+    }
+    require(message == NULL, "ordinary TUN FIFO contains an unexpected extra message");
+}
+
+static void testOrdinaryReaderBatches(bool limited, bool stop)
+{
+    resetReaderFixture(0);
+    resetGsoSetup();
+    resetIoInjection();
+    resetCapturedMessages();
+    gso_feature_available         = false;
+    opaque_reader_case_t expected = {0};
+    tun_device_t        *device   = tundeviceCreate("ww-batch",
+                                           false,
+                                           false,
+                                           1500,
+                                           &expected,
+                                           observeOrderedPacket,
+                                           kDeviceFragmentPreserve,
+                                           kDeviceOpaqueFlowPrefix);
+    require(device != NULL && device->queue_count == 1, "ordinary batch fixture requires one TUN reader");
+    device_reader_session_t *session = tunLinuxReaderSession(device);
+    if (limited)
+        session->output_packet_limit = 4;
+    require(bringUpDevice(device), "ordinary batch reader activation");
+    if (limited)
+        require(deviceReaderSessionTryReserveWork(session, 3, 3), "could not hold three packet credits");
+
+    injected_io_result_t reads[ARRAY_SIZE(expected.packets) + 2] = {0};
+    unsigned             nreads                                  = 0;
+    uint8_t              fragment[40];
+    const unsigned       count = limited ? 4 : ARRAY_SIZE(expected.packets);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const wid_t target = (limited && i == 3) || i == 33 || i == 34 ? 0 : 1;
+        if (! limited && i == count - 1)
+        {
+            /* Stage a noninitial fragment between two ordinary packets for
+             * worker 1. Its zero-output action must separate their messages. */
+            makeOpaqueReaderPacket(fragment, IPPROTO_UDP, 500);
+            PUT_BE16(fragment + 6, 3);
+            PUT_BE16(fragment + 10, 0);
+            PUT_BE16(fragment + 10, (uint16_t) ~gsoChecksumWords(fragment, 20, 0));
+            reads[nreads++] = (injected_io_result_t) {.bytes = fragment, .result = sizeof(fragment)};
+        }
+        uint8_t packet[40];
+        makeOpaqueReaderPacket(packet, IPPROTO_UDP, (uint16_t) (i + 1));
+        wid_t selected = 0;
+        for (unsigned port = 1; port <= 1024; ++port)
+        {
+            PUT_BE16(packet + 20, port);
+            require(deviceFlowAffineWID(packet, sizeof(packet), &selected), "invalid ordinary UDP fixture");
+            if (selected == target)
+                break;
+        }
+        require(selected == target, "could not select the fixture worker");
+        expectOpaqueReader(&expected, packet, sizeof(packet), selected);
+        reads[nreads++] = (injected_io_result_t) {.bytes = expected.packets[i], .result = sizeof(packet)};
+    }
+    reads[nreads++] = (injected_io_result_t) {.result = -1, .error = EAGAIN};
+    armDeviceReads(reads, nreads);
+    inside_reader_callback = true;
+    reader_ready_callback(&reader_io);
+    inside_reader_callback = false;
+
+    if (limited)
+    {
+        const unsigned singleton[] = {1, 1, 1};
+        requireOrdinaryMessages(session, 1, singleton, 1);
+        require(reader_io.events == 0 && atomicLoadRelaxed(&session->output_packets) == 4,
+                "one available packet credit must admit a singleton and suspend native reads");
+        if (stop)
+            stopOpaqueReader(device);
+        deviceReaderSessionReleaseWork(session, 3, 3);
+        if (! stop)
+        {
+            require(reader_message_count != 0, "returning credits did not wake the blocked reader");
+            const injected_io_result_t idle = {.result = -1, .error = EAGAIN};
+            armDeviceReads(&idle, 1);
+            runReaderMessages();
+            requireOrdinaryMessages(session, 1, singleton, ARRAY_SIZE(singleton));
+            requireOrdinaryMessages(session, 0, singleton, 1);
+            require(reader_io.events == WW_READ, "resumed ordinary reader failed to rearm read interest");
+        }
+    }
+    else
+    {
+        const unsigned first_worker[]  = {2};
+        const unsigned second_worker[] = {32, 1, 1, 1};
+        requireOrdinaryMessages(session, 0, first_worker, ARRAY_SIZE(first_worker));
+        requireOrdinaryMessages(session, 1, second_worker, ARRAY_SIZE(second_worker));
+    }
+    for (unsigned i = 0; i < captured_message_count; ++i)
+    {
+        testWorkerBindWID(captured_messages[i].wid);
+        deliverMessage(i, getCurrentWorker());
+    }
+    testWorkerBindWID(0);
+    for (unsigned i = 0; i < count; ++i)
+        require(expected.seen[i] == (stop ? 0U : 1U), "ordinary admission lost a packet or delivered after stop");
+    require(atomicLoadRelaxed(&session->output_packets) == 0 && atomicLoadRelaxed(&session->output_charge) == 0,
+            "ordinary grouped delivery or cancellation retained output credits");
+    if (! stop)
+        stopOpaqueReader(device);
+    destroyDevice(device);
+    resetCapturedMessages();
+    resetIoInjection();
 }
 
 static void testOpaqueReaderDistribution(void)
@@ -4625,6 +4773,9 @@ static void testMultiQueuePreferencePreservesProcessingWorkers(test_env_t *env)
     destroyDevice(tdev);
     resetCapturedMessages();
 
+    testOrdinaryReaderBatches(false, false);
+    testOrdinaryReaderBatches(true, false);
+    testOrdinaryReaderBatches(true, true);
     testOpaqueReaderDistribution();
     testOpaqueReaderFragments();
     testOpaqueReaderLaneRetention();

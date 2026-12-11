@@ -224,9 +224,8 @@ static bool tunOffloadCanDeferChecksum(const uint8_t *ip, const tun_linux_offloa
     return false;
 }
 
-/* Preserve one unadmitted record in scratch when the input budget is full.
- * GSO/assured admission transfers scratch itself. Ordinary checksum work copies
- * into compact packet storage and leaves scratch available for batched reads. */
+/* One ordinary destination run, followed by at most one blocked boundary
+ * record or fragment release. Offload work uses its own scratch and plan. */
 typedef struct tun_reader_generation_s tun_reader_generation_t;
 typedef struct tun_worker_reader_s
 {
@@ -238,9 +237,16 @@ typedef struct tun_worker_reader_s
     atomic_bool              waiting;
     tun_offload_reader_t     offload;
     sbuf_t                  *pending_bufs[kDeviceFragAffinityMaxStagedPerEntry + 1];
-    wid_t                    pending_wids[kDeviceFragAffinityMaxStagedPerEntry + 1];
+    wid_t                    pending_wid;
     unsigned                 pending_count;
     unsigned                 pending_first;
+    sbuf_t                  *ordinary_bufs[kTunReaderMessageBatchCapacity];
+    wid_t                    ordinary_wid;
+    unsigned                 ordinary_count;
+    unsigned                 ordinary_first;
+    size_t                   ordinary_charge;
+    size_t                   ordinary_bytes;
+    bool                     ordinary_scalar;
 } tun_worker_reader_t;
 
 struct tun_reader_generation_s
@@ -320,8 +326,16 @@ void tunReaderCapacityReady(void *context)
             discard tunReaderSchedule(&generation->lanes[i], true);
 }
 
+static bool tunReaderCanPublish(const tun_worker_reader_t *lane)
+{
+    return tunLifecycleIsActive(tunLifecycleLoad(&lane->generation->device->lifecycle)) &&
+           atomicLoadExplicit(&lane->generation->session->producer_admission, memory_order_acquire);
+}
+
 static bool tunReaderPostOffload(tun_worker_reader_t *lane, worker_t *worker)
 {
+    if (! tunReaderCanPublish(lane))
+        return false;
     tun_device_t         *tdev   = lane->generation->device;
     tun_offload_reader_t *reader = &lane->offload;
     const wid_t           wid     = reader->pending_wid;
@@ -360,48 +374,124 @@ static bool tunReaderPostOffload(tun_worker_reader_t *lane, worker_t *worker)
     return true;
 }
 
-static bool tunReaderPostPackets(tun_worker_reader_t *lane)
+/* Bound the group before reaching TryPost. Capacity retains the whole attempt.
+ * A refused group can still make progress on a single credit. Keep that run
+ * scalar until settled, including across a capacity notification. */
+static bool tunReaderSubmitPackets(tun_worker_reader_t *lane, wid_t wid, sbuf_t **bufs, unsigned *first, unsigned count,
+                                   bool *scalar)
 {
-    while (lane->pending_first < lane->pending_count)
+    while (*first < count)
     {
-        const unsigned i = lane->pending_first;
+        if (! tunReaderCanPublish(lane))
+            return false;
+        const unsigned n = *scalar ? 1 : count - *first;
         atomicStoreExplicit(&lane->waiting, true, memory_order_release);
         const device_reader_post_result_e result =
-            deviceReaderSessionTryPost(lane->generation->session, lane->pending_wids[i], &lane->pending_bufs[i], 1);
+            deviceReaderSessionTryPost(lane->generation->session, wid, bufs + *first, n);
         if (result == kDeviceReaderPostCapacity)
-            return false;
+        {
+            if (n == 1)
+                return false;
+            *scalar = true;
+            continue;
+        }
+        /* Accepted and Closed both consume exactly this prefix. A destination
+         * wake refusal can leave admission open for subsequent packets. */
+        *first += n;
         atomicStoreExplicit(&lane->waiting, false, memory_order_release);
-        ++lane->pending_first;
     }
+    return true;
+}
+
+static bool tunReaderFlushOrdinary(tun_worker_reader_t *lane)
+{
+    if (! tunReaderSubmitPackets(lane,
+                                 lane->ordinary_wid,
+                                 lane->ordinary_bufs,
+                                 &lane->ordinary_first,
+                                 lane->ordinary_count,
+                                 &lane->ordinary_scalar))
+        return false;
+    lane->ordinary_first = lane->ordinary_count = 0;
+    lane->ordinary_charge = lane->ordinary_bytes = 0;
+    lane->ordinary_scalar                        = false;
+    return true;
+}
+
+static bool tunReaderPostPending(tun_worker_reader_t *lane)
+{
+    bool scalar = true;
+    if (! tunReaderFlushOrdinary(lane) ||
+        ! tunReaderSubmitPackets(
+            lane, lane->pending_wid, lane->pending_bufs, &lane->pending_first, lane->pending_count, &scalar))
+        return false;
     lane->pending_first = lane->pending_count = 0;
     return true;
 }
 
-static void tunReaderPreparePacket(tun_worker_reader_t *lane, sbuf_t *buf)
+static bool tunReaderCollectOrdinary(tun_worker_reader_t *lane, sbuf_t *buf, wid_t wid)
+{
+    const device_reader_session_t *session = lane->generation->session;
+    const unsigned                 limit =
+        min(min((unsigned) ARRAY_SIZE(lane->ordinary_bufs), session->batch_capacity), session->output_packet_limit);
+    const size_t charge = sbufGetAllocationCharge(buf);
+    const size_t length = sbufGetLength(buf);
+    if (UNLIKELY(charge > session->output_charge_limit))
+    {
+        LOGF("TunDevice: ordinary packet exceeds dispatch budget (allocation=%zu, limit=%zu)",
+             charge,
+             session->output_charge_limit);
+        abortProgramNow(1);
+    }
+    /* A full run always flushes before the next read. An individually large
+     * packet may use a whole delivery quantum on its own. */
+    if (lane->ordinary_count != 0 &&
+        (wid != lane->ordinary_wid || charge > session->output_charge_limit - lane->ordinary_charge ||
+         length > kDeviceReaderWorkerByteQuantum - lane->ordinary_bytes) &&
+        ! tunReaderFlushOrdinary(lane))
+    {
+        lane->pending_wid     = wid;
+        lane->pending_bufs[0] = buf;
+        lane->pending_count   = 1;
+        return false;
+    }
+    assert(lane->ordinary_first == 0 && lane->ordinary_count < limit &&
+           lane->ordinary_count < ARRAY_SIZE(lane->ordinary_bufs));
+    lane->ordinary_wid                          = wid;
+    lane->ordinary_bufs[lane->ordinary_count++] = buf;
+    lane->ordinary_charge += charge;
+    lane->ordinary_bytes += length;
+    if (lane->ordinary_count == limit || lane->ordinary_charge == session->output_charge_limit ||
+        lane->ordinary_bytes >= kDeviceReaderWorkerByteQuantum)
+        return tunReaderFlushOrdinary(lane);
+    return true;
+}
+
+static bool tunReaderPreparePacket(tun_worker_reader_t *lane, sbuf_t *buf)
 {
     device_frag_affinity_result_t       fragment;
     const device_frag_affinity_action_t action = deviceFragAffinityOffer(
         lane->generation->session->frag_affinity, sbufGetRawPtr(buf), sbufGetLength(buf), buf, &fragment);
     assert(lane->pending_count == 0);
     if (action == kDeviceFragAffinityConsumedDrop || action == kDeviceFragAffinityStaged)
-        return;
-    if (action == kDeviceFragAffinityComplete)
-        buf = fragment.completed;
+        return tunReaderFlushOrdinary(lane);
     if (action == kDeviceFragAffinityDispatch)
     {
+        lane->pending_wid = fragment.wid;
         for (unsigned i = 0; i < fragment.released_count; ++i)
-        {
-            lane->pending_bufs[lane->pending_count]   = fragment.released[i];
-            lane->pending_wids[lane->pending_count++] = fragment.wid;
-        }
+            lane->pending_bufs[lane->pending_count++] = fragment.released[i];
     }
-    /* Native steering provides locality; stateful consumers establish their
-     * own flow owner after any preceding packet transformations. */
-    const wid_t wid                           = action == kDeviceFragAffinityDispatch
-                                                    ? fragment.wid
-                                                    : deviceReaderSelectWID(lane->generation->session, lane->wid, lane->generation->count, buf);
-    lane->pending_bufs[lane->pending_count]   = buf;
-    lane->pending_wids[lane->pending_count++] = wid;
+    else
+    {
+        if (action == kDeviceFragAffinityComplete)
+            buf = fragment.completed;
+        const wid_t wid = deviceReaderSelectWID(lane->generation->session, lane->wid, lane->generation->count, buf);
+        if (action == kDeviceFragAffinityNotFragment)
+            return tunReaderCollectOrdinary(lane, buf, wid);
+        lane->pending_wid = wid;
+    }
+    lane->pending_bufs[lane->pending_count++] = buf;
+    return tunReaderPostPending(lane);
 }
 
 /* One owner callback does bounded native I/O. Capacity refusal retains the
@@ -411,12 +501,13 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
     tun_device_t         *tdev   = lane->generation->device;
     tun_offload_reader_t *reader = &lane->offload;
     uint32_t              bytes  = 0;
+    bool                  failed = false;
+    if (! tunReaderPostPending(lane) || (reader->pending && ! tunReaderPostOffload(lane, worker)))
+        return true;
     for (unsigned attempts = 0; attempts < kDeviceReaderWorkerPacketQuantum && bytes < kDeviceReaderWorkerByteQuantum;
          ++attempts)
     {
-        if (! tunLifecycleIsActive(tunLifecycleLoad(&tdev->lifecycle)))
-            return true;
-        if (! tunReaderPostPackets(lane) || (reader->pending && ! tunReaderPostOffload(lane, worker)))
+        if (! tunReaderCanPublish(lane))
             return true;
         /* Raw records cannot exceed the MTU. Keep collection within the
          * delivery byte quantum instead of leaving one full packet queued. */
@@ -437,18 +528,23 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
         {
             if (errno == EINTR)
                 continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return true;
-            LOGE("TunDevice: receive failed for %s: %s", tdev->name, strerror(errno));
-            return false;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+            {
+                LOGE("TunDevice: receive failed for %s: %s", tdev->name, strerror(errno));
+                failed = true;
+            }
+            break;
         }
         if (nread == 0)
         {
             LOGE("TunDevice: stopping reader for %s: native receive returned EOF (worker=%u)",
                  tdev->name,
                  (unsigned) worker->wid);
-            return false;
+            failed = true;
+            break;
         }
+        if (! tunReaderCanPublish(lane))
+            return true;
         bytes += (uint32_t) nread;
         sbufSetLength(reader->scratch, nread);
         if (tdev->checksum_offload_enabled)
@@ -490,6 +586,8 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
                     ++reader->gso_aggregates;
                 else
                     ++reader->ordinary_records;
+                if (! tunReaderFlushOrdinary(lane) || ! tunReaderPostOffload(lane, worker))
+                    return true;
                 continue;
             }
             if (plan.action == kTunLinuxOffloadChecksum)
@@ -511,11 +609,13 @@ static bool tunReaderDrain(tun_worker_reader_t *lane, worker_t *worker)
         }
         else
             reader->scratch = NULL;
-        tunReaderPreparePacket(lane, packet);
+        if (! tunReaderPreparePacket(lane, packet))
+            return true;
     }
-    if (tunReaderPostPackets(lane) && reader->pending)
-        discard tunReaderPostOffload(lane, worker);
-    return true;
+    /* EAGAIN, the read quantum, EOF and permanent errors all finish the
+     * successfully read prefix. Stop leaves private buffers for CloseWait. */
+    discard tunReaderFlushOrdinary(lane);
+    return ! failed;
 }
 
 static void tunReaderOnReady(wio_t *io);
@@ -560,8 +660,8 @@ static void tunReaderRun(tun_worker_reader_t *lane, worker_t *worker)
          * lifecycle closure or read failure while the generation is pinned. */
         if (local_burst)
             deviceReaderSessionEndBurst(&burst);
-        if (atomicLoadExplicit(&lane->waiting, memory_order_acquire) || failed ||
-            ! tunLifecycleIsActive(tunLifecycleLoad(&tdev->lifecycle)) || ! quiescenceGateIsActive(&generation->gate))
+        if (atomicLoadExplicit(&lane->waiting, memory_order_acquire) || failed || ! tunReaderCanPublish(lane) ||
+            ! quiescenceGateIsActive(&generation->gate))
             wioDel(lane->io, WW_READ);
         else
         {
@@ -678,6 +778,8 @@ void tunReaderCloseWait(tun_device_t *tdev)
         totals.oversized_records += lane->offload.oversized_records;
         if (lane->offload.scratch != NULL)
             sbufDestroy(lane->offload.scratch);
+        for (unsigned j = lane->ordinary_first; j < lane->ordinary_count; ++j)
+            sbufDestroy(lane->ordinary_bufs[j]);
         for (unsigned j = lane->pending_first; j < lane->pending_count; ++j)
             sbufDestroy(lane->pending_bufs[j]);
     }

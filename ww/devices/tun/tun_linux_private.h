@@ -19,7 +19,7 @@ enum
     kTunCommandTerminateGraceMs    = 250,
     kTunCommandMaxOutputBytes      = 64 * 1024,
 #ifdef OS_LINUX
-    kTunReaderMessageBatchCapacity   = 1,
+    kTunReaderMessageBatchCapacity   = 32,
     kTunOffloadPacketStorageCapacity = 65536,
     kTunOffloadPendingPacketLimit    = 512,
     kTunOffloadPendingChargeLimit    = 8 * 1024 * 1024,
