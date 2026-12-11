@@ -434,8 +434,8 @@ capture_device_t *caputredeviceCreate(const char *name, const ipmask_t *capture_
     cdev->userdata            = userdata;
     atomic_init(&cdev->lifecycle, kCaptureLifecycleDown);
     captureLinuxBuildProtocolFilter(protocol_filter, cdev->protocol_filter);
-    cdev->reader_session =
-        deviceReaderSessionCreate(RAM_PROFILE * 2, 1, cdev, captureDeliverPacket, pool, fragment_policy);
+    cdev->reader_session = deviceReaderSessionCreate(
+        RAM_PROFILE * 2, kCaptureDispatchBatchCapacity, cdev, captureDeliverPacket, pool, fragment_policy);
     if (cdev->reader_session == NULL)
     {
         capturedeviceFreeCidrs(cdev->capture_cidrs, capture_range_count);

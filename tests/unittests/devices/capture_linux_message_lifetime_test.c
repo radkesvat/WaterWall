@@ -1,9 +1,10 @@
 /*
- * Covers: Capture FIFO cancellation after device destruction and actual queue
- * setup, firewall rollback, single-worker fallback and restart ownership.
- * Setup: Public Capture lifecycle and real reader sessions; inert queue sockets,
- * synthetic configuration ACKs, recorded firewall mutations and held messages.
- * Cases: foreign FIFO cancellation; multiqueue success; explicit single queue;
+ * Covers: Grouped Capture FIFO lifetime and actual queue setup, firewall
+ * rollback, single-worker fallback and restart ownership.
+ * Setup: Public Capture lifecycle and real reader sessions/loops; inert queue
+ * sockets, synthetic configuration ACKs, recorded mutations and held messages.
+ * Cases: grouped late run/cancel after destruction; stale groups on restart;
+ * padded grouped delivery/reassembly; multiqueue success; explicit single queue;
  * extra/first queue bind refusal; steering fallback; stale restart activation.
  * Limits: Kernel NFQUEUE/firewall behavior belongs to namespace integration.
  * CTest: waterwall.capture_linux_message_lifetime_unit
@@ -32,7 +33,9 @@ enum
     kTestWorkers = 3,
     kMaxMessages = 32,
     kMaxSockets  = 16,
-    kMaxRules    = 16
+    kMaxRules          = 16,
+    kTestBatchPackets  = 32,
+    kMaxTrackedPackets = 64
 };
 
 typedef struct captured_message_s
@@ -71,6 +74,15 @@ typedef struct fake_chain_s
     bool installed;
 } fake_chain_t;
 
+typedef struct tracked_packet_s
+{
+    sbuf_t  *buffer;
+    uint32_t length;
+    uint16_t headroom;
+    unsigned destroys;
+    uint8_t  bytes[128];
+} tracked_packet_t;
+
 typedef struct test_env_s
 {
     master_pool_t         *large_master, *medium_master, *small_master;
@@ -94,7 +106,9 @@ static bool                     entry_published, refuse_chain_delete;
 static unsigned                 delivered_packets;
 static device_reader_session_t *tracked_session;
 static master_pool_t           *tracked_pool;
-static sbuf_t                  *tracked_packet;
+static tracked_packet_t         tracked_packets[kMaxTrackedPackets];
+static unsigned                 tracked_packet_count, first_delivery, expected_deliveries;
+static capture_device_t        *delivery_device;
 static unsigned                 session_frees, pool_destroys, packet_destroys;
 static int                      initial_receive_actual, receive_cap, queue_length_error;
 static bool                     refuse_receive_buffer, fail_receive_query, delay_length_ack, timeout_next_poll;
@@ -570,16 +584,28 @@ void __wrap_masterpoolDestroy(master_pool_t *pool)
 
 void __wrap_sbufDestroy(sbuf_t *buffer)
 {
-    if (buffer != NULL && buffer == tracked_packet)
-        ++packet_destroys;
+    for (unsigned i = 0; buffer != NULL && i < tracked_packet_count; ++i)
+    {
+        if (buffer == tracked_packets[i].buffer)
+        {
+            require(tracked_packets[i].destroys++ == 0, "queued packet was destroyed more than once");
+            ++packet_destroys;
+            break;
+        }
+    }
     __real_sbufDestroy(buffer);
 }
 
 static void deliverPacket(capture_device_t *device, void *userdata, sbuf_t *buffer, wid_t wid)
 {
-    discard device;
     discard userdata;
-    discard wid;
+    require(device == delivery_device && wid == 1 && delivered_packets < expected_deliveries,
+            "closed, stale or unexpected packet reached the device callback");
+    const tracked_packet_t *expected = &tracked_packets[first_delivery + delivered_packets];
+    require(buffer == expected->buffer && sbufGetLength(buffer) == expected->length &&
+                sbufGetHeadroom(buffer) == expected->headroom &&
+                memcmp(sbufGetRawPtr(buffer), expected->bytes, expected->length) == 0,
+            "grouped delivery changed packet order, bytes or finalized padding");
     ++delivered_packets;
     sbufDestroy(buffer);
 }
@@ -604,7 +630,9 @@ static void resetCase(void)
     delivered_packets = session_frees = pool_destroys = packet_destroys = 0;
     tracked_session                                                     = NULL;
     tracked_pool                                                        = NULL;
-    tracked_packet                                                      = NULL;
+    memoryZero(tracked_packets, sizeof(tracked_packets));
+    tracked_packet_count = first_delivery = expected_deliveries         = 0;
+    delivery_device                                                     = NULL;
     initial_receive_actual                                              = 256 * 1024;
     receive_cap                                                         = INT_MAX;
     queue_length_error                                                  = 0;
@@ -633,6 +661,51 @@ static void cancelMessages(void)
     testWorkerBindWID(0);
 }
 
+static void runMessage(test_env_t *env, unsigned index)
+{
+    require(index < message_count && ! messages[index].settled, "invalid late worker message");
+    captured_message_t *message = &messages[index];
+    testWorkerBindWID(message->wid);
+    message->settled = true;
+    message->callback(&env->registry.slots[message->wid], message->arg1, message->arg2, message->arg3);
+    testWorkerBindWID(0);
+}
+
+static size_t trackPacket(sbuf_t *buffer)
+{
+    require(tracked_packet_count < kMaxTrackedPackets && sbufGetLength(buffer) <= sizeof(tracked_packets[0].bytes),
+            "tracked packet exceeds the fixture geometry");
+    tracked_packet_t *packet = &tracked_packets[tracked_packet_count++];
+    packet->buffer           = buffer;
+    packet->length           = sbufGetLength(buffer);
+    packet->headroom         = sbufGetHeadroom(buffer);
+    memoryCopy(packet->bytes, sbufGetRawPtr(buffer), packet->length);
+    return sbufGetAllocationCharge(buffer);
+}
+
+static size_t makeTrackedBatch(sbuf_t **buffers, unsigned count, uint16_t padding)
+{
+    size_t charge = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const uint32_t length = 64 + i;
+        buffers[i]            = sbufCreateWithPadding(length, padding);
+        sbufSetLength(buffers[i], length);
+        memorySet(sbufGetMutablePtr(buffers[i]), 0x20 + tracked_packet_count, length);
+        charge += trackPacket(buffers[i]);
+    }
+    return charge;
+}
+
+static void requireTrackedSettlement(device_reader_session_t *session)
+{
+    require(atomicLoadRelaxed(&session->output_packets) == 0 && atomicLoadRelaxed(&session->output_charge) == 0,
+            "grouped settlement retained packet or allocation-charge credits");
+    require(packet_destroys == tracked_packet_count, "grouped settlement lost packet ownership");
+    for (unsigned i = 0; i < tracked_packet_count; ++i)
+        require(tracked_packets[i].destroys == 1, "grouped packet did not settle exactly once");
+}
+
 static capture_device_t *createDeviceWithPolicy(device_fragment_policy_t policy)
 {
     ipmask_t range = {0};
@@ -651,27 +724,42 @@ static capture_device_t *createDevice(void)
     return device;
 }
 
-static void testQueuedCancellationAfterDeviceDestruction(void)
+static void testQueuedBatchAfterDeviceDestruction(test_env_t *env, bool run)
 {
     resetCase();
     capture_device_t *device = createDevice();
     tracked_session          = device->reader_session;
     tracked_pool             = tracked_session->message_pool;
-    require(deviceReaderSessionBegin(tracked_session) != 0, "session generation did not open");
-    tracked_packet = sbufCreate(64);
-    sbufSetLength(tracked_packet, 64);
-    require(deviceReaderSessionTryPost(tracked_session, 1, &tracked_packet, 1) == kDeviceReaderPostAccepted,
-            "bounded FIFO did not accept the packet");
-    require(message_count == 1 && atomicLoadRelaxed(&tracked_session->refcount) == 3,
-            "FIFO message and scheduled token did not retain independent session references");
+    require(tracked_session->batch_capacity == kTestBatchPackets && deviceReaderSessionBegin(tracked_session) != 0,
+            "Capture did not open its fixed grouped-message geometry");
+    /* An observation reference keeps exact credit settlement inspectable. */
+    deviceReaderSessionRef(tracked_session);
+    sbuf_t      *buffers[kTestBatchPackets];
+    const size_t charge = makeTrackedBatch(buffers, kTestBatchPackets, 256);
+    require(deviceReaderSessionTryPost(tracked_session, 1, buffers, kTestBatchPackets) == kDeviceReaderPostAccepted,
+            "bounded FIFO did not accept the full packet group");
+    require(message_count == 1 && atomicLoadRelaxed(&tracked_session->refcount) == 4 &&
+                atomicLoadRelaxed(&tracked_session->output_packets) == kTestBatchPackets &&
+                atomicLoadRelaxed(&tracked_session->output_charge) == charge,
+            "grouped message/token references or whole-batch credits were not retained");
     capturedeviceDestroy(device);
-    require(atomicLoadRelaxed(&tracked_session->refcount) == 2 && session_frees == 0 && pool_destroys == 0,
+    require(atomicLoadRelaxed(&tracked_session->refcount) == 3 && session_frees == 0 && pool_destroys == 0,
             "device destruction reclaimed the session retained by queued FIFO work");
-    require(tracked_session->reader_buffer_pool == NULL && atomicLoadRelaxed(&tracked_session->output_packets) == 1,
-            "device destruction lost queued credits or retained the retired producer pool");
-    cancelMessages();
-    require(session_frees == 1 && pool_destroys == 1 && packet_destroys == 1 && delivered_packets == 0,
-            "foreign cancellation did not settle packet, session and message pool exactly once");
+    require(tracked_session->reader_buffer_pool == NULL &&
+                atomicLoadRelaxed(&tracked_session->output_packets) == kTestBatchPackets &&
+                atomicLoadRelaxed(&tracked_session->output_charge) == charge,
+            "device destruction lost grouped credits or retained the retired producer pool");
+    if (run)
+        runMessage(env, 0);
+    else
+        cancelMessages();
+    requireTrackedSettlement(tracked_session);
+    require(atomicLoadRelaxed(&tracked_session->refcount) == 1 && session_frees == 0 && pool_destroys == 0 &&
+                delivered_packets == 0,
+            "late group run/cancel did not settle message/token ownership without delivery");
+    deviceReaderSessionUnref(tracked_session);
+    require(session_frees == 1 && pool_destroys == 1,
+            "last observation release did not reclaim session and message pool exactly once");
 }
 
 static void requireStartedQueues(capture_device_t *device, unsigned count)
@@ -990,6 +1078,40 @@ static void testFullRestartRejectsStaleActivation(test_env_t *env)
     finishDevice(device);
 }
 
+static void testRestartRejectsQueuedBatch(test_env_t *env)
+{
+    resetCase();
+    capture_device_t *device = createDevice();
+    capturedeviceSetMultiQueue(device, false);
+    require(caputredeviceBringUp(device) && message_count == 1, "first grouped startup did not queue activation");
+    tracked_session           = device->reader_session;
+    tracked_pool              = tracked_session->message_pool;
+    const uint32_t generation = atomicLoadRelaxed(&tracked_session->generation);
+    sbuf_t        *old_buffers[3], *new_buffers[3];
+    size_t         charge = makeTrackedBatch(old_buffers, 3, 64);
+    require(deviceReaderSessionTryPost(tracked_session, 1, old_buffers, 3) == kDeviceReaderPostAccepted &&
+                message_count == 2,
+            "old generation did not retain one grouped FIFO token");
+    require(caputredeviceBringDown(device) && caputredeviceBringUp(device) && message_count == 3 &&
+                device->reader_session == tracked_session && tracked_session->batch_capacity == kTestBatchPackets &&
+                atomicLoadRelaxed(&tracked_session->generation) != generation,
+            "restart changed message geometry or failed to open a distinct generation");
+    first_delivery      = tracked_packet_count;
+    expected_deliveries = 3;
+    delivery_device     = device;
+    charge += makeTrackedBatch(new_buffers, 3, 128);
+    require(deviceReaderSessionTryPost(tracked_session, 1, new_buffers, 3) == kDeviceReaderPostAccepted &&
+                message_count == 3 && atomicLoadRelaxed(&tracked_session->output_packets) == 6 &&
+                atomicLoadRelaxed(&tracked_session->output_charge) == charge,
+            "new generation overtook the retained FIFO token or lost whole-group credits");
+    runMessage(env, 1);
+    require(delivered_packets == 3, "stale group reached the new device generation or fresh group was lost");
+    requireTrackedSettlement(tracked_session);
+    capturedeviceDestroy(device);
+    cancelMessages();
+    require(session_frees == 1 && pool_destroys == 1, "restarted grouped FIFO retained its session/message pool");
+}
+
 static sbuf_t *makePaddingFragment(bool final)
 {
     sbuf_t  *buffer = sbufCreateWithPadding(28, 256);
@@ -1021,7 +1143,7 @@ static sbuf_t *makePaddingFragment(bool final)
     return buffer;
 }
 
-static void testFinalizedPaddingAndReassembly(void)
+static void testFinalizedPaddingAndReassembly(test_env_t *env, bool cancel)
 {
     resetCase();
     capture_device_t *device = createDeviceWithPolicy(kDeviceFragmentReassemble);
@@ -1031,6 +1153,14 @@ static void testFinalizedPaddingAndReassembly(void)
     require(bufferpoolGetSmallBufferPadding(device->reader_buffer_pool) >= 256 &&
                 bufferpoolGetLargeBufferPadding(device->reader_buffer_pool) >= 256,
             "BringUp did not copy finalized worker padding before coordinator receive service");
+    tracked_session = device->reader_session;
+    tracked_pool    = tracked_session->message_pool;
+    deviceReaderSessionRef(tracked_session);
+    const unsigned fifo_token = message_count;
+    sbuf_t        *ordinary[3];
+    size_t         charge = makeTrackedBatch(ordinary, 3, 256);
+    require(deviceReaderSessionTryPost(tracked_session, 1, ordinary, 3) == kDeviceReaderPostAccepted,
+            "padded ordinary group was not admitted before reassembly");
 
     device_frag_affinity_result_t fragment;
     sbuf_t                       *buffer = makePaddingFragment(false);
@@ -1050,8 +1180,27 @@ static void testFinalizedPaddingAndReassembly(void)
     const uint8_t *packet = sbufGetRawPtr(fragment.completed);
     require(GET_BE16(packet + 20) == 12345 && GET_BE16(packet + 24) == 16 && packet[28] == 0x5a && packet[35] == 0x5a,
             "padded reassembly changed packet bytes");
-    sbufDestroy(fragment.completed);
-    finishDevice(device);
+    charge += trackPacket(fragment.completed);
+    require(deviceReaderSessionTryPost(tracked_session, 1, &fragment.completed, 1) == kDeviceReaderPostAccepted &&
+                message_count == fifo_token + 1 && atomicLoadRelaxed(&tracked_session->output_packets) == 4 &&
+                atomicLoadRelaxed(&tracked_session->output_charge) == charge,
+            "reassembled packet lost FIFO placement or its independent reservation");
+    if (! cancel)
+    {
+        delivery_device     = device;
+        expected_deliveries = 4;
+        runMessage(env, fifo_token);
+        require(delivered_packets == 4, "padded group or reassembled output was not delivered");
+    }
+    capturedeviceDestroy(device);
+    require(tracked_session->reader_buffer_pool == NULL && session_frees == 0 && pool_destroys == 0,
+            "producer retirement freed the session retained by grouped/reassembled work");
+    cancelMessages();
+    requireTrackedSettlement(tracked_session);
+    require(delivered_packets == (cancel ? 0U : 4U) && atomicLoadRelaxed(&tracked_session->refcount) == 1,
+            "late padded/reassembled cleanup delivered or retained work");
+    deviceReaderSessionUnref(tracked_session);
+    require(session_frees == 1 && pool_destroys == 1, "padded grouped work retained session storage");
     globalstateUpdateAllocationPadding(0);
 }
 
@@ -1073,7 +1222,8 @@ static void envSetup(test_env_t *env)
                                            8192,
                                            8192);
         require(env->pools[wid] != NULL, "worker pool construction failed");
-        env->loops[wid] = (wloop_t *) (void *) &env->pools[wid];
+        env->loops[wid] = wloopCreate(0, env->pools[wid], wid);
+        require(env->loops[wid] != NULL, "worker loop construction failed");
     }
     GSTATE.shortcut_buffer_pools          = env->pools;
     GSTATE.shortcut_loops                 = env->loops;
@@ -1083,6 +1233,11 @@ static void envSetup(test_env_t *env)
     GSTATE.workers_count                  = kTestWorkers;
     GSTATE.ram_profile                    = 1;
     testWorkerRegistryInstall(&env->registry);
+    for (wid_t wid = 0; wid < kTestWorkers; ++wid)
+    {
+        env->registry.slots[wid].loop        = env->loops[wid];
+        env->registry.slots[wid].buffer_pool = env->pools[wid];
+    }
     testWorkerBindWID(0);
 }
 
@@ -1098,7 +1253,10 @@ static void envTeardown(test_env_t *env)
     GSTATE.masterpool_buffer_pools_small  = NULL;
     GSTATE.workers_count                  = 0;
     for (unsigned wid = 0; wid < kTestWorkers; ++wid)
+    {
+        wloopDestroy(&env->loops[wid]);
         bufferpoolDestroy(env->pools[wid]);
+    }
     masterpoolMakeEmpty(env->large_master);
     masterpoolMakeEmpty(env->medium_master);
     masterpoolMakeEmpty(env->small_master);
@@ -1115,14 +1273,17 @@ int main(void)
     setInternalLogger(logger);
     test_env_t env;
     envSetup(&env);
-    testQueuedCancellationAfterDeviceDestruction();
+    testQueuedBatchAfterDeviceDestruction(&env, false);
+    testQueuedBatchAfterDeviceDestruction(&env, true);
     testQueueSetupAndFallback();
     testVerdictBatchCapabilitySetup();
     testResolvedModesSurviveFallbackAndRestart();
     testKernelQueueTuning();
     testKernelQueueTuningFailures();
     testFullRestartRejectsStaleActivation(&env);
-    testFinalizedPaddingAndReassembly();
+    testRestartRejectsQueuedBatch(&env);
+    testFinalizedPaddingAndReassembly(&env, false);
+    testFinalizedPaddingAndReassembly(&env, true);
     envTeardown(&env);
     internaloggerDestroy();
     return 0;

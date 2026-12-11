@@ -3,10 +3,12 @@
  * draining, capacity resume, watcher failure and generation settlement.
  * Setup: Real reader/session/WIO/event-loop/process-supervisor implementations;
  * UNIX datagrams substitute for NFQUEUE transport. Worker messages are retained
- * explicitly to exercise cancellation and delivery ordering without threads.
+ * explicitly to exercise cancellation and delivery ordering; a joined helper
+ * thread closes admission at a controlled producer boundary.
  * Cases: worker-zero fallback and two queues, batched reads/verdicts, short sends,
  * bounded readiness/prepared storage, verdict EAGAIN/EINTR, stop-to-ACCEPT,
- * capacity resume, mixed malformed/truncated input, stale verdict replies,
+ * capacity resume, 32-packet dispatch groups, persistent scalar retries, fragment
+ * barriers, static budget clipping, close/credit races, mixed malformed/truncated input, stale verdict replies,
  * startup refusal, watcher failure, stale tokens, delayed settlement after destruction, and coordinator
  * command-time service.
  * Limits: This fixture does not prove kernel NFQUEUE setup or firewall steering.
@@ -16,6 +18,7 @@
 #include "devices/device_flow_affinity.h"
 #include "devices/device_pool.h"
 #include "fixtures/worker_registry_fixture.h"
+#include "instance/startup.h"
 #include "test_assert.h"
 #include "wloop_internal.h"
 #include "worker_messages.h"
@@ -63,6 +66,7 @@ typedef struct queue_probe_s
     unsigned largest_receive_request;
     int      read_error;
     unsigned read_errors;
+    unsigned read_error_after;
     unsigned verdict_attempts;
     unsigned verdicts;
     unsigned verdict_batches;
@@ -78,6 +82,23 @@ typedef struct queue_probe_s
     unsigned packet_ids[kPacketIds];
     unsigned injected_packets;
 } queue_probe_t;
+
+typedef struct post_probe_s
+{
+    wid_t                       wid;
+    unsigned                    count;
+    unsigned                    ids[32];
+    size_t                      charge;
+    size_t                      bytes;
+    device_reader_post_result_e result;
+    bool                        coordinator;
+} post_probe_t;
+
+typedef struct buffer_probe_s
+{
+    sbuf_t  *buffer;
+    unsigned destroys;
+} buffer_probe_t;
 
 typedef struct reader_fixture_s
 {
@@ -108,9 +129,60 @@ typedef struct reader_fixture_s
     void                      *tracked_session;
     unsigned                   generation_frees;
     unsigned                   session_frees;
+    post_probe_t                  posts[kMessages];
+    unsigned                      post_count;
+    unsigned                      offers[kPacketIds];
+    device_frag_affinity_action_t offer_actions[kPacketIds];
+    unsigned                      offered;
+    bool                          release_on_group_capacity;
+    bool                          release_on_scalar_capacity;
+    bool                          close_on_group_capacity;
+    unsigned                      capacity_hooks;
+    size_t                        held_charge;
+    unsigned                      held_packets;
+    bool                          track_buffers;
+    size_t                        charge_limit;
+    device_fragment_policy_t      fragment_policy;
+    buffer_probe_t                buffers[kPacketIds];
+    unsigned                      buffer_count;
+    bool                          require_native_flush;
 } reader_fixture_t;
 
 static reader_fixture_t fixture;
+
+static unsigned packetIdentity(const uint8_t *packet)
+{
+    /* Fragment fixtures keep one IPv4 identification across their fragments.
+     * Their TOS byte carries a separate native-record tag for order checks. */
+    return packet[1] != 0 ? packet[1] : GET_BE16(packet + 4);
+}
+
+static void observeBuffer(sbuf_t *buffer)
+{
+    if (! fixture.track_buffers)
+        return;
+    for (unsigned i = 0; i < fixture.buffer_count; ++i)
+        if (fixture.buffers[i].buffer == buffer)
+        {
+            require(fixture.buffers[i].destroys == 0, "destroyed packet returned to private reader storage");
+            return;
+        }
+    require(fixture.buffer_count < ARRAY_SIZE(fixture.buffers), "buffer observation inventory overflow");
+    fixture.buffers[fixture.buffer_count++].buffer = buffer;
+}
+
+device_reader_post_result_e   __real_deviceReaderSessionTryPost(device_reader_session_t *session, wid_t target_wid,
+                                                                sbuf_t **bufs, unsigned int count);
+device_reader_post_result_e   __wrap_deviceReaderSessionTryPost(device_reader_session_t *session, wid_t target_wid,
+                                                                sbuf_t **bufs, unsigned int count);
+device_frag_affinity_action_t __real_deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
+                                                             uint32_t length, sbuf_t *buf,
+                                                             device_frag_affinity_result_t *out);
+device_frag_affinity_action_t __wrap_deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
+                                                             uint32_t length, sbuf_t *buf,
+                                                             device_frag_affinity_result_t *out);
+void                          __real_sbufDestroy(sbuf_t *buffer);
+void                          __wrap_sbufDestroy(sbuf_t *buffer);
 
 ssize_t __real_recvmsg(int fd, struct msghdr *message, int flags);
 ssize_t __wrap_recvmsg(int fd, struct msghdr *message, int flags);
@@ -126,6 +198,7 @@ int     __real_wioAdd(wio_t *io, wio_cb callback, int events);
 int     __wrap_wioAdd(wio_t *io, wio_cb callback, int events);
 wio_t  *__real_wioGet(wloop_t *loop, int fd);
 wio_t  *__wrap_wioGet(wloop_t *loop, int fd);
+int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *context);
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attributes, void *(*routine)(void *), void *context);
 bool                           __wrap_requestProgramShutdown(int code);
 _Noreturn void                 __wrap_abortProgramNow(int code);
@@ -134,6 +207,86 @@ void                           __wrap_memoryFree(void *pointer);
 worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                              WorkerMessageCleanupCallback cleanup,
                                                                              void *arg1, void *arg2, void *arg3);
+
+static void *closeReaderFromOtherThread(void *context)
+{
+    return capturedeviceRequestStop(context) ? NULL : context;
+}
+
+device_reader_post_result_e __wrap_deviceReaderSessionTryPost(device_reader_session_t *session, wid_t target_wid,
+                                                              sbuf_t **bufs, unsigned int count)
+{
+    require(fixture.post_count < ARRAY_SIZE(fixture.posts), "post observation inventory overflow");
+    post_probe_t *post = &fixture.posts[fixture.post_count++];
+    require(count > 0 && count <= ARRAY_SIZE(post->ids) && count <= session->batch_capacity &&
+                count <= session->output_packet_limit,
+            "capture submitted a batch beyond its static packet limit");
+    post->wid         = target_wid;
+    post->count       = count;
+    post->coordinator = fixture.coordinator;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        post->ids[i] = packetIdentity(sbufGetRawPtr(bufs[i]));
+        require(post->ids[i] > 0 && post->ids[i] < kPacketIds && fixture.verdicts[post->ids[i]] == NF_DROP,
+                "dispatch attempted publication before its native DROP committed");
+        post->charge += sbufGetAllocationCharge(bufs[i]);
+        post->bytes += sbufGetLength(bufs[i]);
+        observeBuffer(bufs[i]);
+    }
+    require(post->charge <= session->output_charge_limit &&
+                (count == 1 || post->bytes <= kDeviceReaderWorkerByteQuantum),
+            "capture submitted a batch beyond its charge or payload limit");
+    /* Snapshot all observations before real admission: Accepted/Closed may
+     * deliver or destroy every submitted pointer before returning. */
+    post->result = __real_deviceReaderSessionTryPost(session, target_wid, bufs, count);
+    if (post->result == kDeviceReaderPostCapacity)
+    {
+        const bool release = count > 1 ? fixture.release_on_group_capacity : fixture.release_on_scalar_capacity;
+        if (release)
+        {
+            fixture.release_on_group_capacity  = false;
+            fixture.release_on_scalar_capacity = false;
+            ++fixture.capacity_hooks;
+            require(fixture.held_charge != 0 && fixture.held_packets != 0, "capacity race omitted held credits");
+            deviceReaderSessionReleaseWork(session, fixture.held_charge, fixture.held_packets);
+            fixture.held_charge  = 0;
+            fixture.held_packets = 0;
+        }
+        if (count > 1 && fixture.close_on_group_capacity)
+        {
+            fixture.close_on_group_capacity = false;
+            ++fixture.capacity_hooks;
+            pthread_t closer;
+            void     *result;
+            require(__real_pthread_create(&closer, NULL, closeReaderFromOtherThread, session->device) == 0 &&
+                        pthread_join(closer, &result) == 0 && result == NULL,
+                    "group-capacity foreign close request failed");
+        }
+    }
+    return post->result;
+}
+
+device_frag_affinity_action_t __wrap_deviceFragAffinityOffer(device_frag_affinity_table_t *table, const uint8_t *packet,
+                                                             uint32_t length, sbuf_t *buf,
+                                                             device_frag_affinity_result_t *out)
+{
+    const unsigned id = packetIdentity(packet);
+    require(id > 0 && id < kPacketIds, "fragment offer lost its native-record tag");
+    require(++fixture.offers[id] == 1, "native record was offered to fragment affinity more than once");
+    ++fixture.offered;
+    observeBuffer(buf);
+    const device_frag_affinity_action_t action = __real_deviceFragAffinityOffer(table, packet, length, buf, out);
+    fixture.offer_actions[id]                  = action;
+    return action;
+}
+
+void __wrap_sbufDestroy(sbuf_t *buffer)
+{
+    for (unsigned i = 0; i < fixture.buffer_count; ++i)
+        if (fixture.buffers[i].buffer == buffer)
+            require(++fixture.buffers[i].destroys == 1, "reader buffer destroyed more than once");
+    __real_sbufDestroy(buffer);
+}
 
 static int queueIndex(int fd)
 {
@@ -179,11 +332,19 @@ int __wrap_recvmmsg(int fd, struct mmsghdr *messages, unsigned count, int flags,
             "capture batch receive may wait or hide truncation");
     require(count > 0 && count <= 256, "capture receive batch exceeded its packet bound");
     queue_probe_t *queue = &fixture.queues[index];
+    if (fixture.require_native_flush && queue->read_packets != 0)
+    {
+        unsigned posted = 0;
+        for (unsigned i = 0; i < fixture.post_count; ++i)
+            if (fixture.posts[i].result == kDeviceReaderPostAccepted)
+                posted += fixture.posts[i].count;
+        require(posted == queue->read_packets, "ordinary collector crossed a native receive-batch boundary");
+    }
     ++queue->reads;
     ++queue->read_batches;
     if (count > queue->largest_receive_request)
         queue->largest_receive_request = count;
-    if (queue->read_errors != 0)
+    if (queue->read_errors != 0 && queue->read_packets >= queue->read_error_after)
     {
         --queue->read_errors;
         errno = queue->read_error;
@@ -379,7 +540,7 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
     require(wid < kWorkers && callback != NULL && cleanup != NULL, "reader message omitted owner or settlement");
     if (fixture.reject_post != 0 && --fixture.reject_post == 0)
     {
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelQuiesced);
+        cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
         return kWorkerMessageSubmitRejectedCleanupRan;
     }
     require(fixture.message_count < kMessages, "fixture message inventory overflow");
@@ -439,7 +600,7 @@ static void deliverPacket(void *device, sbuf_t *buffer, wid_t wid)
     discard device;
     require(currentThreadOwnsWorker(wid), "delivery changed packet owner");
     require(sbufGetHeadroom(buffer) >= fixture.required_padding, "capture lost reserved chain padding");
-    const uint32_t id = GET_BE16((const uint8_t *) sbufGetRawPtr(buffer) + 4);
+    const uint32_t id = packetIdentity(sbufGetRawPtr(buffer));
     require(id > 0 && id < kPacketIds && fixture.verdicts[id] == NF_DROP, "packet published before successful DROP");
     require(sbufGetLength(buffer) == fixture.packet_lengths[id], "delivery changed packet geometry");
     fixture.delivery_ids[wid][fixture.deliveries[wid]] = id;
@@ -532,14 +693,21 @@ static capture_device_t *createReaderAt(unsigned first_queue, unsigned queues, u
     /* Mirror BringUp's finalized geometry before captureReaderOpen sizes the
      * prepared receive storage. This fixture bypasses public BringUp. */
     devicePoolUpdatePadding(device->reader_buffer_pool, getCurrentWorkerBufferPool());
-    device->reader_session =
-        deviceReaderSessionCreate(16, 1, device, deliverPacket, device->reader_buffer_pool, kDeviceFragmentPreserve);
+    device->reader_session = deviceReaderSessionCreate(
+        16,
+        kCaptureDispatchBatchCapacity,
+        device,
+        deliverPacket,
+        device->reader_buffer_pool,
+        fixture.fragment_policy != kDeviceFragmentPolicyUnset ? fixture.fragment_policy : kDeviceFragmentPreserve);
     require(device->reader_session != NULL, "reader session creation failed");
     deviceFragAffinityEnableShared(device->reader_session->frag_affinity, 0);
-    require(
-        deviceReaderSessionConfigureOutputBudget(device->reader_session, kCaptureReaderChargeLimit, packet_budget) &&
-            deviceReaderSessionEnableWorkerQueue(device->reader_session),
-        "reader budget configuration failed");
+    require(deviceReaderSessionConfigureOutputBudget(device->reader_session,
+                                                     fixture.charge_limit != 0 ? fixture.charge_limit
+                                                                               : kCaptureReaderChargeLimit,
+                                                     packet_budget) &&
+                deviceReaderSessionEnableWorkerQueue(device->reader_session),
+            "reader budget configuration failed");
     deviceReaderSessionConfigureCapacityNotify(device->reader_session, captureReaderCapacityReady, device);
     for (unsigned i = 0; i < queues; ++i)
     {
@@ -586,8 +754,9 @@ static void stopReader(capture_device_t *device)
     deviceReaderSessionEndWait(device->reader_session);
     captureReaderCloseWait(device);
     for (unsigned i = 0; i < device->queue_count; ++i)
-        require(! wioExists(fixture.loops[i], device->queues[i].fd) && fcntl(device->queues[i].fd, F_GETFD) >= 0,
-                "worker detachment closed or retained its native queue");
+        if (device->queues[i].fd >= 0)
+            require(! wioExists(fixture.loops[i], device->queues[i].fd) && fcntl(device->queues[i].fd, F_GETFD) >= 0,
+                    "worker detachment closed or retained its native queue");
 }
 
 static void destroyReader(capture_device_t *device)
@@ -599,14 +768,46 @@ static void destroyReader(capture_device_t *device)
     deviceReaderSessionUnref(device->reader_session);
     for (unsigned i = 0; i < device->queue_count; ++i)
     {
-        const int index = queueIndex(device->queues[i].fd);
-        require(index >= 0, "destroyed reader lost its queue inventory");
-        close(device->queues[i].fd);
+        const unsigned index = device->queues[i].number - kFirstQueue;
+        require(index < kWorkers, "destroyed reader lost its queue inventory");
+        if (device->queues[i].fd >= 0)
+        {
+            require(queueIndex(device->queues[i].fd) == (int) index, "native queue changed its fixture owner");
+            close(device->queues[i].fd);
+        }
         fixture.queues[index].fd = -1;
     }
     memoryFree(device->queues);
     memoryFree(device->name);
     memoryFree(device);
+}
+
+static void injectPacket(unsigned queue, unsigned id, const uint8_t *packet, unsigned packet_length)
+{
+    fixture.packet_lengths[id]                     = packet_length;
+    _Alignas(ww_max_align_t) uint8_t message[8320] = {0};
+    struct nlmsghdr                 *header        = (struct nlmsghdr *) message;
+    header->nlmsg_type                             = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
+    struct nfgenmsg *generic                       = NLMSG_DATA(header);
+    generic->version                               = NFNETLINK_V0;
+    const size_t   base                            = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(*generic)));
+    struct nfattr *attribute                       = (struct nfattr *) (void *) (message + base);
+    attribute->nfa_type                            = NFQA_PACKET_HDR;
+    attribute->nfa_len                             = NFA_LENGTH(sizeof(struct nfqnl_msg_packet_hdr));
+    struct nfqnl_msg_packet_hdr *packet_header     = NFA_DATA(attribute);
+    packet_header->packet_id                       = htonl(id);
+    packet_header->hw_protocol                     = htons(0x0800);
+    const size_t offset                            = base + NFA_ALIGN(attribute->nfa_len);
+    attribute                                      = (struct nfattr *) (void *) (message + offset);
+    attribute->nfa_type                            = NFQA_PAYLOAD;
+    attribute->nfa_len                             = NFA_LENGTH(packet_length);
+    memoryCopy(NFA_DATA(attribute), packet, packet_length);
+    header->nlmsg_len = offset + NFA_ALIGN(attribute->nfa_len);
+    require(send(fixture.queues[queue].peer, message, header->nlmsg_len, MSG_DONTWAIT) == (ssize_t) header->nlmsg_len,
+            "could not inject queue packet");
+    queue_probe_t *probe = &fixture.queues[queue];
+    require(probe->injected_packets < kPacketIds, "fixture packet inventory overflowed");
+    probe->packet_ids[probe->injected_packets++] = id;
 }
 
 static void sendPacketSized(unsigned queue, unsigned id, wid_t destination, uint8_t protocol, unsigned packet_length,
@@ -635,29 +836,7 @@ static void sendPacketSized(unsigned queue, unsigned id, wid_t destination, uint
     packet[9] = protocol;
     if (malformed)
         packet[0] = 0x40;
-    _Alignas(ww_max_align_t) uint8_t message[8320] = {0};
-    struct nlmsghdr                 *header        = (struct nlmsghdr *) message;
-    header->nlmsg_type                             = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET;
-    struct nfgenmsg *generic                       = NLMSG_DATA(header);
-    generic->version                               = NFNETLINK_V0;
-    const size_t   base                            = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(*generic)));
-    struct nfattr *attribute                       = (struct nfattr *) (void *) (message + base);
-    attribute->nfa_type                            = NFQA_PACKET_HDR;
-    attribute->nfa_len                             = NFA_LENGTH(sizeof(struct nfqnl_msg_packet_hdr));
-    struct nfqnl_msg_packet_hdr *packet_header     = NFA_DATA(attribute);
-    packet_header->packet_id                       = htonl(id);
-    packet_header->hw_protocol                     = htons(0x0800);
-    const size_t offset                            = base + NFA_ALIGN(attribute->nfa_len);
-    attribute                                      = (struct nfattr *) (void *) (message + offset);
-    attribute->nfa_type                            = NFQA_PAYLOAD;
-    attribute->nfa_len                             = NFA_LENGTH(packet_length);
-    memoryCopy(NFA_DATA(attribute), packet, packet_length);
-    header->nlmsg_len = offset + NFA_ALIGN(attribute->nfa_len);
-    require(send(fixture.queues[queue].peer, message, header->nlmsg_len, MSG_DONTWAIT) == (ssize_t) header->nlmsg_len,
-            "could not inject queue packet");
-    queue_probe_t *probe = &fixture.queues[queue];
-    require(probe->injected_packets < kPacketIds, "fixture packet inventory overflowed");
-    probe->packet_ids[probe->injected_packets++] = id;
+    injectPacket(queue, id, packet, packet_length);
 }
 
 static void sendPacketProtocol(unsigned queue, unsigned id, wid_t destination, uint8_t protocol)
@@ -668,6 +847,287 @@ static void sendPacketProtocol(unsigned queue, unsigned id, wid_t destination, u
 static void sendPacket(unsigned queue, unsigned id, wid_t destination)
 {
     sendPacketProtocol(queue, id, destination, IPPROTO_UDP);
+}
+
+static void sendFragment(unsigned id, uint16_t identification, unsigned offset, bool more, bool valid, wid_t wid)
+{
+    uint8_t packet[84] = {0x45, 0, 0, 0, 0, 0, 0, 0, 64, IPPROTO_UDP};
+    require(id > 0 && id < 256, "fragment fixture tag exceeded its TOS field");
+    packet[1] = (uint8_t) id;
+    PUT_BE16(packet + 2, sizeof(packet));
+    PUT_BE16(packet + 4, identification);
+    PUT_BE32(packet + 12, UINT32_C(0x0a000001));
+    PUT_BE32(packet + 16, UINT32_C(0x0a000002));
+    PUT_BE16(packet + 22, 443);
+    PUT_BE16(packet + 24, sizeof(packet) - 20);
+    wid_t selected = kWorkers;
+    for (unsigned port = 1; port < 65536; ++port)
+    {
+        PUT_BE16(packet + 20, port);
+        require(deviceFlowAffineWID(packet, sizeof(packet), &selected), "fragment tuple hashing failed");
+        if (selected == wid)
+            break;
+    }
+    require(selected == wid, "could not choose the fragment destination");
+    PUT_BE16(packet + 6, offset | (more ? 0x2000U : 0U));
+    uint32_t checksum = 0;
+    for (unsigned i = 0; i < 20; i += 2)
+        checksum += GET_BE16(packet + i);
+    while (checksum >> 16)
+        checksum = (checksum & UINT32_C(0xffff)) + (checksum >> 16);
+    PUT_BE16(packet + 10, (uint16_t) ~checksum);
+    if (! valid)
+        packet[10] ^= 1;
+    injectPacket(0, id, packet, sizeof(packet));
+}
+
+static void requireAcceptedPosts(unsigned packets, wid_t destination)
+{
+    unsigned delivered = 0;
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+    {
+        const post_probe_t *post = &fixture.posts[i];
+        require(post->result == kDeviceReaderPostAccepted && post->wid == destination,
+                "available dispatch batch was refused or changed its worker");
+        for (unsigned j = 0; j < post->count; ++j)
+            require(post->ids[j] == ++delivered, "dispatch collection changed native record order");
+    }
+    require(delivered == packets && fixture.offered == packets, "dispatch collection lost or re-offered input");
+}
+
+static void testDispatchBatchBoundaries(unsigned packets)
+{
+    fixtureSetup();
+    fixture.require_native_flush = true;
+    capture_device_t *device     = createReader(1, 512);
+    for (unsigned id = 1; id <= packets; ++id)
+        sendPacket(0, id, 1);
+    require(startReader(device), "dispatch-boundary reader activation failed");
+    runMessage(0);
+    require(fixture.post_count == (packets + 31) / 32 && fixture.deliveries[1] == 0,
+            "capture posted per packet or retained a final partial group");
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+        require(fixture.posts[i].count == min(32U, packets - i * 32U),
+                "ordinary dispatch did not use the bounded 32-packet prefixes");
+    requireAcceptedPosts(packets, 1);
+    runMessages();
+    require(fixture.deliveries[1] == packets && fixture.shutdown_calls == 0,
+            "bounded dispatch messages lost delivery or failed capture");
+    for (unsigned i = 0; i < packets; ++i)
+        require(fixture.delivery_ids[1][i] == i + 1, "bounded dispatch messages changed FIFO order");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testContiguousDispatchDestinations(void)
+{
+    fixtureSetup();
+    capture_device_t *device         = createReader(1, 512);
+    const wid_t       destinations[] = {0, 0, 1, 1, 1, 0, 0, 1, 0, 0};
+    const unsigned    counts[]       = {2, 3, 2, 1, 2};
+    const wid_t       groups[]       = {0, 1, 0, 1, 0};
+    for (unsigned i = 0; i < ARRAY_SIZE(destinations); ++i)
+        sendPacket(0, i + 1, destinations[i]);
+    require(startReader(device), "destination-group reader activation failed");
+    runMessage(0);
+    require(fixture.post_count == ARRAY_SIZE(counts), "capture sorted destinations or failed to combine neighbors");
+    unsigned first = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(counts); ++i)
+    {
+        require(fixture.posts[i].count == counts[i] && fixture.posts[i].wid == groups[i] &&
+                    fixture.posts[i].result == kDeviceReaderPostAccepted,
+                "capture changed a contiguous destination group");
+        for (unsigned j = 0; j < counts[i]; ++j)
+            require(fixture.posts[i].ids[j] == ++first, "capture sorted a later destination ahead of native input");
+    }
+    runMessages();
+    unsigned indexes[kWorkers] = {0};
+    for (unsigned i = 0; i < ARRAY_SIZE(destinations); ++i)
+    {
+        const wid_t wid = destinations[i];
+        require(fixture.delivery_ids[wid][indexes[wid]++] == i + 1, "destination FIFO reordered one flow");
+    }
+    require(fixture.offered == ARRAY_SIZE(destinations), "destination grouping repeated a fragment offer");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testStaticDispatchLimits(unsigned packet_limit, unsigned charge_packets)
+{
+    fixtureSetup();
+    if (charge_packets != 0)
+    {
+        buffer_pool_fit_t fit;
+        require(bufferpoolQueryBestFit(fixture.pools[0], kNetfilterReadBufferSize, 0, &fit),
+                "could not query the receive allocation charge");
+        fixture.charge_limit = charge_packets * fit.allocation_charge;
+    }
+    capture_device_t *device  = createReader(1, packet_limit);
+    const unsigned    packets = 9;
+    const unsigned    limit   = min(packet_limit, charge_packets != 0 ? charge_packets : 32U);
+    for (unsigned id = 1; id <= packets; ++id)
+        sendPacket(0, id, 1);
+    require(startReader(device), "static-limit reader activation failed");
+    runMessage(0);
+    require(fixture.posts[0].count == limit && fixture.posts[0].result == kDeviceReaderPostAccepted,
+            "capture did not clip its first group to the configured static limits");
+    runMessages();
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+        require(fixture.posts[i].count <= limit, "capture retried a group larger than the static output budget");
+    require(fixture.deliveries[1] == packets && fixture.offered == packets &&
+                atomicLoadRelaxed(&device->reader_session->output_packets) == 0 &&
+                atomicLoadRelaxed(&device->reader_session->output_charge) == 0,
+            "static-limit grouping stranded a suffix or output credit");
+    for (unsigned i = 0; i < packets; ++i)
+        require(fixture.delivery_ids[1][i] == i + 1, "static-limit resume changed input order");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void requirePostedOrder(const unsigned *ids, unsigned count, wid_t wid)
+{
+    unsigned first = 0;
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+    {
+        const post_probe_t *post = &fixture.posts[i];
+        require(post->wid == wid, "fragment retry changed the chosen worker");
+        if (post->result != kDeviceReaderPostAccepted)
+            continue;
+        for (unsigned j = 0; j < post->count; ++j)
+        {
+            require(first < count && post->ids[j] == ids[first], "fragment barrier changed publication order");
+            ++first;
+        }
+    }
+    require(first == count && fixture.deliveries[wid] == count, "fragment barrier stranded an output");
+    for (unsigned i = 0; i < count; ++i)
+        require(fixture.delivery_ids[wid][i] == ids[i], "fragment barrier changed destination FIFO order");
+}
+
+static void testZeroOutputFragmentBarrier(bool invalid)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, 512);
+    sendPacket(0, 1, 1);
+    sendPacket(0, 2, 1);
+    sendFragment(3, 100, 8, false, ! invalid, 1);
+    sendPacket(0, 4, 1);
+    sendPacket(0, 5, 1);
+    require(startReader(device), "zero-output fragment reader activation failed");
+    runMessage(0);
+    require(fixture.post_count == 2 && fixture.posts[0].count == 2 && fixture.posts[1].count == 2 &&
+                fixture.offer_actions[3] == (invalid ? kDeviceFragAffinityConsumedDrop : kDeviceFragAffinityStaged),
+            "zero-output fragment result failed to split ordinary collection");
+    runMessages();
+    const unsigned ids[] = {1, 2, 4, 5};
+    requirePostedOrder(ids, ARRAY_SIZE(ids), 1);
+    require(fixture.offered == 5 && fixture.verdicts[3] == NF_DROP, "zero-output barrier repeated or lost its record");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testFragmentReleaseBarrier(unsigned budget, bool stopping)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, budget);
+    fixture.track_buffers    = stopping;
+    sendFragment(1, 100, 8, true, true, 1);
+    sendFragment(2, 100, 16, false, true, 1);
+    sendPacket(0, 3, 1);
+    sendPacket(0, 4, 1);
+    sendFragment(5, 100, 0, true, true, 1);
+    sendPacket(0, 6, 1);
+    sendPacket(0, 7, 1);
+    require(startReader(device), "fragment-release reader activation failed");
+    runMessage(0);
+    require(fixture.offer_actions[1] == kDeviceFragAffinityStaged &&
+                fixture.offer_actions[2] == kDeviceFragAffinityStaged &&
+                fixture.offer_actions[5] == kDeviceFragAffinityDispatch && fixture.posts[0].count == 2 &&
+                fixture.posts[0].ids[0] == 3 && fixture.posts[0].ids[1] == 4 && fixture.posts[1].count == 3 &&
+                fixture.posts[1].ids[0] == 1 && fixture.posts[1].ids[1] == 2 && fixture.posts[1].ids[2] == 5,
+            "released tails did not remain one ordered group behind older ordinary packets");
+    if (budget == 3)
+        require(fixture.offered == 5 && fixture.post_count == 4 &&
+                    fixture.posts[1].result == kDeviceReaderPostCapacity && fixture.posts[2].count == 1 &&
+                    fixture.posts[2].result == kDeviceReaderPostAccepted && fixture.posts[3].count == 1 &&
+                    fixture.posts[3].result == kDeviceReaderPostCapacity,
+                "blocked fragment group was overwritten by a later record or failed scalar fallback");
+    if (stopping)
+    {
+        destroyReader(device);
+        cancelMessages();
+        require(fixture.buffer_count == 5 && fixture.deliveries[0] == 0 && fixture.deliveries[1] == 0,
+                "stop published a pending fragment-release group");
+        for (unsigned i = 0; i < fixture.buffer_count; ++i)
+            require(fixture.buffers[i].destroys == 1, "stop leaked a staged, collected or pending fragment buffer");
+    }
+    else
+    {
+        runMessages();
+        const unsigned ids[] = {3, 4, 1, 2, 5, 6, 7};
+        requirePostedOrder(ids, ARRAY_SIZE(ids), 1);
+        require(fixture.offered == 7 && atomicLoadRelaxed(&device->reader_session->output_packets) == 0 &&
+                    atomicLoadRelaxed(&device->reader_session->output_charge) == 0,
+                "fragment-release resume repeated an offer or retained output credits");
+        destroyReader(device);
+    }
+    require(fixture.queues[0].verdicts == 7, "fragment cleanup repeated or lost a committed verdict");
+    fixtureTeardown();
+}
+
+static void testFragmentReleaseKeepsDestination(void)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, 2);
+    sendFragment(1, 100, 8, false, true, 1);
+    sendPacket(0, 2, 0);
+    sendFragment(3, 100, 0, true, true, 1);
+    require(startReader(device), "mixed-destination fragment reader activation failed");
+    runMessages();
+
+    /* The older ordinary packet occupies one credit when the two fragments
+     * first try to post. Both fragments must keep their destination on retry. */
+    require(fixture.post_count >= 2 && fixture.posts[1].count == 2 &&
+                fixture.posts[1].result == kDeviceReaderPostCapacity && fixture.posts[1].wid == 1,
+            "fragment-release group did not reach its selected worker under capacity pressure");
+    require(fixture.deliveries[0] == 1 && fixture.delivery_ids[0][0] == 2 && fixture.deliveries[1] == 2 &&
+                fixture.delivery_ids[1][0] == 1 && fixture.delivery_ids[1][1] == 3,
+            "fragment release reused the ordinary destination or lost its release order");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testReassembledFragmentBarrier(unsigned budget)
+{
+    fixtureSetup();
+    fixture.fragment_policy  = kDeviceFragmentReassemble;
+    capture_device_t *device = createReader(1, budget);
+    sendPacket(0, 1, 1);
+    sendPacket(0, 2, 1);
+    sendFragment(3, 100, 0, true, true, 1);
+    sendPacket(0, 4, 1);
+    sendFragment(5, 100, 8, false, true, 1);
+    fixture.packet_lengths[3] = 148;
+    sendPacket(0, 6, 1);
+    sendPacket(0, 7, 1);
+    require(startReader(device), "reassembly-barrier reader activation failed");
+    runMessage(0);
+    require(fixture.offer_actions[3] == kDeviceFragAffinityStaged &&
+                fixture.offer_actions[5] == kDeviceFragAffinityComplete && fixture.posts[0].count == 2 &&
+                fixture.posts[1].count == 1 && fixture.posts[1].ids[0] == 4 && fixture.posts[2].count == 1 &&
+                fixture.posts[2].ids[0] == 3 && fixture.posts[2].wid == 1,
+            "reassembled packet merged across its fragment-result barrier or changed ordinary placement");
+    if (budget == 3)
+        require(fixture.offered == 5 && fixture.posts[2].result == kDeviceReaderPostCapacity,
+                "blocked reassembly result allowed the next record to overwrite pending storage");
+    runMessages();
+    const unsigned ids[] = {1, 2, 4, 3, 6, 7};
+    requirePostedOrder(ids, ARRAY_SIZE(ids), 1);
+    require(fixture.offered == 7 && atomicLoadRelaxed(&device->reader_session->output_packets) == 0 &&
+                atomicLoadRelaxed(&device->reader_session->output_charge) == 0,
+            "reassembly barrier repeated an offer or retained output credits");
+    destroyReader(device);
+    fixtureTeardown();
 }
 
 static void testReceiveProcessing(unsigned queues)
@@ -788,6 +1248,10 @@ static void testShortReceiveBatch(void)
     require(fixture.queues[0].largest_read == packets && fixture.queues[0].largest_verdict_batch == packets &&
                 fixture.queues[0].verdict_batches == 1,
             "available packets did not share receive and explicit-verdict syscalls");
+    require(fixture.post_count == 1 && fixture.posts[0].count == packets &&
+                fixture.posts[0].result == kDeviceReaderPostAccepted,
+            "19 ready same-target packets did not share one dispatch message");
+    requireAcceptedPosts(packets, 0);
     for (unsigned i = 0; i < packets; ++i)
         require(fixture.delivery_ids[0][i] == i + 1, "short receive batch changed packet order");
     destroyReader(device);
@@ -807,6 +1271,11 @@ static void testByteBoundedReadiness(void)
     require(fixture.deliveries[0] > 0 && fixture.deliveries[0] < packets &&
                 fixture.deliveries[0] * length < 256U * 1024U + length,
             "large native batch ignored its per-callback byte budget");
+    require(fixture.post_count > 0 && fixture.posts[fixture.post_count - 1].count < 32,
+            "byte-budget exit retained its final partial ordinary group");
+    requireAcceptedPosts(fixture.offered, 0);
+    require(atomicLoadRelaxed(&device->reader_session->output_packets) == fixture.offered - fixture.deliveries[0],
+            "byte-budget delivery lost credit for its accepted but undelivered suffix");
     runMessages();
     require(fixture.deliveries[0] == packets && fixture.shutdown_calls == 0,
             "byte-budget continuation stranded an already received batch without another readiness edge");
@@ -831,6 +1300,9 @@ static void testPartialVerdictBatch(bool stopping, bool cumulative_suffix)
     require(queue->read_packets == 6 && queue->verdicts == 2 && fixture.deliveries[0] == 2 &&
                 queue->io->events == WW_WRITE,
             "partial verdict completion published its unsent suffix or lost writable interest");
+    require(fixture.post_count == 1 && fixture.posts[0].count == 2 &&
+                fixture.posts[0].result == kDeviceReaderPostAccepted,
+            "verdict EAGAIN failed to flush exactly the committed ordinary prefix");
     for (unsigned id = 3; id <= 6; ++id)
         require(fixture.verdicts[id] == UINT32_MAX, "unsent verdict suffix was marked committed");
     device->queues[0].batch_verdicts = cumulative_suffix;
@@ -898,6 +1370,7 @@ static void testPartialVerdictCapacityResume(void)
 static void testPendingVerdictWithFullFifo(bool stopping, bool deadline)
 {
     fixtureSetup();
+    fixture.track_buffers    = stopping || deadline;
     capture_device_t *device = createReader(1, 1);
     queue_probe_t    *queue  = &fixture.queues[0];
     require(startReader(device), "full-FIFO verdict reader activation failed");
@@ -964,6 +1437,16 @@ static void testPendingVerdictWithFullFifo(bool stopping, bool deadline)
             require(fixture.delivery_ids[1][i] == i + 1 && fixture.verdicts[i + 1] == NF_DROP,
                     "full-FIFO verdict recovery reordered packets or changed their ownership");
     }
+    if (stopping || deadline)
+    {
+        require(fixture.buffer_count >= 2, "stopped full-FIFO case did not retain private collector storage");
+        for (unsigned i = 0; i < fixture.buffer_count; ++i)
+            require(fixture.buffers[i].destroys == 1, "stop/fatal cleanup leaked accepted or private output");
+        /* Inactive coordinator receive can reuse a retired private allocation
+         * for new scratch. Stop observing that old lifetime before scratch dies. */
+        fixture.buffer_count  = 0;
+        fixture.track_buffers = false;
+    }
     destroyReader(device);
     fixtureTeardown();
 }
@@ -1006,6 +1489,30 @@ static void testInterruptedBatch(bool receive, bool stopping)
         require(fixture.verdicts[id] == (stopping ? NF_ACCEPT : NF_DROP),
                 "interrupted batch continuation changed verdict ownership");
     require(fixture.shutdown_calls == 0, "interrupted batch requested shutdown");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testReadyBatchThenInterrupted(void)
+{
+    fixtureSetup();
+    fixture.require_native_flush = true;
+    capture_device_t *device     = createReader(1, 512);
+    queue_probe_t    *queue      = &fixture.queues[0];
+    queue->read_error            = EINTR;
+    queue->read_errors           = kCaptureInterruptedRetryBudget;
+    queue->read_error_after      = 5;
+    for (unsigned id = 1; id <= 5; ++id)
+        sendPacket(0, id, 0);
+    require(startReader(device), "post-batch EINTR reader activation failed");
+    runMessage(0);
+    require(fixture.post_count == 1 && fixture.posts[0].count == 5 && fixture.deliveries[0] == 5 &&
+                queue->reads == 1 + kCaptureInterruptedRetryBudget && fixture.message_count == 2,
+            "receive EINTR yield lost the earlier partial group or its receive continuation");
+    runMessages();
+    requireAcceptedPosts(5, 0);
+    require(queue->io->events == WW_READ && fixture.shutdown_calls == 0,
+            "interrupted receive continuation did not restore ordinary readiness");
     destroyReader(device);
     fixtureTeardown();
 }
@@ -1103,6 +1610,7 @@ static void invokeStoredReady(void *context)
 static void testUnrecoverableReceiveBatch(void)
 {
     fixtureSetup();
+    fixture.track_buffers            = true;
     capture_device_t *device         = createReader(1, 512);
     queue_probe_t    *queue          = &fixture.queues[0];
     device->queues[0].batch_verdicts = true;
@@ -1128,6 +1636,10 @@ static void testUnrecoverableReceiveBatch(void)
     require(captureLifecycleLoad(&device->lifecycle) == kCaptureLifecycleFailed && fixture.shutdown_calls == 1 &&
                 ! capturedeviceIsUp(device) && queue->io->events == 0,
             "unrecoverable envelope did not fail capture once and disable native readiness");
+    require(fixture.post_count == 0 && fixture.buffer_count == 4,
+            "fatal native batch published a late flush or lost private collected neighbors");
+    for (unsigned i = 0; i < fixture.buffer_count; ++i)
+        require(fixture.buffers[i].destroys == 1, "fatal native batch retained a private ordinary buffer");
     runMessages();
     require(fixture.deliveries[0] == 0 && fixture.deliveries[1] == 0 &&
                 atomicLoadRelaxed(&device->reader_session->output_packets) == 0,
@@ -1282,7 +1794,7 @@ static void testActiveStartupCommandService(bool limited_capacity)
     atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
     capture_device_t *device = createReader(1, limited_capacity ? 1 : 512);
     require(startReader(device), "startup service could not queue worker activation");
-    const unsigned packets = limited_capacity ? 3 : 1;
+    const unsigned packets = 3;
     for (unsigned id = 1; id <= packets; ++id)
         sendPacket(0, id, 1);
 
@@ -1293,13 +1805,21 @@ static void testActiveStartupCommandService(bool limited_capacity)
     const proc_command_options_t options = {.timeout_ms = 1000, .terminate_grace_ms = 100, .max_output_bytes = 64};
     proc_command_result_t        result;
     fixture.coordinator  = true;
+    testWorkerUnbindWID();
     const bool completed = procRunArgvWithDeadline("/bin/true", argv, &options, &result);
+    testWorkerBindWID(0);
     fixture.coordinator  = false;
     require(completed, "startup registry command failed");
     procCommandResultDrop(&result);
     require(fixture.verdicts[1] == NF_DROP && fixture.deliveries[1] == 0 && fixture.queues[0].io == NULL &&
-                fixture.message_count == 2 && atomicLoadRelaxed(&device->reader_session->output_packets) == 1,
+                fixture.message_count == 2 &&
+                atomicLoadRelaxed(&device->reader_session->output_packets) == (limited_capacity ? 1U : packets),
             "active startup service bypassed capture or delivered before worker activation");
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+        require(fixture.posts[i].count == 1 && fixture.posts[i].coordinator,
+                "coordinator ordinary service retained a group across scalar passes");
+    if (! limited_capacity)
+        require(fixture.post_count == packets, "coordinator failed to flush each scalar record immediately");
     if (limited_capacity)
         require(fixture.queues[0].read_packets >= 2 && fixture.queues[0].read_packets <= packets &&
                     fixture.verdicts[2] == NF_DROP,
@@ -1346,6 +1866,257 @@ static void testPendingVerdict(bool stopping)
     }
     require(fixture.shutdown_calls == 0, "normal verdict backpressure or stop requested shutdown");
     destroyReader(device);
+    fixtureTeardown();
+}
+
+static void holdOutputCredits(device_reader_session_t *session, unsigned packets)
+{
+    fixture.held_charge  = packets;
+    fixture.held_packets = packets;
+    require(deviceReaderSessionTryReserveWork(session, fixture.held_charge, packets),
+            "could not hold independent output credits");
+}
+
+static void releaseOutputCredits(device_reader_session_t *session)
+{
+    if (fixture.held_packets != 0)
+    {
+        deviceReaderSessionReleaseWork(session, fixture.held_charge, fixture.held_packets);
+        fixture.held_charge  = 0;
+        fixture.held_packets = 0;
+    }
+}
+
+static void testActiveForeignWakeRefusal(bool scalar)
+{
+    fixtureSetup();
+    capture_device_t *device        = createReader(1, 3);
+    const wid_t       remaining_wid = scalar ? 1 : 0;
+    if (scalar)
+        holdOutputCredits(device->reader_session, 1);
+    fixture.track_buffers = true;
+    sendPacket(0, 1, 1);
+    sendPacket(0, 2, remaining_wid);
+    sendPacket(0, 3, remaining_wid);
+    require(startReader(device), "foreign wake refusal fixture failed to start");
+
+    /* Reject the first destination wake after activation. In the scalar case
+     * the three-packet group cannot fit, but each remaining packet can. */
+    fixture.reject_post = 1;
+    runMessages();
+    if (scalar)
+        require(fixture.post_count > 0 && fixture.posts[0].count == 3 &&
+                    fixture.posts[0].result == kDeviceReaderPostCapacity,
+                "foreign wake refusal fixture did not take the scalar fallback");
+    const unsigned refused = scalar ? 1 : 0;
+    require(fixture.post_count > refused && fixture.posts[refused].result == kDeviceReaderPostClosed &&
+                fixture.posts[refused].wid == 1 && fixture.posts[refused].count == 1 &&
+                fixture.posts[refused].ids[0] == 1,
+            "foreign wake refusal did not consume the first packet");
+    require(fixture.queues[0].largest_read == 3 && fixture.queues[0].verdicts == 3 && fixture.verdicts[1] == NF_DROP &&
+                fixture.verdicts[2] == NF_DROP && fixture.verdicts[3] == NF_DROP,
+            "foreign wake refusal lost or changed a committed native verdict");
+    require(fixture.deliveries[remaining_wid] == 2 && fixture.deliveries[1 - remaining_wid] == 0 &&
+                fixture.delivery_ids[remaining_wid][0] == 2 && fixture.delivery_ids[remaining_wid][1] == 3,
+            "foreign wake refusal lost or reordered the already-read unsubmitted packets");
+    require(fixture.buffer_count == 3 && fixture.buffers[0].destroys == 1 && fixture.shutdown_calls == 0 &&
+                captureLifecycleLoad(&device->lifecycle) == kCaptureLifecycleUp,
+            "foreign wake refusal did not settle the rejected buffer with capture still active");
+    fixture.track_buffers = false;
+    fixture.buffer_count  = 0;
+    releaseOutputCredits(device->reader_session);
+    require(atomicLoadRelaxed(&device->reader_session->output_packets) == 0 &&
+                atomicLoadRelaxed(&device->reader_session->output_charge) == 0,
+            "foreign wake refusal leaked packet or allocation credits");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void requireScalarRetryOrder(unsigned packets, wid_t destination)
+{
+    unsigned accepted         = 0;
+    unsigned grouped_refusals = 0;
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+    {
+        const post_probe_t *post = &fixture.posts[i];
+        require(post->wid == destination, "capacity retry selected another destination");
+        if (post->count > 1)
+        {
+            require(i == 0 && post->result == kDeviceReaderPostCapacity, "retained suffix repeated grouped admission");
+            ++grouped_refusals;
+        }
+        else if (post->result == kDeviceReaderPostAccepted)
+            require(post->ids[0] == ++accepted, "scalar capacity recovery changed retained packet order");
+    }
+    require(grouped_refusals == 1 && accepted == packets, "scalar recovery lost a grouped suffix");
+}
+
+static void testGroupedCapacityFallback(unsigned available)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, 8);
+    holdOutputCredits(device->reader_session, 8 - available);
+    for (unsigned id = 1; id <= 8; ++id)
+        sendPacket(0, id, 1);
+    require(startReader(device), "group-capacity reader activation failed");
+    runMessage(0);
+    require(fixture.post_count == 2 + available && fixture.posts[0].count == 8 &&
+                fixture.posts[0].result == kDeviceReaderPostCapacity && fixture.posts[1].count == 1 &&
+                fixture.posts[1].result == (available ? kDeviceReaderPostAccepted : kDeviceReaderPostCapacity) &&
+                fixture.queues[0].io->events == 0 && atomicLoadRelaxed(&device->reader_session->output_packets) == 8,
+            "group refusal did not consume one available credit or stop after its first failed singleton");
+    const unsigned reads = fixture.queues[0].reads;
+    for (unsigned retry = 0; retry < 2; ++retry)
+    {
+        const unsigned message  = fixture.message_count;
+        const unsigned attempts = fixture.post_count;
+        captureReaderCapacityReady(device);
+        require(fixture.message_count == message + 1, "blocked scalar suffix lost its capacity notification");
+        runMessage(message);
+        require(fixture.post_count == attempts + 1 && fixture.posts[attempts].count == 1 &&
+                    fixture.posts[attempts].result == kDeviceReaderPostCapacity && fixture.queues[0].reads == reads,
+                "scalar retry spun, reconstructed a group or consumed more native input while full");
+    }
+    releaseOutputCredits(device->reader_session);
+    runMessages();
+    requireScalarRetryOrder(8, 1);
+    require(fixture.deliveries[1] == 8 && fixture.offered == 8 && fixture.queues[0].io->events == WW_READ &&
+                atomicLoadRelaxed(&device->reader_session->output_packets) == 0 &&
+                atomicLoadRelaxed(&device->reader_session->output_charge) == 0,
+            "grouped-capacity recovery stranded private output, credits or read interest");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testGroupedCapacityNotificationRace(bool scalar)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, 8);
+    holdOutputCredits(device->reader_session, 8);
+    fixture.release_on_scalar_capacity = scalar;
+    fixture.release_on_group_capacity  = ! scalar;
+    for (unsigned id = 1; id <= 8; ++id)
+        sendPacket(0, id, 1);
+    require(startReader(device), "capacity-race reader activation failed");
+    runMessage(0);
+    require(fixture.capacity_hooks == 1 && fixture.message_count >= 2 && fixture.messages[1].wid == 0,
+            "credit release before Capacity returned missed the published lane waiter");
+    if (scalar)
+        require(fixture.post_count == 2 && fixture.posts[1].result == kDeviceReaderPostCapacity,
+                "zero-credit singleton failure was retried immediately instead of yielding");
+    runMessages();
+    requireScalarRetryOrder(8, 1);
+    require(fixture.deliveries[1] == 8 && fixture.offered == 8 && fixture.shutdown_calls == 0 &&
+                atomicLoadRelaxed(&device->reader_session->output_packets) == 0,
+            "capacity-return race stranded the persistent scalar suffix");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testOpaqueRetryKeepsDestination(void)
+{
+    fixtureSetup();
+    capture_device_t *device = createReaderAt(0, 1, 1, kDeviceOpaqueFlowSpread);
+    holdOutputCredits(device->reader_session, 1);
+    for (unsigned id = 1; id <= 6; ++id)
+        sendPacketProtocol(0, id, 0, IPPROTO_ICMP);
+    require(startReader(device), "opaque retry reader activation failed");
+    runMessage(0);
+    require(fixture.offered == 2 && atomicLoadU32Relaxed(&device->reader_session->distribution_next) == 2 &&
+                fixture.posts[0].count == 1 && fixture.posts[0].result == kDeviceReaderPostCapacity,
+            "opaque retry did not retain the first selected destination and pending next record");
+    for (unsigned retry = 0; retry < 2; ++retry)
+    {
+        const unsigned message = fixture.message_count;
+        captureReaderCapacityReady(device);
+        require(fixture.message_count == message + 1, "opaque capacity wait omitted its owner continuation");
+        runMessage(message);
+        require(fixture.offered == 2 && atomicLoadU32Relaxed(&device->reader_session->distribution_next) == 2,
+                "capacity retry selected an opaque destination more than once");
+    }
+    releaseOutputCredits(device->reader_session);
+    runMessages();
+    for (unsigned i = 0; i < fixture.post_count; ++i)
+        require(fixture.posts[i].count == 1 && fixture.posts[i].wid == (fixture.posts[i].ids[0] - 1) % kWorkers,
+                "opaque retry changed its already selected worker or sorted alternating destinations");
+    require(fixture.offered == 6 && atomicLoadU32Relaxed(&device->reader_session->distribution_next) == 6 &&
+                fixture.deliveries[0] == 3 && fixture.deliveries[1] == 3 &&
+                atomicLoadRelaxed(&device->reader_session->output_packets) == 0,
+            "opaque retry lost input or reselected a retained packet");
+    for (unsigned i = 0; i < 3; ++i)
+        require(fixture.delivery_ids[0][i] == i * 2 + 1 && fixture.delivery_ids[1][i] == i * 2 + 2,
+                "opaque retry reordered its destination FIFO");
+    destroyReader(device);
+    fixtureTeardown();
+}
+
+static void testCoordinatorFailureDiscardsOtherLane(void)
+{
+    fixtureSetup();
+    atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
+    capture_device_t *device = createReader(kWorkers, 1);
+    holdOutputCredits(device->reader_session, 1);
+    fixture.track_buffers = true;
+    sendPacket(0, 1, 0);
+    require(startReader(device), "two-lane coordinator reader activation failed");
+    fixture.coordinator = true;
+    testWorkerUnbindWID();
+    ww_startup_context_t startup;
+    wwStartupContextBegin(&startup);
+    captureReaderService(device);
+    require(fixture.verdicts[1] == NF_DROP && fixture.offered == 1 && fixture.buffer_count == 1 &&
+                fixture.buffers[0].destroys == 0 && fixture.post_count != 0 &&
+                fixture.posts[0].result == kDeviceReaderPostCapacity,
+            "coordinator did not retain the first lane's committed private DROP");
+    sendPacket(0, 2, 0);
+    sendPacket(0, 3, 0);
+    const uint8_t invalid_envelope = 0;
+    require(send(fixture.queues[1].peer, &invalid_envelope, sizeof(invalid_envelope), MSG_DONTWAIT) ==
+                (ssize_t) sizeof(invalid_envelope),
+            "could not inject the other coordinator lane's fatal envelope");
+    captureReaderService(device);
+    const ww_startup_result_t result = wwStartupContextEnd(&startup);
+    testWorkerBindWID(0);
+    fixture.coordinator = false;
+    require(! wwStartupSucceeded(result) && captureLifecycleLoad(&device->lifecycle) == kCaptureLifecycleFailed &&
+                device->queues[0].fd >= 0 && device->queues[1].fd < 0 && ! device->queue_restartable,
+            "fatal coordinator peer did not fail capture and close only its own queue");
+    require(fixture.verdicts[1] == NF_DROP && fixture.verdicts[2] == NF_ACCEPT && fixture.verdicts[3] == NF_ACCEPT &&
+                fixture.queues[0].verdicts == 3 && fixture.offered == 1 && fixture.buffers[0].destroys == 1 &&
+                fixture.deliveries[0] == 0 && fixture.deliveries[1] == 0,
+            "inactive coordinator retained private DROP storage or published/re-dropped residual input");
+    /* The inactive receive scratch may reuse the retired allocation's address.
+     * Its new lifetime begins after the exact private-buffer destruction above. */
+    fixture.track_buffers = false;
+    fixture.buffer_count  = 0;
+    releaseOutputCredits(device->reader_session);
+    destroyReader(device);
+    cancelMessages();
+    fixtureTeardown();
+}
+
+static void testCloseDuringGroupedFallback(void)
+{
+    fixtureSetup();
+    capture_device_t *device = createReader(1, 8);
+    holdOutputCredits(device->reader_session, 8);
+    fixture.track_buffers           = true;
+    fixture.close_on_group_capacity = true;
+    for (unsigned id = 1; id <= 8; ++id)
+        sendPacket(0, id, 1);
+    require(startReader(device), "group-close reader activation failed");
+    runMessage(0);
+    require(fixture.capacity_hooks == 1 && fixture.posts[0].count == 8 &&
+                fixture.posts[0].result == kDeviceReaderPostCapacity && fixture.post_count >= 2 &&
+                fixture.posts[1].count == 1 && fixture.posts[1].result == kDeviceReaderPostClosed,
+            "closure between grouped refusal and scalar retry lost the Closed ownership contract");
+    releaseOutputCredits(device->reader_session);
+    destroyReader(device);
+    cancelMessages();
+    require(fixture.buffer_count == 8 && fixture.deliveries[0] == 0 && fixture.deliveries[1] == 0,
+            "group-close fixture lost its private batch or published after closure");
+    for (unsigned i = 0; i < fixture.buffer_count; ++i)
+        require(fixture.buffers[i].destroys == 1, "group-close cleanup leaked a private collector buffer");
     fixtureTeardown();
 }
 
@@ -1678,6 +2449,23 @@ int main(void)
     testReceiveProcessing(1);
     testReceiveProcessing(kWorkers);
     testShortReceiveBatch();
+    testDispatchBatchBoundaries(1);
+    testDispatchBatchBoundaries(31);
+    testDispatchBatchBoundaries(32);
+    testDispatchBatchBoundaries(33);
+    testDispatchBatchBoundaries(95);
+    testContiguousDispatchDestinations();
+    testStaticDispatchLimits(1, 0);
+    testStaticDispatchLimits(3, 0);
+    testStaticDispatchLimits(512, 2);
+    testZeroOutputFragmentBarrier(false);
+    testZeroOutputFragmentBarrier(true);
+    testFragmentReleaseBarrier(512, false);
+    testFragmentReleaseBarrier(3, false);
+    testFragmentReleaseBarrier(3, true);
+    testFragmentReleaseKeepsDestination();
+    testReassembledFragmentBarrier(512);
+    testReassembledFragmentBarrier(3);
     testBoundedReadiness();
     testByteBoundedReadiness();
     testPartialVerdictCapacityResume();
@@ -1692,6 +2480,7 @@ int main(void)
     testInterruptedBatch(true, true);
     testInterruptedBatch(false, false);
     testInterruptedBatch(false, true);
+    testReadyBatchThenInterrupted();
     testMixedReceiveBatch(false);
     testMixedReceiveBatch(true);
     testMixedStaleVerdicts(false);
@@ -1706,6 +2495,15 @@ int main(void)
     testActiveStartupCommandService(true);
     testPendingVerdict(false);
     testPendingVerdict(true);
+    testActiveForeignWakeRefusal(false);
+    testActiveForeignWakeRefusal(true);
+    testGroupedCapacityFallback(0);
+    testGroupedCapacityFallback(1);
+    testGroupedCapacityNotificationRace(false);
+    testGroupedCapacityNotificationRace(true);
+    testOpaqueRetryKeepsDestination();
+    testCoordinatorFailureDiscardsOtherLane();
+    testCloseDuringGroupedFallback();
     testCapacityResume();
     testStopCapacityBatch();
     testActivationRefusalAndLateCancel();

@@ -313,6 +313,9 @@
       ${CMAKE_SOURCE_DIR}/ww/devices/capture/capture_linux_rules.c)
   target_link_libraries(capture_linux_reader_test PRIVATE ww_test_support)
     target_link_options(capture_linux_reader_test PRIVATE
+      "-Wl,--wrap=deviceReaderSessionTryPost"
+      "-Wl,--wrap=deviceFragAffinityOffer"
+      "-Wl,--wrap=sbufDestroy"
       "-Wl,--wrap=pthread_create"
       "-Wl,--wrap=recvmsg"
       "-Wl,--wrap=recvmmsg"

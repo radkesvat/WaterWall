@@ -89,6 +89,7 @@ enum
     kCaptureInspectionMaxOutputBytes = 1024 * 1024,
 
     kCaptureDiscardReportIntervalMs = 1000,
+    kCaptureDispatchBatchCapacity   = 32,
     kCaptureReaderPacketLimit       = 512,
     kCaptureReaderChargeLimit       = 8 * 1024 * 1024,
 

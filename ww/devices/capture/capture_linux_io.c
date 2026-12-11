@@ -29,9 +29,18 @@ typedef struct capture_worker_reader_s
     uint64_t                     verdict_deadline_us;
     int                          receive_error;
     sbuf_t                      *pending_bufs[kDeviceFragAffinityMaxStagedPerEntry + 1];
-    wid_t                        pending_wids[kDeviceFragAffinityMaxStagedPerEntry + 1];
+    wid_t                        pending_wid;
     unsigned                     pending_first;
     unsigned                     pending_count;
+    bool                         pending_scalar;
+    bool                         fragment_barrier;
+    sbuf_t                      *dispatch_bufs[kCaptureDispatchBatchCapacity];
+    wid_t                        dispatch_wid;
+    unsigned                     dispatch_first;
+    unsigned                     dispatch_count;
+    size_t                       dispatch_charge;
+    size_t                       dispatch_bytes;
+    bool                         dispatch_scalar;
     log_rate_limiter_t           discard_log;
     log_rate_limiter_t           stale_verdict_log;
     uint64_t                     received;
@@ -123,49 +132,235 @@ void captureReaderCapacityReady(void *context)
             discard captureReaderSchedule(&generation->lanes[i], true);
 }
 
-static bool captureReaderPost(capture_worker_reader_t *lane)
+/* Private pointers are owned by this lane, then by the exclusive coordinator
+ * after reader quiescence. Neither cleanup path borrows a worker buffer pool. */
+static void captureReaderDiscardPrivate(capture_worker_reader_t *lane)
 {
-    while (lane->pending_first < lane->pending_count)
+    for (unsigned i = lane->dispatch_first; i < lane->dispatch_count; ++i)
     {
-        const unsigned i = lane->pending_first;
-        atomicStoreExplicit(&lane->waiting, true, memory_order_release);
-        const device_reader_post_result_e result =
-            deviceReaderSessionTryPost(lane->generation->session, lane->pending_wids[i], &lane->pending_bufs[i], 1);
-        if (result == kDeviceReaderPostCapacity)
-            return false;
-        atomicStoreExplicit(&lane->waiting, false, memory_order_release);
-        ++lane->pending_first;
+        sbufDestroy(lane->dispatch_bufs[i]);
+        lane->dispatch_bufs[i] = NULL;
     }
+    for (unsigned i = lane->pending_first; i < lane->pending_count; ++i)
+    {
+        sbufDestroy(lane->pending_bufs[i]);
+        lane->pending_bufs[i] = NULL;
+    }
+    lane->dispatch_first = lane->dispatch_count = 0;
+    lane->dispatch_charge = lane->dispatch_bytes = 0;
+    lane->dispatch_scalar                        = false;
     lane->pending_first = lane->pending_count = 0;
-    return true;
+    lane->pending_scalar = lane->fragment_barrier = false;
+    atomicStoreExplicit(&lane->waiting, false, memory_order_release);
+}
+
+static bool captureReaderCanPublish(const capture_reader_generation_t *generation)
+{
+    const capture_device_t *device = generation->device;
+    return captureLifecycleIsActive(captureLifecycleLoad(&device->lifecycle)) &&
+           atomicLoadRelaxed(&device->capture_active) &&
+           atomicLoadExplicit(&generation->session->producer_admission, memory_order_acquire);
+}
+
+/* Settled completes the requested step. A collection-only step may leave
+ * ordinary packets staged for a later flush. */
+typedef enum capture_flush_result_e
+{
+    kCaptureFlushSettled,
+    kCaptureFlushWaitingForCapacity,
+    kCaptureFlushStopped
+} capture_flush_result_e;
+
+/* Submit fitting prefixes of one already-selected destination group. A refused
+ * group falls back to one packet at a time for the rest of its lifetime: one
+ * free credit must make progress, and a refused singleton ends this attempt.
+ * Accepted and Closed both consume the entire attempted prefix synchronously. */
+static capture_flush_result_e captureReaderSubmit(capture_worker_reader_t *lane, wid_t wid, sbuf_t **bufs,
+                                                  unsigned *first, unsigned count, bool *scalar,
+                                                  size_t *remaining_charge, size_t *remaining_bytes)
+{
+    device_reader_session_t *session = lane->generation->session;
+    while (*first < count)
+    {
+        const unsigned limit  = min(min(count - *first, *scalar ? 1U : kCaptureDispatchBatchCapacity),
+                                   min((unsigned) session->batch_capacity, session->output_packet_limit));
+        unsigned       prefix = 0;
+        size_t         charge = 0;
+        size_t         bytes  = 0;
+        while (prefix < limit)
+        {
+            const sbuf_t *buffer      = bufs[*first + prefix];
+            const size_t  next_charge = sbufGetAllocationCharge(buffer);
+            const size_t  next_bytes  = sbufGetLength(buffer);
+            if (next_charge > session->output_charge_limit - charge ||
+                (prefix != 0 &&
+                 (bytes >= kDeviceReaderWorkerByteQuantum || next_bytes > kDeviceReaderWorkerByteQuantum - bytes)))
+                break;
+            charge += next_charge;
+            bytes += next_bytes;
+            ++prefix;
+        }
+        if (UNLIKELY(prefix == 0))
+        {
+            LOGF("CaptureDevice: retained output cannot fit the configured dispatch budget");
+            abortProgramNow(1);
+        }
+        atomicStoreExplicit(&lane->waiting, true, memory_order_release);
+        const device_reader_post_result_e post = deviceReaderSessionTryPost(session, wid, bufs + *first, prefix);
+        if (post == kDeviceReaderPostCapacity)
+        {
+            if (prefix == 1)
+                return kCaptureFlushWaitingForCapacity;
+            *scalar = true;
+            continue;
+        }
+        /* Buffer bytes and allocation charges were captured before ownership
+         * transfer. Even a Closed result may already have freed every buffer. */
+        for (unsigned i = 0; i < prefix; ++i)
+            bufs[*first + i] = NULL;
+        *first += prefix;
+        if (remaining_charge != NULL)
+            *remaining_charge -= charge;
+        if (remaining_bytes != NULL)
+            *remaining_bytes -= bytes;
+        atomicStoreExplicit(&lane->waiting, false, memory_order_release);
+        /* A refused destination wake also consumes the prefix. The lane owner
+         * holds this generation through the turn and can continue its suffix
+         * while capture admission is open, including other destinations. */
+        if (post == kDeviceReaderPostClosed && ! captureReaderCanPublish(lane->generation))
+            return kCaptureFlushStopped;
+    }
+    return kCaptureFlushSettled;
+}
+
+static capture_flush_result_e captureReaderFlush(capture_worker_reader_t *lane)
+{
+    const capture_flush_result_e result = captureReaderSubmit(lane,
+                                                              lane->dispatch_wid,
+                                                              lane->dispatch_bufs,
+                                                              &lane->dispatch_first,
+                                                              lane->dispatch_count,
+                                                              &lane->dispatch_scalar,
+                                                              &lane->dispatch_charge,
+                                                              &lane->dispatch_bytes);
+    if (result == kCaptureFlushSettled)
+    {
+        lane->dispatch_first = lane->dispatch_count = 0;
+        lane->dispatch_scalar                       = false;
+        assert(lane->dispatch_charge == 0 && lane->dispatch_bytes == 0);
+    }
+    return result;
+}
+
+static bool captureReaderFits(capture_worker_reader_t *lane, sbuf_t *buffer, wid_t wid)
+{
+    const device_reader_session_t *session = lane->generation->session;
+    const unsigned                 count   = lane->dispatch_count - lane->dispatch_first;
+    if (UNLIKELY(session->batch_capacity == 0 || session->output_packet_limit == 0 ||
+                 sbufGetAllocationCharge(buffer) > session->output_charge_limit))
+    {
+        LOGF("CaptureDevice: retained output cannot fit the configured dispatch budget");
+        abortProgramNow(1);
+    }
+    if (count == 0)
+        return true;
+    return lane->dispatch_wid == wid && count < kCaptureDispatchBatchCapacity && count < session->batch_capacity &&
+           count < session->output_packet_limit &&
+           sbufGetAllocationCharge(buffer) <= session->output_charge_limit - lane->dispatch_charge &&
+           lane->dispatch_bytes < kDeviceReaderWorkerByteQuantum &&
+           sbufGetLength(buffer) <= kDeviceReaderWorkerByteQuantum - lane->dispatch_bytes;
+}
+
+/* Ordinary packets accumulate only within the current prefetched native batch.
+ * Every fragment offer is a barrier, including offers with no output. A retained
+ * pending packet already owns its WID and must never be selected or offered again. */
+static capture_flush_result_e captureReaderPost(capture_worker_reader_t *lane, bool flush)
+{
+    const bool have_private = lane->dispatch_first < lane->dispatch_count ||
+                              lane->pending_first < lane->pending_count || lane->fragment_barrier;
+    if (have_private && ! captureReaderCanPublish(lane->generation))
+    {
+        captureReaderDiscardPrivate(lane);
+        return kCaptureFlushStopped;
+    }
+    capture_flush_result_e result = kCaptureFlushSettled;
+    if (lane->fragment_barrier || atomicLoadExplicit(&lane->waiting, memory_order_acquire))
+    {
+        result = captureReaderFlush(lane);
+        if (result != kCaptureFlushSettled)
+            goto finish;
+    }
+    if (lane->fragment_barrier)
+    {
+        if (lane->pending_first < lane->pending_count)
+        {
+            result = captureReaderSubmit(lane,
+                                         lane->pending_wid,
+                                         lane->pending_bufs,
+                                         &lane->pending_first,
+                                         lane->pending_count,
+                                         &lane->pending_scalar,
+                                         NULL,
+                                         NULL);
+            if (result != kCaptureFlushSettled)
+                goto finish;
+        }
+        lane->pending_first = lane->pending_count = 0;
+        lane->pending_scalar = lane->fragment_barrier = false;
+    }
+    else if (lane->pending_first < lane->pending_count)
+    {
+        assert(lane->pending_count - lane->pending_first == 1);
+        const unsigned i      = lane->pending_first;
+        sbuf_t        *buffer = lane->pending_bufs[i];
+        const wid_t    wid    = lane->pending_wid;
+        if (! captureReaderFits(lane, buffer, wid))
+        {
+            result = captureReaderFlush(lane);
+            if (result != kCaptureFlushSettled)
+                goto finish;
+        }
+        assert(lane->dispatch_first == 0 && lane->dispatch_count < kCaptureDispatchBatchCapacity);
+        lane->dispatch_wid                          = wid;
+        lane->dispatch_bufs[lane->dispatch_count++] = buffer;
+        lane->dispatch_charge += sbufGetAllocationCharge(buffer);
+        lane->dispatch_bytes += sbufGetLength(buffer);
+        lane->pending_bufs[i] = NULL;
+        lane->pending_first = lane->pending_count = 0;
+    }
+    if (flush)
+        result = captureReaderFlush(lane);
+finish:
+    if (result == kCaptureFlushStopped)
+        captureReaderDiscardPrivate(lane);
+    return result;
 }
 
 static void captureReaderPrepare(capture_worker_reader_t *lane, sbuf_t *buffer)
 {
+    assert(lane->pending_count == 0 && ! lane->fragment_barrier);
     device_frag_affinity_result_t       fragment;
     const device_frag_affinity_action_t action = deviceFragAffinityOffer(
         lane->generation->session->frag_affinity, sbufGetRawPtr(buffer), sbufGetLength(buffer), buffer, &fragment);
-    assert(lane->pending_count == 0);
+    lane->fragment_barrier = action != kDeviceFragAffinityNotFragment;
     if (action == kDeviceFragAffinityConsumedDrop || action == kDeviceFragAffinityStaged)
         return;
-    if (action == kDeviceFragAffinityComplete)
-        buffer = fragment.completed;
     if (action == kDeviceFragAffinityDispatch)
     {
+        lane->pending_wid = fragment.wid;
         for (unsigned i = 0; i < fragment.released_count; ++i)
-        {
-            lane->pending_bufs[lane->pending_count]   = fragment.released[i];
-            lane->pending_wids[lane->pending_count++] = fragment.wid;
-        }
+            lane->pending_bufs[lane->pending_count++] = fragment.released[i];
     }
-    /* Receive steering is a locality choice. Flow owners are selected by
-     * consumers after any transformations that expose their transport tuple. */
-    const wid_t wid =
-        action == kDeviceFragAffinityDispatch
-            ? fragment.wid
-            : deviceReaderSelectWID(lane->generation->session, lane->wid, lane->generation->count, buffer);
-    lane->pending_bufs[lane->pending_count]   = buffer;
-    lane->pending_wids[lane->pending_count++] = wid;
+    else
+    {
+        if (action == kDeviceFragAffinityComplete)
+            buffer = fragment.completed;
+        /* Receive steering is a locality choice. Flow owners are selected by
+         * consumers after any transformations that expose their transport tuple. */
+        lane->pending_wid =
+            deviceReaderSelectWID(lane->generation->session, lane->wid, lane->generation->count, buffer);
+    }
+    lane->pending_bufs[lane->pending_count++] = buffer;
 }
 
 static void captureReaderDiscard(capture_worker_reader_t *lane, const netfilter_packet_record_t *record)
@@ -285,6 +480,7 @@ static netfilter_packet_result_t captureReaderReceive(capture_worker_reader_t *l
                                                       bool batch)
 {
     assert(lane->record_first == lane->record_count && ! lane->verdict_pending);
+    assert(lane->dispatch_count == 0 && lane->pending_count == 0 && ! lane->fragment_barrier);
     lane->record_first = lane->record_count = lane->verdict_first = 0;
     assert(lane->receive_error == 0);
     const uint16_t capacity = batch ? lane->capacity : 1;
@@ -362,7 +558,10 @@ static bool captureReaderRead(capture_worker_reader_t *lane, worker_t *worker)
     while (calls < 256 && packets < kDeviceReaderWorkerPacketQuantum && bytes < kDeviceReaderWorkerByteQuantum)
     {
         if (! captureLifecycleIsActive(captureLifecycleLoad(&device->lifecycle)))
+        {
+            captureReaderDiscardPrivate(lane);
             return true;
+        }
         /* Try pending verdicts before any admission that may wait for FIFO
          * credits. Native refusal can still leave its committed prefix ready. */
         if (lane->verdict_pending && ! verdict_blocked)
@@ -371,13 +570,16 @@ static bool captureReaderRead(capture_worker_reader_t *lane, worker_t *worker)
             const netfilter_verdict_result_t result =
                 captureReaderVerdict(lane, atomicLoadRelaxed(&device->capture_active));
             if (result == kNetfilterVerdictError)
+            {
+                captureReaderDiscardPrivate(lane);
                 return false;
+            }
             if (result == kNetfilterVerdictYield)
                 discard captureReaderSchedule(lane, true);
             verdict_blocked = result != kNetfilterVerdictSent;
             continue;
         }
-        if (! captureReaderPost(lane))
+        if (captureReaderPost(lane, false) != kCaptureFlushSettled)
             return true;
         if (lane->record_first < lane->verdict_first)
         {
@@ -389,28 +591,41 @@ static bool captureReaderRead(capture_worker_reader_t *lane, worker_t *worker)
         /* After EAGAIN/Yield, the committed prefix may still publish. Retry
          * unsent verdicts only through writable readiness or the continuation. */
         if (lane->verdict_pending)
+        {
+            discard captureReaderPost(lane, true);
             return true;
+        }
         if (lane->receive_error != 0)
         {
+            captureReaderDiscardPrivate(lane);
             errno = lane->receive_error;
             return false;
         }
+        /* Do not collect across native prefetches, even if the next receive
+         * would complete immediately. Sparse packets never wait for a fill. */
+        if (captureReaderPost(lane, true) != kCaptureFlushSettled)
+            return true;
         ++calls;
         const netfilter_packet_result_t result =
             captureReaderReceive(lane, worker->buffer_pool, atomicLoadRelaxed(&device->capture_active), true);
         if (result == kNetfilterPacketError || result == kNetfilterPacketEof)
+        {
+            captureReaderDiscardPrivate(lane);
             return false;
+        }
         if (result == kNetfilterPacketYield)
             discard captureReaderSchedule(lane, true);
         if (result == kNetfilterPacketWouldBlock || result == kNetfilterPacketYield)
             return true;
     }
-    discard captureReaderPost(lane);
     if (lane->receive_error != 0 && lane->record_first == lane->record_count)
     {
+        captureReaderDiscardPrivate(lane);
         errno = lane->receive_error;
         return false;
     }
+    if (captureReaderPost(lane, true) == kCaptureFlushStopped)
+        return true;
     /* A byte/packet-limited turn can leave already-read records while the
      * native descriptor is empty. Readiness alone cannot resume those records. */
     if ((lane->verdict_pending && ! verdict_blocked) ||
@@ -595,9 +810,7 @@ static void captureReaderTakeCoordinatorOwnership(capture_reader_generation_t *g
     for (uint16_t i = 0; i < generation->count; ++i)
     {
         capture_worker_reader_t *lane = &generation->lanes[i];
-        for (unsigned j = lane->pending_first; j < lane->pending_count; ++j)
-            sbufDestroy(lane->pending_bufs[j]);
-        lane->pending_first = lane->pending_count = 0;
+        captureReaderDiscardPrivate(lane);
         if (lane->verdict_pending)
             lane->verdict_deadline_us = (uint64_t) getHRTimeUs() + (uint64_t) kNetfilterIoDeadlineMs * 1000;
     }
@@ -643,12 +856,17 @@ static bool captureReaderServicePass(capture_device_t *device)
          * until its worker starts. Inactive and stopped devices accept instead. */
         const bool active = atomicLoadRelaxed(&device->capture_active);
         bool       failed = false;
+        /* Another lane can fail while active startup service has retained
+         * this lane's DROP outputs. Inactive service retires them before it
+         * accepts residual native packets or declares the device drained. */
+        if (! active)
+            captureReaderDiscardPrivate(lane);
         if (lane->verdict_pending)
         {
             quiet  = false;
             failed = captureReaderVerdict(lane, active) == kNetfilterVerdictError;
         }
-        else if (active && ! captureReaderPost(lane))
+        else if (active && captureReaderPost(lane, true) != kCaptureFlushSettled)
         {
             quiet = false;
             continue;
@@ -658,6 +876,11 @@ static bool captureReaderServicePass(capture_device_t *device)
             quiet = false;
             bytes += sbufGetLength(lane->records[lane->record_first].buffer);
             captureReaderConsume(lane, active);
+            /* Coordinator service never aggregates ordinary packets across
+             * passes or borrows a worker's burst scope. Capacity may retain
+             * its singleton until a later pass can submit or retire it. */
+            if (active)
+                discard captureReaderPost(lane, true);
         }
         else if (lane->receive_error != 0)
         {
@@ -672,6 +895,7 @@ static bool captureReaderServicePass(capture_device_t *device)
         }
         if (failed)
         {
+            captureReaderDiscardPrivate(lane);
             LOGE("CaptureDevice: coordinator queue %u failed: %s", queue->number, strerror(errno));
             close(queue->fd);
             queue->fd                 = -1;
@@ -763,8 +987,7 @@ void captureReaderDestroy(capture_device_t *device)
                 sbufDestroy(lane->records[j].buffer);
         netfilterBatchWorkspaceDestroy(lane->workspace);
         memoryFree(lane->records);
-        for (unsigned j = lane->pending_first; j < lane->pending_count; ++j)
-            sbufDestroy(lane->pending_bufs[j]);
+        captureReaderDiscardPrivate(lane);
     }
     procCommandProgressUnregister(&generation->command_progress);
     atomicStorePtrExplicit(&device->reader_notify, NULL, memory_order_release);
