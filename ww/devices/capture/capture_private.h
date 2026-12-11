@@ -17,11 +17,10 @@ typedef enum capture_rule_state_e
     kCaptureRuleOutcomeUnknown
 } capture_rule_state_t;
 
-typedef struct capture_range_rule_states_s
+enum
 {
-    capture_rule_state_t queue;
-    capture_rule_state_t opaque;
-} capture_range_rule_states_t;
+    kCaptureLinuxChainNameSize = 32
+};
 #endif
 
 struct capture_device_s
@@ -48,10 +47,8 @@ struct capture_device_s
     uint32_t                            kernel_queue_profile;
     bool                                skip_sysctl;
     char                                protocol_filter[kCaptureLinuxProtocolFilterSize];
-    capture_range_rule_states_t        *rule_states;
-    capture_rule_state_t               *entry_states;
-    capture_rule_state_t                chain_state;    /* Ownership of a multiqueue private chain. */
-    char                                chain_name[24]; /* Chain containing this device's NFQUEUE rules. */
+    struct capture_linux_firewall_plan_s *firewall_plan;
+    char                                  chain_name[kCaptureLinuxChainNameSize]; /* Root, or PREROUTING. */
     uint64_t                            rule_token;
     bool                                queue_restartable;
     atomic_bool                         capture_active;

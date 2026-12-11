@@ -1,3 +1,6 @@
+/* Actual-kernel cBPF queue-tree and receive-hash contract fixture.
+ * Run waterwall.capture_linux_steering_unit with linux-unit-debug and
+ * linux-unit-release. AF_UNIX filters need no network namespace privileges. */
 #include "devices/capture/capture_linux_steering.h"
 #include "devices/device_flow_hash.h"
 
@@ -54,28 +57,66 @@ static void parseProgram(const char *text, struct sock_fprog *program)
     require(*end == '\0', "serialized program contains exactly its declared instructions");
 }
 
+static unsigned maximumDepth(uint16_t count)
+{
+    unsigned depth = 0;
+    for (unsigned width = 1; width < count; width *= 2)
+        ++depth;
+    return depth;
+}
+
+static void testTreeGeometry(uint16_t count)
+{
+    unsigned deepest = 0;
+    for (uint16_t bucket = 0; bucket < count; ++bucket)
+    {
+        uint16_t lo = 0, hi = count;
+        unsigned visited = 0;
+        while (hi - lo > 1)
+        {
+            const uint16_t split = (uint16_t) (lo + (hi - lo) / 2);
+            require(lo < split && split < hi && split < count, "tree interval has a global interior split");
+            if (bucket >= split)
+                lo = split;
+            else
+                hi = split;
+            ++visited;
+        }
+        require(lo == bucket, "every logical bucket reaches its matching tree leaf");
+        require(visited <= maximumDepth(count), "every geometry path respects ceil(log2(Q))");
+        if (visited > deepest)
+            deepest = visited;
+    }
+    require(deepest == maximumDepth(count), "balanced geometry has exactly the required maximum depth");
+}
+
 static void openLanes(steering_test_t *test, uint16_t count, device_opaque_flow_mode_t mode)
 {
     require(count > 0 && count <= kMaximumTestLanes, "test lane count is supported");
     test->count = count;
     test->mode  = mode;
-    for (uint16_t lane = 0; lane <= count; ++lane)
+    /* Split indices 1..Q-1 name every internal node exactly once. Index Q is
+     * only the spread root guard; a single queue installs no predicates. */
+    for (uint16_t split = 0; split <= count; ++split)
+        test->sockets[split][0] = test->sockets[split][1] = -1;
+    testTreeGeometry(count);
+    if (count == 1)
+        return;
+
+    for (uint16_t split = 1; split <= count; ++split)
     {
+        if (split == count && mode != kDeviceOpaqueFlowSpread)
+            continue;
         struct
         {
             char    text[kCaptureLinuxSteeringFilterSize];
             uint8_t guard[16];
         } serialized;
         memset(&serialized, 0xa5, sizeof(serialized));
-        if (lane == count)
-        {
-            if (mode == kDeviceOpaqueFlowSpread)
-                captureLinuxBuildOpaqueFilter(serialized.text);
-            else
-                strcpy(serialized.text, "1,6 0 0 0");
-        }
+        if (split == count)
+            captureLinuxBuildOpaqueFilter(serialized.text);
         else
-            captureLinuxBuildSteeringFilter(count, lane, mode, serialized.text);
+            captureLinuxBuildSteeringThresholdFilter(count, split, mode, serialized.text);
         require(memchr(serialized.text, '\0', sizeof(serialized.text)) != NULL, "serialized program is terminated");
         for (unsigned int i = 0; i < sizeof(serialized.guard); ++i)
             require(serialized.guard[i] == 0xa5, "serialization respects its fixed buffer");
@@ -83,61 +124,86 @@ static void openLanes(steering_test_t *test, uint16_t count, device_opaque_flow_
         struct sock_filter instructions[XT_BPF_MAX_NUM_INSTR];
         struct sock_fprog  program = {.filter = instructions};
         parseProgram(serialized.text, &program);
-        if (lane < count)
+        if (split < count)
             require(program.len == (mode == kDeviceOpaqueFlowPrefix ? 61U : 64U),
-                    "complete steering predicate retains its qualified instruction count");
-        require(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, test->sockets[lane]) == 0,
+                    "complete threshold predicate retains its qualified instruction count");
+        require(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, test->sockets[split]) == 0,
                 "create local datagram pair");
         /* The kernel executes the actual serialized cBPF. AF_UNIX exposes the
          * supplied bytes directly, so malformed IP fixtures need no privileges.
          * A match returns one byte here; xt_bpf treats that same return as true. */
-        require(setsockopt(test->sockets[lane][1], SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program)) == 0,
-                "kernel accepts the generated steering predicate");
+        require(setsockopt(test->sockets[split][1], SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program)) == 0,
+                "kernel accepts the generated threshold or opaque predicate");
     }
 }
 
 static void closeLanes(steering_test_t *test)
 {
-    for (uint16_t lane = 0; lane <= test->count; ++lane)
+    for (uint16_t split = 1; split <= test->count; ++split)
     {
-        require(close(test->sockets[lane][0]) == 0, "close test sender");
-        require(close(test->sockets[lane][1]) == 0, "close test receiver");
+        if (test->sockets[split][0] < 0)
+            continue;
+        require(close(test->sockets[split][0]) == 0, "close test sender");
+        require(close(test->sockets[split][1]) == 0, "close test receiver");
     }
+}
+
+static bool executePredicate(const int sockets[2], const uint8_t *packet, size_t length)
+{
+    ssize_t sent;
+    do
+        sent = send(sockets[0], packet, length, 0);
+    while (sent < 0 && errno == EINTR);
+    require(sent == (ssize_t) length, "send packet to native predicate");
+    uint8_t received[kPacketCapacity];
+    ssize_t read;
+    do
+        read = recv(sockets[1], received, sizeof(received), 0);
+    while (read < 0 && errno == EINTR);
+    if (read >= 0)
+    {
+        require(read == (length == 0 ? 0 : 1), "native predicate returns its boolean match length");
+        if (length != 0)
+            require(received[0] == packet[0], "native predicate preserves packet bytes");
+        return true;
+    }
+    require(errno == EAGAIN || errno == EWOULDBLOCK, "false predicate has no packet");
+    return false;
 }
 
 static uint16_t selectLane(const steering_test_t *test, const uint8_t *packet, size_t length)
 {
-    unsigned int matched  = 0;
-    uint16_t     selected = 0;
-    for (uint16_t lane = 0; lane <= test->count; ++lane)
+    if (test->count == 1)
+        return 0;
+    const bool opaque =
+        test->mode == kDeviceOpaqueFlowSpread && executePredicate(test->sockets[test->count], packet, length);
+    uint16_t selected = test->count;
+    if (! opaque)
     {
-        ssize_t sent;
-        do
-            sent = send(test->sockets[lane][0], packet, length, 0);
-        while (sent < 0 && errno == EINTR);
-        require(sent == (ssize_t) length, "send packet to native predicate");
-        uint8_t received[kPacketCapacity];
-        ssize_t read;
-        do
-            read = recv(test->sockets[lane][1], received, sizeof(received), 0);
-        while (read < 0 && errno == EINTR);
-        if (read >= 0)
+        uint16_t lo = 0, hi = test->count;
+        unsigned visited = 0;
+        while (hi - lo > 1)
         {
-            require(read == (length == 0 ? 0 : 1), "native predicate returns its boolean match length");
-            if (length != 0)
-                require(received[0] == packet[0], "native predicate preserves packet bytes");
-            selected = lane;
-            ++matched;
+            const uint16_t split = (uint16_t) (lo + (hi - lo) / 2);
+            if (executePredicate(test->sockets[split], packet, length))
+                lo = split;
+            else
+                hi = split;
+            ++visited;
         }
-        else
-            require(errno == EAGAIN || errno == EWOULDBLOCK, "unmatched lane has no packet");
+        require(visited <= maximumDepth(test->count),
+                "actual kernel traversal visits at most ceil(log2(Q)) threshold predicates");
+        selected = lo;
     }
-    require(matched == 1, "every packet selects exactly one flow lane or the opaque random-distribution class");
+
     uint32_t hash = UINT32_C(0xa5a5a5a5);
     if (deviceReceiveWorkerHash(packet, (uint32_t) length, test->mode, &hash))
-        require(selected == hash % test->count, "actual kernel cBPF matches common C worker hash");
+        require(! opaque && selected == hash % test->count, "actual kernel tree matches common C receive hash");
     else
+    {
         require(hash == UINT32_C(0xa5a5a5a5), "declined receive classification preserves output hash");
+        require(selected == (opaque ? test->count : 0), "invalid input reaches lane zero outside the opaque class");
+    }
     return selected;
 }
 
@@ -186,6 +252,60 @@ static void requireAllLanes(const bool *seen, unsigned int count, const char *me
         require(seen[lane], message);
 }
 
+static void testThresholdBoundaries(const steering_test_t *test)
+{
+    uint16_t ports[kMaximumTestLanes] = {0};
+    bool     found[kMaximumTestLanes] = {0};
+    unsigned remaining                = test->count;
+    uint8_t  packet[kPacketCapacity];
+    makePacket(packet, 6, 20);
+    /* A fixed bounded corpus finds packets for every global bucket; the C
+     * oracle stays independent of the emitter and of the traversal logic. */
+    for (unsigned port = 0; port <= UINT16_MAX && remaining != 0; ++port)
+    {
+        put16(packet + 20, (uint16_t) port);
+        uint32_t hash;
+        require(deviceReceiveWorkerHash(packet, sizeof(packet), test->mode, &hash),
+                "boundary corpus has a deterministic receive hash");
+        const uint16_t bucket = (uint16_t) (hash % test->count);
+        if (! found[bucket])
+        {
+            found[bucket] = true;
+            ports[bucket] = (uint16_t) port;
+            --remaining;
+        }
+    }
+    require(remaining == 0, "bounded port corpus covers every bucket including both outer boundaries");
+    for (uint16_t bucket = 0; bucket < test->count; ++bucket)
+    {
+        put16(packet + 20, ports[bucket]);
+        require(selectLane(test, packet, sizeof(packet)) == bucket, "every bucket follows its actual kernel tree path");
+    }
+    for (uint16_t split = 1; split < test->count; ++split)
+    {
+        put16(packet + 20, ports[split - 1]);
+        require(! executePredicate(test->sockets[split], packet, sizeof(packet)),
+                "split minus one takes the lower branch");
+        put16(packet + 20, ports[split]);
+        require(executePredicate(test->sockets[split], packet, sizeof(packet)), "split takes the upper branch");
+        put16(packet + 20, ports[0]);
+        require(! executePredicate(test->sockets[split], packet, sizeof(packet)), "bucket zero is below every split");
+        put16(packet + 20, ports[test->count - 1]);
+        require(executePredicate(test->sockets[split], packet, sizeof(packet)), "last bucket is above every split");
+        packet[0] = 0x65;
+        require(! executePredicate(test->sockets[split], packet, sizeof(packet)),
+                "invalid input is false at every split");
+        packet[0] = 0x45;
+        if (test->mode == kDeviceOpaqueFlowSpread)
+        {
+            packet[9] = 132;
+            require(! executePredicate(test->sockets[split], packet, sizeof(packet)),
+                    "spread opaque guard and every deterministic threshold use disjoint classes");
+            packet[9] = 6;
+        }
+    }
+}
+
 static void testPortDistributionAndSymmetry(steering_test_t *test)
 {
     const uint8_t protocols[] = {6, 17};
@@ -196,7 +316,7 @@ static void testPortDistributionAndSymmetry(steering_test_t *test)
         bool    dest_seen[kMaximumTestLanes]   = {0};
         bool    equal_seen[kMaximumTestLanes]  = {0};
         makePacket(packet, protocols[protocol], 20);
-        for (unsigned int port = 1; port <= 512; ++port)
+        for (unsigned int port = 1; port <= (test->count > 16 ? 4096U : 512U); ++port)
         {
             put16(packet + 20, (uint16_t) (12000 + port));
             put16(packet + 22, 443);
@@ -230,6 +350,8 @@ static void testPortDistributionAndSymmetry(steering_test_t *test)
 
 static uint16_t expectedOpaque(const steering_test_t *test, const uint8_t *packet, size_t length)
 {
+    if (test->count == 1)
+        return 0;
     uint32_t hash;
     return deviceReceiveWorkerHash(packet, (uint32_t) length, test->mode, &hash) ? (uint16_t) (hash % test->count)
                                                                                  : test->count;
@@ -269,7 +391,7 @@ static void testFragmentsAndOpaqueProtocols(steering_test_t *test)
     bool seen[kMaximumTestLanes] = {0};
     makePacket(packet, 1, 20);
     put16(packet + 6, 0x2000);
-    for (unsigned int address = 0; address < 512; ++address)
+    for (unsigned int address = 0; address < (test->count > 16 ? 4096U : 512U); ++address)
     {
         put32(packet + 12, UINT32_C(0xc0000200) + address);
         seen[selectLane(test, packet, sizeof(packet))] = true;
@@ -572,11 +694,12 @@ int main(void)
     qualifyWorkerHash();
     testWorkerHashApiBoundaries();
     steering_test_t test;
-    const uint16_t  counts[] = {1, 3, 7, 16};
+    const uint16_t  counts[] = {1, 2, 3, 4, 7, 16, 254};
     for (device_opaque_flow_mode_t mode = kDeviceOpaqueFlowPrefix; mode <= kDeviceOpaqueFlowSpread; ++mode)
         for (unsigned int i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i)
         {
             openLanes(&test, counts[i], mode);
+            testThresholdBoundaries(&test);
             testFixedZeroEndpointVectors(&test);
             testPortDistributionAndSymmetry(&test);
             testFragmentsAndOpaqueProtocols(&test);
@@ -584,23 +707,5 @@ int main(void)
             testOpaqueModeKeys(&test);
             closeLanes(&test);
         }
-
-    for (device_opaque_flow_mode_t mode = kDeviceOpaqueFlowPrefix; mode <= kDeviceOpaqueFlowSpread; ++mode)
-    {
-        openLanes(&test, kMaximumTestLanes, mode);
-        testFixedZeroEndpointVectors(&test);
-        uint8_t packet[kPacketCapacity];
-        makePacket(packet, 6, 20);
-        for (unsigned int port = 0; port < 64; ++port)
-        {
-            put16(packet + 20, (uint16_t) port);
-            const uint16_t lane = selectLane(&test, packet, sizeof(packet));
-            reverseEndpoints(packet);
-            require(selectLane(&test, packet, sizeof(packet)) == lane,
-                    "maximum worker count retains symmetric coverage");
-            reverseEndpoints(packet);
-        }
-        closeLanes(&test);
-    }
     return 0;
 }

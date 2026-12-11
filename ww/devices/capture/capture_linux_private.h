@@ -14,8 +14,59 @@ typedef struct capture_linux_queue_s
     bool     queue_limit_known;
     bool     batch_verdicts;
     uint32_t requested_receive_bytes;
-    char     steering_filter[kCaptureLinuxSteeringFilterSize];
 } capture_linux_queue_t;
+
+typedef enum capture_linux_rule_kind_e
+{
+    kCaptureOwnedDirect,
+    kCaptureOwnedEntry,
+    kCaptureOwnedThreshold,
+    kCaptureOwnedLower,
+    kCaptureOwnedOpaqueGuard,
+    kCaptureOwnedOpaque
+} capture_linux_rule_kind_t;
+
+typedef enum capture_linux_rule_action_e
+{
+    kCaptureActionQueue,
+    kCaptureActionJump,
+    kCaptureActionGoto
+} capture_linux_rule_action_t;
+
+/* A source_chain of UINT16_MAX denotes PREROUTING. A queue action retains the
+ * actual queue number; jump/goto actions retain a private chain index. Only
+ * direct and entry rules use range_index and the complete admission predicate. */
+typedef struct capture_linux_rule_s
+{
+    capture_rule_state_t        state;
+    capture_linux_rule_kind_t   kind;
+    capture_linux_rule_action_t action;
+    uint16_t                    source_chain;
+    uint16_t                    target;
+    uint16_t                    remaining_queues;
+    uint32_t                    range_index;
+} capture_linux_rule_t;
+
+typedef struct capture_linux_chain_s
+{
+    char                 name[kCaptureLinuxChainNameSize];
+    capture_rule_state_t state;
+    char                 steering_filter[kCaptureLinuxSteeringFilterSize];
+} capture_linux_chain_t;
+
+/* Coordinator-owned, immutable specifications plus mutation outcome states.
+ * Rules are stored in installation order, with all PREROUTING entries last.
+ * Reverse internal order removes ancestors before descendants. Closing queue
+ * descriptors must not release this ledger while cleanup remains pending. */
+typedef struct capture_linux_firewall_plan_s
+{
+    capture_linux_chain_t *chains;
+    size_t                 chain_count;
+    capture_linux_rule_t  *rules;
+    size_t                 rule_count;
+    size_t                 entry_count;
+    char                   opaque_filter[kCaptureLinuxSteeringFilterSize];
+} capture_linux_firewall_plan_t;
 
 enum
 {

@@ -37,10 +37,11 @@ static void captureLinuxSerializeFilter(const struct sock_filter *program, unsig
     }
 }
 
-void captureLinuxBuildSteeringFilter(uint16_t queue_count, uint16_t lane_index, device_opaque_flow_mode_t mode,
-                                     char output[kCaptureLinuxSteeringFilterSize])
+void captureLinuxBuildSteeringThresholdFilter(uint16_t total_queue_count, uint16_t split,
+                                              device_opaque_flow_mode_t mode,
+                                              char                      output[kCaptureLinuxSteeringFilterSize])
 {
-    assert(queue_count > 0 && lane_index < queue_count);
+    assert(split > 0 && split < total_queue_count);
     assert(mode >= kDeviceOpaqueFlowPrefix && mode <= kDeviceOpaqueFlowSpread);
     assert(output != NULL);
     /* Complete peer/spread programs use 64 instructions, prefix uses 61.
@@ -141,13 +142,13 @@ void captureLinuxBuildSteeringFilter(uint16_t queue_count, uint16_t lane_index, 
     EMIT(BPF_MISC | BPF_TAX, 0);
     EMIT(BPF_ALU | BPF_RSH | BPF_K, 16);
     EMIT(BPF_ALU | BPF_XOR | BPF_X, 0);
-    EMIT(BPF_ALU | BPF_MOD | BPF_K, queue_count);
-    JUMP(BPF_JMP | BPF_JEQ | BPF_K, lane_index, 0, 1);
-    const unsigned match = at;
+    EMIT(BPF_ALU | BPF_MOD | BPF_K, total_queue_count);
+    JUMP(BPF_JMP | BPF_JGE | BPF_K, split, 0, 1);
     EMIT(BPF_RET | BPF_K, 1);
     const unsigned miss = at;
     EMIT(BPF_RET | BPF_K, 0);
-    const unsigned invalid = lane_index == 0 ? match : miss;
+    /* Invalid input follows every lower branch and therefore reaches lane zero. */
+    const unsigned invalid = miss;
     for (unsigned i = 0; i < invalid_count; ++i)
         program[invalid_jumps[i]].jf = (uint8_t) (invalid - invalid_jumps[i] - 1);
     program[bad_version].jt   = (uint8_t) (invalid - bad_version - 1);

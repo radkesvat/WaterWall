@@ -9,16 +9,18 @@ enum
     kCaptureLinuxSteeringFilterSize      = kCaptureLinuxSteeringMaxInstructions * 32 + 8
 };
 
-/* Build one complete iptables bpf --bytecode predicate. Positive queue_count
- * and lane_index below it are required. mode is resolved prefix/peer/spread.
- * Every deterministic valid IPv4 packet selects exactly one lane; spread sends
- * ordinary opaque packets to the separate random class. Every fragment uses
- * address/protocol fallback, including fragment zero. Invalid/unsupported input
- * selects lane zero for ordinary reader validation. Protocol exclusions remain
- * a separate match on each queue rule. Stateful consumers establish ownership
+/* Build an iptables bpf --bytecode predicate for (receive H32 % total_queue_count)
+ * >= split. Require 0 < split < total_queue_count and resolved prefix/peer/spread.
+ * Each tree level uses the total queue count, never its subtree width. Every
+ * fragment uses address/protocol fallback, including fragment zero. Invalid or
+ * unsupported input returns false at every split, reaching lane zero for reader
+ * validation. Spread's complete opaque packets belong to the separate guarded
+ * random class and return false here. Complete capture eligibility is enforced
+ * by every entry into the private tree. Stateful consumers establish ownership
  * independently after preceding packet transformations. */
-void captureLinuxBuildSteeringFilter(uint16_t queue_count, uint16_t lane_index, device_opaque_flow_mode_t mode,
-                                     char output[kCaptureLinuxSteeringFilterSize]);
+void captureLinuxBuildSteeringThresholdFilter(uint16_t total_queue_count, uint16_t split,
+                                              device_opaque_flow_mode_t mode,
+                                              char                      output[kCaptureLinuxSteeringFilterSize]);
 
 /* Match complete non-TCP/UDP IPv4 for the independent statistic random cascade. */
 void captureLinuxBuildOpaqueFilter(char output[kCaptureLinuxSteeringFilterSize]);

@@ -30,12 +30,9 @@ static void captureReleaseQueues(capture_device_t *cdev)
 {
     assert(! capturedeviceFirewallCleanupPending(cdev) && cdev->reader == NULL);
     captureCloseQueues(cdev);
+    capturedeviceReleaseFirewallPlan(cdev);
     memoryFree(cdev->queues);
-    memoryFree(cdev->rule_states);
-    memoryFree(cdev->entry_states);
     cdev->queues      = NULL;
-    cdev->rule_states = NULL;
-    cdev->entry_states = NULL;
     cdev->queue_count = 0;
 }
 
@@ -206,16 +203,14 @@ failed:
 static bool captureUseSingleQueue(capture_device_t *cdev)
 {
     assert(! capturedeviceFirewallCleanupPending(cdev) && cdev->reader == NULL);
-    memoryFree(cdev->entry_states);
-    cdev->entry_states = NULL;
+    capturedeviceReleaseFirewallPlan(cdev);
     for (uint16_t i = 1; i < cdev->queue_count; ++i)
     {
         if (cdev->queues[i].fd >= 0)
             close(cdev->queues[i].fd);
         cdev->queues[i].fd = -1;
     }
-    cdev->queue_count                  = 1;
-    cdev->queues[0].steering_filter[0] = '\0';
+    cdev->queue_count = 1;
     return captureConfigureQueueLimits(cdev, &cdev->queues[0], 1);
 }
 
@@ -230,22 +225,13 @@ static bool captureOpenQueues(capture_device_t *cdev)
         count = 1;
         LOGW("CaptureDevice: no multiqueue range available; using worker 0");
     }
-    size_t state_count;
-    size_t state_bytes;
-    size_t entry_bytes;
-    if (! memoryTryComputeArraySize(cdev->capture_range_count, count, &state_count) ||
-        ! memoryTryComputeArraySize(state_count, sizeof(*cdev->rule_states), &state_bytes) ||
-        ! memoryTryComputeArraySize(cdev->capture_range_count, sizeof(*cdev->entry_states), &entry_bytes))
+    size_t queue_bytes;
+    if (! memoryTryComputeArraySize(count, sizeof(*cdev->queues), &queue_bytes))
     {
-        LOGE("CaptureDevice: refusing queue setup: unrepresentable rule ledger geometry "
-             "(capture_ranges=%u, queues=%u, state_bytes_per_entry=%zu)",
-             cdev->capture_range_count,
-             (unsigned) count,
-             sizeof(*cdev->rule_states));
+        LOGE("CaptureDevice: refusing unrepresentable queue descriptor geometry (queues=%u)", (unsigned) count);
         return false;
     }
-    cdev->queues      = memoryAllocateZero((size_t) count * sizeof(*cdev->queues));
-    cdev->rule_states = memoryAllocateZero(state_bytes);
+    cdev->queues      = memoryAllocateZero(queue_bytes);
     cdev->queue_count = count;
     for (uint16_t i = 0; i < count; ++i)
     {
@@ -264,11 +250,7 @@ static bool captureOpenQueues(capture_device_t *cdev)
             LOGW("CaptureDevice: extra receive queues unavailable; using worker 0");
             break;
         }
-        if (count > 1)
-            captureLinuxBuildSteeringFilter(count, i, cdev->opaque_flow_mode, cdev->queues[i].steering_filter);
     }
-    if (cdev->queue_count > 1)
-        cdev->entry_states = memoryAllocateZero(entry_bytes);
     GSTATE.capturedevice_queue_start_number = (uint16_t) (first + cdev->queue_count);
     return true;
 }
@@ -489,8 +471,7 @@ void capturedeviceDestroy(capture_device_t *cdev)
     deviceReaderSessionRetireProducerBuffers(cdev->reader_session);
     bufferpoolDestroy(cdev->reader_buffer_pool);
     deviceReaderSessionUnref(cdev->reader_session);
-    memoryFree(cdev->rule_states);
-    memoryFree(cdev->entry_states);
+    capturedeviceReleaseFirewallPlan(cdev);
     memoryFree(cdev->queues);
     capturedeviceFreeCidrs(cdev->capture_cidrs, cdev->capture_range_count);
     memoryFree(cdev->name);

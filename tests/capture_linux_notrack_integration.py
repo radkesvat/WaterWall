@@ -4,7 +4,9 @@ waterwall.capture_linux_notrack,
 waterwall.capture_linux_protocols_bypass,
 waterwall.capture_linux_queues_multi, waterwall.capture_linux_queues_single.
 Queue cases cover the default and all four requested opaque modes, fixed H32
-native/prefix/peer placement, stable-key FIFO, exact bytes and owned-rule cleanup."""
+native/prefix/peer placement, stable-key FIFO, exact bytes and owned-rule cleanup.
+Multiqueue also checks a three-queue tree, upper-leaf bypass/NF_ACCEPT control
+flow, admission misses, partial entry rollback and cleanup with a foreign root reference."""
 
 import argparse
 import contextlib
@@ -13,6 +15,7 @@ from pathlib import Path
 import re
 import selectors
 import shlex
+import shutil
 import socket
 import struct
 import sys
@@ -32,6 +35,66 @@ def capture_rules_by_source(protocol_filter, direct_sources):
     raw = iptables("-t", "raw", "-S").splitlines()
     rules_by_source = {}
     reached_chains = set()
+    graph_edges = set()
+    entries = set()
+    private_rules = {}
+    for line in raw:
+        fields = shlex.split(line)
+        if fields[:1] == ["-A"] and re.fullmatch(r"WWCAP_[0-9A-F]{16}(?:_[0-9A-F]{3}|_O)?", fields[1]):
+            private_rules.setdefault(fields[1], []).append(line)
+
+    def collect_tree(root):
+        ordered = []
+        visited = set()
+
+        def visit(chain):
+            assert chain not in visited, ("cycle or shared selector child", chain)
+            assert chain == root or re.fullmatch(re.escape(root) + r"_(?:[0-9A-F]{3}|O)", chain), chain
+            assert len(chain) <= 26, chain
+            visited.add(chain)
+            rules = private_rules.get(chain, [])
+            assert rules, ("empty published chain", chain)
+            opaque = chain.endswith("_O")
+            guard = int(chain == root and "-g " + root + "_O" in rules[0])
+            if not opaque:
+                assert len(rules) == 2 + guard, rules
+            for index, rule in enumerate(rules):
+                fields = shlex.split(rule)
+                assert "-s" not in fields and "--dst-type" not in fields, rule
+                assert "--comment" in fields, rule
+                if opaque:
+                    assert "--bytecode" not in fields and "-g" not in fields, rule
+                    assert ("--mode" in fields) == (index < len(rules) - 1), rules
+                    if "--mode" in fields:
+                        assert fields[fields.index("--mode") + 1] == "random", rule
+                        probability = float(fields[fields.index("--probability") + 1])
+                        assert abs(probability - 1 / (len(rules) - index)) < 1e-8, rule
+                else:
+                    assert ("--bytecode" in fields) == (index < guard + 1), rule
+                    assert "--mode" not in fields, rule
+                ordered.append(rule)
+                if "-g" in fields:
+                    assert "-j" not in fields and "--queue-num" not in fields, rule
+                    target = fields[fields.index("-g") + 1]
+                    if target.endswith("_O"):
+                        assert chain == root and index == 0, rule
+                    graph_edges.add(rule)
+                    visit(target)
+                else:
+                    assert fields[fields.index("-j") + 1] == "NFQUEUE" and "--queue-bypass" in fields, rule
+
+        visit(root)
+        queues = capture_queue_numbers(ordered)
+        opaque_chains = int(root + "_O" in visited)
+        assert len(visited) == len(queues) - 1 + opaque_chains, (visited, queues)
+        assert len(ordered) == 2 * (len(queues) - 1) + opaque_chains * (len(queues) + 1), ordered
+        if opaque_chains:
+            opaque_queues = capture_queue_numbers(private_rules[root + "_O"])
+            assert opaque_queues == queues, (opaque_queues, queues)
+        reached_chains.update(visited)
+        return ordered
+
+    trees = {}
     for line in raw:
         if not line.startswith("-A PREROUTING ") or "WWCAP_" not in line:
             continue
@@ -48,29 +111,35 @@ def capture_rules_by_source(protocol_filter, direct_sources):
             rules_by_source[source] = [line]
         else:
             assert comment.startswith("WWCAP_ENTRY_") and re.fullmatch(r"WWCAP_[0-9A-F]{16}", target), line
-            reached_chains.add(target)
-            rules = [rule for rule in raw if rule.startswith(f"-A {target} ")]
-            assert rules and all("--dst-type LOCAL" in rule and "-j NFQUEUE" in rule and "--queue-bypass" in rule
-                                 for rule in rules), rules
-            rules_by_source[source] = rules
+            entries.add(line)
+            if target not in trees:
+                trees[target] = collect_tree(target)
+            rules_by_source[source] = trees[target]
     declared_chains = {line.split()[1] for line in raw if line.startswith("-N WWCAP_")}
     assert declared_chains == reached_chains, ("unexpected private chains", declared_chains, reached_chains)
+    # Every incoming edge must be a complete admission rule or an owned goto
+    # reachable from one. This includes references from otherwise unowned chains.
+    for line in raw:
+        fields = shlex.split(line)
+        for action in ("-j", "-g"):
+            if action in fields and fields[fields.index(action) + 1] in declared_chains:
+                assert line in entries or line in graph_edges, ("unguarded selector entry", line)
     return rules_by_source
 
 
 def capture_queue_numbers(rules):
-    return {int(re.search(r"--queue-num (\d+)", line)[1]) for line in rules}
+    return {int(match[1]) for line in rules if (match := re.search(r"--queue-num (\d+)", line))}
 
 
-def counters(chain="WWCAP_TEST_CT"):
-    rules = iptables("-t", "mangle", "-L", chain, "-n", "-v", "-x", "--line-numbers")
+def counters(chain="WWCAP_TEST_CT", table="mangle"):
+    rules = iptables("-t", table, "-L", chain, "-n", "-v", "-x", "--line-numbers")
     return tuple(int(match[1]) for match in re.finditer(r"^\s*\d+\s+(\d+)\s+\d+\s", rules, re.MULTILINE))
 
 
-def expect_counters(expected):
+def expect_counters(expected, chain="WWCAP_TEST_CT"):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        actual = counters()
+        actual = counters(chain)
         if actual == expected:
             return
         time.sleep(0.02)
@@ -373,6 +442,168 @@ def receive_worker(protocol, source_word, destination_word, mode, workers):
     return value % workers
 
 
+class AcceptQueue:
+    """One namespace-local NFQUEUE listener for the real NF_ACCEPT resume case."""
+
+    def __init__(self, number):
+        self.number = number
+        self.sequence = 0
+        self.socket = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)  # NETLINK_NETFILTER
+        self.socket.bind((0, 0))
+        self.socket.settimeout(3)
+        try:
+            self.request(2, 1, struct.pack("!BBH", 1, 0, 0))  # CFG_CMD_BIND
+            self.request(2, 2, struct.pack("!IB", 65535, 2))  # COPY_PACKET
+        except BaseException:
+            self.socket.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.socket.close()
+
+    def messages(self):
+        data, address = self.socket.recvfrom(65536)
+        assert address[0] == 0, ("NFQUEUE message was not from kernel", address)
+        at = 0
+        while at < len(data):
+            assert len(data) - at >= 16, data
+            length, kind, _flags, sequence, _pid = struct.unpack_from("=IHHII", data, at)
+            assert 16 <= length <= len(data) - at, (length, len(data), at)
+            yield kind, sequence, data[at + 16:at + length]
+            at += (length + 3) & ~3
+
+    def request(self, operation, attribute, payload):
+        self.sequence += 1
+        attribute_length = 4 + len(payload)
+        body = struct.pack("!BBH", 0, 0, self.number)
+        body += struct.pack("=HH", attribute_length, attribute) + payload
+        body += bytes((-attribute_length) % 4)
+        header = struct.pack("=IHHII", 16 + len(body), (3 << 8) | operation, 5,
+                             self.sequence, 0)  # REQUEST | ACK
+        self.socket.sendto(header + body, (0, 0))
+        replies = list(self.messages())
+        assert len(replies) == 1, replies
+        kind, sequence, reply = replies[0]
+        assert kind == 2 and sequence == self.sequence, replies  # NLMSG_ERROR carries ACK
+        error = struct.unpack_from("=i", reply)[0]
+        assert error == 0, ("NFQUEUE request failed", operation, attribute, error)
+
+    def accept_one(self):
+        messages = list(self.messages())
+        assert len(messages) == 1 and messages[0][0] == 3 << 8, messages
+        body = messages[0][2]
+        assert len(body) >= 4 and struct.unpack_from("!H", body, 2)[0] == self.number, body
+        attributes = {}
+        at = 4
+        while at < len(body):
+            assert len(body) - at >= 4, body
+            length, kind = struct.unpack_from("=HH", body, at)
+            assert 4 <= length <= len(body) - at, (length, len(body), at)
+            attributes[kind & 0x3fff] = body[at + 4:at + length]
+            at += (length + 3) & ~3
+        packet_id = struct.unpack_from("!I", attributes[1])[0]
+        self.request(1, 2, struct.pack("!II", 1, packet_id))  # NF_ACCEPT / VERDICT_HDR
+        return attributes[10]  # NFQA_PAYLOAD
+
+
+def exercise_tree_boundaries_and_accept(sender, collector, process, expected, rules, queue_numbers):
+    queues = sorted(queue_numbers)
+    assert len(queues) == 3, queues
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(3)
+        port = receiver.getsockname()[1]
+        ports = {}
+        for source_port in range(20000, 30000):
+            lane = receive_worker(17, source_port, port, "prefix", 3)
+            ports.setdefault(lane, source_port)
+            if len(ports) == 3:
+                break
+        assert set(ports) == {0, 1, 2}, ports
+        # Q=3 has global splits 1 and 2: this covers each split-1, split, and
+        # both extreme buckets using real emitted filters in the raw table.
+        for lane in range(3):
+            ident = 60000 + lane
+            payload = b"tree-boundary-" + bytes([lane])
+            udp = struct.pack("!HHHH", ports[lane], port, len(payload) + 8, 0) + payload
+            before = queue_statistics()
+            expected[ident] = send_ipv4(sender, "127.0.0.2", "127.0.0.1", 17, udp, ident)[0]
+            collector.wait(process, lambda: len(collector.packets) == len(expected), time.monotonic() + 5)
+            after = queue_statistics()
+            assert [after[q]["sequence"] - before[q]["sequence"] for q in queues] == \
+                [int(index == lane) for index in range(3)], (lane, before, after)
+
+        before = queue_statistics()
+        send_packet(sender, "127.0.0.3", "127.0.0.1", port, b"source-miss", 700)
+        assert receiver.recv(65535) == b"source-miss"
+        with socket.socket(socket.AF_INET, socket.SOCK_RAW, 253) as excluded:
+            excluded.bind(("127.0.0.1", 0))
+            excluded.settimeout(3)
+            packet = send_ipv4(sender, "127.0.0.2", "127.0.0.1", 253, b"protocol-miss", 701)[0]
+            assert excluded.recv(65535) == packet
+        command("ip", "route", "replace", "203.0.113.0/24", "dev", "lo")
+        nonlocal_match = ("-s", "127.0.0.2", "-d", "203.0.113.1", "-p", "udp", "--dport", str(port))
+        iptables("-t", "mangle", "-N", "WWFLOW_NONLOCAL")
+        iptables("-t", "mangle", "-A", "PREROUTING", *nonlocal_match, "-j", "WWFLOW_NONLOCAL")
+        iptables("-t", "mangle", "-A", "WWFLOW_NONLOCAL")
+        try:
+            send_packet(sender, "127.0.0.2", "203.0.113.1", port, b"nonlocal", 702, ttl=1)
+            expect_counters((1,), "WWFLOW_NONLOCAL")
+            assert queue_statistics() == before, "entry admission misses reached an NFQUEUE"
+        finally:
+            iptables("-t", "mangle", "-D", "PREROUTING", *nonlocal_match, "-j", "WWFLOW_NONLOCAL")
+            iptables("-t", "mangle", "-D", "WWFLOW_NONLOCAL")
+            iptables("-t", "mangle", "-X", "WWFLOW_NONLOCAL")
+
+        # Redirect only the selected highest leaf to a test queue; preserve the
+        # production predicates, all gotos, and every sibling's bound listener.
+        # Restore the exact leaf before WaterWall's ownership cleanup runs.
+        selected = [line for line in rules if capture_queue_numbers([line]) == {queues[-1]}]
+        assert len(selected) == 1, selected
+        original = shlex.split(selected[0])
+        chain = original[1]
+        chain_rules = [line for line in iptables("-t", "raw", "-S", chain).splitlines()
+                       if line.startswith("-A ")]
+        position = chain_rules.index(selected[0]) + 1
+        unused = next(number for number in range(65000, 65536) if number not in queue_statistics())
+        substitute = original[2:]
+        substitute[substitute.index("--queue-num") + 1] = str(unused)
+        witness = ("-s", "127.0.0.2", "-p", "udp", "--dport", str(port))
+        for table, counter in (("raw", "WWFLOW_RAW"), ("mangle", "WWFLOW_HOST")):
+            iptables("-t", table, "-N", counter)
+            iptables("-t", table, "-A", "PREROUTING", *witness, "-j", counter)
+            iptables("-t", table, "-A", counter)
+        iptables("-t", "raw", "-R", chain, str(position), *substitute)
+        try:
+            for accepted in (False, True):
+                listener = AcceptQueue(unused) if accepted else contextlib.nullcontext()
+                with listener as queue:
+                    before = queue_statistics()
+                    payload = b"accept-once" if accepted else b"bypass-once"
+                    udp = struct.pack("!HHHH", ports[2], port, len(payload) + 8, 0) + payload
+                    packet = send_ipv4(sender, "127.0.0.2", "127.0.0.1", 17, udp, 60100 + int(accepted))[0]
+                    if accepted:
+                        assert queue.accept_one() == packet, "test listener did not receive the selected upper leaf"
+                    assert receiver.recv(65535) == payload
+                    receiver.settimeout(0.1)
+                    expect_no_delivery(receiver)
+                    receiver.settimeout(3)
+                    after = queue_statistics()
+                    assert all(after[q]["sequence"] == before[q]["sequence"] for q in queues), \
+                        ("accepted/bypassed packet fell through into a sibling queue", before, after)
+            assert counters("WWFLOW_HOST") == (2,), "normal host processing did not run exactly once per packet"
+            assert counters("WWFLOW_RAW", "raw") == (0,), "accepted packet resumed inside the queued table"
+        finally:
+            iptables("-t", "raw", "-R", chain, str(position), *original[2:])
+            for table, counter in (("raw", "WWFLOW_RAW"), ("mangle", "WWFLOW_HOST")):
+                iptables("-t", table, "-D", "PREROUTING", *witness, "-j", counter)
+                iptables("-t", table, "-D", counter)
+                iptables("-t", table, "-X", counter)
+
+
 class PacketCollector:
     """Read the ordinary IPv4 framing on every real worker-owned TCP carrier."""
 
@@ -422,10 +653,9 @@ class PacketCollector:
                     self.delivered[stream] += 1
 
 
-def run_queue_receive(binary, directory, single_queue, opaque_mode):
+def run_queue_receive(binary, directory, single_queue, opaque_mode, workers=4):
     command("sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.lo.rp_filter=0",
             "net.ipv4.conf.lo.accept_local=1", "net.ipv4.conf.lo.route_localnet=1")
-    workers = 4
     baseline_tasks = None
     # The write-only baseline has the same worker/carrier topology and avoids
     # assuming how many unrelated runtime service threads an installation uses.
@@ -486,9 +716,9 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                     assert len(queue_numbers) == (1 if single_queue else workers), rules
                     assert f"up with {len(queue_numbers)} worker-owned receive queue(s), opaque-flow-mode={effective_mode}" in startup_log
                     spread = opaque_mode == "spread"
-                    assert len(rules) == (1 if single_queue else workers * (2 if spread else 1)), rules
+                    assert len(rules) == (1 if single_queue else 2 * (workers - 1) + (workers + 1 if spread else 0)), rules
                     if not single_queue:
-                        opaque_rules = [line for line in rules if "WWCAP_OPAQUE_" in line]
+                        opaque_rules = [line for line in rules if shlex.split(line)[1].endswith("_O")]
                         assert len(opaque_rules) == (workers if spread else 0), rules
                         assert sum("--mode random" in line for line in opaque_rules) == (workers - 1 if spread else 0), rules
                         assert all("--mode nth" not in line for line in opaque_rules), rules
@@ -591,6 +821,8 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                             assert sorted(processing_deltas) == expected_processing, \
                                 ("opaque processing did not follow mode/H32", opaque_mode, protocol,
                                  varied_prefix, processing_deltas, expected_processing)
+                    if workers == 3:
+                        exercise_tree_boundaries_and_accept(sender, collector, process, expected, rules, queue_numbers)
                     assert collector.packets == expected, "captured payload changed or was lost"
                     assert len(collector.delivered) == workers and all(collector.delivered.values()), \
                         ("packet processing did not use every configured worker", collector.delivered)
@@ -613,6 +845,134 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode):
                     assert not queue_statistics(), "capture left a bound NFQUEUE after shutdown"
 
 
+def run_busy_root_cleanup(binary, directory):
+    """A foreign root reference must not retain unrelated empty child chains."""
+    config = {"name": "busy-root", "nodes": [
+        {"name": "capture", "type": "RawSocket", "next": "sink", "settings": {
+            "capture-device-name": "busy-root", "capture-filter-mode": "source-ip",
+            "capture-ips": ["127.0.0.2"], "capture-protocols": [17],
+            "opaque-flow-mode": "prefix", "skip-sysctl": True}},
+        {"name": "sink", "type": "BlackHole", "settings": {"mode": "passive"}},
+    ]}
+    core = {"configs": ["config.json"],
+            "misc": {"workers": 4, "ram-profile": "client", "mtu": 1500, "try-enabling-bbr": False},
+            "log": {"path": "log/", **{
+                name: {"loglevel": "DEBUG", "file": name + ".log", "console": True}
+                for name in ("internal", "core", "network", "dns")}}}
+    (directory / "config.json").write_text(json.dumps(config))
+    (directory / "core.json").write_text(json.dumps(core))
+    administrator_chain = "WWADMIN_CAPTURE_REFERENCE"
+    owned_chains = set()
+    root = None
+    foreign_chain_created = reference_installed = False
+    try:
+        with Process([binary], cwd=directory, log_path=directory / "stdout.log",
+                     cleanup_signal=signal.SIGTERM, terminate_timeout=15) as process:
+            deadline = time.monotonic() + 15
+            while "CaptureDevice: busy-root up with 4 worker-owned receive queue(s)" not in process.log_path.read_text():
+                process.check_running("capture failed to publish the busy-root tree")
+                assert time.monotonic() < deadline, "busy-root tree did not become ready"
+                time.sleep(0.05)
+            before = iptables("-t", "raw", "-S").splitlines()
+            owned_chains = {line.split()[1] for line in before if line.startswith("-N WWCAP_")}
+            entries = [shlex.split(line) for line in before
+                       if line.startswith("-A PREROUTING ") and "WWCAP_ENTRY_" in line]
+            assert len(owned_chains) == 3 and len(entries) == 1, before
+            root = entries[0][entries[0].index("-j") + 1]
+            assert root in owned_chains, (root, owned_chains)
+            iptables("-t", "raw", "-N", administrator_chain)
+            foreign_chain_created = True
+            iptables("-t", "raw", "-A", administrator_chain, "-j", root)
+            reference_installed = True
+            process.terminate()
+            assert process.wait(timeout=15) in (0, 143)
+            after = iptables("-t", "raw", "-S").splitlines()
+            remaining = {line.split()[1] for line in after if line.startswith("-N WWCAP_")}
+            rules = [shlex.split(line) for line in after if line.startswith("-A ")]
+            assert not any(fields[1] in owned_chains or
+                           ("--comment" in fields and fields[fields.index("--comment") + 1].startswith("WWCAP_"))
+                           for fields in rules), ("shutdown retained owned rules", after)
+            assert remaining == {root}, ("busy root stranded unrelated empty chains", remaining, {root})
+            assert ["-A", administrator_chain, "-j", root] in rules, "cleanup removed the foreign reference"
+            assert not queue_statistics(), "busy-root cleanup left bound queues"
+    finally:
+        if reference_installed:
+            iptables("-t", "raw", "-D", administrator_chain, "-j", root)
+        if foreign_chain_created:
+            iptables("-t", "raw", "-X", administrator_chain)
+        # The test owns this namespace and knows these exact generated names.
+        # Remove intentionally retained empty chains after checking the result.
+        remaining = {line.split()[1] for line in iptables("-t", "raw", "-S").splitlines()
+                     if line.startswith("-N WWCAP_")}
+        for chain in sorted(owned_chains & remaining):
+            iptables("-t", "raw", "-X", chain)
+
+
+def run_partial_tree_failure(binary, directory):
+    """Refuse the second entry, then require complete rollback before fallback."""
+    wrapper = directory / "bin"
+    wrapper.mkdir()
+    real_iptables = shutil.which("iptables")
+    assert real_iptables, "iptables is unavailable"
+    (wrapper / "iptables").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"real = {real_iptables!r}\n"
+        "args = sys.argv[1:]\n"
+        "record = Path('entry-failure.json')\n"
+        "state = json.loads(record.read_text()) if record.exists() else {'entries': 0}\n"
+        "if '-I' in args and 'PREROUTING' in args and any(a.startswith('WWCAP_ENTRY_') for a in args):\n"
+        "    state['entries'] += 1\n"
+        "    if state['entries'] == 2:\n"
+        "        state['snapshot'] = subprocess.check_output([real, '-w', '5', '-t', 'raw', '-S'], text=True, timeout=5)\n"
+        "        record.write_text(json.dumps(state))\n"
+        "        sys.exit(42)\n"
+        "    record.write_text(json.dumps(state))\n"
+        "os.execv(real, [real, *args])\n")
+    (wrapper / "iptables").chmod(0o755)
+    environment = os.environ.copy()
+    environment["PATH"] = str(wrapper) + os.pathsep + environment["PATH"]
+    config = {"name": "partial-tree", "nodes": [
+        {"name": "capture", "type": "RawSocket", "next": "sink", "settings": {
+            "capture-device-name": "partial-tree", "capture-filter-mode": "source-ip",
+            "capture-ips": ["127.0.0.2", "127.0.0.4"], "capture-protocols": [17],
+            "fragment-policy": "preserve-fragments", "opaque-flow-mode": "prefix", "skip-sysctl": True}},
+        {"name": "sink", "type": "BlackHole", "settings": {"mode": "passive"}},
+    ]}
+    core = {"configs": ["config.json"],
+            "misc": {"workers": 3, "ram-profile": "client", "mtu": 1500, "try-enabling-bbr": False},
+            "log": {"path": "log/", **{
+                name: {"loglevel": "DEBUG", "file": name + ".log", "console": True}
+                for name in ("internal", "core", "network", "dns")}}}
+    (directory / "config.json").write_text(json.dumps(config))
+    (directory / "core.json").write_text(json.dumps(core))
+    with Process([binary], cwd=directory, log_path=directory / "stdout.log", env=environment,
+                 cleanup_signal=signal.SIGTERM, terminate_timeout=15) as process:
+        deadline = time.monotonic() + 15
+        while "CaptureDevice: partial-tree up with 1 worker-owned receive queue(s)" not in process.log_path.read_text():
+            process.check_running("capture failed to recover from partial entry publication")
+            assert time.monotonic() < deadline, "partial tree fallback did not become ready"
+            time.sleep(0.05)
+        state = json.loads((directory / "entry-failure.json").read_text())
+        assert state["entries"] == 2, state
+        snapshot = state["snapshot"].splitlines()
+        assert len([line for line in snapshot if line.startswith("-N WWCAP_")]) == 2, snapshot
+        assert len([line for line in snapshot if line.startswith("-A PREROUTING ") and "WWCAP_ENTRY_" in line]) == 1, snapshot
+        rules = capture_rules_by_source(True, {"127.0.0.2", "127.0.0.4"})
+        assert set(rules) == {"127.0.0.2", "127.0.0.4"}, rules
+        assert len(queue_statistics()) == 1, "fallback retained extra bound queues"
+        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as sender:
+            sender.bind(("lo", 0))
+            before = sum(row["sequence"] for row in queue_statistics().values())
+            send_packet(sender, "127.0.0.4", "127.0.0.1", 49100, b"after-rollback", 800)
+            expect_capture_count(before + 1)
+        process.terminate()
+        assert process.wait(timeout=15) in (0, 143)
+        assert "WWCAP" not in iptables("-t", "raw", "-S"), "partial startup left owned graph objects"
+        assert not queue_statistics(), "partial startup left bound queues"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -628,6 +988,16 @@ def main():
                     mode_directory = directory / (mode or "default")
                     mode_directory.mkdir()
                     run_queue_receive(binary, mode_directory, args.queue_mode == "single", mode)
+                if args.queue_mode == "multi":
+                    tree_directory = directory / "three-queues"
+                    tree_directory.mkdir()
+                    run_queue_receive(binary, tree_directory, False, "prefix", workers=3)
+                    failure_directory = directory / "partial-tree-failure"
+                    failure_directory.mkdir()
+                    run_partial_tree_failure(binary, failure_directory)
+                    busy_directory = directory / "busy-root-cleanup"
+                    busy_directory.mkdir()
+                    run_busy_root_cleanup(binary, busy_directory)
             else:
                 run(binary, directory, args.exclude_protocols)
         except Exception:

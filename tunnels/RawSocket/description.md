@@ -130,7 +130,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   `dont-capture-protocols` are mutually exclusive, even for empty lists.
 
   The allowlist is compiled once into the existing protocol predicate: Linux
-  uses fixed-size cBPF on every NFQUEUE rule; Windows uses
+  uses fixed-size cBPF on each guarded capture entry; Windows uses
   WinDivert. Unselected protocols stay in the host stack and retain normal
   conntrack/firewall processing. Raw output is unaffected. Nonempty exclusions,
   including those produced from this allowlist, require Linux's iptables `bpf`
@@ -353,14 +353,14 @@ The capture device is configured from the ranges supplied through either `captur
 Current implementation behavior:
 
 - on Windows, the capture filter combines `ip.SrcAddr` equality or inclusive range checks with exclusions on `ip.Protocol`
-- on Linux, multiqueue capture creates a flow rule per queue and range; only `spread` adds random opaque rules. Single-queue capture creates one queue rule per range
+- on Linux, multiqueue capture shares one balanced queue-selector tree across a device's source ranges; only `spread` adds a separate random opaque chain. Single-queue capture creates one direct queue rule per range
 - `capture-filter-mode` is parsed, but only the `source-ip` path is currently implemented
 
 On Linux, nonempty protocol exclusions, whether configured directly or derived
 from `capture-protocols`, require the iptables `bpf` match (`xt_bpf`). One
-fixed-size classic BPF predicate checks the IPv4 Protocol byte in each entry
-jump and NFQUEUE rule. It also handles fragments and protocol zero
-without interpreting transport headers. Insertion, rollback and deletion use
+fixed-size classic BPF predicate checks the IPv4 Protocol byte in each guarded
+PREROUTING entry, including direct single-queue rules. It also handles fragments
+and protocol zero without interpreting transport headers. Insertion, rollback and deletion use
 identical predicates. Missing matcher support fails startup and rolls back
 installed rules. An unrestricted protocol selection adds no protocol matcher.
 Windows applies the same protocol selection in its WinDivert filter.
@@ -377,8 +377,10 @@ checks the source, `--dst-type LOCAL` and the selected protocols. With one
 active receive queue, the rule sends matching packets directly to NFQUEUE.
 This applies with one worker, with `multi-queue: false`, and after a successful
 fallback to one queue. With multiple receive queues, the rule jumps to the
-device's private raw-table chain for queue selection. Ordinary transit traffic,
-broadcasts and multicast continue through the host stack.
+device's private raw-table selector tree. Every path into a selector or opaque
+distribution chain passes through a complete source/local-destination/protocol
+entry check. Ordinary transit traffic, broadcasts and multicast continue
+through the host stack.
 Active capture returns `NF_DROP` before conntrack, DNAT and the normal routing
 decision, then dispatches the captured copy. Selected input does not traverse
 later host firewall hooks. No incoming NOTRACK rules are installed.
@@ -389,14 +391,17 @@ PMTU discovery; necessary ICMP errors still need to reach the responsible stack.
 `skip-sysctl` does not disable queue-rule setup.
 
 The coordinator services prepared inactive queues with `NF_ACCEPT` during rule
-installation. Capture activates after every range's rule is in place. With
-multiple queues, WaterWall populates the private chain before publishing its
-entry jumps. Cleanup removes the jumps first, then the queue rules and the
-empty chain. After a multiqueue rule installation fails, WaterWall completes
-cleanup and drains the queues before installing direct rules. If a command
-times out, WaterWall inspects the raw table and reports unresolved ownership
-with the chain name. Reader failure
-requests orderly shutdown, whose lifecycle owner performs cleanup.
+installation. Capture activates after every range's entry is in place. With
+multiple queues, WaterWall creates all private chains and populates children
+before parents, then publishes the guarded entries. Cleanup confirms all entries
+absent before removing internal rules, and all rules absent before deleting
+empty chains. It then attempts each confirmed-owned chain independently: a busy
+or uncertain chain stays recorded without preventing deletion of other removable
+chains. Any unresolved object blocks fallback and restart. After a multiqueue
+installation fails, WaterWall completes cleanup and drains the queues before
+installing direct rules. If a command times out, WaterWall inspects the raw table
+and reports unresolved ownership with the chain name. Reader failure requests
+orderly shutdown, whose lifecycle owner performs cleanup.
 
 On Linux, the NFQUEUE rules use `--queue-bypass`. If WaterWall is not listening
 on the queue, matching packets continue through the host firewall instead of
@@ -505,11 +510,23 @@ queue, software applies the effective mode before worker FIFO admission. Windows
 capture uses the same software policy. Consumers still establish ownership after
 decoding or rewriting their tuple.
 
+For Q active receive queues, the private balanced tree selects the exact existing
+`H32 % Q` lane and maps it to that lane's allocated queue number. Each internal
+node compares that global lane with its split, so a deterministic packet visits
+at most `ceil(log2(Q))` hash predicates. The tree has Q-1 private chains and is
+shared by all source-range entries of this device. A single queue uses direct
+capture rules without a tree. Queue selection changes neither captured bytes
+nor the worker hash, source/protocol admission or normal raw-table priority.
+
 Only `spread` installs random opaque NFQUEUE rules (`statistic --mode random`).
-Cascading probabilities give queues approximately the same share; exact counts
-and packet order are not guaranteed. Its single-reader software path retains the
-session-local cursor. Deterministic modes route opaque packets through the flow
-predicates and install no random opaque rules.
+One opaque guard at the root enters a separate distribution chain before the
+deterministic branches. Cascading probabilities give queues approximately the
+same share; exact counts and packet order are not guaranteed. The final opaque
+queue rule is unconditional inside that chain. Its single-reader software path
+retains the session-local cursor. Deterministic modes install no random rules.
+Private child transitions use goto; NFQUEUE leaves retain queue bypass. An
+accepted or bypassed packet continues host processing without visiting a sibling
+queue.
 
 All IPv4 fragments, including fragment zero, retain address/protocol kernel
 steering. The shared fragment table keeps its existing staging and fragment-zero
@@ -519,7 +536,8 @@ queues and follows the effective complete-packet policy with one reader.
 Fragmented and ordinary packets from the same flow may have different workers.
 Protocol exclusions apply equally to every rule family. Queue predicates require
 the iptables `bpf` match; only spread's opaque rules require `statistic`. Failed
-multiqueue setup falls back to one receive queue after complete owned-rule cleanup.
+multiqueue setup falls back to one receive queue only after every owned entry,
+internal rule and private chain is removed and residual packets are settled.
 
 When a packet is captured:
 
