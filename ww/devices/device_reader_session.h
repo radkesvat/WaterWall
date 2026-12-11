@@ -191,9 +191,15 @@ void deviceReaderSessionEndBurst(device_reader_burst_t *burst);
 
 /* Nonblocking whole-batch admission for worker-owned producers. Capacity
  * refusal retains every buffer; Accepted and Closed transfer/settle every
- * buffer. The batch must fit the configured byte/packet limits and capacity.
+ * submitted buffer. Closed can also mean the destination refused its drain
+ * token while producer admission is open. Check the session and device lifecycle
+ * before discarding other buffers still owned by the producer.
+ * The batch must fit the configured byte/packet limits and capacity.
  * Requires an enabled worker FIFO. Delivery stays queued outside a successful
  * receive-burst scope; that scope defers eligible local delivery until EndBurst.
+ * The worker finishes its admitted quantum when a loop stop is requested.
+ * Each ordinary packet enters the device delivery gate and checks its saved
+ * generation. A partially consumed message retains its suffix at the FIFO head.
  * No path borrows the session reader pool. */
 device_reader_post_result_e deviceReaderSessionTryPost(device_reader_session_t *session, wid_t target_wid,
                                                        sbuf_t **bufs, unsigned int count);

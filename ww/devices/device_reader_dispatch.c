@@ -221,11 +221,11 @@ static void deviceReaderWorkerQueueDrain(void *worker, void *arg1, void *arg2, v
         }
         mutexUnlock(&queue->lock);
 
-        const bool entered  = quiescenceGateEnter(&session->delivery_gate);
-        const bool admitted = entered && deviceReaderSessionMatchesGeneration(session, message->generation);
-        bool       done     = true;
+        bool done = true;
         if (message->work != NULL)
         {
+            const bool entered  = quiescenceGateEnter(&session->delivery_gate);
+            const bool admitted = entered && deviceReaderSessionMatchesGeneration(session, message->generation);
             if (admitted)
             {
                 const device_reader_work_budget_t before = budget;
@@ -238,6 +238,10 @@ static void deviceReaderWorkerQueueDrain(void *worker, void *arg1, void *arg2, v
             {
                 /* Bound stale disposal too, even though no output is built. */
                 --budget.packets;
+            }
+            if (entered)
+            {
+                quiescenceGateLeave(&session->delivery_gate);
             }
         }
         else
@@ -252,6 +256,10 @@ static void deviceReaderWorkerQueueDrain(void *worker, void *arg1, void *arg2, v
                 {
                     break;
                 }
+                /* The message and token retain the session between packets;
+                 * only this packet's gate entry authorizes device access. */
+                const bool entered  = quiescenceGateEnter(&session->delivery_gate);
+                const bool admitted = entered && deviceReaderSessionMatchesGeneration(session, message->generation);
                 const unsigned int index = message->consumed++;
                 if (admitted)
                 {
@@ -266,16 +274,15 @@ static void deviceReaderWorkerQueueDrain(void *worker, void *arg1, void *arg2, v
                     sbufDestroy(message->bufs[index]);
                 }
                 deviceReaderSessionReleaseOutput(session, charges[index]);
+                if (entered)
+                {
+                    quiescenceGateLeave(&session->delivery_gate);
+                }
                 --budget.packets;
                 budget.bytes -= min(length, budget.bytes);
             }
             done = message->consumed == message->count;
         }
-        if (entered)
-        {
-            quiescenceGateLeave(&session->delivery_gate);
-        }
-
         if (! done)
         {
             break;

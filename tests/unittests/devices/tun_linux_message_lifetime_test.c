@@ -762,9 +762,8 @@ ssize_t __wrap_read(int fd, void *buf, size_t count)
         {
             require(captured_message_count == 1, "reader did not flush one fragment batch");
             testWorkerBindWID(0);
-            worker_t            worker  = {.wid = 0};
             captured_message_t *message = &captured_messages[0];
-            message->callback(&worker, message->arg1, message->arg2, message->arg3);
+            message->callback(getCurrentWorker(), message->arg1, message->arg2, message->arg3);
             captured_message_count = 0;
         }
         return applyInjectedIoResult(&injected_reads[index]);
@@ -891,13 +890,12 @@ static void deliverNextGsoMessage(void)
 {
     require(gso_messages_delivered < captured_message_count, "no queued GSO message to settle");
     testWorkerBindWID(0);
-    worker_t            worker       = {.wid = 0};
     captured_message_t *message      = &captured_messages[gso_messages_delivered++];
     const unsigned int  bytes_before = prepared_gso_bytes;
     const unsigned int  before       = prepared_gso_segments;
     const bool          previous     = inside_reader_callback;
     inside_reader_callback           = false;
-    message->callback(&worker, message->arg1, message->arg2, message->arg3);
+    message->callback(getCurrentWorker(), message->arg1, message->arg2, message->arg3);
     inside_reader_callback = previous;
     require(prepared_gso_segments - before <= 256, "worker segmented more than 256 packets in one callback");
     require(prepared_gso_bytes - bytes_before <= 256U * 1024U, "worker segmented more than 256 KiB in one callback");
@@ -1239,6 +1237,8 @@ static void armDeviceWrites(const injected_io_result_t *results, unsigned int co
 static void envSetup(test_env_t *env)
 {
     memoryZero(env, sizeof(*env));
+    env->loop.normal_admission_open = true;
+    atomic_init(&env->loop.stop_requested, false);
     env->large_master       = masterpoolCreateWithCapacity(16);
     env->small_master       = masterpoolCreateWithCapacity(16);
     env->medium_master      = masterpoolCreateWithCapacity(16);
@@ -2855,8 +2855,7 @@ static void testOrdinaryChecksumWorkerHandoff(bool gso_requested, bool cancel, b
         if (stale)
         {
             require(bringUpDevice(tdev), "ordinary pending checksum restart");
-            worker_t worker = {.wid = 0};
-            deliverMessage(0, &worker);
+            deliverMessage(0, getCurrentWorker());
         }
         else
         {
@@ -3260,9 +3259,8 @@ static void testTrustedHandoff(bool gso_requested, bool cancel, bool stale)
         if (stale)
         {
             require(bringUpDevice(tdev), "trusted pending restart");
-            worker_t worker = {.wid = 0};
             for (unsigned i = 0; i < captured_message_count; ++i)
-                deliverMessage(i, &worker);
+                deliverMessage(i, getCurrentWorker());
             require(callback_count == 0, "stale trusted record delivered");
         }
         else
@@ -4499,7 +4497,8 @@ static void testMultiQueuePreferencePreservesProcessingWorkers(test_env_t *env)
                                                   4096,
                                                   8192,
                                                   8192);
-    wloop_t        second_loop   = {.wid = 1};
+    wloop_t        second_loop   = {.wid = 1, .normal_admission_open = true};
+    atomic_init(&second_loop.stop_requested, false);
     buffer_pool_t *pools[2]      = {env->worker_buffer_pool, second_pool};
     wloop_t       *loops[2]      = {env->loops[0], &second_loop};
     GSTATE.workers_count         = 2;
