@@ -158,10 +158,10 @@ static bool readPipeLimitValue(const char **cursor, unsigned long *value)
 #endif
 
 #if ! defined(OS_ANDROID) && ! defined(OS_CYGWIN)
-static bool parseTcpMemoryLimits(const char *output, unsigned long limits[3])
+static bool parseTcpLimitValues(const char *output, unsigned long *limits, size_t count)
 {
     const char *cursor = output;
-    for (size_t i = 0; i < 3; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         while (isspace((unsigned char) *cursor))
         {
@@ -184,7 +184,12 @@ static bool parseTcpMemoryLimits(const char *output, unsigned long limits[3])
     {
         ++cursor;
     }
-    return *cursor == '\0' && limits[0] <= limits[1] && limits[1] <= limits[2];
+    return *cursor == '\0';
+}
+
+static bool parseTcpMemoryLimits(const char *output, unsigned long limits[3])
+{
+    return parseTcpLimitValues(output, limits, 3) && limits[0] <= limits[1] && limits[1] <= limits[2];
 }
 
 static void tryIncreaseTcpMemory(void)
@@ -306,31 +311,64 @@ static void tryIncreaseTcpMemory(void)
          confirmed[2]);
 }
 
-static inline void tryTuneTcpSocketBuffers(void)
+static void tryTuneTcpSocketBuffer(const char *key, bool triple)
 {
-    const char *commands[] = {
-        "sysctl -w net.core.rmem_max=134217728 2>&1",
-        "sysctl -w net.core.wmem_max=134217728 2>&1",
-        "sysctl -w net.ipv4.tcp_rmem=\"4096 87380 134217728\" 2>&1",
-        "sysctl -w net.ipv4.tcp_wmem=\"4096 87380 134217728\" 2>&1",
-    };
+    const unsigned long  maximum      = 16UL * 1024UL * 1024UL;
+    const unsigned long  tcp_limits[] = {4096, 8UL * 1024UL * 1024UL, maximum};
+    const unsigned long *target       = triple ? tcp_limits : &maximum;
+    const size_t         count        = triple ? ARRAY_SIZE(tcp_limits) : 1;
 
-    size_t applied = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(commands); ++i)
+    char read_command[96];
+    snprintf(read_command, sizeof(read_command), "sysctl -n %s 2>&1", key);
+    cmd_result_t result = execCmd(read_command);
+    if (result.exit_code != 0)
     {
-        const char  *command = commands[i];
-        cmd_result_t result  = execCmd(command);
-        if (result.exit_code != 0)
-        {
-            LOGW("Core: TCP tuning command failed: %s (exit %d: %s)",
-                 command,
-                 result.exit_code,
-                 commandResultDiagnostic(&result));
-            continue;
-        }
-        ++applied;
+        LOGW("Core: Could not read %s (exit %d: %s)", key, result.exit_code, commandResultDiagnostic(&result));
+        return;
     }
-    LOGI("Core: TCP socket-buffer tuning applied %zu/%zu settings", applied, ARRAY_SIZE(commands));
+
+    unsigned long original[ARRAY_SIZE(tcp_limits)];
+    if (! parseTcpLimitValues(result.output, original, count))
+    {
+        LOGW("Core: Invalid %s value: %s", key, commandResultDiagnostic(&result));
+        return;
+    }
+    if (original[count - 1] >= maximum)
+    {
+        return;
+    }
+
+    char value[64];
+    if (triple)
+        snprintf(value, sizeof(value), "%lu %lu %lu", target[0], target[1], target[2]);
+    else
+        snprintf(value, sizeof(value), "%lu", maximum);
+    char write_command[160];
+    snprintf(write_command, sizeof(write_command), "sysctl -w %s=\"%s\" 2>&1", key, value);
+    result = execCmd(write_command);
+    if (result.exit_code != 0)
+    {
+        LOGW("Core: Could not set %s to %s (exit %d: %s)",
+             key,
+             value,
+             result.exit_code,
+             commandResultDiagnostic(&result));
+        return;
+    }
+
+    result = execCmd(read_command);
+    unsigned long confirmed[ARRAY_SIZE(tcp_limits)];
+    if (result.exit_code != 0 || ! parseTcpLimitValues(result.output, confirmed, count) ||
+        memoryCompare(confirmed, target, count * sizeof(*target)) != 0)
+    {
+        LOGW("Core: Could not verify %s after setting it to %s (exit %d: %s)",
+             key,
+             value,
+             result.exit_code,
+             commandResultDiagnostic(&result));
+        return;
+    }
+    LOGI("Core: Raised %s maximum from %lu to %lu bytes", key, original[count - 1], maximum);
 }
 #endif
 
@@ -341,7 +379,10 @@ void tryTuneTcp(bool splice_enabled)
     {
         tryIncreaseTcpMemory();
     }
-    // tryTuneTcpSocketBuffers();
+    tryTuneTcpSocketBuffer("net.core.rmem_max", false);
+    tryTuneTcpSocketBuffer("net.core.wmem_max", false);
+    tryTuneTcpSocketBuffer("net.ipv4.tcp_rmem", true);
+    tryTuneTcpSocketBuffer("net.ipv4.tcp_wmem", true);
 #else
     discard(splice_enabled);
 #endif

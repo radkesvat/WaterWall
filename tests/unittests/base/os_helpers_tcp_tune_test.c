@@ -2,8 +2,8 @@
  * Covers: native Linux best-effort startup TCP tuning through an isolated sysctl fixture.
  * Cases: tcp_mem host RAM/page conversion independent of RAM profile, 15% high target with
  * exact 3:4:6 rounding, no lowering, invalid/overflow inputs, memory failures, denied writes,
- * failed verification, and mismatched readback; only tcp_mem is read or written and disabled
- * splice skips sysctl.
+ * failed verification, and mismatched readback. Socket-buffer limits are checked even
+ * with splice disabled and only raised when their maximum is below 16 MiB.
  * Setup: shell builtins only with PATH restricted to a temporary fixture; linker-wrapped
  * sysinfo/sysconf provide deterministic host RAM and page sizes. No host sysctl is reachable.
  * Limits: Does not establish throughput improvement or real kernel permission behavior.
@@ -32,6 +32,11 @@ static int           test_sysinfo_status;
 static long          test_page_size;
 
 static const char *initial_limits = "314571 419428 629142";
+static const char  buffer_reads[] = "-n net.core.rmem_max\n"
+                                    "-n net.core.wmem_max\n"
+                                    "-n net.ipv4.tcp_rmem\n"
+                                    "-n net.ipv4.tcp_wmem\n";
+static const char *buffer_keys[] = {"net.core.rmem_max", "net.core.wmem_max", "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem"};
 
 int __wrap_sysinfo(struct sysinfo *info);
 int __wrap_sysinfo(struct sysinfo *info)
@@ -89,7 +94,32 @@ static void createFakeSysctl(void)
           "      exit \"$WW_TCP_TUNE_TEST_WRITE_EXIT\"\n"
           "    fi\n"
           "    : > \"$WW_TCP_TUNE_TEST_STATE\";;\n"
-          "  *) exit 64;;\n"
+          "  *)\n"
+          "    key=${2%%=*}\n"
+          "    case \"$key\" in\n"
+          "      net.core.rmem_max) initial=$WW_TCP_TUNE_TEST_RMEM_MAX;;\n"
+          "      net.core.wmem_max) initial=$WW_TCP_TUNE_TEST_WMEM_MAX;;\n"
+          "      net.ipv4.tcp_rmem) initial=$WW_TCP_TUNE_TEST_TCP_RMEM;;\n"
+          "      net.ipv4.tcp_wmem) initial=$WW_TCP_TUNE_TEST_TCP_WMEM;;\n"
+          "      *) exit 64;;\n"
+          "    esac\n"
+          "    state=$WW_TCP_TUNE_TEST_STATE.$key\n"
+          "    case \"$1\" in\n"
+          "      -n)\n"
+          "        if [ -f \"$state\" ] && [ \"$key\" != \"$WW_TCP_TUNE_TEST_BAD_READBACK_KEY\" ]; then\n"
+          "          IFS= read -r value < \"$state\"\n"
+          "          printf '%s\\n' \"$value\"\n"
+          "        else\n"
+          "          printf '%s\\n' \"$initial\"\n"
+          "        fi;;\n"
+          "      -w)\n"
+          "        if [ \"$key\" = \"$WW_TCP_TUNE_TEST_DENIED_KEY\" ]; then\n"
+          "          echo 'permission denied' >&2\n"
+          "          exit 1\n"
+          "        fi\n"
+          "        printf '%s\\n' \"${2#*=}\" > \"$state\";;\n"
+          "      *) exit 64;;\n"
+          "    esac;;\n"
           "esac\n",
           script);
     require(fclose(script) == 0 && chmod(script_path, 0700) == 0, "could not prepare fake sysctl");
@@ -108,6 +138,12 @@ static void resetScenario(void)
 {
     unlink(log_path);
     unlink(state_path);
+    for (size_t i = 0; i < ARRAY_SIZE(buffer_keys); ++i)
+    {
+        char buffer_state_path[PATH_MAX];
+        snprintf(buffer_state_path, sizeof(buffer_state_path), "%s/memory-written.%s", test_dir, buffer_keys[i]);
+        unlink(buffer_state_path);
+    }
     warnings            = 0;
     verified_success    = false;
     last_warning[0]     = '\0';
@@ -120,9 +156,15 @@ static void resetScenario(void)
     selectSetting("WW_TCP_TUNE_TEST_READ_EXIT", "0");
     selectSetting("WW_TCP_TUNE_TEST_WRITE_EXIT", "0");
     selectSetting("WW_TCP_TUNE_TEST_VERIFY_EXIT", "0");
+    selectSetting("WW_TCP_TUNE_TEST_RMEM_MAX", "16777216");
+    selectSetting("WW_TCP_TUNE_TEST_WMEM_MAX", "16777217");
+    selectSetting("WW_TCP_TUNE_TEST_TCP_RMEM", "4096 87380 16777216");
+    selectSetting("WW_TCP_TUNE_TEST_TCP_WMEM", "4096 65536 16777217");
+    selectSetting("WW_TCP_TUNE_TEST_DENIED_KEY", "");
+    selectSetting("WW_TCP_TUNE_TEST_BAD_READBACK_KEY", "");
 }
 
-static void checkCommands(const char *target, bool verify)
+static void checkCommandLog(const char *expected)
 {
     FILE *log = fopen(log_path, "r");
     require(log != NULL, "TCP tuning did not invoke sysctl");
@@ -130,6 +172,11 @@ static void checkCommands(const char *target, bool verify)
     const size_t length         = fread(commands, 1, sizeof(commands) - 1, log);
     require(! ferror(log) && length < sizeof(commands) - 1, "could not read complete command log");
     fclose(log);
+    require(strcmp(commands, expected) == 0, "incorrect TCP tuning commands, values or argument quoting");
+}
+
+static void checkCommands(const char *target, bool verify)
+{
     char expected[1024] = "-n net.ipv4.tcp_mem\n";
     if (target != NULL)
     {
@@ -141,7 +188,9 @@ static void checkCommands(const char *target, bool verify)
             snprintf(expected + offset, sizeof(expected) - offset, "-n net.ipv4.tcp_mem\n");
         }
     }
-    require(strcmp(commands, expected) == 0, "incorrect TCP memory commands, values or argument quoting");
+    const size_t offset = strlen(expected);
+    snprintf(expected + offset, sizeof(expected) - offset, "%s", buffer_reads);
+    checkCommandLog(expected);
 }
 
 static void testProfile(unsigned int profile)
@@ -317,8 +366,56 @@ static void testSpliceDisabled(void)
     selectSetting("WW_TCP_TUNE_TEST_READ_EXIT", "1");
     tryTuneTcp(false);
 
-    require(access(log_path, F_OK) != 0, "disabled splice invoked sysctl");
+    checkCommandLog(buffer_reads);
     require(warnings == 0 && ! verified_success, "disabled splice ran TCP memory tuning");
+}
+
+static void testSocketBufferLimits(void)
+{
+    testCaseSet("raise all socket-buffer maxima below 16 MiB with splice disabled");
+    resetScenario();
+    selectSetting("WW_TCP_TUNE_TEST_RMEM_MAX", "16777215");
+    selectSetting("WW_TCP_TUNE_TEST_WMEM_MAX", "212992");
+    selectSetting("WW_TCP_TUNE_TEST_TCP_RMEM", "4096\t87380\t16777215");
+    /* The third field determines eligibility even if the current default is higher. */
+    selectSetting("WW_TCP_TUNE_TEST_TCP_WMEM", "4096 16777216 4194304");
+    tryTuneTcp(false);
+    checkCommandLog("-n net.core.rmem_max\n"
+                    "-w net.core.rmem_max=16777216\n"
+                    "-n net.core.rmem_max\n"
+                    "-n net.core.wmem_max\n"
+                    "-w net.core.wmem_max=16777216\n"
+                    "-n net.core.wmem_max\n"
+                    "-n net.ipv4.tcp_rmem\n"
+                    "-w net.ipv4.tcp_rmem=4096 8388608 16777216\n"
+                    "-n net.ipv4.tcp_rmem\n"
+                    "-n net.ipv4.tcp_wmem\n"
+                    "-w net.ipv4.tcp_wmem=4096 8388608 16777216\n"
+                    "-n net.ipv4.tcp_wmem\n");
+    require(warnings == 0, "successful socket-buffer tuning emitted warnings");
+}
+
+static void testSocketBufferFailures(void)
+{
+    testCaseSet("socket-buffer tuning continues after mismatched readback, write denial and malformed settings");
+    resetScenario();
+    selectSetting("WW_TCP_TUNE_TEST_RMEM_MAX", "212992");
+    selectSetting("WW_TCP_TUNE_TEST_WMEM_MAX", "212992");
+    selectSetting("WW_TCP_TUNE_TEST_TCP_RMEM", "4096 87380 bad");
+    selectSetting("WW_TCP_TUNE_TEST_TCP_WMEM", "4096 65536 4194304");
+    selectSetting("WW_TCP_TUNE_TEST_BAD_READBACK_KEY", "net.core.rmem_max");
+    selectSetting("WW_TCP_TUNE_TEST_DENIED_KEY", "net.core.wmem_max");
+    tryTuneTcp(false);
+    checkCommandLog("-n net.core.rmem_max\n"
+                    "-w net.core.rmem_max=16777216\n"
+                    "-n net.core.rmem_max\n"
+                    "-n net.core.wmem_max\n"
+                    "-w net.core.wmem_max=16777216\n"
+                    "-n net.ipv4.tcp_rmem\n"
+                    "-n net.ipv4.tcp_wmem\n"
+                    "-w net.ipv4.tcp_wmem=4096 8388608 16777216\n"
+                    "-n net.ipv4.tcp_wmem\n");
+    require(warnings == 3, "incorrect warning count for socket-buffer tuning failures");
 }
 
 int main(void)
@@ -339,13 +436,15 @@ int main(void)
     testExistingLimits();
     testFailures();
     testSpliceDisabled();
+    testSocketBufferLimits();
+    testSocketBufferFailures();
 
     char script_path[PATH_MAX];
     snprintf(script_path, sizeof(script_path), "%s/sysctl", test_dir);
     require(unlink(script_path) == 0, "could not remove fake sysctl");
     resetScenario();
     tryTuneTcp(true);
-    require(warnings == 1 && access(log_path, F_OK) != 0, "missing sysctl was not a nonfatal best-effort failure");
+    require(warnings > 0 && access(log_path, F_OK) != 0, "missing sysctl was not a nonfatal best-effort failure");
     coreloggerDestroy();
     rmdir(test_dir);
     return 0;

@@ -23,10 +23,11 @@ void tryIncreasePipeLimit(uint64_t capacity_limit);
  * Returns zero when unavailable/unsupported. */
 uint32_t splicePipeCountLimit(uint64_t capacity_limit);
 
-/* Best-effort native Linux startup tuning: when splice is enabled, raise live
- * tcp_mem to 3:4:6 with a maximum target of 15% of host RAM in system pages,
- * rounded down to preserve the ratio, unless any threshold would decrease.
- * Targets are independent of the RAM profile. Failures never fail startup. */
+/* Best-effort native Linux startup tuning: raise socket buffer maxima below
+ * 16 MiB. A raised TCP triplet uses a 4 KiB minimum and an 8 MiB default.
+ * With splice enabled, also raise live tcp_mem to 3:4:6 with a maximum target
+ * of 15% of host RAM in system pages, rounded down to preserve the ratio,
+ * unless any threshold would decrease. Failures never fail startup. */
 void tryTuneTcp(bool splice_enabled);
 
 void tryEnableBbr(void);

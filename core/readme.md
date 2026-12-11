@@ -358,7 +358,7 @@ setting nobody chose. This applies to every field in the table, not only to
 | `ram-profile` | string or integer | `"server"` | Memory sizing profile for pools and profile-aware node defaults. A number must be a whole number in `0..6`; `0` and `1` are legacy aliases for the smallest profile. |
 | `mtu` | integer | `1500` | Construction-time default for per-node MTUs. Must be a whole number in `68..65535` - RFC 791's minimum IPv4 MTU up to what the field can hold. |
 | `splice` | boolean | `true` | Allow splice on eligible stream chains. `false` disables splice for every chain. Platform support and support from every node are still required; packet chains remain ineligible. |
-| `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort core startup tuning that raises RAM-based TCP memory thresholds when `splice` is enabled. |
+| `tcp-tune` | boolean | `true` on Linux; `false` otherwise | Best-effort startup tuning for TCP socket-buffer limits and, with `splice` enabled, RAM-based TCP memory thresholds. |
 | `tcp-stack-receive-budget` | integer | By [RAM profile](#ram-profile) | Per-worker userspace TCP receive-window target. An explicit value takes precedence. Use `0` to disable adaptation or a whole byte count from `65536` to `1073741824`. |
 | `lwip-memory-budget` | integer | `536870912` (512 MiB) | Process-wide byte ceiling for growable userspace stack pools and charged retained packet storage. Accepts whole numbers from `1048576` to the smaller of the platform's `SIZE_MAX` and `9223372036854775807`. |
 | `lwip-max-tcp-flows` | integer | `655360` | Process-wide maximum TCP connection-state objects, including handshakes and closing connections. |
@@ -457,10 +457,18 @@ phase. The RAM-based `tcp_mem` tuning requires `splice` to be enabled as well.
 `try-enabling-bbr` remains independent. On other platforms, explicit `true` is
 accepted but performs no tuning.
 
-After runtime logging is ready and before loading node configurations, when both
-`tcp-tune` and `splice` are enabled, WaterWall tries to increase the system-wide
-`net.ipv4.tcp_mem` thresholds using total host physical RAM and the
-system page size. Setting `"splice": false` skips this step. With
+After runtime logging is ready and before loading node configurations, WaterWall
+checks each of `net.core.rmem_max`, `net.core.wmem_max`, `net.ipv4.tcp_rmem`,
+and `net.ipv4.tcp_wmem` when `tcp-tune` is enabled. If a maximum is below
+16 MiB, WaterWall sets the scalar to `16777216` bytes or the TCP triple to
+`4096 8388608 16777216` bytes, depending on the setting. The last number in
+each TCP triple is its maximum. WaterWall leaves any setting with a maximum
+of at least 16 MiB as it is and reads back each changed setting to verify it.
+These checks run with or without splice.
+
+When both `tcp-tune` and `splice` are enabled, WaterWall also tries to
+increase the system-wide `net.ipv4.tcp_mem` thresholds using total host
+physical RAM and the system page size. Setting `"splice": false` skips this step. With
 `unit = floor(floor(total_ram_bytes / page_size) / 40)`, the target is
 `3 * unit`, `4 * unit`, `6 * unit` pages. This preserves the `3:4:6` ratio:
 approximately 7.5% of RAM for leaving pressure mode, 10% for entering it,
@@ -486,7 +494,7 @@ startup. Successful writes change the live kernel settings and are not restored
 on exit. WaterWall does not persist them in `/etc/sysctl.conf`.
 
 RawSocket's separate tuning batch, controlled by `skip-sysctl`, tunes backlogs and
-other TCP parameters. The `tcp_mem` tuning belongs to the core `tcp-tune` phase.
+other TCP parameters.
 
 #### Userspace stack capacity (`lwip-*`)
 

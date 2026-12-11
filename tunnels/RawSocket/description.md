@@ -367,9 +367,9 @@ Windows applies the same protocol selection in its WinDivert filter.
 
 By default the Linux capture backend applies best-effort `sysctl` tuning for
 backlogs and other TCP parameters before creating NFQUEUE resources. The core
-`misc.tcp-tune` setting controls separate `net.ipv4.tcp_mem` tuning when
-`misc.splice` is also enabled. `"skip-sysctl": true` suppresses
-only Capture's sysctl tuning batch. Per-device `kernel-queue-tune`, the netlink
+`misc.tcp-tune` setting controls TCP socket-buffer tuning and, when
+`misc.splice` is also enabled, `net.ipv4.tcp_mem` tuning. Setting `"skip-sysctl": true`
+suppresses only Capture's sysctl tuning batch. Per-device `kernel-queue-tune`, the netlink
 operations and iptables commands needed to configure NFQUEUE remain independent.
 
 Linux capture installs one rule per source range in `raw PREROUTING`. Each rule
