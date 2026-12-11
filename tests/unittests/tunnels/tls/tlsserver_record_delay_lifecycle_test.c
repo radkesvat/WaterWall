@@ -810,25 +810,32 @@ static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
     ts->record_shaping.outcomes[0].delay_ms.minimum = 2;
     ts->record_shaping.outcomes[0].delay_ms.maximum = 2;
     fixture.context.capture_client                  = fixture.client;
+
+    wloop_t *loop = fixture.loops[0];
+    wloopUpdateTime(loop);
+    const uint64_t enqueue_time_ms = wloopNowMS(loop);
     tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, first, sizeof(first)));
+    // Arming the timer refreshes the loop clock. Queue both records at the same cached time.
+    loop->cur_time_ms = enqueue_time_ms;
     tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(ls->shaping_output_timer != NULL && fixture.loops[0]->ntimers == 1 &&
-                      fixture.context.prev_payload == 0,
+    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
+                      loop->ntimers == 1 && fixture.context.prev_payload == 0,
                   "server due-timer fixture did not retain delayed ciphertext");
 
     fixture.context.finish_on_prev_payload           = finish_from_owner;
     fixture.context.cleartext_finish_on_prev_payload = ! finish_from_owner;
     /* Dispatch the real one-shot timer, including its pending-allocation retirement. */
-    atomicStoreRelaxed(&fixture.loops[0]->status, WLOOP_STATUS_RUNNING);
+    wloopUpdateTime(loop);
+    atomicStoreRelaxed(&loop->status, WLOOP_STATUS_RUNNING);
     const uint64_t deadline_us = getHRTimeUs() + 500000;
     while (lineIsAlive(fixture.line) && getHRTimeUs() < deadline_us)
     {
-        requireServer(wloopProcessEvents(fixture.loops[0], 5) >= 0, "server due-timer dispatch failed");
+        requireServer(wloopProcessEvents(loop, 5) >= 0, "server due-timer dispatch failed");
     }
-    atomicStoreRelaxed(&fixture.loops[0]->status, WLOOP_STATUS_STOP);
+    atomicStoreRelaxed(&loop->status, WLOOP_STATUS_STOP);
 
-    requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && fixture.loops[0]->ntimers == 0,
+    requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && loop->ntimers == 0,
                   "server due-timer Finish retained its line, state, or timer");
     requireServer(fixture.context.captured_length == sizeof(first) + (finish_from_owner ? 0 : sizeof(last)) &&
                       memoryCompare(fixture.context.captured_plaintext, first, sizeof(first)) == 0,
