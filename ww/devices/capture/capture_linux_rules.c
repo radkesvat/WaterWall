@@ -790,59 +790,157 @@ static capturedevice_command_status_t capturedeviceRunOwnedRule(capture_device_t
                                         rule->remaining_queues);
 }
 
-/* Consume one iptables -S argument without matching text inside another
- * argument (e.g. a quoted comment or a multi-word BPF program). A newline
- * outside a quoted argument delimits the rule. Our generated names and
- * comments contain only letters, digits and underscores. */
-static bool capturedeviceMatchRuleWord(const char **cursor, const char *expected)
+typedef enum capture_snapshot_result_e
 {
-    const char *word  = *cursor + strspn(*cursor, " \t");
-    const char *end   = word;
-    char        quote = '\0';
-    while (*end != '\0' && (quote != '\0' || (*end != ' ' && *end != '\t' && *end != '\n')))
-    {
-        if (*end == '\\' && end[1] != '\0')
-        {
-            end += 2;
-            continue;
-        }
-        if (quote != '\0' && *end == quote)
-            quote = '\0';
-        else if (quote == '\0' && (*end == '"' || *end == '\''))
-            quote = *end;
-        ++end;
-    }
+    kCaptureSnapshotAbsent,
+    kCaptureSnapshotPresent,
+    kCaptureSnapshotUnknown
+} capture_snapshot_result_t;
 
-    *cursor       = end + strspn(end, " \t");
-    size_t length = (size_t) (end - word);
-    if (length >= 2 && (*word == '"' || *word == '\'') && end[-1] == *word)
+typedef struct capture_snapshot_word_s
+{
+    const char *begin;
+    const char *end;
+    bool        quoted;
+} capture_snapshot_word_t;
+
+typedef enum capture_snapshot_field_e
+{
+    kCaptureFieldLiteral,
+    kCaptureFieldArgument,
+    kCaptureFieldComment
+} capture_snapshot_field_t;
+
+/* iptables -S prints chain and interface names literally. Only a recognized
+ * comment value may consume a quoted newline while reconciling ownership. */
+static bool capturedeviceReadSnapshotWord(const char **cursor, capture_snapshot_field_t field,
+                                          capture_snapshot_word_t *word)
+{
+    const char *begin = *cursor + strspn(*cursor, " \t");
+    if (*begin == '\0' || *begin == '\n')
+        return false;
+    word->quoted    = field != kCaptureFieldLiteral && (*begin == '"' || *begin == '\'');
+    const char *end = begin;
+    if (word->quoted)
     {
-        ++word;
-        length -= 2;
+        const char quote = *begin++;
+        end              = begin;
+        while (*end != quote)
+        {
+            if (*end == '\\')
+                ++end;
+            if (*end == '\0' || (*end == '\n' && field != kCaptureFieldComment))
+                return false;
+            ++end;
+        }
+        *cursor = end + 1;
+        if (**cursor != '\0' && **cursor != ' ' && **cursor != '\t' && **cursor != '\n')
+            return false;
     }
-    return length == strlen(expected) && memcmp(word, expected, length) == 0;
+    else
+    {
+        end += strcspn(end, " \t\n");
+        *cursor = end;
+    }
+    word->begin = begin;
+    word->end   = end;
+    return true;
 }
 
-/* A chain declaration and a reference to its name are different objects.
- * A rule identity is its exact comment within the expected chain. */
-static bool capturedeviceSnapshotContains(const char *rules, const char *chain, const char *comment)
+static bool capturedeviceSnapshotWordEquals(const capture_snapshot_word_t *word, const char *expected)
 {
+    for (const char *at = word->begin; at < word->end; ++at)
+    {
+        if (word->quoted && *at == '\\')
+            ++at;
+        if (*expected == '\0' || *at != *expected++)
+            return false;
+    }
+    return *expected == '\0';
+}
+
+static bool capturedeviceSnapshotOption(const capture_snapshot_word_t *word, const char *short_name,
+                                        const char *long_name)
+{
+    return capturedeviceSnapshotWordEquals(word, short_name) || capturedeviceSnapshotWordEquals(word, long_name);
+}
+
+/* Only a complete, parseable listing can establish absence. A declaration and
+ * a reference to its name are distinct; a rule is identified by its exact
+ * comment in the expected source chain, never text inside another argument. */
+static capture_snapshot_result_t capturedeviceSnapshotFind(const char *rules, const char *chain, const char *comment)
+{
+    bool saw_record = false;
     while (*rules != '\0')
     {
-        const bool operation_matches = capturedeviceMatchRuleWord(&rules, comment == NULL ? "-N" : "-A");
-        const bool chain_matches     = capturedeviceMatchRuleWord(&rules, chain) && operation_matches;
-        if (chain_matches && comment == NULL && (*rules == '\n' || *rules == '\0'))
-            return true;
-        while (*rules != '\0' && *rules != '\n')
-        {
-            if (capturedeviceMatchRuleWord(&rules, "--comment") && comment != NULL &&
-                capturedeviceMatchRuleWord(&rules, comment) && chain_matches)
-                return true;
-        }
+        rules += strspn(rules, " \t");
         if (*rules == '\n')
+        {
             ++rules;
+            continue;
+        }
+        capture_snapshot_word_t operation, source;
+        if (! capturedeviceReadSnapshotWord(&rules, kCaptureFieldLiteral, &operation) ||
+            ! capturedeviceReadSnapshotWord(&rules, kCaptureFieldLiteral, &source))
+            return kCaptureSnapshotUnknown;
+        const bool declaration = capturedeviceSnapshotWordEquals(&operation, "-N");
+        const bool policy      = capturedeviceSnapshotWordEquals(&operation, "-P");
+        const bool append      = capturedeviceSnapshotWordEquals(&operation, "-A");
+        const bool matches     = capturedeviceSnapshotWordEquals(&source, chain);
+        if (! declaration && ! policy && ! append)
+            return kCaptureSnapshotUnknown;
+        bool found = declaration && matches && comment == NULL;
+        if (policy)
+        {
+            capture_snapshot_word_t verdict;
+            if (! capturedeviceReadSnapshotWord(&rules, kCaptureFieldLiteral, &verdict) ||
+                (! capturedeviceSnapshotWordEquals(&verdict, "ACCEPT") &&
+                 ! capturedeviceSnapshotWordEquals(&verdict, "DROP")))
+                return kCaptureSnapshotUnknown;
+        }
+        if (append)
+        {
+            for (;;)
+            {
+                rules += strspn(rules, " \t");
+                if (*rules == '\n')
+                    break;
+                capture_snapshot_word_t argument;
+                if (! capturedeviceReadSnapshotWord(&rules, kCaptureFieldArgument, &argument))
+                    return kCaptureSnapshotUnknown;
+                if (argument.quoted)
+                    continue;
+                if (capturedeviceSnapshotWordEquals(&argument, "--comment"))
+                    return kCaptureSnapshotUnknown; /* Missing the comment match that owns this value. */
+                const bool match = capturedeviceSnapshotOption(&argument, "-m", "--match");
+                if (match || capturedeviceSnapshotOption(&argument, "-i", "--in-interface") ||
+                    capturedeviceSnapshotOption(&argument, "-o", "--out-interface") ||
+                    capturedeviceSnapshotOption(&argument, "-j", "--jump") ||
+                    capturedeviceSnapshotOption(&argument, "-g", "--goto"))
+                {
+                    capture_snapshot_word_t value;
+                    if (! capturedeviceReadSnapshotWord(&rules, kCaptureFieldLiteral, &value))
+                        return kCaptureSnapshotUnknown;
+                    if (! match || ! capturedeviceSnapshotWordEquals(&value, "comment"))
+                        continue;
+                    if (! capturedeviceReadSnapshotWord(&rules, kCaptureFieldLiteral, &argument) ||
+                        ! capturedeviceSnapshotWordEquals(&argument, "--comment") ||
+                        ! capturedeviceReadSnapshotWord(&rules, kCaptureFieldComment, &value))
+                        return kCaptureSnapshotUnknown;
+                    if (matches && comment != NULL && capturedeviceSnapshotWordEquals(&value, comment))
+                        found = true;
+                }
+            }
+        }
+        rules += strspn(rules, " \t");
+        if (*rules != '\n')
+            return kCaptureSnapshotUnknown;
+        if (found)
+            return kCaptureSnapshotPresent;
+        saw_record = true;
+        ++rules;
     }
-    return false;
+    return saw_record ? kCaptureSnapshotAbsent : kCaptureSnapshotUnknown;
 }
 
 static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, size_t first, size_t end)
@@ -863,6 +961,7 @@ static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, size_t fi
              capturedeviceCommandStatusName(status));
         return false;
     }
+    bool resolved = true;
     for (size_t i = first; i < end; ++i)
     {
         capture_linux_rule_t *rule = &plan->rules[i];
@@ -870,12 +969,20 @@ static bool capturedeviceReconcileUnknownRules(capture_device_t *cdev, size_t fi
             continue;
         char comment[kCaptureRuleCommentSize];
         capturedeviceFormatRuleComment(cdev, i, comment, sizeof(comment));
-        rule->state = capturedeviceSnapshotContains(rules, capturedeviceRuleChain(cdev, rule), comment)
-                          ? kCaptureRuleInstalled
-                          : kCaptureRuleAbsent;
+        const capture_snapshot_result_t result =
+            capturedeviceSnapshotFind(rules, capturedeviceRuleChain(cdev, rule), comment);
+        if (result == kCaptureSnapshotUnknown)
+        {
+            LOGE("CaptureDevice: raw listing cannot establish ownership of rule %s in %s; retaining unknown state",
+                 comment,
+                 capturedeviceRuleChain(cdev, rule));
+            resolved = false;
+        }
+        else
+            rule->state = result == kCaptureSnapshotPresent ? kCaptureRuleInstalled : kCaptureRuleAbsent;
     }
     memoryFree(rules);
-    return true;
+    return resolved;
 }
 
 /* A failed edge deletion is a barrier: preserve all unprocessed descendants
@@ -958,7 +1065,7 @@ static bool capturedeviceReconcileUnknownChains(capture_device_t *cdev)
         capture_linux_chain_t *chain = &plan->chains[i];
         if (chain->state != kCaptureRuleOutcomeUnknown)
             continue;
-        if (capturedeviceSnapshotContains(rules, chain->name, NULL))
+        if (capturedeviceSnapshotFind(rules, chain->name, NULL) != kCaptureSnapshotAbsent)
         {
             LOGE("CaptureDevice: ownership of raw chain %s remains uncertain; leaving it untouched", chain->name);
             resolved = false;

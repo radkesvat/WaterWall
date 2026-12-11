@@ -400,8 +400,9 @@ or uncertain chain stays recorded without preventing deletion of other removable
 chains. Any unresolved object blocks fallback and restart. After a multiqueue
 installation fails, WaterWall completes cleanup and drains the queues before
 installing direct rules. If a command times out, WaterWall inspects the raw table
-and reports unresolved ownership with the chain name. Reader failure requests
-orderly shutdown, whose lifecycle owner performs cleanup.
+and reports unresolved ownership with the chain name. An inspection that cannot
+establish absence preserves the uncertain state. Reader failure requests orderly
+shutdown, whose lifecycle owner performs cleanup.
 
 On Linux, the NFQUEUE rules use `--queue-bypass`. If WaterWall is not listening
 on the queue, matching packets continue through the host firewall instead of

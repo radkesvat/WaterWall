@@ -1074,10 +1074,123 @@ static void testUnknownChainDoesNotStrandConfirmedChains(void)
             "same-named uncertain chain allowed fallback");
     requireNoChainRemoval(plan->chains[uncertain].name);
     resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+    fake_raw_output = "-P PREROUTING ACCEPT\n-N\n";
+    require(! capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1 &&
+                plan->chains[uncertain].state == kCaptureRuleOutcomeUnknown,
+            "malformed chain listing erased uncertain ownership");
+    requireRawSnapshot(&recorded_calls[0]);
+    resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
     fake_raw_output = "-P PREROUTING ACCEPT\n";
     require(capturedeviceRemoveInstalledRules(&fixture.device), "uncertain chain absence did not settle cleanup");
     require(recorded_call_count == 1, "cleanup retried already deleted confirmed chains");
     releaseRuleFixture(&fixture);
+}
+
+static void testLiteralNamesDoNotHideOwnedEntry(void)
+{
+    const char *prefixes[] = {"-N ADMIN'LANE\n",
+                              "-A ADMIN'LANE -j RETURN\n",
+                              "-A PREROUTING -j ADMIN'LANE\n",
+                              "-A PREROUTING -g ADMIN'LANE\n",
+                              "-N ADMIN\"LANE\n",
+                              "-A ADMIN\\LANE -j RETURN\n",
+                              "-A PREROUTING -j ADMIN\"LANE\n",
+                              "-A PREROUTING -g ADMIN\\LANE\n",
+                              "-A PREROUTING -i 'wan -j ACCEPT\n",
+                              "-A OUTPUT ! -o \"wan -j ACCEPT\n",
+                              "-A PREROUTING --in-interface \"wan -j ACCEPT\n",
+                              "-A OUTPUT --out-interface 'wan -j ACCEPT\n",
+                              "-A PREROUTING -i --comment -j ACCEPT\n"};
+    for (size_t shape = 0; shape < ARRAY_SIZE(prefixes); ++shape)
+    {
+        capture_rule_fixture_t fixture;
+        prepareRuleFixture(&fixture);
+        resetRecording(kFakeOutcomeTimeout, kRuleTestSpreadCommands - 1U);
+        require(! capturedeviceInstallRules(&fixture.device), "uncertain entry publication was accepted");
+        recorded_call_t entry = recorded_calls[kRuleTestSpreadCommands - 1U];
+        char            snapshot[512];
+        const int       length = snprintf(snapshot,
+                                    sizeof(snapshot),
+                                    "-P PREROUTING ACCEPT\n%s-A PREROUTING -m comment --comment \"%s\" -j %s\n",
+                                    prefixes[shape],
+                                    callArgument(&entry, "--comment"),
+                                    kPrivateChain);
+        require(length >= 0 && (size_t) length < sizeof(snapshot), "literal-name fixture snapshot was truncated");
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = snapshot;
+        require(capturedeviceRemoveInstalledRules(&fixture.device), "literal name blocked valid reconciliation");
+        requireRawSnapshot(&recorded_calls[0]);
+        require(recorded_call_count > 1 &&
+                    strcmp(callArgument(&recorded_calls[1], "--comment"), callArgument(&entry, "--comment")) == 0,
+                "a literal name in an unrelated rule hid the live owned entry");
+        requireMatchingDelete(&entry, &recorded_calls[1], 5);
+        releaseRuleFixture(&fixture);
+    }
+}
+
+static void testMultilineCommentDoesNotInventOwnership(void)
+{
+    capture_rule_fixture_t fixture;
+    prepareRuleFixture(&fixture);
+    resetRecording(kFakeOutcomeTimeout, kRuleTestSpreadCommands - 1U);
+    require(! capturedeviceInstallRules(&fixture.device), "uncertain entry publication was accepted");
+    recorded_call_t entry = recorded_calls[kRuleTestSpreadCommands - 1U];
+    char            snapshot[512];
+    const int       length = snprintf(snapshot,
+                                sizeof(snapshot),
+                                "-P PREROUTING ACCEPT\n-A PREROUTING -m comment --comment \"administrator note\n"
+                                      "-A PREROUTING -m comment --comment %s -j %s\n\" -j ACCEPT\n",
+                                callArgument(&entry, "--comment"),
+                                kPrivateChain);
+    require(length >= 0 && (size_t) length < sizeof(snapshot), "multiline fixture snapshot was truncated");
+    resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+    fake_raw_output = snapshot;
+    require(capturedeviceRemoveInstalledRules(&fixture.device), "valid multiline comment blocked absence proof");
+    requireRawSnapshot(&recorded_calls[0]);
+    for (size_t i = 1; i < recorded_call_count; ++i)
+    {
+        const char *comment = callArgument(&recorded_calls[i], "--comment");
+        require(comment == NULL || strcmp(comment, callArgument(&entry, "--comment")) != 0,
+                "rule-looking text inside a multiline comment invented ownership");
+    }
+    releaseRuleFixture(&fixture);
+}
+
+static void testMalformedSnapshotRetainsUnknownEntry(void)
+{
+    const char *snapshots[] = {
+        "-P PREROUTING ACCEPT\n-A PREROUTING -m comment --comment \"unterminated\n",
+        "-P PREROUTING ACCEPT\n-A PREROUTING -m comment --comment\n",
+        "-P PREROUTING ACCEPT\n-A PREROUTING -m comment --comment ",
+        "-P PREROUTING ACCEPT\n-A PREROUTING -i\n",
+        "-P PREROUTING ACCEPT\n-A OUTPUT -o\n",
+        "-P PREROUTING ACCEPT\n-A PREROUTING -m other --value \"one\ntwo\"\n",
+        "-P PREROUTING ACCEPT\n-A PREROUTING -m other --value \"one\\\ntwo\"\n",
+        "-P PREROUTING ACCEPT\n-A\n",
+        "-P PREROUTING ACCEPT\n-N\n",
+    };
+    for (size_t shape = 0; shape < ARRAY_SIZE(snapshots); ++shape)
+    {
+        capture_rule_fixture_t fixture;
+        prepareRuleFixture(&fixture);
+        resetRecording(kFakeOutcomeTimeout, kRuleTestSpreadCommands - 1U);
+        require(! capturedeviceInstallRules(&fixture.device), "uncertain entry publication was accepted");
+        recorded_call_t entry = recorded_calls[kRuleTestSpreadCommands - 1U];
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = snapshots[shape];
+        require(! capturedeviceRemoveInstalledRules(&fixture.device) && recorded_call_count == 1,
+                "malformed snapshot established absence and dismantled a possibly published graph");
+        requireRawSnapshot(&recorded_calls[0]);
+        requireInstallBoundary(fixture.device.firewall_plan, kRuleTestSpreadCommands - 1U, true);
+        require(capturedeviceFirewallCleanupPending(&fixture.device), "malformed listing erased cleanup ownership");
+        char snapshot[1024];
+        snapshotForRule(&entry, true, snapshot, sizeof(snapshot));
+        resetRecording(kFakeOutcomeSuccess, SIZE_MAX);
+        fake_raw_output = snapshot;
+        require(capturedeviceRemoveInstalledRules(&fixture.device), "valid retry could not settle retained ownership");
+        requireMatchingDelete(&entry, &recorded_calls[1], 5);
+        releaseRuleFixture(&fixture);
+    }
 }
 
 static void testUnknownDeleteConfirmedAbsent(void)
@@ -1459,8 +1572,11 @@ static void testProtocolAdmissionDominatesPrivateSelectors(void)
 int main(void)
 {
     testCaseSet("capture_linux_command_test");
+    testLiteralNamesDoNotHideOwnedEntry();
     testBusyRootDoesNotStrandEmptyChildren();
     testUnknownChainDoesNotStrandConfirmedChains();
+    testMultilineCommentDoesNotInventOwnership();
+    testMalformedSnapshotRetainsUnknownEntry();
     testQueueInspectionUsesWholeRawTable();
     testInsertBuildsExactArgv();
     testDeleteBuildsExactArgv();
