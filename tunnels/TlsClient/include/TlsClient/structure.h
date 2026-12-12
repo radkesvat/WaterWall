@@ -49,7 +49,7 @@ typedef struct tlsclient_lstate_s
     BIO                            *wbio;
     buffer_budget_t                 pending_budget;
     buffer_budget_reservation_t     pending_reservation;
-    buffer_queue_t                  bq;
+    buffer_queue_t                  pending_plaintext_queue;
     buffer_stream_t                 takeover_stream;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;

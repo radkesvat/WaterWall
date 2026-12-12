@@ -216,13 +216,13 @@ static void fakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         unsigned mode               = context->pending_drain_mode - 1;
         context->pending_drain_mode = 0;
-        requireTlsClient(sbufGetLength(ls->pending_plaintext) == 16384 && bufferqueueGetLength(&ls->bq) == 1 &&
-                             ls->pending_reservation.budget == &ls->pending_budget &&
-                             ls->pending_reservation.cost.bytes == 16384 &&
-                             bufferbudgetGetUsage(&ls->pending_budget).bytes == 16385 &&
-                             bufferbudgetGetUsage(&ls->pending_budget).charge ==
-                                 ls->pending_reservation.cost.charge + bufferqueueGetCharge(&ls->bq),
-                         "TLS active plaintext consumption was not published before the wire callback");
+        requireTlsClient(
+            sbufGetLength(ls->pending_plaintext) == 16384 && bufferqueueGetLength(&ls->pending_plaintext_queue) == 1 &&
+                ls->pending_reservation.budget == &ls->pending_budget && ls->pending_reservation.cost.bytes == 16384 &&
+                bufferbudgetGetUsage(&ls->pending_budget).bytes == 16385 &&
+                bufferbudgetGetUsage(&ls->pending_budget).charge ==
+                    ls->pending_reservation.cost.charge + bufferqueueGetCharge(&ls->pending_plaintext_queue),
+            "TLS active plaintext consumption was not published before the wire callback");
         if (mode == 1)
         {
             tlsclientTunnelDownStreamFinish(t->prev, l);
@@ -235,7 +235,8 @@ static void fakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufSetLength(nested, 1);
         sbufWriteUI8(nested, 'C');
         tlsclientTunnelUpStreamPayload(t->prev, l, nested);
-        requireTlsClient(sbufGetLength(ls->pending_plaintext) == 16384 && bufferqueueGetLength(&ls->bq) == 2,
+        requireTlsClient(sbufGetLength(ls->pending_plaintext) == 16384 &&
+                             bufferqueueGetLength(&ls->pending_plaintext_queue) == 2,
                          "TLS reentrant plaintext overtook its active FIFO head");
 
         if (mode >= 4)
@@ -1379,7 +1380,7 @@ static void testPendingPlaintextLimits(void)
         {
             tlsclientTunnelUpStreamPayload(
                 fixture.tls, fixture.line, makeRepeatedPlaintext(&fixture, kTlsClientPendingPlaintextBytes, 'A'));
-            requireTlsClient(bufferqueueGetLength(&ls->bq) == kTlsClientPendingPlaintextBytes,
+            requireTlsClient(bufferqueueGetLength(&ls->pending_plaintext_queue) == kTlsClientPendingPlaintextBytes,
                              "TLS exact plaintext byte limit was refused");
         }
         requireTlsClient(! fixture.context.saw_payload && ! ls->handshake_completed,
@@ -1420,7 +1421,8 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
     fixture.context.enqueue_on_source_pause = true;
     tlsclientTunnelUpStreamPayload(fixture.tls, fixture.line, makeRepeatedPlaintext(&fixture, 32768, 'A'));
     requireTlsClient(fixture.context.source_pause_count == 2 && fixture.context.source_resume_count == 0 &&
-                         bufferqueueGetLength(&ls->bq) == 32769 && ls->plaintext_producer_paused && ls->source_paused,
+                         bufferqueueGetLength(&ls->pending_plaintext_queue) == 32769 && ls->plaintext_producer_paused &&
+                         ls->source_paused,
                      "TLS wire Resume released early FIFO pressure");
     tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
     tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
@@ -1429,7 +1431,7 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
     tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
     tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
     requireTlsClient(fixture.context.source_pause_count == 4 && ! fixture.context.saw_payload &&
-                         ! ls->handshake_completed && bufferqueueGetLength(&ls->bq) == 32769,
+                         ! ls->handshake_completed && bufferqueueGetLength(&ls->pending_plaintext_queue) == 32769,
                      "TLS repeated advisory Pause was filtered or released plaintext before handshake");
     int n = SSL_connect(ls->ssl);
     requireTlsClient(n < 0 && SSL_get_error(ls->ssl, n) == SSL_ERROR_WANT_READ &&
@@ -1473,9 +1475,9 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
     else
     {
         requireTlsClient(ls->handshake_completed && ls->pending_plaintext == NULL &&
-                             bufferqueueGetEntryCount(&ls->bq) == 0 && ! ls->plaintext_producer_paused &&
-                             ls->source_paused && ls->next_paused && fixture.context.source_resume_count == 0 &&
-                             fixture.context.source_pause_count == 6,
+                             bufferqueueGetEntryCount(&ls->pending_plaintext_queue) == 0 &&
+                             ! ls->plaintext_producer_paused && ls->source_paused && ls->next_paused &&
+                             fixture.context.source_resume_count == 0 && fixture.context.source_pause_count == 6,
                          "TLS FIFO did not drain while preserving received pressure");
         requireTlsClient(completeServerHandshake(server), "ordinary TLS server failed to complete handshake");
         uint8_t plaintext[32770];
@@ -1652,7 +1654,8 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
                          tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 4 &&
                          ls->shaping_output_timer != NULL && ls->shaping_producer_paused &&
                          ls->pending_plaintext != NULL && sbufGetLength(ls->pending_plaintext) == 16384 &&
-                         bufferqueueGetLength(&ls->bq) == 1 && ls->plaintext_producer_paused && ls->source_paused,
+                         bufferqueueGetLength(&ls->pending_plaintext_queue) == 1 && ls->plaintext_producer_paused &&
+                         ls->source_paused,
                      "TLS receive-retirement fixture did not stop at its four-record shaping boundary");
     requireTlsClient(completeServerHandshake(server), "TLS receive-retirement server handshake failed");
     size_t     ciphertext_before = fixture.context.upstream_capture_bytes;
@@ -1699,7 +1702,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
     {
         requireTlsClient(lineIsAlive(fixture.line) && ls->shaping_retired && ls->shaping_output_timer == NULL,
                          "TLS receive path did not retire its final shaped records and timer");
-        requireTlsClient(ls->pending_plaintext == NULL && bufferqueueGetEntryCount(&ls->bq) == 0 &&
+        requireTlsClient(ls->pending_plaintext == NULL && bufferqueueGetEntryCount(&ls->pending_plaintext_queue) == 0 &&
                              ls->pending_reservation.budget == NULL &&
                              bufferbudgetGetUsage(&ls->pending_budget).charge == 0 && ! ls->plaintext_producer_paused &&
                              ! ls->source_paused && fixture.context.source_resume_count == 1,

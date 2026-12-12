@@ -11,7 +11,7 @@ static bool tlsclientPlaintextStateIsActive(tunnel_t *t, line_t *l)
 static bool tlsclientQueuePlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsclient_lstate_t *ls    = lineGetState(l, t);
-    if (UNLIKELY(! bufferqueueTryPushBack(&ls->bq, &buf)))
+    if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_plaintext_queue, &buf)))
     {
         const buffer_budget_cost_t used            = bufferbudgetGetUsage(&ls->pending_budget);
         const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->pending_budget);
@@ -61,7 +61,7 @@ static bool tlsclientPumpPlaintext(tunnel_t *t, line_t *l, tlsclient_lstate_t *l
     {
         if (ls->pending_plaintext == NULL)
         {
-            ls->pending_plaintext = bufferqueuePopFrontReserved(&ls->bq, &ls->pending_reservation);
+            ls->pending_plaintext = bufferqueuePopFrontReserved(&ls->pending_plaintext_queue, &ls->pending_reservation);
             if (ls->pending_plaintext == NULL)
             {
                 break;
@@ -118,7 +118,7 @@ bool tlsclientDrainPendingPlaintext(tunnel_t *t, line_t *l)
     }
 
     ls->plaintext_write_in_progress = false;
-    if (ls->pending_plaintext == NULL && bufferqueueGetEntryCount(&ls->bq) == 0)
+    if (ls->pending_plaintext == NULL && bufferqueueGetEntryCount(&ls->pending_plaintext_queue) == 0)
     {
         ls->plaintext_producer_paused = false;
     }
@@ -137,7 +137,7 @@ void tlsclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     if (! ls->handshake_completed || ls->plaintext_write_in_progress || ls->pending_plaintext != NULL ||
-        bufferqueueGetEntryCount(&ls->bq) != 0)
+        bufferqueueGetEntryCount(&ls->pending_plaintext_queue) != 0)
     {
         if (LIKELY(tlsclientQueuePlaintext(t, l, buf)))
         {

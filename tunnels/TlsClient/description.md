@@ -642,7 +642,7 @@ Before handshake completion:
 After handshake completion:
 
 - queued payload is flushed through `SSL_write()` in FIFO order without waiting for wire Resume; local shaping barriers still apply
-- new upstream payload is encrypted immediately
+- new upstream payload waits behind any active write or previously queued bytes
 - resulting TLS records are taken from the write BIO as owned buffers and forwarded upstream after the SSL call returns
 
 For eligible nonempty TLS 1.2/1.3 application writes after the handshake, a local BoringSSL hook reserves space in
