@@ -1,252 +1,183 @@
 # AGENTS.md — WaterWall
 
-Policy for WaterWall, a modular chain-based C tunneling runtime. Keep below 16 KiB.
-See `WaterWall-Docs/docs/05-devguides/` for contracts and examples.
+WaterWall is a chain-based C tunneling runtime. Keep this file below 16 KiB.
+The English [developer guide](WaterWall-Docs/docs/05-devguides/start-here.mdx)
+holds the engineering contracts for contributors and agents.
 
-## 1. Task Authority, Scope, And Evidence
+## 1. Authority and scope
 
-### What a request authorizes
-
-- For **review, diagnose, explain, or plan** requests, inspect relevant code,
-  history, tests, and documentation and report without changing files unless asked.
-- For **fix, change, build, implement, or review-and-fix** requests, make the
-  requested in-scope changes and run relevant non-destructive validation. Do not
-  stop at a plan when a safe, complete in-scope fix is available.
-- Read-only investigation and in-scope edits/builds/tests/formatting need no
-  confirmation. Ask only about unresolved consequential decisions or destructive,
-  external, or broader actions. Explicit requests carry maintainer authorization;
-  seek no duplicate approval.
-- In plans, interview the developer when vague points have plausible interpretations
-  that materially alter behavior, scope, contracts, or tradeoffs. Ask focused
-  questions; recommendations are advice, not decisions. Assume only low-impact or
-  readily reversible details, and state them.
-- Preserve unrelated dirty-worktree changes; never discard, overwrite, or reformat
-  them.
-
-### Tunnel contract scope
-
-Tunnel contracts cover `ww/net/`, `tunnels/`, and their callers. Unrelated docs,
-builds, packaging, scripts, and tooling use relevant repository-wide rules.
+- Review, diagnose, explain and plan requests are read-only unless the user asks
+  for changes. For a fix, implementation, build or review-and-fix, complete the
+  in-scope work and run relevant non-destructive validation.
+- Inspection, authorized edits, builds, tests and formatting need no further
+  approval. Ask before destructive, external or broader actions and about
+  unresolved consequential decisions. Preserve unrelated worktree changes.
+- In plans, ask focused questions when plausible interpretations materially
+  change behavior, scope, contracts or tradeoffs. State low-risk assumptions.
+- Tunnel contracts apply to `ww/net/`, `tunnels/` and their callers. Apply them
+  to documentation and tooling when describing or exercising that behavior.
 
 ### Durable project knowledge
 
-In the same implementation task, update the canonical guide section for in-scope
-contract changes or confirmed reusable knowledge whose omission would mislead.
-Check `git -C WaterWall-Docs status --short` before finishing such work.
-Read-only tasks propose edits. Implementers may report unrelated findings.
+In the same implementation task, update the canonical English guide section for
+changed contracts or confirmed reusable knowledge whose omission would mislead.
+Read-only tasks propose edits. Check `git -C WaterWall-Docs status --short` before
+finishing documentation work.
 
-Keep speculation, pending ideas, review history, artifacts, and one-offs out of
-contracts. Confirm intent before promoting patterns. Report unclear or conflicting
-evidence. Version labels, migration notes, and backward-compatibility commentary
-require an explicit maintainer request.
+Find the rule and incoming links first. Correct the authoritative section and
+remove conflicting or superseded copies in scope. Place shared invariants in
+core chapters, helper behavior in helper references, protocol-specific ownership,
+limits and exceptions in subsystem pages, user settings in node references, and
+fixture mechanics beside tests. Link to the rule from other pages.
 
-Docs cannot authorize redesign. Explicit contract/lifecycle redesign updates code,
-callers, guide, and tests. Limit `AGENTS.md` edits to short rules or links for
-authorized changes to always-on policy, catastrophic guardrails, or routing.
+Preserve non-obvious reasoning, failure paths and meaningful exceptions. Give
+the rule, why it matters, and useful source or regression-test locations. Verify
+affected examples, anchors and links. Keep speculation, one-offs, artifacts and
+review history out of contracts. Confirm intent before promoting patterns.
+Report conflicting evidence. Version labels, migration notes and compatibility
+history require an explicit maintainer request.
 
-## 2. Repository Map And Mandatory Reading
+Documentation cannot authorize redesign. An explicit contract or lifecycle
+redesign includes code, callers, guide and tests. Reserve this file for short
+policy rules, critical guardrails and reading routes.
 
-Before substantive work (reviews included), reuse the `WaterWall-Docs/` checkout with local edits intact.
-If absent, run `git clone https://github.com/radkesvat/WaterWall-Docs.git WaterWall-Docs`
-from the WaterWall root. On failure, name the unavailable required contracts.
+## 2. Mandatory reading
 
-`ww/net/`, `ww/bufio/`, and `tunnels/` hold networking, buffers, and nodes.
-`tests/` holds native/integration tests. Presets use `CMakePresets.json` and
-`ww/cmake/preset/`. Node settings use `WaterWall-Docs/docs/02-noderefs/`.
+Before substantive work, including reviews, reuse the local `WaterWall-Docs/`
+checkout with edits intact. If absent, run
+`git clone https://github.com/radkesvat/WaterWall-Docs.git WaterWall-Docs`
+from the WaterWall root. On failure, identify unavailable required contracts.
 
-Read applicable [reference contracts](WaterWall-Docs/docs/05-devguides/reference/).
-Guide `must`/`never` rules apply.
+Use the [task index](WaterWall-Docs/docs/05-devguides/start-here.mdx) to find the
+required sections. Read the shared contracts and matching subsystem references
+for **every** applicable trigger. Follow their requirements, including linked
+exceptions, and repeat when scope expands. Unrelated sections are optional.
 
-| Trigger | Required sources |
+| Task | Read before working |
 | --- | --- |
-| Behavior in `tunnels/`, `ww/net/`, or tunnel/line callers | Target, immediate neighbors, `ww/net/tunnel.h`, `ww/net/line.h`, `ww/net/chain.c`, [Part 1](WaterWall-Docs/docs/05-devguides/doc1.mdx), and [Part 2](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx) |
-| Worker identity/WID, worker-local storage, or cross-thread posting | [Part 1](WaterWall-Docs/docs/05-devguides/doc1.mdx), “Choosing a Worker-Context Helper,” and the worker/runtime implementation |
-| Shared atomics, compare/exchange, publication flags, or cross-thread counters | [watomic.h](ww/libc/watomic.h) and [Shared atomic state](WaterWall-Docs/docs/05-devguides/doc1.mdx#shared-atomic-state). For fields shared with external nodes, see [External-node ABI](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#external-node-abi). |
-| Framing, prepend, padding, buffer pools, or buffer ownership | `ww/bufio/shiftbuffer.h`, `ww/bufio/buffer_pool.h`, relevant `node.c`, and [Part 3](WaterWall-Docs/docs/05-devguides/part3-buffers-and-padding.mdx) |
-| Layer-3 nodes, packet lines, or packet/stream bridges | `ww/net/packet_tunnel.{h,c}` and [Part 4](WaterWall-Docs/docs/05-devguides/part4-packet-tunnels.mdx) |
-| New/structurally changed tunnel, constructor, node metadata, or HTTP tunnel | [Part 5](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx) |
-| Build, formatting, tests, code review, benchmark, or validation infrastructure | [Part 6](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx) |
-| Shutdown, signals, lifecycle-v2, worker messages, quiescence/drain, or external callback roots | [Part 7](WaterWall-Docs/docs/05-devguides/part7-shutdown-and-signals.mdx) and relevant core implementation |
+| Tunnel behavior or line callers | Target, immediate neighbors, `ww/net/{tunnel.h,line.h,chain.c}`, Part 1 runtime model and direction, Part 2 ownership, lifetime, dispatch, Finish and affected events |
+| Worker identity, local storage, posting | Worker context and handoff, worker/runtime implementation, Part 7 admission and settlement for messages |
+| Shared atomics, CAS, publication, counters | `ww/libc/watomic.h`, [shared atomic state](WaterWall-Docs/docs/05-devguides/runtime/workers.mdx#shared-atomic-state), Part 5 external ABI for shared layouts |
+| Framing, padding, pools, buffer ownership | `ww/bufio/{shiftbuffer.h,buffer_pool.h}`, relevant `node.c`, Part 3 ownership, representation and affected helpers |
+| Packet lines, layer 3, bridges, devices | `ww/net/packet_tunnel.{h,c}`, Part 4 role, direction and startup, affected device or stack contracts |
+| New or restructured tunnel, constructor or metadata | Part 5 workflow, construction and topology, relevant mature examples from Part 1 |
+| Protocol work, including HTTP, DNS and authentication | Matching protocol page, related shared contracts and [node settings](WaterWall-Docs/docs/02-noderefs/) |
+| API, handlers, accounting or persistence | Applicable API and authentication references, operation and storage owners |
+| Configuration, memory or runtime helpers | Matching runtime reference and implementation |
+| Timers, shutdown, signals, lifecycle stages, external callback roots | Part 7 stages, admission, drain and affected roots, relevant core implementation and timer references |
+| Build, formatting, validation, review or benchmark | Part 6 selection policy and relevant commands, review checklist or specialized validation |
 
-Docs and unrelated tooling read networking contracts when describing or exercising them.
-For new or restructured tunnels, compare mature examples from Part 1 when practical.
+## 3. Critical guardrails
 
-## 3. Always-On WaterWall Safety Kernel
+1. Classify each exact line as **owned normal**, **borrowed normal** or **packet**.
+   Owning a socket or device does not imply owning its line.
+2. Upstream goes toward `next`, downstream toward `prev`. Use
+   `tunnelNextUpStream*` / `tunnelPrevDownStream*` for neighbors and
+   `tunnelUpStream*` / `tunnelDownStream*` for resolved targets. Never invoke
+   or capture flow callback fields directly. Transform role never reverses flow.
+3. Initialize per-line state in `Init`. Never hide unsafe ordering behind an
+   `initialized` flag.
+4. Inter-tunnel Init, Payload, Est, Pause or Resume may destroy the line. To
+   continue, hold a temporary reference across the call and recheck
+   `lineIsAlive()`. A reference preserves allocation only. A live line can
+   lose its local state, association or permission to send. After a false
+   `lineCallWithRef*` result, touch neither the line nor its destroyed state.
+5. Never reflect callbacks toward a finished side. Borrowers deliver owed
+   owner-facing Finish synchronously. Only the creator destroys a normal line.
+   Owner close returns logically dead. Future waits require independent lifetimes.
+   Follow [Part 2](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
+   for owner-originated unwinding and sibling notifications.
+6. Only `tunnelchainDestroy()` releases packet lines. Classify packet Finish as
+   fatal, forwarded or intentionally absorbed for the exact role and direction.
+7. Forwarding transfers `sbuf_t` ownership. Recycle only locally owned buffers
+   through the correct pool. Check actual headroom and advertised
+   `required_padding_left` before prepending.
+8. Never compare or index worker-owned state with raw `getWID()`. Use line,
+   supplied worker, loop or checked current-worker context. Unregistered threads
+   post to an explicit event worker and never borrow its pool.
+9. Inventory and drain each autonomous owner's normal lines while loops, chains,
+   state and pools live. One coordinator handles termination. A shutdown request
+   never substitutes for local cleanup.
+10. Combine local and received pressure per line and producer direction.
+    Neither release clears the other hold.
+11. Check nullable constructors before assigning callbacks or accessing state.
+    Close external callback admission and quiesce before reclaiming reachable state.
+12. Line scheduling transfers any buffer on every result. With a cancellation
+    callback, exactly one of task or cancellation runs. Cancellation may run
+    synchronously, on a foreign or teardown thread, or after logical death.
+    It only notifies. Owner-only access requires independent proof of context.
+13. Use Debug assertions for programmer preconditions. Critical runtime
+    invariants require `LOGF` and `abortProgramNow()`. Keep checks for external
+    input, expected failure, valid nulls and callback-driven changes. Reserve
+    `LIKELY`/`UNLIKELY` for meaningful expectations.
+14. Memory-manager OOM is fatal. Never attempt recovery or orderly shutdown.
+    Preserve geometry, budget, fixed-resource and I/O refusals.
+15. Send valid startup bytes after next Init returns alive as flow control
+    permits. Justify every Est gate and prove Est can arrive without those bytes.
 
-These guardrails do not replace the mandatory guide reading:
+## 4. Implementation
 
-1. Classify each exact line as **owned normal**, **borrowed normal**, or **packet**.
-   Owning an OS resource does not imply owning its `line_t`.
-2. Upstream means toward `next` and uses `tunnelNextUpStream*`; downstream means
-   toward `prev` and uses `tunnelPrevDownStream*`. Transform role never reverses
-   callback direction.
-3. Initialize per-line state in `Init`. Do not add an `initialized` flag to conceal
-   unsafe ordering.
-4. Inter-tunnel `Init`, `Payload`, `Est`, `Pause`, and `Resume` may destroy the line
-   before returning. If work continues, hold a temporary line reference across
-   the call and re-check `lineIsAlive()`; a reference preserves allocation memory,
-   not logical life. After a failed `lineCallWithRef()`, touch neither the line
-   nor its destroyed state.
-5. Never reflect `Finish` or callbacks. Borrowers settle owed owner-facing
-   normal-line Finish before returning; only the creator destroys that line.
-   Owner close returns logically dead. Future waits require independent lifetimes;
-   owner-originated unwinding and sibling exceptions are in Part 2. Shutdown requests
-   never substitute for local close.
-6. Never call `lineDestroy()` on a packet line; only `tunnelchainDestroy()` releases
-   it. Read Part 4 before deciding whether packet-line `Finish` is fatal, forwarded,
-   or intentionally absorbed.
-7. Forwarding transfers `sbuf_t` ownership. Recycle only buffers still locally
-   owned, use the line's pool, and prepend only within advertised
-   `required_padding_left` after checking capacity.
-8. Never compare or index worker-owned state with raw `getWID()`. Use line, supplied
-   worker, event-loop, or checked current-worker context; unregistered threads queue
-   work to an explicit event worker and never borrow its local pool.
-9. Every autonomous normal-line owner must inventory and drain its lines while the
-   required loops, chains, tunnel state, and pools remain alive. Termination has one
-   coordinator; a shutdown request is not cleanup.
-10. [Flow](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#flow-control-roles-and-admission):
-    combine local/received holds per line/direction; neither Resume releases the other.
-11. Tunnel constructors may return `NULL`; check before assigning callbacks or
-    accessing state. External callback roots must close admission and quiesce before
-    their reachable state is reclaimed.
-12. Line scheduling transfers any buffer on every result. A non-null cancellation
-    callback is task-XOR-cancel and may run synchronously, on a foreign or teardown
-    thread, or with the line logically dead. Treat cancellation as notification only;
-    never access owner-only state without an independent context proof.
-13. Callers own preconditions; use Debug `assert()`, not silent error returns, for
-    programmer errors. Critical runtime invariants require `LOGF` and
-    `abortProgramNow()`. Keep checks for expected failure, external input, valid nulls
-    and callback-driven changes. See Parts 5 and 7. Reserve `LIKELY`/`UNLIKELY`
-    for meaningful branch expectations.
-14. Memory-manager OOM is fatal; never add recovery or orderly shutdown.
-    Preserve geometry, budget, fixed-resource and I/O refusals. See
-    [Part 5](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#heap-allocation-failure).
-15. [Send startup bytes](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#startup-without-est)
-    after live next `Init` as flow control permits. Justify each `Est` gate and
-    verify the event can arrive without the held bytes.
+1. Inspect both scope and worktree, relevant diff and history, callers and
+   callees. Search with `rg` or `rg --files` first.
+2. Trace behavior and failure paths. Draw tunnel flow, mark callback direction
+   and transformation ownership, and locate each actual `lineCreate()` or
+   `lineCreateForWorker()`. Check mature examples against contracts and callers.
+3. Make the smallest complete root-cause fix. Avoid unrelated cleanup,
+   speculative abstractions and duplication of unsafe logic.
+4. Add focused regression coverage for new behavior, contract changes,
+   meaningful edge cases and reproducible bugs. Demonstrate failure before
+   the fix when practical. Explain if existing coverage suffices, reproduction
+   is impractical or a test adds little protection.
+5. Format, validate and review the final diff for scope, ownership and cleanup.
 
-## 4. Implementation Workflow
+## 5. Reviews
 
-1. Before substantive work, classify the task and load every §2 source matching its
-   scope; repeat when scope expands.
-2. Inspect the scope, worktree, relevant diff/history, and nearby callers/callees;
-   search with `rg`/`rg --files` first.
-3. Trace behavior and error paths. For tunnel work, draw chain flow, mark callback
-   direction and transformation ownership, and find the actual `lineCreate()` or
-   `lineCreateForWorker()` site to classify every line as **owned normal**,
-   **borrowed normal**, or **packet**.
-4. Check mature implementations against contracts and callers; repeated patterns
-   may repeat bugs.
-5. Implement the smallest **complete root-cause fix**. Do not preserve known defects,
-   duplicate unsafe logic, or patch symptoms merely to shrink the diff. Avoid
-   unrelated cleanup and speculative abstractions.
-6. For a reproducible bug, normally add or update a focused regression test that
-   fails before the fix and passes after. Skip it when existing coverage proves the
-   behavior, reproduction is impractical, or it adds little protection; say why.
-7. Format every modified C/header with `clang-format`, then validate for its risk and
-   blast radius.
-8. Review the final diff for accidental changes, ownership errors, missing cleanup,
-   and whether validation exercises the changed behavior.
+- Use the request, accepted criteria, clarifications, applicable contracts,
+  tests and required compatibility/security behavior as the baseline. Apply
+  Part 6 and every relevant §3 guardrail. Search broadly across dependencies
+  and failure paths. Checklists, patterns, comments and tests are evidence.
+- Report all known blockers together, with severity, file and line, trigger,
+  impact, violated requirement or evidenced defect, safe correction and finite
+  acceptance conditions. Separate optional, speculative and out-of-scope
+  findings. Do not silently expand the task.
+- Follow-ups verify requested fixes and delta regressions. Reopen settled
+  decisions only on new material evidence. Keep the blocker list finite.
+- End with **accepted**, **accepted with optional follow-ups**, **changes
+  required** or **inconclusive**. Name remaining blockers or missing evidence
+  and material validation limits. An inconclusive result authorizes no
+  recursive proof work.
 
-## 5. Code Review Rules
+## 6. Formatting and validation
 
-- The checklist guides **defect discovery**; it does not expand accepted requirements
-  or make optional work blocking. Inspect changed behavior, dependencies, and error
-  paths for undefined behavior, bounds/integer errors, races, leaks, DoS, security,
-  invalid configuration, compatibility, portability, and build/test defects.
-- The stable baseline is the request and criteria, accepted plan and clarifications,
-  applicable contracts/tests, and required compatibility/security behavior. Search
-  broadly for defects; never invent later success criteria.
-- A **blocker** cites its file/line, concrete trigger and impact, and the violated
-  baseline or evidenced bug, regression, vulnerability, or material risk. Patterns,
-  tests, policy checks, and comments are evidence, not proof; categories never
-  suppress real defects.
-- Report all known blockers together with severity, a safe correction, and finite
-  acceptance conditions. Separate optional, stylistic, speculative, unmeasured,
-  and out-of-scope findings; do not extend scope without authorization.
-- Accepted decisions and resolved blockers stay closed unless new evidence
-  contradicts the earlier conclusion; preference or reinterpretation is insufficient.
-- Follow-ups verify requested fixes and delta regressions, not restart design review.
-  Keep a finite, shrinking blocker list; reopening one requires new material evidence.
-- End each review with **accepted**, **accepted with optional follow-ups**, **changes
-  required**, or **inconclusive**. `changes required` gives remaining blockers
-  and finite acceptance conditions. `inconclusive` names the exact missing evidence
-  and authorizes no recursive proof work. When no evidenced blocker remains, say:
-  **“The implementation satisfies the required contract. No further blocking changes
-  are necessary.”** Optional ideas stay separate and do not extend the loop without
-  explicit authorization.
-- For tunnel-related changes, verify every applicable §3 rule.
+Use CMake presets and project scripts. Keep production `linux` separate from
+`linux-gcc-x64` and native unit trees. Follow
+[Part 6](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx).
 
-## 6. Build, Format, Test, And Validate
+- Format and verify every modified C/header with portable `clang-format` and
+  the project style. Format new files fully and limit legacy changes to
+  changed ranges where necessary. Report missing tools and unverified work.
+- Run all focused tests covering the change, affected callers and relevant
+  failures. Select native cases together. Exercise Debug for assertions,
+  Release for optimized or `NDEBUG` behavior, both when both paths matter.
+  For prose check the diff, changed links and command examples.
+- Stop once coverage passes. Leave full suites to CI unless requested or a
+  concrete risk spans the suite and focused cases cannot cover it. Use
+  repetition, sanitizers or broader tests for concurrency, nondeterminism
+  and security-sensitive changes. Run relevant source policies once per
+  revision. Speed and stress workloads are opt-in.
+- Deterministic integrations use the namespace harness and loopback only.
+  Avoid public DNS and dependencies on host port availability.
+- Use `build/linux/compile_commands.json` for syntax diagnostics. Required
+  link/runtime evidence still applies. Report crashes, timeouts, missing
+  privileges or broken environments as inconclusive and state what remains.
 
-Use CMake presets and project scripts. Prefer the `linux` production tree and
-keep it separate from `linux-gcc-x64`. Part 6 documents targets and lanes.
+## 7. Optional optimization
 
-### Required C formatting
-
-Invoke portable `clang-format`; each environment must map that name to its installed
-project-compatible formatter. Do not pin a distribution-specific executable name.
-
-```bash
-clang-format -i --style=file path/to/changed_file.c
-clang-format --dry-run -Werror --style=file path/to/changed_file.c
-```
-
-- Format every modified C/header file; new files must be fully conformant. Do not
-  reformat unrelated legacy code. For a nonconformant legacy file, format and verify
-  changed ranges with `--lines=<start>:<end>`.
-- If the tool is unavailable, report it and any formatting left unverified.
-
-### Validation policy
-
-- Run all focused tests that exercise the changed behavior, affected callers
-  and relevant failure paths. The change determines how many tests to select.
-  Stop once that coverage passes. For prose, inspect the diff and verify
-  changed links or command examples.
-- Add focused regression coverage for new behavior, changed contracts and
-  meaningful edge cases when existing tests leave them uncovered.
-- For native units, select the relevant CTest cases together. The runner builds
-  their targets. Use Debug for assertions and Release for optimized or `NDEBUG`
-  paths. Exercise both when the change affects both paths.
-- Leave routine full suites to CI. Run a whole lane or unit suite locally only on
-  explicit request or when a concrete risk spans its cases and a focused selection
-  cannot cover it. For shared code, trace affected callers to select those cases.
-  See [Part 6](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx#choosing-validation-and-regression-coverage).
-- Speed and stress lanes are opt-in for their workloads. Run relevant source-only
-  policy checks once per source revision.
-- Deterministic integration cases use the namespace harness and loopback only, never
-  public DNS or host-network port availability.
-- For syntax diagnostics, reuse `build/linux/compile_commands.json`; syntax-only
-  review never replaces required link/runtime validation. Compiler crashes, timeouts,
-  missing privilege, or broken environments are **inconclusive**, not passed. Report
-  exactly what remains unverified.
-- Keep validation finite, but use repetition, sanitizers, stress, or broader tests
-  for nondeterministic, concurrent, or security-sensitive failure modes.
-
-## 7. Optional Optimization And Evidence Work
-
-This section applies only to an in-scope optimization candidate or its evidence. It
-does not limit ordinary product review or an explicitly requested infrastructure task.
-
-- Before measuring, freeze the workload, metrics, thresholds, sample/order count,
-  host requirements, and candidate boundaries.
-- Give every candidate a terminal **keep**, **revert/defer**, or **inconclusive on
-  this host** disposition. Regression, failure to earn the declared gain, or
-  inconclusive evidence defaults production to the simpler baseline.
-- A host unable to run the frozen workload reliably is non-decision-capable. Record
-  that; do not retune after results, retry until favorable, weaken gates, or create
-  alternate harness identities to force a decision.
-- Allow one bounded incidental harness-repair pass after the first end-to-end
-  attempt. More infrastructure work requires explicit separate scope.
-- Report support-tool defects. They block only when they can skip relevant behavior,
-  create false results, corrupt a metric, or change the decision; otherwise label
-  them non-blocking rather than expanding the task.
-- Do not create proofs of proofs: verifier replay, validator self-validation,
-  test-of-test systems, broad provenance/identity attestation, or product hooks only
-  to authenticate optional evidence. Direct checks may prove narrow invariants;
-  timing, concurrency, and nondeterminism may need repeated or independent evidence.
-- Prefer existing tests and small fixtures. If new evidence machinery materially
-  exceeds the product change or adds a framework, stop unless explicitly authorized.
-  Keep bulky generated artifacts outside source history unless requested.
-- Apply §6 to the final retained production changes once, then stop reviewing
-  incidental acceptance machinery.
+Before benchmarking an optional candidate or reviewing its evidence, read the
+[optimization policy](WaterWall-Docs/docs/05-devguides/validation/optimization.mdx).
+Freeze the workload and gates first. Record **keep**, **revert/defer** or
+**inconclusive on this host**. Default to the simpler baseline without a proven
+gain. Limit incidental harness repair to one bounded pass after the first
+end-to-end attempt. Avoid recursive validation and unrelated infrastructure
+work. Explicitly requested infrastructure tasks and ordinary product reviews
+keep their own scope.
