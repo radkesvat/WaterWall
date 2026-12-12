@@ -26,7 +26,7 @@ static bool getAndValidateSniSetting(tlsclient_tstate_t *ts, const cJSON *settin
 {
     if (! getStringFromJsonObject(&(ts->sni), settings, "sni"))
     {
-        LOGF("JSON Error: OpenSSLClient->settings->sni (string field) : The data was empty or invalid");
+        LOGF("TlsClient: 'sni' must be a non-empty string");
         return false;
     }
 
@@ -42,20 +42,7 @@ static bool getAndValidateSniSetting(tlsclient_tstate_t *ts, const cJSON *settin
 
 bool tlsclientParseAlpnSetting(tlsclient_tstate_t *ts, const cJSON *settings)
 {
-    static const uint8_t kDefaultAlpnWire[] = {
-        2,
-        'h',
-        '2',
-        8,
-        'h',
-        't',
-        't',
-        'p',
-        '/',
-        '1',
-        '.',
-        '1',
-    };
+    static const uint8_t kDefaultAlpnWire[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
 
     const cJSON *alpns = cJSON_GetObjectItemCaseSensitive(settings, "alpns");
     if (alpns == NULL)
@@ -90,12 +77,9 @@ bool tlsclientParseAlpnSetting(tlsclient_tstate_t *ts, const cJSON *settings)
             return false;
         }
 
-        for (int previous_index = 0; previous_index < index; ++previous_index)
+        for (const cJSON *previous = alpns->child; previous != item; previous = previous->next)
         {
-            const cJSON *previous = cJSON_GetArrayItem(alpns, previous_index);
-            // Earlier entries passed the same type and length validation.
-            if (stringLength(previous->valuestring) == name_len &&
-                memoryCompare(previous->valuestring, item->valuestring, name_len) == 0)
+            if (stringCompare(previous->valuestring, item->valuestring) == 0)
             {
                 LOGF("JSON Error: TlsClient->settings->alpns[%d] duplicates an earlier protocol", index);
                 return false;
@@ -244,14 +228,14 @@ static SSL_CTX *setupSslContext(const uint8_t *alpn_wire, size_t alpn_wire_len, 
 
     if (! SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION))
     {
-        LOGF("TlsClient: (part of making SSL_CTX match chrome) Failed to set min proto version for SSL_CTX");
+        LOGF("TlsClient: failed to set minimum TLS version");
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
 
     if (! SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_3_VERSION))
     {
-        LOGF("TlsClient: (part of making SSL_CTX match chrome) Failed to set max proto version for SSL_CTX");
+        LOGF("TlsClient: failed to set maximum TLS version");
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
@@ -261,24 +245,18 @@ static SSL_CTX *setupSslContext(const uint8_t *alpn_wire, size_t alpn_wire_len, 
 
     SSL_CTX_set_permute_extensions(ssl_ctx, true);
 
-    // session tickets are by default enabled, this code disables it (WE DONT WANT TO DISABLE IT)
-    // SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
-
     SSL_CTX_set_session_cache_mode(ssl_ctx, SSL_SESS_CACHE_CLIENT);
     SSL_CTX_set_timeout(ssl_ctx, 3600); // Chrome's TLS 1.2 lifetime; TLS 1.3 has a separate ticket lifetime.
 
     if (! SSL_CTX_set1_groups_list(ssl_ctx, getSupportedGroupsList(x25519mlkem768_enabled)))
     {
-        LOGF("TlsClient: (part of making SSL_CTX match chrome) Failed to set groups list for SSL_CTX");
+        LOGF("TlsClient: failed to configure supported groups");
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
 
-    // Enable certificate compression with brotli (Chrome supports this)
-    if (! SSL_CTX_add_cert_compression_alg(ssl_ctx,
-                                           TLSEXT_cert_compression_brotli,
-                                           NULL /* compression not supported (same as chrome)*/,
-                                           tlsclientDecompressBrotliCert))
+    if (! SSL_CTX_add_cert_compression_alg(
+            ssl_ctx, TLSEXT_cert_compression_brotli, NULL, tlsclientDecompressBrotliCert))
     {
         LOGF("TlsClient: failed to configure Brotli certificate decompression");
         SSL_CTX_free(ssl_ctx);
@@ -300,7 +278,7 @@ static SSL_CTX *setupSslContext(const uint8_t *alpn_wire, size_t alpn_wire_len, 
                                     "rsa_pss_rsae_sha512:"
                                     "rsa_pkcs1_sha512"))
     {
-        LOGF("TlsClient: (part of making SSL_CTX match chrome) Failed to set signature algorithms for SSL_CTX");
+        LOGF("TlsClient: failed to configure signature algorithms");
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }

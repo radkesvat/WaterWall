@@ -367,9 +367,9 @@ depending on either behavior, because provider settings and support can change.
 Multiple ALPN offers are appropriate when the target server's selection is known and stable. They are not automatic
 application-protocol discovery: the preceding node must already be configured for the protocol the server will select.
 
-At handshake completion, `TlsClient` writes the selected value to the debug log as `alpn="..."`, or `alpn=<none>` when
-the handshake negotiated no ALPN. This is diagnostic output only; it does not communicate the selection to the preceding
-application tunnel.
+At handshake completion the debug log shows the negotiated TLS version, cipher and the length of the
+selected ALPN name in bytes (`alpn_bytes`). If the peers negotiated no protocol, the log shows `alpn=<none>`.
+The preceding application tunnel receives no ALPN selection event.
 
 #### TLS version and extension behavior
 
@@ -644,8 +644,6 @@ After handshake completion:
 - queued payload is flushed through `SSL_write()` in FIFO order without waiting for wire Resume; local shaping barriers still apply
 - new upstream payload is encrypted immediately
 - resulting TLS records are taken from the write BIO as owned buffers and forwarded upstream after the SSL call returns
-- a debug log records the negotiated TLS version, cipher, and ALPN value; it uses `alpn=<none>` when no protocol was
-  negotiated
 
 For eligible nonempty TLS 1.2/1.3 application writes after the handshake, a local BoringSSL hook reserves space in
 the output BIO and encrypts directly into its pooled buffer. Pending control flights, write retries and declined
