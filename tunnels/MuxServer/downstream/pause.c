@@ -33,5 +33,8 @@ void muxserverTunnelDownStreamPause(tunnel_t *t, line_t *child_l)
         return;
     }
 
-    discard muxserverSendChildFlowPause(t, parent_ls->l, parent_ls, child_l, child_ls);
+    if (parent_ls->parent_state->credit != NULL)
+        muxCreditSetPaused(parent_ls->parent_state->credit, child_ls->connection_id, true);
+    else
+        discard muxserverReactiveSendPause(t, parent_ls->l, parent_ls, child_l, child_ls);
 }

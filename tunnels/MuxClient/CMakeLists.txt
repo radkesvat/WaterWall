@@ -8,6 +8,11 @@ add_library(MuxClient STATIC
                     common/helpers.c
                     common/keepalive.c
                     common/line_state.c
+                    credit/parent.c
+                    reactive/send.c
+                    reactive/receive.c
+                    reactive/output.c
+                    reactive/retention.c
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c

@@ -1,4 +1,4 @@
-#include "structure.h"
+#include "MuxServer/parent.h"
 
 #include "loggers/network_logger.h"
 
@@ -186,6 +186,8 @@ static void muxserverCloseShutdownChild(tunnel_t *t, muxserver_lstate_t *parent_
                                         bool notify_child_next)
 {
     line_t *child_l = child_ls->l;
+    if (parent_ls->parent_state->credit != NULL)
+        muxCreditDetach(parent_ls->parent_state->credit, child_ls->connection_id, false);
     muxserverLeaveConnection(child_ls);
     muxserverReleaseParentInputForChildClose(parent_ls, child_ls);
     muxserverLinestateDestroy(t, child_ls);
@@ -309,39 +311,6 @@ static void muxserverRemoveLocalHold(muxserver_lstate_t *child)
     muxHoldRemove(&child->parent->parent_state->local_holds, &child->child_flow);
 }
 
-static muxserver_lstate_t *muxserverChildFromFlow(mux_child_flow_t *flow)
-{
-    return flow ? (muxserver_lstate_t *) ((uint8_t *) flow - offsetof(muxserver_lstate_t, child_flow)) : NULL;
-}
-
-/* Each caller owns a physical parent reference across callbacks. */
-static muxserver_lstate_t *muxserverOutputParent(tunnel_t *t, line_t *parent_l)
-{
-    if (UNLIKELY(! lineIsAlive(parent_l)))
-        return NULL;
-    muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (UNLIKELY(parent->parent_state == NULL || parent->parent_finishing))
-        return NULL;
-    return parent;
-}
-
-static bool muxserverParentActive(tunnel_t *t, line_t *parent_l)
-{
-    muxserver_tstate_t *ts = tunnelGetState(t);
-    return muxserverOutputParent(t, parent_l) != NULL &&
-           ! muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]);
-}
-
-static bool muxserverLocalReleaseReady(tunnel_t *t, line_t *parent_l)
-{
-    if (! muxserverParentActive(t, parent_l))
-        return false;
-    muxserver_lstate_t  *parent = lineGetState(parent_l, t);
-    muxserver_tstate_t  *ts     = tunnelGetState(t);
-    mux_parent_output_t *output = &parent->parent_state->output;
-    return ! output->transport_paused && output->charge <= ts->parent_write_resume_threshold;
-}
-
 void muxserverJoinConnection(muxserver_lstate_t *parent, muxserver_lstate_t *child)
 {
     assert(child != NULL && parent != NULL && child->is_child && (parent->is_child == false));
@@ -372,6 +341,12 @@ void muxserverJoinConnection(muxserver_lstate_t *parent, muxserver_lstate_t *chi
     parent->child_next = child;
 
     parent->children_count++;
+    if (parent->parent_state->credit != NULL)
+        muxCreditAttach(parent->parent_state->credit,
+                        child->connection_id,
+                        child->l,
+                        &child->child_flow,
+                        &child->pending_child_data);
 }
 
 void muxserverLeaveConnection(muxserver_lstate_t *child)
@@ -442,7 +417,7 @@ static void muxserverCollectParentStats(muxserver_lstate_t *parent_ls, muxserver
 
     for (muxserver_lstate_t *child_ls = parent_ls->child_next; child_ls != NULL; child_ls = child_ls->child_next)
     {
-        if (child_ls->child_flow.peer_flow_paused || child_ls->child_flow.parent_write_paused)
+        if (muxChildSourcePaused(&child_ls->child_flow, true))
         {
             stats->child_read_paused++;
         }
@@ -483,16 +458,18 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 
     mux_parent_output_t *output = &parent_ls->parent_state->output;
     const uint64_t       now_us = wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent_l)));
-    LOGI("MuxServer: main line stats wid=%u children-count=%u children-close-pending=%u "
+    LOGI("MuxServer: main line stats wid=%u children-count=%u wire-session-count=%u children-close-pending=%u "
          "childs-read-paused=%u childs-write-paused=%u "
          "parent-child-queue-charge=%zu parent-input-queue-charge=%zu "
          "parent-output-queued-bytes=%zu parent-output-queue-charge=%zu parent-output-queue-items=%zu "
          "parent-transport-paused=%s parent-sources-throttled=%s "
          "children-parent-write-paused=%u children-peer-flow-paused=%u "
          "parent-output-throttle-ms=%llu parent-output-last-throttle-ms=%llu "
-         "parent-write-buffer-pause-threshold=%u parent-write-buffer-resume-threshold=%u parent-write-buffer-limit=%u",
+         "parent-write-buffer-pause-threshold=%u parent-write-buffer-resume-threshold=%u parent-write-buffer-limit=%u "
+         "flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s",
          (unsigned int) lineGetWID(parent_l),
          parent_ls->children_count,
+         parent_ls->parent_state->credit ? muxCreditCount(parent_ls->parent_state->credit) : parent_ls->children_count,
          stats.children_close_pending,
          stats.child_read_paused,
          stats.child_write_paused,
@@ -509,7 +486,13 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
          (unsigned long long) (output->last_throttle_us / 1000),
          ts->parent_write_pause_threshold,
          ts->parent_write_resume_threshold,
-         ts->parent_write_limit);
+         ts->parent_write_limit,
+         muxFlowControlName(ts->flow_control),
+         (unsigned) ts->flow_control,
+         muxSelectorSourceName(ts->selector_source),
+         boolToYesNo(ts->adaptive_window),
+         muxNodeLabel(tunnelGetNode(t)));
+    muxPressureStats(&parent_ls->parent_state->pressure);
 
     if (! parent_ls->parent_finishing)
     {
@@ -553,6 +536,10 @@ static void muxserverCloseChildKeepParentImpl(tunnel_t *t, line_t *parent_l, mux
     const mux_cid_t cid         = child_ls->connection_id;
     const bool      notify_peer = child_ls->close_state == kMuxServerChildCloseOpen;
 
+    /* A Credit Mux session owns accepted outgoing bytes beyond the exact child lifetime.
+     * The engine has already marked any peer terminal before calling us. */
+    if (parent_ls->parent_state->credit != NULL)
+        muxCreditDetach(parent_ls->parent_state->credit, cid, notify_child_next);
     muxserverLeaveConnection(child_ls);
     muxserverReleaseParentInputForChildClose(parent_ls, child_ls);
 
@@ -572,9 +559,13 @@ static void muxserverCloseChildKeepParentImpl(tunnel_t *t, line_t *parent_l, mux
     if (! notify_peer || muxserverOutputParent(t, parent_l) == NULL)
         return;
 
-    sbuf_t *finishpacket_buf = muxParentOutputControlBuffer(lineGetBufferPool(parent_l));
-    muxMakeMuxFrame(finishpacket_buf, cid, kMuxFlagClose);
-    discard muxserverSendParentOutput(t, parent_l, finishpacket_buf, NULL, kMuxFlagClose);
+    if (parent_ls->parent_state->credit != NULL)
+    {
+        muxCreditPump(parent_ls->parent_state->credit);
+        return;
+    }
+
+    discard muxserverReactiveSendClose(t, parent_l, cid);
 }
 
 void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
@@ -588,41 +579,6 @@ void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lsta
     lineUnref(parent_l);
 }
 
-bool muxserverSendControlFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, line_t *child_l,
-                               mux_cid_t cid, uint8_t flag)
-{
-    if (parent_ls->parent_finishing)
-        return false;
-    muxserver_lstate_t *child       = lineGetState(child_l, t);
-    buffer_pool_t      *pool        = lineGetBufferPool(parent_l);
-    sbuf_t             *control_buf = muxParentOutputControlBuffer(pool);
-    muxMakeMuxFrame(control_buf, cid, flag);
-    lineRef(child_l);
-    const bool parent_alive = muxserverSendParentOutput(t, parent_l, control_buf, child, flag);
-    const bool child_open =
-        lineIsAlive(child_l) && child->parent == parent_ls && child->close_state == kMuxServerChildCloseOpen;
-    lineUnref(child_l);
-    return parent_alive && child_open;
-}
-
-bool muxserverSendChildFlowPause(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, line_t *child_l,
-                                 muxserver_lstate_t *child_ls)
-{
-    if (parent_ls->parent_finishing || child_ls->close_state != kMuxServerChildCloseOpen || child_ls->flow_paused_sent)
-    {
-        return true;
-    }
-
-    return muxserverSendControlFrame(t, parent_l, parent_ls, child_l, child_ls->connection_id, kMuxFlagFlowPause);
-}
-
-/*
- * Queue pressure must not pause reads on the shared parent transport. Such a pause
- * blocks every child on the parent until the particular local child that caused it
- * starts draining again. Per-child FlowPause/FlowResume already asks the peer to stop
- * producing for that cid; the aggregate memory bound below protects the process
- * without turning one indefinitely blocked destination into a parent-wide stall.
- */
 void muxserverReleaseParentInputForChildClose(muxserver_lstate_t *parent_ls, muxserver_lstate_t *child_ls)
 {
     assert(child_ls->pending_child_data.budget == &parent_ls->parent_state->child_queue_budget);
@@ -705,13 +661,19 @@ bool muxserverResumeChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_
 void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
 {
     muxserver_lstate_t *child    = lineGetState(child_l, t);
+    if (child->parent != NULL && child->parent->parent_state->credit != NULL)
+    {
+        child->child_flow.source_starting = false;
+        muxserverSyncChildSource(t, child);
+        return;
+    }
     line_t             *parent_l = child->parent ? child->parent->l : NULL;
     if (parent_l)
     {
         lineRef(parent_l);
         /* Still defer this child's notification while the pump settles an
          * already-low aggregate latch and other ready children. */
-        muxserverDrainParentOutput(t, parent_l);
+        muxserverReactiveDrain(t, parent_l);
     }
     if (lineIsAlive(child_l))
     {
@@ -730,248 +692,9 @@ void muxserverChildSourceStarted(tunnel_t *t, line_t *child_l)
     }
     if (parent_l)
     {
-        muxserverDrainParentOutput(t, parent_l);
+        muxserverReactiveDrain(t, parent_l);
         lineUnref(parent_l);
     }
-}
-
-static bool muxserverCloseChildForQueueLimit(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
-                                             muxserver_lstate_t *child_ls, const char *reason,
-                                             size_t rejected_candidate_charge)
-{
-    const mux_cid_t cid           = child_ls->connection_id;
-    const size_t    child_charge  = bufferqueueGetCharge(&child_ls->pending_child_data);
-    const size_t    parent_charge = bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge;
-
-    if (rejected_candidate_charge != 0)
-    {
-        LOGW("MuxServer: closing child cid %u because %s "
-             "(child-retained-charge=%zu candidate-retained-charge=%zu parent-child-charge=%zu)",
-             (unsigned int) cid,
-             reason,
-             child_charge,
-             rejected_candidate_charge,
-             parent_charge);
-    }
-    else
-    {
-        LOGW("MuxServer: closing child cid %u because %s "
-             "(child-retained-charge=%zu parent-child-charge=%zu)",
-             (unsigned int) cid,
-             reason,
-             child_charge,
-             parent_charge);
-    }
-
-    /* Detach and destroy the child before submitting Close: a queued control
-     * can cross high water and re-enter any producer during notification. */
-    lineRef(parent_l);
-    muxserverCloseChildKeepParent(t, parent_l, parent_ls, child_ls, true);
-    const bool parent_alive = lineIsAlive(parent_l) && parent_ls->parent_state != NULL && ! parent_ls->parent_finishing;
-    lineUnref(parent_l);
-    return parent_alive;
-}
-
-/*
- * Return the actual largest queued child. Children remain in ownership-list
- * insertion order; replacing on an equal size makes the stable tie-break prefer
- * the oldest attached child.
- */
-static muxserver_lstate_t *muxserverFindLargestQueuedChild(muxserver_lstate_t *parent_ls)
-{
-    muxserver_lstate_t *largest      = NULL;
-    size_t              largest_size = 0;
-
-    for (muxserver_lstate_t *child_ls = parent_ls->child_next; child_ls != NULL; child_ls = child_ls->child_next)
-    {
-        const size_t queued_charge = bufferqueueGetCharge(&child_ls->pending_child_data);
-        if (queued_charge > 0 && queued_charge >= largest_size)
-        {
-            largest      = child_ls;
-            largest_size = queued_charge;
-        }
-    }
-
-    return largest;
-}
-
-/* Only pressure recovery scans children. Incoming assembly may require several
- * victims; every callback must leave a smaller total or this parent is closed. */
-bool muxserverEnforceParentReceiveLimit(tunnel_t *t, line_t *parent_l)
-{
-    muxserver_tstate_t       *ts        = tunnelGetState(t);
-    muxserver_lstate_t       *parent_ls = lineGetState(parent_l, t);
-    muxserver_parent_state_t *state     = parent_ls->parent_state;
-    if (state->receive_depth != 0 || state->receive_enforcing ||
-        ! muxParentReceiveOverLimit(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                                    state->read_stream,
-                                    ts->parent_buffer_limit))
-        return true;
-
-    lineRef(parent_l);
-    state->receive_enforcing = true;
-    while (muxParentReceiveOverLimit(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                                     state->read_stream,
-                                     ts->parent_buffer_limit))
-    {
-        discard splicestreamCompact(state->read_stream);
-        if (! muxParentReceiveOverLimit(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                                        state->read_stream,
-                                        ts->parent_buffer_limit))
-            break;
-        size_t  before = SIZE_MAX;
-        discard muxTryParentReceiveCharge(
-            bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge, state->read_stream, &before);
-        muxserver_lstate_t *victim = muxserverFindLargestQueuedChild(parent_ls);
-        if (victim == NULL)
-        {
-            LOGW("MuxServer: incoming assembly cannot fit parent receive limit (incoming=%zu children=%zu limit=%u)",
-                 splicestreamCharge(state->read_stream),
-                 bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                 ts->parent_buffer_limit);
-            muxserverHandleParentLoss(t, parent_l, true);
-            lineUnref(parent_l);
-            return false;
-        }
-        if (! muxserverCloseChildForQueueLimit(
-                t, parent_l, parent_ls, victim, "parent receive queue capacity reached its limit", 0))
-        {
-            lineUnref(parent_l);
-            return false;
-        }
-        // Close may re-enter input, remove siblings, quiesce, or destroy this parent.
-        if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]))
-        {
-            state->receive_enforcing = false;
-            lineUnref(parent_l);
-            return false;
-        }
-        size_t after;
-        if (! muxTryParentReceiveCharge(bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge,
-                                        state->read_stream,
-                                        &after) ||
-            after >= before)
-        {
-            LOGW("MuxServer: parent receive pressure cleanup made no progress (limit=%u)", ts->parent_buffer_limit);
-            muxserverHandleParentLoss(t, parent_l, true);
-            lineUnref(parent_l);
-            return false;
-        }
-    }
-    state->receive_enforcing = false;
-    lineUnref(parent_l);
-    return true;
-}
-
-bool muxserverQueueChildPayload(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts, muxserver_lstate_t *parent_ls,
-                                muxserver_lstate_t *child_ls, sbuf_t *buf)
-{
-    assert(child_ls->close_state == kMuxServerChildCloseOpen);
-    assert(child_ls->parent == parent_ls);
-
-    buf = muxPrepareRetainedCandidate(lineGetBufferPool(parent_l), buf, true);
-
-    const size_t candidate_charge     = sbufGetQueueCharge(buf);
-    const bool child_add_overflows = bufferqueueGetCharge(&child_ls->pending_child_data) > SIZE_MAX - candidate_charge;
-    const bool parent_add_overflows =
-        bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge > SIZE_MAX - candidate_charge;
-    if (UNLIKELY(child_add_overflows || parent_add_overflows ||
-                 muxQueueChargeWouldReachLimit(
-                     bufferqueueGetCharge(&child_ls->pending_child_data), candidate_charge, ts->child_buffer_limit)))
-    {
-        lineReuseBuffer(parent_l, buf);
-        return muxserverCloseChildForQueueLimit(t,
-                                                parent_l,
-                                                parent_ls,
-                                                child_ls,
-                                                child_add_overflows || parent_add_overflows
-                                                    ? "retained queue-charge accounting cannot represent another entry"
-                                                    : "another retained queue entry would reach its child limit",
-                                                candidate_charge);
-    }
-
-    /* Admitted charge bounds payload bytes and entry storage for both the
-     * queue and its unrestricted parent budget, so insertion cannot refuse. */
-    buf = bufferqueuePushBack(&child_ls->pending_child_data, buf);
-    assert(sbufGetQueueCharge(buf) == candidate_charge);
-
-    return muxserverEnforceParentReceiveLimit(t, parent_l);
-}
-
-static bool muxserverHandleChildBufferAfterDrain(tunnel_t *t, line_t *parent_l, muxserver_tstate_t *ts,
-                                                 muxserver_lstate_t *parent_ls, line_t *child_l,
-                                                 muxserver_lstate_t *child_ls)
-{
-    size_t pending_bytes = bufferqueueGetLength(&child_ls->pending_child_data);
-
-    if (child_ls->close_state == kMuxServerChildCloseOpen && ! child_ls->paused && child_ls->flow_paused_sent &&
-        pending_bytes < ts->child_buffer_resume_threshold)
-    {
-        if (! muxserverSendControlFrame(t, parent_l, parent_ls, child_l, child_ls->connection_id, kMuxFlagFlowResume))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-muxserver_child_drain_result_t muxserverDrainAttachedChild(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls,
-                                                           line_t *child_l, muxserver_lstate_t *child_ls)
-{
-    muxserver_tstate_t *ts = tunnelGetState(t);
-
-    assert(child_ls->parent == parent_ls);
-    assert(child_ls->close_state != kMuxServerChildCloseParentGoneDraining);
-
-    lineRef(parent_l);
-    while (! child_ls->paused && bufferqueueGetEntryCount(&child_ls->pending_child_data) > 0)
-    {
-        sbuf_t *buf = bufferqueuePopFront(&child_ls->pending_child_data);
-
-        if (! lineCallWithRefWithBuf(child_l, tunnelNextUpStreamPayload, t, buf))
-        {
-            lineUnref(parent_l);
-            return kMuxServerChildDrainChildGone;
-        }
-
-        if (! lineIsAlive(parent_l))
-        {
-            lineUnref(parent_l);
-            return kMuxServerChildDrainParentGone;
-        }
-
-        child_ls = lineGetState(child_l, t);
-        if (child_ls->parent != parent_ls || child_ls->deferred_close.line != NULL)
-        {
-            lineUnref(parent_l);
-            return kMuxServerChildDrainParentGone;
-        }
-
-        if (child_ls->paused)
-        {
-            break;
-        }
-
-        if (! muxserverHandleChildBufferAfterDrain(t, parent_l, ts, parent_ls, child_l, child_ls))
-        {
-            lineUnref(parent_l);
-            return kMuxServerChildDrainParentGone;
-        }
-    }
-
-    if (! child_ls->paused && ! muxserverHandleChildBufferAfterDrain(t, parent_l, ts, parent_ls, child_l, child_ls))
-    {
-        lineUnref(parent_l);
-        return kMuxServerChildDrainParentGone;
-    }
-
-    const muxserver_child_drain_result_t result =
-        ! child_ls->paused && bufferqueueGetEntryCount(&child_ls->pending_child_data) == 0
-            ? kMuxServerChildDrainReadyToFinish
-            : kMuxServerChildDrainBlocked;
-    lineUnref(parent_l);
-    return result;
 }
 
 muxserver_detached_registry_t *muxserverGetDetachedRegistry(tunnel_t *t, line_t *child_l)
@@ -1344,252 +1067,5 @@ void muxserverHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent
             muxserverRunDeferredClose(t, only_child, muxserverAdmissionClosedOnWorker(worker_state));
         lineUnref(only_child);
     }
-    lineUnref(parent_l);
-}
-
-/* Capture every allocation before the first callback: A may destroy B. */
-static line_t **muxserverSnapshotChildren(tunnel_t *t, line_t *parent_l, bool local, size_t *count)
-{
-    muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    *count                     = local ? parent->parent_state->local_holds.count : parent->children_count;
-    size_t     bytes           = 0;
-    if (! memoryTryComputeArraySize(*count, sizeof(line_t *), &bytes))
-    {
-        LOGE("MuxServer: child snapshot size is not representable");
-        muxserverHandleParentLoss(t, parent_l, true);
-        return NULL;
-    }
-    line_t            **lines = *count ? memoryAllocate(bytes) : NULL;
-    muxserver_lstate_t *child =
-        local ? muxserverChildFromFlow(parent->parent_state->local_holds.head) : parent->child_next;
-    for (size_t i = 0; i < *count; ++i)
-    {
-        assert(child != NULL);
-        lines[i] = child->l;
-        lineRef(lines[i]);
-        child = local ? muxserverChildFromFlow(child->child_flow.hold_next) : child->child_next;
-    }
-    assert(child == NULL);
-    return lines;
-}
-
-static void muxserverNotifyParentGate(tunnel_t *t, line_t *parent_l)
-{
-    muxserver_lstate_t *parent = muxserverOutputParent(t, parent_l);
-    if (! parent || parent->parent_state->output.notifying)
-        return;
-    parent->parent_state->output.notifying = true;
-    size_t   count;
-    line_t **lines = muxserverSnapshotChildren(t, parent_l, false, &count);
-    if (count && ! lines)
-        return;
-    for (size_t i = 0; i < count; ++i)
-    {
-        if (muxserverParentActive(t, parent_l) && parent->parent_state->output.sources_throttled &&
-            lineIsAlive(lines[i]))
-        {
-            muxserver_lstate_t *child = lineGetState(lines[i], t);
-            if (child->parent == parent && child->close_state == kMuxServerChildCloseOpen)
-                discard muxserverPauseChildSource(t, parent_l, child, false, true);
-        }
-        lineUnref(lines[i]);
-    }
-    memoryFree(lines);
-    parent = muxserverOutputParent(t, parent_l);
-    if (parent)
-        parent->parent_state->output.notifying = false;
-}
-
-static void muxserverReleaseLocalHolds(tunnel_t *t, line_t *parent_l)
-{
-    muxserver_lstate_t *parent             = lineGetState(parent_l, t);
-    parent->parent_state->output.notifying = true;
-    size_t   count;
-    line_t **lines = muxserverSnapshotChildren(t, parent_l, true, &count);
-    if (count && ! lines)
-        return;
-    bool releasing = true;
-    for (size_t i = 0; i < count; ++i)
-    {
-        releasing =
-            releasing && muxserverLocalReleaseReady(t, parent_l) && ! parent->parent_state->output.sources_throttled;
-        if (releasing && lineIsAlive(lines[i]))
-        {
-            muxserver_lstate_t *child = lineGetState(lines[i], t);
-            if (child->parent == parent && child->close_state == kMuxServerChildCloseOpen &&
-                child->child_flow.parent_write_paused && ! child->child_flow.source_starting)
-                discard muxserverResumeChildSource(t, parent_l, child, false, true);
-        }
-        lineUnref(lines[i]);
-    }
-    memoryFree(lines);
-    parent = muxserverOutputParent(t, parent_l);
-    if (parent)
-    {
-        parent->parent_state->output.notifying = false;
-        if (muxserverParentActive(t, parent_l) && parent->parent_state->output.sources_throttled)
-            muxserverNotifyParentGate(t, parent_l);
-    }
-}
-
-void muxserverDrainParentOutput(tunnel_t *t, line_t *parent_l)
-{
-    if (! muxserverParentActive(t, parent_l))
-        return;
-    muxserver_tstate_t *ts     = tunnelGetState(t);
-    muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (parent->parent_state->output.pumping)
-        return;
-    lineRef(parent_l);
-    parent->parent_state->output.pumping = true;
-    while (muxserverParentActive(t, parent_l))
-    {
-        parent                      = lineGetState(parent_l, t);
-        mux_parent_output_t *output = &parent->parent_state->output;
-        if (output->transport_paused)
-            break;
-        if (! output->notifying && output->charge <= ts->parent_write_resume_threshold)
-        {
-            if (output->sources_throttled)
-                muxParentOutputSetThrottled(output, false, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent_l))));
-            if (parent->parent_state->local_holds.count)
-                muxserverReleaseLocalHolds(t, parent_l);
-        }
-        if (! muxserverParentActive(t, parent_l))
-            break;
-        parent = lineGetState(parent_l, t);
-        output = &parent->parent_state->output;
-        if (output->transport_paused || ! bufferqueueGetEntryCount(&output->pending))
-            break;
-        /* A new snapshot requires FIFO progress; starting children finish in Init/Est. */
-        sbuf_t *buf = muxParentOutputPop(output);
-        tunnelPrevDownStreamPayload(t, parent_l, buf);
-    }
-    parent = muxserverOutputParent(t, parent_l);
-    if (parent)
-        parent->parent_state->output.pumping = false;
-    lineUnref(parent_l);
-}
-
-/* Writer and parent references belong to the submission, including non-opening Data. */
-static void muxserverHoldWriter(tunnel_t *t, line_t *parent_l, line_t *writer_l)
-{
-    if (! writer_l || ! muxserverParentActive(t, parent_l) || ! lineIsAlive(writer_l))
-        return;
-    muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    muxserver_lstate_t *writer = lineGetState(writer_l, t);
-    if (writer->parent == parent && writer->close_state == kMuxServerChildCloseOpen &&
-        (parent->parent_state->output.transport_paused || parent->parent_state->output.sources_throttled))
-        discard muxserverPauseChildSource(t, parent_l, writer, false, true);
-}
-
-bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxserver_lstate_t *child, uint8_t flag)
-{
-    muxserver_tstate_t *ts     = tunnelGetState(t);
-    muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    buffer_pool_t      *pool   = lineGetBufferPool(parent_l);
-    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
-    {
-        bufferpoolReuseBuffer(pool, buf);
-        return false;
-    }
-    lineRef(parent_l);
-    line_t *writer_l = child && flag == kMuxFlagData ? child->l : NULL;
-    if (writer_l)
-        lineRef(writer_l);
-    mux_parent_output_t *output = &parent->parent_state->output;
-    assert((flag != kMuxFlagPing && flag != kMuxFlagPong) ||
-           (sbufGetLength(buf) == kMuxFrameLength && (sbufGetRawPtr(buf))[3] == flag));
-    const bool direct =
-        ! output->pumping && ! output->transport_paused && bufferqueueGetEntryCount(&output->pending) == 0;
-    if (! direct)
-    {
-        buf = muxPrepareRetainedCandidate(pool, buf, false);
-        const bool admitted = muxParentOutputEnqueue(output, &buf, ts->parent_write_limit);
-        if (! admitted)
-        {
-            const size_t candidate_charge = sbufGetQueueCharge(buf);
-            const char  *reason =
-                output->charge > ts->parent_write_limit || candidate_charge > ts->parent_write_limit - output->charge
-                     ? "resource limit exceeded"
-                     : "reservation refused";
-            LOGE("MuxServer: parent write queue %s "
-                 "(retained-charge=%zu candidate-charge=%zu limit=%u)",
-                 reason,
-                 output->charge,
-                 candidate_charge,
-                 ts->parent_write_limit);
-            bufferpoolReuseBuffer(pool, buf);
-            muxserverHandleParentLoss(t, parent_l, true);
-            if (writer_l)
-                lineUnref(writer_l);
-            lineUnref(parent_l);
-            return false;
-        }
-    }
-    /* Admission and wire-state publication precede forwarding and gate fanout. */
-    if (child != NULL)
-    {
-        if (flag == kMuxFlagFlowPause)
-            child->flow_paused_sent = true;
-        if (flag == kMuxFlagFlowResume)
-            child->flow_paused_sent = false;
-    }
-    if (direct)
-    {
-        output->pumping = true;
-        tunnelPrevDownStreamPayload(t, parent_l, buf);
-        parent = muxserverOutputParent(t, parent_l);
-        if (parent)
-            parent->parent_state->output.pumping = false;
-    }
-    else if (output->charge >= ts->parent_write_pause_threshold && ! output->sources_throttled)
-    {
-        muxParentOutputSetThrottled(output, true, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent_l))));
-        muxserverNotifyParentGate(t, parent_l);
-    }
-    muxserverHoldWriter(t, parent_l, writer_l);
-    muxserverDrainParentOutput(t, parent_l);
-    muxserverHoldWriter(t, parent_l, writer_l);
-    const bool alive = muxserverOutputParent(t, parent_l) != NULL;
-    if (writer_l)
-        lineUnref(writer_l);
-    lineUnref(parent_l);
-    return alive;
-}
-
-void muxserverSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxserver_lstate_t *child)
-{
-    muxserver_tstate_t  *ts     = tunnelGetState(t);
-    muxserver_lstate_t  *parent = lineGetState(parent_l, t);
-    mux_parent_output_t *output = &parent->parent_state->output;
-    lineRef(parent_l);
-    line_t *writer_l = child->l;
-    lineRef(writer_l);
-    const size_t input_bytes   = sbufGetLength(input);
-    const size_t queued_charge = output->charge;
-    if (! muxEncodeSpliceBatch(
-            lineGetBufferPool(parent_l), input, child->connection_id, false, output, ts->parent_write_limit))
-    {
-        LOGE("MuxServer: closing parent: complete splice batch admission refused "
-             "(queued_charge_bytes=%zu, incoming_payload_bytes=%zu, parent_write_limit_charge_bytes=%u)",
-             queued_charge,
-             input_bytes,
-             ts->parent_write_limit);
-        muxserverHandleParentLoss(t, parent_l, true);
-        lineUnref(writer_l);
-        lineUnref(parent_l);
-        return;
-    }
-    /* Complete parent ownership precedes gate callbacks. */
-    if (output->charge >= ts->parent_write_pause_threshold && ! output->sources_throttled)
-    {
-        muxParentOutputSetThrottled(output, true, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent_l))));
-        muxserverNotifyParentGate(t, parent_l);
-    }
-    muxserverHoldWriter(t, parent_l, writer_l);
-    muxserverDrainParentOutput(t, parent_l);
-    muxserverHoldWriter(t, parent_l, writer_l);
-    lineUnref(writer_l);
     lineUnref(parent_l);
 }

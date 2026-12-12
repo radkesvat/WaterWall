@@ -6,13 +6,15 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
                                   mux_cid_t connection_id)
 {
     wid_t                     wid          = lineGetWID(l);
+    muxclient_tstate_t       *ts           = tunnelGetState(t);
     muxclient_parent_state_t *parent_state = NULL;
     if (! is_child)
     {
         parent_state              = memoryAllocateZero(sizeof(*parent_state));
         parent_state->t           = t;
+        const size_t limit        = ts->flow_control == kMuxCredit ? ts->parent_buffer_limit - 1U : SIZE_MAX;
         bufferbudgetInit(&parent_state->child_queue_budget,
-                         (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+                         (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = limit});
         parent_state->read_stream = splicestreamCreate(lineGetBufferPool(l), kMuxFrameLength);
         bufferqueueInitEmpty(&parent_state->output.pending);
         parent_state->child_map = muxclient_child_map_t_init();
@@ -34,6 +36,20 @@ void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l
                                 .parent_finishing     = false,
                                 .open_frame_submitted = ! is_child,
                                 .selection_retired    = false};
+    if (ts->log_main_line_stats)
+    {
+        if (! is_child)
+            parent_state->pressure = (mux_pressure_t) {
+                .output     = &parent_state->output,
+                .generation = ++ts->worker_states[wid].pressure_generation,
+                .wid        = wid,
+                .client     = true,
+            };
+        else if (ts->flow_control != kMuxCredit)
+            ls->pressure = memoryAllocateZero(sizeof(*ls->pressure));
+    }
+    if (! is_child && ts->flow_control == kMuxCredit)
+        parent_state->credit = muxclientCreateCredit(t, ls);
 }
 
 void muxclientLinestateDestroy(muxclient_lstate_t *ls)
@@ -113,12 +129,16 @@ void muxclientLinestateDestroy(muxclient_lstate_t *ls)
 
     if (! ls->is_child)
     {
+        if (ls->parent_state->credit != NULL)
+            muxCreditDestroy(ls->parent_state->credit);
         muxParentOutputDestroy(&ls->parent_state->output, lineGetBufferPool(ls->l));
         muxclient_child_map_t_drop(&ls->parent_state->child_map);
         splicestreamDestroy(ls->parent_state->read_stream);
         memoryFree(ls->parent_state);
         ls->parent_state = NULL;
     }
+    if (ls->pressure)
+        memoryFree(ls->pressure);
     bufferqueueDestroy(&(ls->pending_child_data));
     lineZeroState(ls, sizeof(*ls));
 }

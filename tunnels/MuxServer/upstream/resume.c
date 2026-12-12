@@ -7,5 +7,8 @@ void muxserverTunnelUpStreamResume(tunnel_t *t, line_t *parent_l)
     if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) || parent->parent_finishing)
         return;
     parent->parent_state->output.transport_paused = false;
-    muxserverDrainParentOutput(t, parent_l);
+    if (parent->parent_state->credit != NULL)
+        muxCreditPump(parent->parent_state->credit);
+    else
+        muxserverReactiveDrain(t, parent_l);
 }

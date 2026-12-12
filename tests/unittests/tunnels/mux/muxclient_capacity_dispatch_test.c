@@ -16,8 +16,10 @@
  */
 #include "MuxClient/structure.h"
 
+#include "MuxCommon/credit/wire.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "mux_idle_timer_admission_fixture.h"
+#include "mux_selector_cases.h"
 
 enum
 {
@@ -699,7 +701,7 @@ static void caseInitClosesInventoriedParent(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseWorkerDrainIsLocal(void)
+static void caseWorkerDrainIsLocal(uint8_t flow_control)
 {
     twfSetCase("MuxClient ping tables and owner drain remain isolated between workers and instances");
     twf_worker_env_t env;
@@ -757,6 +759,14 @@ static void caseWorkerDrainIsLocal(void)
         states[instance]->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
         states[instance]->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
         states[instance]->parent_write_limit            = kMuxDefaultParentWriteLimit;
+        states[instance]->flow_control                  = flow_control;
+        if (flow_control == kMuxCredit)
+        {
+            states[instance]->max_children                  = 16;
+            states[instance]->child_buffer_limit            = kMuxDefaultChildBufferLimit;
+            states[instance]->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
+            states[instance]->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
+        }
     }
     twfLinePoolSetup(&lines[0], muxes[0]->lstate_size, 8);
     twfLinePoolSetup(&lines[1], muxes[0]->lstate_size, 8);
@@ -779,6 +789,27 @@ static void caseWorkerDrainIsLocal(void)
             muxclientRegisterParent(ts, parent);
             ts->worker_states[wid].unsatisfied_line = parents[instance][wid];
             parent->parent_state->selection_slot    = &ts->worker_states[wid].unsatisfied_line;
+            if (flow_control == kMuxCredit)
+            {
+                line_t *carrier = parents[instance][wid];
+                twfRequire(lineCallWithRef(carrier, tunnelNextUpStreamInit, mux), "Credit Mux carrier Init failed");
+                wloopUpdateTime(loops[wid]);
+                muxCreditStart(parent->parent_state->credit);
+                twfRequire(ts->worker_states[wid].credit.timer != NULL, "missing owner-worker handshake deadline");
+                const mux_credit_params_t offer = {.slots  = 1,
+                                                   .floor  = kMuxCreditFloor,
+                                                   .child  = kMuxMaxDataFrameLength,
+                                                   .parent = kMuxMaxDataFrameLength};
+                sbuf_t                   *buf   = bufferpoolGetSmallBuffer(pools[wid]);
+                sbufSetLength(buf, kMuxCreditPrefaceLength);
+                muxEncodeCreditPreface(sbufGetMutablePtr(buf), &offer);
+                muxclientTunnelDownStreamPayload(mux, carrier, buf);
+                twfRequire(muxCreditReady(parent->parent_state->credit),
+                           "Credit Mux handshake did not finish on the owner worker");
+                // Deadline setup refreshes the loop clock. Restore the same keepalive start on both workers.
+                loops[wid]->cur_hrtime        = 1000000;
+                traces[instance].next_payload = 0;
+            }
             muxclientTunnelDownStreamEst(mux, parents[instance][wid]);
         }
         twfRequire(states[0]->worker_states[wid].keepalive_table != states[1]->worker_states[wid].keepalive_table,
@@ -799,6 +830,12 @@ static void caseWorkerDrainIsLocal(void)
     twfRequire(lineIsAlive(parents[0][1]), "worker drain closed another worker's parent");
     twfRequire(lineIsAlive(parents[1][0]), "worker drain closed another instance's parent");
     twfRequire(states[0]->worker_states[0].keepalive_table == NULL, "worker drain retained its idle table");
+    if (flow_control == kMuxCredit)
+        twfRequire(states[0]->worker_states[0].credit.parents == NULL &&
+                       states[0]->worker_states[0].credit.timer == NULL &&
+                       states[0]->worker_states[1].credit.parents != NULL &&
+                       states[1]->worker_states[0].credit.parents != NULL,
+                   "worker drain crossed a Credit Mux inventory boundary");
     twfRequire(states[0]->worker_states[1].owned_parents != NULL &&
                    ! muxclientAdmissionClosedOnWorker(&states[0]->worker_states[1]),
                "worker 0 changed worker 1 state");
@@ -957,11 +994,52 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
     fixtureTeardown(&f);
 }
 
+static void caseClientFlowControlSettings(void)
+{
+    twfSetCase("MuxClient selects Reactive Mux or Credit Mux and validates the associated settings");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, kClientTestBufferSize, kMuxFrameLength * 2U);
+    const uint32_t previous_profile = GSTATE.ram_profile;
+    GSTATE.ram_profile              = kRamProfileL2Memory;
+    for (size_t i = 0; i < ARRAY_SIZE(muxSelectorCases); ++i)
+    {
+        const mux_selector_case_t *test = &muxSelectorCases[i];
+        node_t                     node = {.node_settings_json = cJSON_Parse(test->json)};
+        twfRequire(node.node_settings_json != NULL, "invalid constructor test input");
+        cJSON_AddStringToObject(node.node_settings_json, "mode", "counter");
+        cJSON_AddNumberToObject(node.node_settings_json, "connection-capacity", 20);
+        tunnel_t *mux = muxclientTunnelCreate(&node);
+        twfRequire((mux != NULL) == (test->flow_control != 0), test->json);
+        if (mux != NULL)
+        {
+            const muxclient_tstate_t *ts = tunnelGetState(mux);
+            twfRequire(ts->flow_control == test->flow_control, test->json);
+            twfRequire(ts->selector_source == test->source, test->json);
+            twfRequire(ts->adaptive_window == test->adaptive, test->json);
+            mux->onPrepare(mux);
+            muxclientTunnelDestroy(mux, wwLifecycleStartupRollback());
+        }
+        cJSON_Delete(node.node_settings_json);
+    }
+    GSTATE.ram_profile = previous_profile;
+    twfWorkerEnvTeardown(&env);
+}
+
 #include "muxclient_health_cases.h"
+
+/* Credit cases also use the health fixture's clock and ping helpers. */
+#include "muxclient_credit_cases.h"
 
 int main(void)
 {
     caseEmbeddedWorkerStates();
+    caseClientFlowControlSettings();
+    caseCreditPendingSelection(kConcurrencyModeCounter, false);
+    caseCreditPendingSelection(kConcurrencyModeTimer, false);
+    caseCreditPendingSelection(kConcurrencyModeFixedConnectionsCount, false);
+    caseCreditPendingSelection(kConcurrencyModeFixedConnectionsCount, true);
+    caseCreditSmallerPeer();
+    caseCreditEarlyPause();
     caseTimerRotationIgnoresWallClock();
     caseKeepaliveTableAdmission(false);
     caseKeepaliveTableAdmission(true);
@@ -1000,7 +1078,8 @@ int main(void)
     caseIdleParentWaitsForOutput(kConcurrencyModeCounter, true);
     caseIdleParentWaitsForOutput(kConcurrencyModeTimer, true);
     caseIdleParentWaitsForOutput(kConcurrencyModeFixedConnectionsCount, true);
-    caseWorkerDrainIsLocal();
+    caseWorkerDrainIsLocal(kMuxReactive);
+    caseWorkerDrainIsLocal(kMuxCredit);
     caseShutdownInventory(kConcurrencyModeCounter, 0, 1);
     caseShutdownInventory(kConcurrencyModeCounter, 0, 2);
     caseShutdownInventory(kConcurrencyModeTimer, 1, false);

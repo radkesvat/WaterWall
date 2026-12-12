@@ -17,7 +17,9 @@
  */
 #include "MuxServer/structure.h"
 
+#include "MuxCommon/credit/wire.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "mux_selector_cases.h"
 
 enum
 {
@@ -890,8 +892,54 @@ static void caseParentGateDuringInit(bool close_in_init, bool loss_in_pause, boo
     fixtureTeardown(&f);
 }
 
+static void caseServerFlowControlSettings(void)
+{
+    twfSetCase("MuxServer selects Reactive Mux or Credit Mux and validates the associated settings");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, kServerTestBufferSize, kMuxFrameLength);
+    const uint32_t previous = GSTATE.ram_profile;
+    GSTATE.ram_profile      = kRamProfileS1Memory;
+    node_t    missing       = {0};
+    tunnel_t *defaults      = muxserverTunnelCreate(&missing);
+    twfRequire(defaults != NULL, "MuxServer rejected a node with no settings");
+    const muxserver_tstate_t *state = tunnelGetState(defaults);
+    twfRequire(state->flow_control == kMuxReactive && state->selector_source == kMuxSelectorDefault &&
+                   ! state->adaptive_window,
+               "MuxServer must inherit Reactive Mux when settings are omitted");
+    muxserverTunnelDestroy(defaults, wwLifecycleProcessShutdown());
+    for (size_t i = 0; i < ARRAY_SIZE(muxSelectorCases); ++i)
+    {
+        const mux_selector_case_t *test = &muxSelectorCases[i];
+        node_t                     node = {.node_settings_json = cJSON_Parse(test->json)};
+        twfRequire(node.node_settings_json != NULL, "invalid constructor test input");
+        tunnel_t *mux = muxserverTunnelCreate(&node);
+        twfRequire((mux != NULL) == (test->flow_control != 0), test->json);
+        if (mux != NULL)
+        {
+            const muxserver_tstate_t *ts = tunnelGetState(mux);
+            twfRequire(ts->flow_control == test->flow_control, test->json);
+            twfRequire(ts->selector_source == test->source, test->json);
+            twfRequire(ts->adaptive_window == test->adaptive, test->json);
+            mux->onPrepare(mux);
+            muxserverTunnelDestroy(mux, wwLifecycleProcessShutdown());
+        }
+        cJSON_Delete(node.node_settings_json);
+    }
+    GSTATE.ram_profile = previous;
+    twfWorkerEnvTeardown(&env);
+}
+
+#include "muxserver_credit_admission_cases.h"
+
 int main(void)
 {
+    caseServerFlowControlSettings();
+    caseCreditRejectionAndReuse();
+    caseCreditReplyAndFinishInInit();
+    caseCreditDetachedFirstRequest();
+    caseCreditFinishDuringFirstRequest();
+    caseCreditPeerCloseAfterBlockedHandoff();
+    caseCreditWorkerStopsBeforeParent();
     caseParentGateDuringInit(false, false, false, true);
     caseParentGateDuringInit(false, false, false, false);
     caseParentGateDuringInit(false, false, true, true);

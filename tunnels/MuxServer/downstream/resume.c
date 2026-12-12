@@ -20,7 +20,14 @@ void muxserverTunnelDownStreamResume(tunnel_t *t, line_t *child_l)
         child_ls->close_state == kMuxServerChildCloseParentGoneDraining)
         muxserverSetDetachedPaused(t, child_ls, false);
     else
+    {
         child_ls->paused = false;
+        if (child_ls->parent->parent_state->credit != NULL)
+        {
+            muxCreditSetPaused(child_ls->parent->parent_state->credit, child_ls->connection_id, false);
+            return;
+        }
+    }
     if (child_ls->close_state == kMuxServerChildCloseParentGonePending || muxserverDeferChildDelivery(t, child_ls))
         return;
     muxserverDeliverChildData(t, child_ls);

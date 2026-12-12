@@ -89,6 +89,12 @@ static bool muxclientReadParentWriteSettings(const cJSON *settings, muxclient_ts
     return true;
 }
 
+static void muxclientPrepareCredit(tunnel_t *t)
+{
+    const muxclient_tstate_t *ts = tunnelGetState(t);
+    muxCreditPrepareConfig(ts->max_children, ts->child_buffer_limit, ts->parent_buffer_limit, ts->parent_write_limit);
+}
+
 tunnel_t *muxclientTunnelCreate(node_t *node)
 {
     int wc = getWorkersCount();
@@ -133,7 +139,8 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     bool                          log_main_line_stats           = false;
     uint32_t                      staged_fixed_connections      = 0;
 
-    if (! muxclientReadParentWriteSettings(settings, ts))
+    if (! muxReadFlowControl(node, "MuxClient", &ts->flow_control, &ts->selector_source, &ts->adaptive_window) ||
+        ! muxclientReadParentWriteSettings(settings, ts))
     {
         tunnelDestroy(t);
         return NULL;
@@ -159,12 +166,12 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->ping_interval_ms = (uint32_t) ping_interval;
     ts->pong_timeout_ms  = (uint32_t) pong_timeout;
 
-    getIntFromJsonObjectOrDefault(&child_buffer_limit, settings, "child-buffer-limit", kMuxDefaultChildBufferLimit);
-    getIntFromJsonObjectOrDefault(&child_buffer_resume_threshold,
-                                  settings,
-                                  "child-buffer-resume-threshold",
-                                  kMuxDefaultChildBufferResumeThreshold);
-    getIntFromJsonObjectOrDefault(&parent_buffer_limit, settings, "parent-buffer-limit", kMuxDefaultParentBufferLimit);
+    if (! muxReadReceiveLimits(
+            settings, ts->flow_control, &child_buffer_limit, &child_buffer_resume_threshold, &parent_buffer_limit))
+    {
+        tunnelDestroy(t);
+        return NULL;
+    }
     getIntFromJsonObjectOrDefault(
         &detached_buffer_limit, settings, "detached-buffer-limit", (int) detached_defaults.buffer_limit);
     getIntFromJsonObjectOrDefault(
@@ -205,8 +212,18 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->child_buffer_resume_threshold =
         (uint32_t) min((size_t) child_buffer_resume_threshold, (size_t) child_buffer_limit);
     // This is a per-parent budget, not another per-child limit, so it may
-    // intentionally be smaller than child_buffer_limit. Zero disables it.
+    // intentionally be smaller than child_buffer_limit. Only Reactive Mux permits zero.
     ts->parent_buffer_limit   = (uint32_t) parent_buffer_limit;
+    if (ts->flow_control == kMuxCredit)
+    {
+        if (! muxCreditValidateConfig(
+                ts->max_children, ts->child_buffer_limit, ts->parent_buffer_limit, ts->parent_write_limit, 0))
+        {
+            tunnelDestroy(t);
+            return NULL;
+        }
+        t->onPrepare = muxclientPrepareCredit;
+    }
     ts->detached_buffer_limit = (uint32_t) detached_buffer_limit;
     ts->detached_child_limit  = (uint32_t) detached_child_limit;
     ts->workers_count         = (uint32_t) wc;
@@ -314,5 +331,20 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->fixed_connections_count   = staged_fixed_connections;
     ts->fixed_parent_lines        = staged_fixed_parent_lines;
 
+    LOGI("MuxClient: flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s "
+         "max-children=%u child-buffer-limit=%u child-buffer-resume-threshold=%u parent-buffer-limit=%u "
+         "parent-write-buffer-limit=%u keepalive=%s log-main-line-stats=%s",
+         muxFlowControlName(ts->flow_control),
+         (unsigned) ts->flow_control,
+         muxSelectorSourceName(ts->selector_source),
+         boolToYesNo(ts->adaptive_window),
+         muxNodeLabel(node),
+         ts->max_children,
+         ts->child_buffer_limit,
+         ts->child_buffer_resume_threshold,
+         ts->parent_buffer_limit,
+         ts->parent_write_limit,
+         boolToYesNo(ts->keepalive),
+         boolToYesNo(ts->log_main_line_stats));
     return t;
 }

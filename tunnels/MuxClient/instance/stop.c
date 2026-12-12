@@ -13,6 +13,8 @@ void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         abortProgramNow(1);
     }
     muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
+    if (ts->flow_control == kMuxCredit)
+        muxCreditQuiesce(&ts->worker_states[wid].credit);
     local_idle_table_t *table        = ts->worker_states[wid].keepalive_table;
     if (table != NULL)
     {

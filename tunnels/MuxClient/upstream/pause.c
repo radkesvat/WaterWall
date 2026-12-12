@@ -27,10 +27,17 @@ void muxclientTunnelUpStreamPause(tunnel_t *t, line_t *child_l)
     }
 
     muxclient_lstate_t *parent_ls = child_ls->parent;
+    if (parent_ls == NULL)
+        return;
+    if (parent_ls->parent_state->credit != NULL)
+    {
+        muxCreditSetPaused(parent_ls->parent_state->credit, child_ls->connection_id, true);
+        return;
+    }
     if (parent_ls->parent_finishing || ! child_ls->open_frame_submitted)
     {
         return;
     }
 
-    discard muxclientSendChildFlowPause(t, parent_ls->l, parent_ls, child_l, child_ls);
+    discard muxclientReactiveSendPause(t, parent_ls->l, parent_ls, child_l, child_ls);
 }

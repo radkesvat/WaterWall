@@ -19,7 +19,8 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
             abortProgramNow(1);
         }
         if (UNLIKELY(ts->worker_states[wid].owned_parents != NULL || ts->worker_states[wid].unsatisfied_line != NULL ||
-                     ts->worker_states[wid].stall_retired_parents != 0 ||
+                     ts->worker_states[wid].credit.parents != NULL || ts->worker_states[wid].credit.timer != NULL ||
+                     ts->worker_states[wid].credit.due != NULL || ts->worker_states[wid].stall_retired_parents != 0 ||
                      ts->worker_states[wid].keepalive_table != NULL))
         {
             LOGF("MuxClient: destroy observed a published parent on worker %u", wid);

@@ -37,7 +37,8 @@ A common layout is:
 
 ## Minimal practical example
 
-Node fragment; define the referenced neighbors and peers in the same deployment.
+This fragment uses Reactive Mux by default. Define its neighbors and
+select the same [flow control](#flow-control) on the other endpoint.
 
 Feed this fragment from the reliable byte stream coming from MuxClient and define `service-side-node` for each decoded child. Empty settings use the defaults; child limits and parent buffering can be selected below.
 
@@ -50,9 +51,104 @@ Feed this fragment from the reliable byte stream coming from MuxClient and defin
 }
 ```
 
-See [Configuration](#configuration) for defaults and conditional requirements and [Usage and troubleshooting](#usage-and-troubleshooting) for complete examples and operational limits.
+See [Configuration](#configuration) for defaults and conditional requirements,
+[paired TCP examples](../MuxClient/description.md#paired-tcp-examples) for runnable configurations and
+[Usage and troubleshooting](#usage-and-troubleshooting) for diagnostics.
 
 ## Configuration
+
+### Flow control
+
+Set `settings.flow-control` on both `MuxClient` and `MuxServer`. Use the exact
+lowercase string `"reactive"` or `"credit"`. The default is **Reactive Mux**
+when both selectors are absent. A different case, unknown name, number,
+boolean or null is invalid. Supply each selector and `adaptive-window` at
+most once.
+
+**Both ends of each parent must select the same protocol.** A mismatch
+closes that carrier. Mux never negotiates a protocol switch, falls back
+automatically or replays a child. To test another protocol, use a separate
+matched pair and move new connections there while existing parents drain.
+The client's parent selection mode is independent of this choice.
+
+#### Wire version
+
+`wire-version` remains a compatible integer selector. Prefer `flow-control`
+in new settings. Either field alone selects the protocol. When both are
+present they must agree.
+
+| Protocol | `flow-control` | Equivalent `wire-version` |
+| --- | --- | --- |
+| Reactive Mux | `"reactive"` | `1` |
+| Credit Mux | `"credit"` | `2` |
+
+For example, `"flow-control": "credit"` and `"wire-version": 2` agree.
+Combining `"credit"` with `1` fails at startup. The strings `"1"` and `"2"`
+and decimal spellings such as `2.0` are invalid for `wire-version`.
+
+See the [protocol comparison](../MuxClient/description.md#choosing-a-protocol)
+and [complete client and server configurations](../MuxClient/description.md#paired-tcp-examples).
+Choose for the final consumers. Reactive Mux suits predictable, fast
+destinations when measured buffer headroom covers the feedback delay.
+Credit Mux adds accounting and control traffic to bound outstanding data
+when destinations vary. Validate throughput and isolation on the intended
+path before deploying either choice.
+
+### Credit Mux limits
+
+Credit Mux exchanges a 24-byte preface before ordinary frames. Your receive
+settings limit uploads. The peer's settings limit downloads. A small request can
+use its protected 16 KiB even when other children have used all shared credit.
+A larger first request waits for enough credit to send its first frame whole,
+up to 1 MiB. A blocked destination leaves parent reads active.
+
+- Both endpoints use the smaller `max-children`. If a client has attached
+  more children during startup, it finishes excess unopened children.
+  Closing sessions keep a slot until both peers confirm retirement. An idle
+  slot reserves credit without allocating payload buffers.
+- Use positive integers through `2147483647` for `child-buffer-limit`,
+  `child-buffer-resume-threshold` and `parent-buffer-limit`. Startup checks
+  the budgets with the actual padding. If they cannot cover the protected
+  allowances and a full frame, lower `max-children` or increase the budgets.
+- Mux packs blocked input into ordinary buffers. Unsent output waits separately
+  for each child before encoding. A paused carrier delays all children.
+- A writer pauses as soon as it has unsent data. Each nonempty child payload
+  must fit the staging limits of 8 MiB per child and 64 MiB per parent,
+  measured by queue charge. A smaller `parent-write-buffer-limit` can
+  reduce these limits after reserving space for encoding and controls.
+  The minimum write budget is 2 MiB plus 2 KiB and three times the
+  finalized padding. Excess input aborts that child.
+- A Release (flag 7) reports cumulative bytes handed off or discarded. Reset
+  (8) aborts one child. Done (9) confirms final retirement. The application
+  line can finish while its independent session drains. After 30 seconds
+  of closing, Mux aborts unfinished work. Missing confirmation after a
+  further 10 seconds closes the parent.
+
+Use bounded child-facing adapters such as `TcpListener` and `TcpConnector`.
+A handoff to an adapter can precede the application's read. Account separately
+for adapter queues, socket buffers and process memory.
+
+### Adaptive sender window
+
+To evaluate a smaller initial window for **downloads**, add
+`"adaptive-window": true` to this node's Credit Mux settings. Only JSON
+booleans are valid. The default `false` uses the peer's full per-child ceiling
+in Credit Mux. Reactive Mux rejects `true`. Each sender chooses independently.
+The preface and receive limits stay the same.
+
+Each child starts at 4 MiB, bounded by the peer's protected allowance and
+per-child ceiling. When outstanding data reaches half the target, the sender
+marks the current byte offset. If the window fills, demand continues and
+Release reaches that offset within one second, the target doubles up to the
+ceiling. A peer FlowPause cancels the sample. Two distinct pauses without
+a successful round halve the target, down to its starting value. After 30
+seconds idle with all data released, the next burst starts over. Lower
+targets affect future sends only.
+
+To compare with the fixed window, enable `log-main-line-stats` on the sender.
+The `pressure stats` field `peak-window-bytes` records the largest target used
+when committing Data on this parent. It stays zero for Reactive Mux. Check queued
+bytes and throughput separately, especially on high-delay paths.
 
 ### Required JSON Fields
 
@@ -82,14 +178,17 @@ and tolerance on MuxClient (defaults: 15000 ms and 45000 ms).
 `"keepalive": false` consumes these controls without sending replies. MuxClient
 requires a matching Pong to confirm support before enforcing timeouts, so a
 disabled responder does not cause repeated replacements. Pongs wait during parent
-output Pause and share the ordinary FIFO and parent write charge limit. Resume
-preserves their token order and their order relative to application frames. A
-nonempty Ping closes its parent through normal protocol-error cleanup.
+output Pause. In Reactive Mux they share the ordinary FIFO and its write limit.
+Credit Mux reserves room for control traffic. A nonempty Ping closes its
+parent through normal protocol-error cleanup.
 
 #### Parent write buffering
 
-Each parent has a lazy FIFO of encoded outgoing buffers, shared by its children.
-The following optional settings measure **queue-capacity charge in bytes**:
+In Reactive Mux, each parent has a lazy FIFO of encoded outgoing buffers shared by
+its children. The pause and resume thresholds below apply to this encoded
+FIFO. [Credit Mux](#credit-mux-limits) validates the same settings and uses the
+hard limit to bound staging. It applies pressure to each writer individually.
+Both protocols measure **queue-capacity charge in bytes** using
 `sizeof(sbuf_t) + sbufGetTotalCapacity(buf) + kSbufAllocationAlignment`.
 Ordinary capacity is resident allocation; splice capacity is logical geometry.
 Padding is included once. Kernel pipe capacity and control storage are not added;
@@ -118,7 +217,7 @@ inside `settings` (explicitly selects a 1.5 MiB resume threshold):
 }
 ```
 
-The gate uses retained queue charge (`sbufGetQueueCharge`), including header,
+The Reactive Mux gate uses retained queue charge (`sbufGetQueueCharge`), including header,
 capacity, padding and alignment, rather than wire length. Resume runs before the
 next FIFO pop, after the prior delivery returns. Synchronous resumed output
 appends behind existing frames and complete splice batches. A new pause stops
@@ -126,8 +225,8 @@ an interrupted Resume pass; the FIFO of locally held children preserves later
 release opportunities. Init/Est completion reconciles deferred producer permission.
 Peer FlowPause and terminal close remain independent reasons to stop a source.
 
-The default releases held producers when outgoing queue charge is at or below
-4 MiB and the transport is writable. The 512 MiB limit is per parent,
+With the Reactive Mux defaults, output must be writable and its queue charge
+at or below 4 MiB to release held producers. The 512 MiB limit is per parent,
 allocated on demand, and is not an RSS, socket-buffer or FD bound.
 Already-admitted Data can still reach a peer-paused child; the default 128 MiB
 child and 512 MiB parent receive budgets can shed children or close that parent.
@@ -146,10 +245,35 @@ zero outside a throttle episode. `parent-child-queue-charge` and
 `parent-input-queue-charge` describe incoming storage. Logging remains optional
 and has no role in flow-control progress.
 
+Use `wire-session-count` to see occupied slots. In Reactive Mux it matches
+`children-count`. In Credit Mux it includes closing records, and
+`childs-read-paused` includes writers waiting for wire credit.
+`pressure stats` reports peak child and FIFO usage in bytes, charge and
+entries. The `pending-controls` field counts queued control entries in
+Reactive Mux and CIDs awaiting feedback in Credit Mux.
+
+For Credit Mux, check `staged-bytes` and `staged-charge` for unsent output
+even when the encoded FIFO is empty. `canceled-bytes` counts uncommitted
+bytes discarded, and `credit-blocked-us` sums time across children, so
+simultaneous waits can exceed elapsed time.
+
+Debug logs include direction, parent generation, child ID and pause sequence.
+Generations are local to each instance and worker. Identify the same carrier
+at both ends before comparing byte offsets.
+
 These settings apply independently to every parent of this node. They are separate
 from `parent-buffer-limit`, which bounds incoming assembly plus attached child queues.
 
 ### Optional `settings` Fields
+
+- [`flow-control`](#flow-control) (string, default `"reactive"`)
+  Select `"reactive"` or `"credit"` on both ends.
+
+- [`wire-version`](#wire-version) (integer, optional)
+  Equivalent numeric selector. If supplied, it must agree with `flow-control`.
+
+- [`adaptive-window`](#adaptive-sender-window) (boolean, default `false`)
+  Enable adaptive downloads with Credit Mux.
 
 - `child-buffer-limit` `(integer, bytes, optional)`
   Maximum queue-capacity charge per paused child line before `MuxServer` closes that child stream.
@@ -171,16 +295,17 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 - `parent-buffer-limit` `(integer, bytes, optional)`
   Per-parent queue-capacity budget for incoming assembly plus all attached child queues.
-  On reaching it, beneficial incoming compaction precedes largest-child shedding; ties prefer the oldest child.
-  Recovery may close several children or, if pressure cannot be relieved, the affected parent.
-
-  Default: `536870912` (`512 MiB`). Set to `0` to disable the aggregate budget; `child-buffer-limit` still bounds each
-  individual child. The value may intentionally be lower than `child-buffer-limit`.
+  The default is `536870912` (`512 MiB`). In Reactive Mux, reaching the limit
+  triggers compaction, then shedding of the largest queues, oldest first on
+  ties. Unrelieved pressure closes that parent. Only Reactive Mux permits `0`
+  to disable this budget. Each child remains subject to `child-buffer-limit`.
+  The aggregate limit can be lower than the per-child limit.
 
   Each parent has an independent retained-state limit, with transient delivered input excluded from an instantaneous ceiling.
 
 - `max-children` `(integer, optional)`
-  Hard maximum attached live children on one parent transport. Default: `10000`.
+  The maximum concurrent child count on one parent defaults to `10000`.
+  It includes closing sessions in Credit Mux.
   It must be positive and, when `max-live-children` is nonzero, no greater than that limit.
 
 - `max-live-children` `(integer, optional)`
@@ -250,7 +375,7 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
   death suppresses normal stats execution; when the queued or timed runner is reached, the task settles as `LineDead`.
   Worker quiescence actively cancels pending queued or timed stats work. Neither path rearms it.
 
-  The log keeps `parent-line-read-paused=no` for compatibility. Its `parent-child-queue-charge` and
+  The `parent-child-queue-charge` and
   `parent-input-queue-charge` fields report the separate charges whose sum is limited by
   `parent-buffer-limit`, not logical payload bytes. It also reports
   `children-close-pending`, along with `wid`, parent-line write pause state, child count, child read-pause count, and
@@ -259,7 +384,38 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 ## Usage and troubleshooting
 
+### Checking the active protocol
+
+Check each node's INFO startup record in the network log. It reports the
+effective child count limit, receive budgets, child resume threshold, write
+limit, keepalive and statistics switch. With `log-main-line-stats` enabled,
+the periodic parent statistics repeat the protocol fields below.
+
+| Field | What to check |
+| --- | --- |
+| `flow-control` and `wire-version` | `reactive` and `1`, or `credit` and `2`. These must match across the carrier. |
+| `selector-source` | `default` means neither selector was supplied. `flow-control`, `wire-version` and `both` indicate explicit choices. The two endpoints may use different sources. |
+| `adaptive-window` | `yes` or `no` for the local sender. Only Credit Mux can enable it. |
+
+For Credit Mux, look for `Credit Mux: negotiated slots=` after the preface.
+The `tx-` values reflect the peer's receive offer and `rx-` values describe
+local limits. In each direction, `floor` is the protected allowance per
+slot and `child` and `parent` are outstanding payload limits in bytes.
+Check `initial-window` when comparing fixed and adaptive senders.
+Use `role` and `node` to match this record to the correct endpoint.
+Restricted configurations redact the node name.
+
+A `conflicting selectors` error means the local fields disagree. Correct
+the values or remove the redundant selector. If startup succeeds but the
+carrier closes, compare the protocols and check that the connector reaches
+the intended listener. A Credit Mux preface is invalid input to Reactive Mux.
+A Credit Mux receiver expects that preface before any frames and closes a
+parent that cannot complete startup within 10 seconds.
+
 ### Configuration Example
+
+The fragment below uses the default Reactive Mux. For both protocols see
+the [paired TCP examples](../MuxClient/description.md#paired-tcp-examples).
 
 ```json
 {
@@ -281,9 +437,12 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 - A duplicate `Open` for an already indexed `cid` is a protocol violation that closes the parent.
 - A service-side Finish or orderly worker shutdown may discard residual detached data. Worker shutdown forwards no
   queued Payload, even for a writable child, before closing every remaining owned child.
-- The detached drain changes no MUX wire bytes or peer capability requirements.
 
 ## Advanced behavior
+
+The framing, queue and close details below describe Reactive Mux.
+See [Credit Mux limits](#credit-mux-limits) for the corresponding credit
+and session rules.
 
 ### Byte streams and UDP
 
@@ -292,9 +451,11 @@ boundary nor the MUX Data frame boundary is part of the child contract. A frame
 may produce several nonempty child Payload callbacks as its body arrives. For
 example, a frame declaring 64 KiB can deliver its first available 4 KiB without
 waiting for the other 60 KiB. Later frames on the same parent still follow the
-current frame's remaining bytes. A child's first Data frame is the exception: it
-is delivered whole, because `VlessServer` and `TrojanServer` take a credential
-split across their first Payload callbacks for a probe.
+current frame's remaining bytes.
+
+In both protocols the server waits for the entire first nonempty Data
+frame on each child. This preserves the initial payload for `VlessServer`
+and `TrojanServer`. Later frames can stream as their bytes arrive.
 
 The parent receive accumulator caches the eight-byte header. It tracks the
 remaining Data body length, extracts available chunks with independent ownership,
@@ -416,9 +577,8 @@ Data do not refresh it. Expiry sends `Close(cid)` when possible, closes only the
 owned child, and preserves the parent and siblings. Explicit close immediately
 removes the timer item.
 
-Limits count concurrent live state rather than historical CIDs, so destroyed
-children free capacity and parent transports remain reusable for their full
-transport lifetime. There is no MUX wire-format change.
+Destroying a child releases its live reservation. Credit Mux tracks a
+closing session separately until both peers send Done.
 
 ### Internal frame format
 
@@ -435,11 +595,9 @@ type, independent of RAM profile, buffer sizes and requested or granted pipe
 capacity. A maximum frame occupies 1,048,584 wire bytes; a preceding Open adds
 another eight bytes (1,048,592 total). Decoding rejects a larger declaration as
 soon as all eight header bytes arrive, even for unknown CIDs or types, and closes
-only that parent through normal parent-loss cleanup. After a valid Data header,
-the decoder delivers available body bytes incrementally; it does not wait for the
-whole frame. For a paused child, or one with queued Data, the incomplete body
-instead stays in incoming assembly and joins that child's queue as one entry when
-the frame ends. Data for an unknown or closed CID is discarded incrementally. Empty
+only that parent through normal parent-loss cleanup.
+See [Byte streams and UDP](#byte-streams-and-udp) for the delivery rules.
+Reactive Mux discards Data for an unknown or closed CID incrementally. Empty
 Data is consumed without a child Payload callback. Other frame bodies are also
 consumed incrementally, but control effects wait until their declared bodies end.
 Available body bytes and completed controls drain before retained incomplete
@@ -609,7 +767,8 @@ Rejected-Open Close replies use the same FIFO as Data and other controls.
 
 #### Buffering and overflow handling
 
-Incoming MUX waits only for a complete header or more body bytes, and for the rest of a Data frame whose child is paused or has queued Data. Available Data otherwise passes incrementally to the child; a retaining child queues the rest of each frame as one bounded entry. Other body bytes are consumed without delivery.
+See [Byte streams and UDP](#byte-streams-and-udp) for the first-frame
+and paused-child exceptions to incremental delivery.
 
 Current overflow limit:
 
@@ -620,12 +779,17 @@ previous side, and applies the same detached drain behavior to already parsed ch
 
 ### Worker shutdown
 
+With Credit Mux, the worker cancels the credit, startup and close
+deadlines. Shutdown discards staged bytes and settles sessions without waiting
+for peer confirmation.
+
 During worker quiescence, `MuxServer` detaches its idle timer and switches terminal cleanup to discard retained
 MUX queues without sending payload, Close frames, or flow-control work. Its worker-local child idle table
 inventories every owned child, attached or detached. Worker stop drains the complete table, releases each child’s
 queue charge and live reservation exactly once, finishes toward the child destination, and destroys the child.
-A borrowed parent can remain alive with valid MUX state and outgoing backlog until its actual owner sends Finish later. The idle
-table is destroyed on its worker after drain; aggregate live-child checks run after all workers have stopped.
+A borrowed parent can survive until its owner sends Finish. Reactive Mux retains its outgoing
+FIFO until that close. The worker destroys its idle table after drain. Aggregate live-child checks
+run after all workers have stopped.
 Ordinary connection loss, idle expiry, and ordered peer Close keep their normal runtime behavior.
 
 ### Node Metadata

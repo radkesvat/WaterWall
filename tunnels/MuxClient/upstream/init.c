@@ -24,14 +24,16 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
         lineUnref(child_l);
         return;
     }
-    if (parent_l == NULL)
+    muxclient_lstate_t *parent_ls = parent_l != NULL ? lineGetState(parent_l, t) : NULL;
+    // A synchronous handshake can admit another child during parent creation.
+    if (parent_ls == NULL ||
+        (parent_ls->parent_state->credit != NULL && ! muxCreditCanAttach(parent_ls->parent_state->credit)))
     {
         muxclientLinestateDestroy(child_ls);
         tunnelPrevDownStreamFinish(t, child_l);
         lineUnref(child_l);
         return;
     }
-    muxclient_lstate_t *parent_ls = lineGetState(parent_l, t);
     assert(parent_ls->connection_id < kMuxCidMax);
 
     mux_cid_t new_cid = parent_ls->connection_id + 1;
@@ -42,7 +44,12 @@ void muxclientTunnelUpStreamInit(tunnel_t *t, line_t *child_l)
 
     child_ls->child_flow.source_starting = true;
     lineRef(parent_l);
-    tunnelPrevDownStreamEst(t, child_l);
+    // A Pause received during selection must be visible to a synchronous
+    // reply to the first DATA sent by the Est callback.
+    if (child_ls->paused && parent_ls->parent_state->credit != NULL)
+        muxCreditSetPaused(parent_ls->parent_state->credit, new_cid, true);
+    if (lineIsAlive(parent_l) && lineIsAlive(child_l) && child_ls->parent == parent_ls)
+        tunnelPrevDownStreamEst(t, child_l);
     if (lineIsAlive(child_l))
         muxclientChildSourceStarted(t, child_l);
     lineUnref(child_l);

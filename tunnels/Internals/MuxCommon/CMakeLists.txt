@@ -6,6 +6,7 @@ add_library(MuxCommon STATIC
     src/mux_wire.c
 
     src/reactive/encode.c
+    src/reactive/pressure.c
 
     src/credit/clock.c
     src/credit/ledger.c

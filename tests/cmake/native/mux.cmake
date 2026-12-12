@@ -110,6 +110,16 @@ if(TARGET MuxClient)
   )
 endif()
 
+if(TARGET MuxClient AND TARGET MuxServer)
+  waterwall_add_native_executable(mux_credit_pair_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/mux_credit_pair_test.c
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES}
+    LIBRARIES MuxClient MuxServer MuxCommon ww)
+  target_link_options(mux_credit_pair_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  add_waterwall_unit_test(waterwall.mux_credit_pair_unit mux_credit_pair_test
+    "unit;tunnels;mux;credit;framing;backpressure;reentrant;lifetime;sanitizer")
+endif()
+
 if(LINUX AND TARGET MuxClient AND TARGET TlsServer AND TARGET TlsRecordShapingCommon)
   waterwall_add_native_executable(muxclient_tlsserver_close_backpressure_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxclient_tlsserver_close_backpressure_test.c
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/mux_tls_close_backpressure_fixture.c

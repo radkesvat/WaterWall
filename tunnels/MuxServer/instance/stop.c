@@ -26,6 +26,7 @@ void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         abortProgramNow(1);
     }
     muxDeferredClosesQuiesce(&ts->worker_states[wid].deferred_closes);
+    muxCreditQuiesce(&ts->worker_states[wid].credit);
     local_idle_table_t *table = ts->worker_states[wid].child_idle_table;
     if (table != NULL)
     {
@@ -45,6 +46,7 @@ void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     {
         localidletableDrainItems(worker_state->child_idle_table);
     }
+    muxCreditDrainSessions(&worker_state->credit);
 
     const buffer_budget_cost_t pending = bufferbudgetGetUsage(&worker_state->pending_close_budget);
     if (UNLIKELY(worker_state->deferred_closes.head != NULL || pending.bytes != 0 || pending.charge != 0))

@@ -1,4 +1,4 @@
-#include "structure.h"
+#include "MuxClient/parent.h"
 
 #include "loggers/network_logger.h"
 
@@ -67,8 +67,8 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
         return true;
     /* An unsent probe retains its due time without entering the FIFO or
      * starting a reply deadline. */
-    if (state->output.transport_paused || state->output.pumping ||
-        bufferqueueGetEntryCount(&state->output.pending) != 0)
+    if ((state->credit != NULL && ! muxCreditReady(state->credit)) || state->output.transport_paused ||
+        state->output.pumping || bufferqueueGetEntryCount(&state->output.pending) != 0)
         return true;
 
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
@@ -81,7 +81,11 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     state->next_ping_at_ms    = now + ts->ping_interval_ms;
     state->pong_deadline_item = muxclientCreateKeepaliveItem(
         parent, &state->pong_deadline_item, muxclientPongDeadlineExpired, ts->pong_timeout_ms);
-    return muxclientSendParentOutput(t, l, buf, NULL, kMuxFlagPing);
+    // Both timer callers retain the parent. Ping needs no encoded FIFO entry.
+    // The handoff can queue child output in the selected protocol's pump.
+    muxclientWriteDirect(t, l, &state->output, buf);
+    muxclientDrainParentOutput(t, l);
+    return muxclientOutputParent(t, l) != NULL;
 }
 
 static void muxclientRearmPing(muxclient_lstate_t *parent)

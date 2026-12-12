@@ -1,12 +1,14 @@
 #pragma once
 
+#include "MuxCommon/credit/parent.h"
 #include "MuxCommon/mux_child_flow.h"
 #include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_parent_output.h"
+#include "MuxCommon/mux_pressure.h"
+#include "MuxCommon/mux_settings.h"
 #include "MuxCommon/mux_wire.h"
-#include "MuxCommon/reactive/encode.h"
-#include "MuxCommon/reactive/retention.h"
+#include "MuxCommon/reactive/pressure.h"
 #include "wwapi.h"
 
 typedef struct muxserver_lstate_s muxserver_lstate_t;
@@ -53,9 +55,11 @@ typedef struct muxserver_rejection_bucket_s
 
 typedef struct muxserver_parent_state_s
 {
+    mux_credit_parent_t         *credit;
     buffer_budget_t              child_queue_budget;
     mux_hold_list_t              local_holds;
     mux_parent_output_t          output;
+    mux_pressure_t               pressure;
     unsigned                     receive_depth;     // Nonzero defers enforcement and Resume's kept-byte reparse.
     bool                         receive_enforcing; // Close callbacks may re-enter parser/admission.
     mux_frame_t                  read_frame;        // Header remains cached while its body is consumed incrementally.
@@ -69,9 +73,11 @@ typedef struct muxserver_parent_state_s
 
 typedef struct muxserver_worker_state_s
 {
+    mux_credit_worker_t           credit;
     muxserver_detached_registry_t detached_registry;
     buffer_budget_t               pending_close_budget;
     mux_deferred_closes_t         deferred_closes;
+    uint64_t                      pressure_generation;
     local_idle_table_t           *child_idle_table;
     unsigned                      close_depth;
 } muxserver_worker_state_t;
@@ -100,8 +106,11 @@ typedef struct muxserver_tstate_s
     uint32_t memory_low_watermark_percent;
     uint32_t memory_reserve;
     uint32_t workers_count;
+    uint8_t  flow_control; // kMuxReactive or kMuxCredit
+    uint8_t  selector_source;
     bool     log_main_line_stats;
     bool     keepalive;
+    bool     adaptive_window;
 
     atomic_uint               live_children_count;
     atomic_ullong             memory_admission_state;
@@ -124,6 +133,7 @@ struct muxserver_lstate_s
     struct muxserver_lstate_s *detached_prev;      // child-only detached owner registry link
     struct muxserver_lstate_s *detached_next;      // child-only detached owner registry link
     mux_child_flow_t              child_flow;
+    mux_pressure_reactive_t      *pressure;
     mux_deferred_close_t          deferred_close;
     buffer_queue_t                pending_child_data;         // ordered decoded byte chunks retained while paused
     mux_cid_t connection_id;              // unique connection id, used for multiplexing
@@ -203,6 +213,15 @@ void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l
 void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls);
 void muxserverScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 
+/* Open may reenter through child Init. False stops parent parsing. */
+bool                 muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid);
+mux_credit_parent_t *muxserverCreateCredit(tunnel_t *t, muxserver_lstate_t *parent);
+
+/* Send and Receive consume the caller's buffer and may retire either line. */
+void muxserverReactiveSend(tunnel_t *t, line_t *child_l, muxserver_lstate_t *child_ls, sbuf_t *buf);
+void muxserverReactiveReceive(tunnel_t *t, line_t *parent_l, sbuf_t *buf);
+bool muxserverReactiveSendClose(tunnel_t *t, line_t *parent_l, mux_cid_t cid);
+
 void                         muxserverJoinConnection(muxserver_lstate_t *parent, muxserver_lstate_t *child);
 void                         muxserverLeaveConnection(muxserver_lstate_t *child);
 muxserver_lstate_t          *muxserverFindChildByConnectionId(muxserver_lstate_t *parent, mux_cid_t cid);
@@ -215,7 +234,8 @@ void                         muxserverArmChildIdle(tunnel_t *t, muxserver_lstate
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 
 /**
- * Retire one child of a still-live parent connection: unlink it, release its flow control and emit the Close frame.
+ * Retire one child of a still-live parent connection. Reactive submits Close to parent output.
+ * Credit retains the session until it settles the queued data and terminal controls.
  *
  * MuxServer creates its child lines, so it is also the node that destroys them.
  *
@@ -230,8 +250,8 @@ void muxserverCloseChildKeepParent(tunnel_t *t, line_t *parent_l, muxserver_lsta
                                    muxserver_lstate_t *child_ls, bool notify_child_next);
 bool muxserverSendControlFrame(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, line_t *child_l,
                                mux_cid_t cid, uint8_t flag);
-bool muxserverSendChildFlowPause(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, line_t *child_l,
-                                 muxserver_lstate_t *child_ls);
+bool muxserverReactiveSendPause(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *parent_ls, line_t *child_l,
+                                muxserver_lstate_t *child_ls);
 void muxserverReleaseParentInputForChildClose(muxserver_lstate_t *parent_ls, muxserver_lstate_t *child_ls);
 bool muxserverPauseChildSource(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *child_ls, bool peer_flow,
                                bool parent_write);
@@ -262,7 +282,7 @@ muxserver_worker_state_t      *muxserverGetWorkerState(tunnel_t *t, line_t *line
  * publish_child/flag publish wire state after admission, before any callback. */
 bool muxserverSendParentOutput(tunnel_t *t, line_t *parent_l, sbuf_t *buf, muxserver_lstate_t *publish_child,
                                uint8_t flag);
-void muxserverDrainParentOutput(tunnel_t *t, line_t *parent_l);
+void muxserverReactiveDrain(tunnel_t *t, line_t *parent_l);
 
 void muxserverSendSpliceBatch(tunnel_t *t, line_t *parent_l, sbuf_t *input, muxserver_lstate_t *child);
 
