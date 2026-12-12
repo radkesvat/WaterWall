@@ -92,17 +92,24 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
 
 ### Optional `settings` Fields
 
+Defaults apply only to omitted settings. Invalid values stop startup. Use JSON booleans for
+`prefer-server-ciphers`, `session-tickets` and `verbose`. Use integers from 0 through 2147483647 for
+`session-timeout`, `handshake-timeout-ms`, `session-cache-size` and both fallback delay settings.
+For example, `0` disables the handshake deadline, while `0.5` and `"0"` are invalid.
+String settings must be nonempty UTF-8 without embedded NULs. An SNI name can contain up to 255 bytes.
+Use decimal digits only for the size in `builtin:SIZE`, within the same integer range.
+
 - `sni` `(string)`
   Optional case-insensitive exact SNI match. With fallback configured, mismatched or absent SNI routes to fallback before TLS output. Otherwise it rejects the handshake. It does not change certificates dynamically.
 
-- `alpns` `(array of strings)`
+- `alpns` `(array)`
   Deprecated alias for an ALPN selection list and server preference order. Prefer `select-alpns`.
 
   The array order is the server preference order. For example, `["h2", "http/1.1"]` selects `h2` when the client offers
   both values. This setting no longer acts as a handshake gate: if there is no overlap with the client offer, the TLS
   handshake continues without negotiated ALPN.
 
-- `select-alpns` `(array of strings)`
+- `select-alpns` `(array)`
   Optional ALPN selection list and server preference order.
   Default: `["http/1.1"]` when neither `alpns` nor `select-alpns` is configured.
 
@@ -111,22 +118,11 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
   ALPN. If the client sends no ALPN extension, OpenSSL does not invoke the selection callback and the handshake also
   continues with no negotiated ALPN.
 
-  `select-alpns` has three distinct modes:
-
-  | Configuration | Behavior |
-  | --- | --- |
-  | omitted | Uses the default `["http/1.1"]`; selects `http/1.1` when the client offers it. |
-  | `[]` | Disables ALPN selection completely. The handshake accepts valid TLS, and logs `alpn=<none>` even if the client offered ALPN values. |
-  | non-empty array | Selects the first configured value also offered by the client. If nothing overlaps, the handshake continues with `alpn=<none>`. |
-
-  This is useful with `fallback-node-name`, where ALPN selection should reduce fingerprint differences while still
-  avoiding ALPN as an active rejection gate. Choose values that match the traffic your protected or fallback chain can
-  plausibly answer; selecting `h2` while the selected chain behaves like HTTP/1.1 is fingerprintable. `select-alpns`
-  cannot be combined with deprecated `alpns`.
-
-  The empty-array mode intentionally preserves the old no-ALPN-selection behavior for deployments that want a generic
-  TLS server which never negotiates ALPN, even when clients offer it. That can be useful when matching a non-HTTP TLS
-  service, a weak-probe environment, or an intentionally minimal TLS endpoint.
+  If neither key is present, the default applies. Supplying only empty arrays disables selection.
+  Entries may be strings or objects with a `value` string. Each protocol name must contain 1 to 255 bytes.
+  If one list is empty and the other is nonempty, the server uses the nonempty list. Supplying two
+  nonempty lists is a startup error. The handshake debug log shows the selected name's length as
+  `alpn_bytes`, or `alpn=<none>` if no protocol was selected.
 
   Only configure `["h2", "http/1.1"]` when the public fallback path can answer HTTP/2 and the protected proxy protocol
   is also shaped appropriately. In particular, use multiplexing in the proxy protocol when advertising `h2`; otherwise
@@ -158,11 +154,11 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
   Enables server cipher preference.
   Default: `false`
 
-- `session-timeout` `(number, seconds)`
+- `session-timeout` `(integer, seconds)`
   TLS session lifetime.
   Default: `300`
 
-- `handshake-timeout-ms` `(number, milliseconds)`
+- `handshake-timeout-ms` `(integer, milliseconds)`
   Hard deadline for the TLS handshake to complete after upstream `Init`.
   Default: `60000`
 
@@ -181,14 +177,16 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
 
   `shared` is intentionally not supported by the current Waterwall implementation.
 
-- `session-cache-size` `(number)`
+- `session-cache-size` `(integer)`
   Internal OpenSSL builtin cache size in sessions.
   Default: `20480`
 
-  This only matters when `session-cache` uses `builtin`.
+  The builtin cache size is a per-worker hint. `session-cache-size` overrides an inline size in
+  `builtin:SIZE`. A size of `0` means unlimited. Use `"off"` to disable caching.
 
 - `session-tickets` `(boolean)`
-  Enables or disables TLS session tickets.
+  Controls ticket issuance separately. Setting it to `false` suppresses both TLS 1.2 and TLS 1.3 tickets,
+  including stateful TLS 1.3 tickets with the builtin cache.
   Default: `true`
 
 - `fallback-node-name` `(string)`
@@ -204,7 +202,7 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
   `sni` can be combined with fallback to a real TLS listener. `select-alpns` and deprecated `alpns`
   are allowed with fallback because ALPN mismatch no longer rejects the TLS handshake.
 
-- `fallback-intentional-delay-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-ms` `(integer, milliseconds)`
   Delay applied to upstream payloads sent to the fallback branch.
   Default: `7`
 
@@ -213,8 +211,8 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
   Set to `0` to disable the intentional delay. At delay zero, an initialized fallback with no older queued bytes or
   scheduled drain receives payload inline, including during Pause. Retained bytes drain without waiting for Resume;
   later input cannot overtake an older FIFO batch. Delayed fallback payloads are delivered in
-  FIFO order and are bounded to 1 MiB logical bytes, 8 MiB buffer allocation charge and 1,024 retained buffers per line;
-  close-time behavior is described in [Fallback behavior](#fallback-behavior).
+  FIFO order and are bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line.
+  See [Fallback behavior](#fallback-behavior).
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -223,7 +221,7 @@ Both fields are required. If either one is missing or invalid, tunnel creation f
   enough latency, and a local-service imitation may be closer with `0`. Measure the target behavior; delay and jitter are
   mitigations, not proof of timing indistinguishability.
 
-- `fallback-intentional-delay-jitter-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-jitter-ms` `(integer, milliseconds)`
   Random jitter applied to delayed fallback payload scheduling.
   Default: `1`
 
@@ -382,8 +380,8 @@ payloads in both directions are passed through the fallback branch without TLS e
 If the first bytes look like a TLS handshake record (`16 03`), OpenSSL parses the ClientHello. With `sni` configured, mismatched or absent SNI suspends the handshake and selects fallback before TLS output. Malformed ClientHello/SNI input rejected before routing stays on the TLS error path. After an SNI fallback selection, the fallback server owns TLS negotiation and its errors.
 
 The fallback delay is applied only to upstream payloads during normal live operation, and delayed bytes stay in a FIFO
-bounded to 1 MiB logical bytes, 8 MiB buffer allocation charge and 1,024 retained buffers per line. On charge or entry
-pressure, the delayed batch first coalesces into best-fit storage if that fits the limits, keeping byte order and its
+bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line. On charge pressure,
+the delayed batch first coalesces into best-fit storage if that fits the limits, keeping byte order and its
 scheduled delay. Downstream responses from fallback are not intentionally delayed. An upstream `Finish` does not
 keep the remaining intentional delay alive: accepted queued bytes are synchronously flushed in FIFO order before fallback
 `Finish`, including during advisory Pause. A close while fallback Init is still running discards the batch.

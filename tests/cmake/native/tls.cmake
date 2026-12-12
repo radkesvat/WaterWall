@@ -1,6 +1,10 @@
 # Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
 if(TARGET TlsServer)
   waterwall_add_native_executable(tlsserver_alpn_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tls/tlsserver_alpn_test.c)
+  target_compile_definitions(tlsserver_alpn_test PRIVATE
+    TLSSERVER_TEST_CERT_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.crt"
+    TLSSERVER_TEST_KEY_FILE="${CMAKE_SOURCE_DIR}/tests/cases/tls_roundtrip/server.key"
+  )
   target_link_libraries(tlsserver_alpn_test PRIVATE TlsServer ww)
   add_dependencies(waterwall_unit_tests tlsserver_alpn_test)
 

@@ -73,18 +73,9 @@ int tlsserverOnServername(SSL *ssl, int *ad, void *arg)
 int tlsserverOnAlpnSelect(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
                           unsigned int inlen, void *arg)
 {
-    discard                             ssl;
-    tlsserver_tstate_t                 *ts     = arg;
-    const struct tlsserver_alpn_item_s *alpns  = ts->alpns;
-    unsigned int                        length = ts->alpns_length;
-
-    if (length == 0)
-    {
-        alpns  = ts->select_alpns;
-        length = ts->select_alpns_length;
-    }
-
-    for (unsigned int i = 0; i < length; ++i)
+    discard                   ssl;
+    const tlsserver_tstate_t *ts = arg;
+    for (unsigned int i = 0; i < ts->alpns_length; ++i)
     {
         unsigned int client_offset = 0;
 
@@ -103,7 +94,7 @@ int tlsserverOnAlpnSelect(SSL *ssl, const unsigned char **out, unsigned char *ou
 
             const unsigned char *cur = &in[client_offset + 1];
 
-            if (alpns[i].name_length == current_len && memoryCompare(cur, alpns[i].name, current_len) == 0)
+            if (ts->alpns[i].name_length == current_len && memoryCompare(cur, ts->alpns[i].name, current_len) == 0)
             {
                 *out    = cur;
                 *outlen = (unsigned char) current_len;
@@ -170,29 +161,13 @@ void tlsserverTunnelstateDestroy(tlsserver_tstate_t *ts)
         ts->threadlocal_ssl_contexts = NULL;
     }
 
-    if (ts->alpns != NULL)
+    for (unsigned int i = 0; i < ts->alpns_length; ++i)
     {
-        for (unsigned int i = 0; i < ts->alpns_length; ++i)
-        {
-            memoryFree(ts->alpns[i].name);
-        }
-        memoryFree(ts->alpns);
-        ts->alpns = NULL;
+        memoryFree(ts->alpns[i].name);
     }
-
+    memoryFree(ts->alpns);
+    ts->alpns        = NULL;
     ts->alpns_length = 0;
-
-    if (ts->select_alpns != NULL)
-    {
-        for (unsigned int i = 0; i < ts->select_alpns_length; ++i)
-        {
-            memoryFree(ts->select_alpns[i].name);
-        }
-        memoryFree(ts->select_alpns);
-        ts->select_alpns = NULL;
-    }
-
-    ts->select_alpns_length = 0;
 
     memoryFree(ts->expected_sni);
     memoryFree(ts->cert_file);

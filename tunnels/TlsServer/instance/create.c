@@ -4,13 +4,14 @@
 
 enum
 {
+    kTlsServerDefaultSessionCacheSize                 = 20480,
     kTlsServerDefaultSessionTimeout                   = 300,
     kTlsServerDefaultHandshakeTimeoutMs               = 60000,
     kTlsServerDefaultFallbackIntentionalDelayMs       = 7,
     kTlsServerDefaultFallbackIntentionalDelayJitterMs = 1
 };
 
-static const char *const kTlsServerDefaultSelectAlpns[] = {"http/1.1"};
+static const char kTlsServerDefaultAlpn[] = "http/1.1";
 
 static const char *tlsserverSessionCacheName(int mode)
 {
@@ -78,68 +79,68 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->onDestroy = &tlsserverTunnelDestroy;
 }
 
-static bool parseFallbackNode(tlsserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
+static bool parseFallbackNode(tlsserver_tstate_t *ts, node_t *node, const cJSON *settings)
 {
-    const cJSON *fallback_json = getJsonObjectItemByKeys(settings, "fallback-node-name", "fallback-node", "fallback");
-
-    if (fallback_json == NULL)
-    {
-        ts->fallback_node = NULL;
+    const cJSON *fallback = getJsonObjectItemByKeys(settings, "fallback-node-name", "fallback-node", "fallback");
+    if (fallback == NULL)
         return true;
-    }
 
-    if (! cJSON_IsString(fallback_json) || fallback_json->valuestring == NULL || fallback_json->valuestring[0] == '\0')
+    if (! jsonObjectFieldStringsAreExact(settings, fallback->string) || ! cJSON_IsString(fallback) ||
+        fallback->valuestring == NULL || fallback->valuestring[0] == '\0')
     {
-        LOGF("JSON Error: TlsServer->settings->fallback-node-name (string field) must be a non-empty string");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: fallback-node-name must be a non-empty string");
         return false;
     }
 
-    node_t *fallback_node = nodemanagerGetConfigNodeByName(node->node_manager_config, fallback_json->valuestring);
-    if (fallback_node == NULL)
+    node_t *target = nodemanagerGetConfigNodeByName(node->node_manager_config, fallback->valuestring);
+    if (target == NULL)
     {
-        LOGF("TlsServer: fallback node \"%s\" was not found", fallback_json->valuestring);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: fallback node \"%s\" was not found", fallback->valuestring);
         return false;
     }
-
-    if (fallback_node == node)
+    if (target == node)
     {
         LOGF("TlsServer: fallback node must not point back to TlsServer itself");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return false;
     }
 
-    ts->fallback_node = fallback_node;
+    ts->fallback_node = target;
     return true;
 }
 
-static bool parseRequiredString(char **dest, const cJSON *settings, const char *key, tunnel_t *t)
+/* Borrow text during parsing. Only strings needed after construction are copied. */
+static bool readStringSetting(const cJSON *settings, const char *key, bool required, const char **value)
 {
-    if (! getStringFromJsonObject(dest, settings, key) || stringLength(*dest) == 0)
+    json_value_status_t status = jsonGetObjectNonEmptyString(settings, key, value);
+    if (status == kJsonValueInvalid || (required && status == kJsonValueMissing) ||
+        ! jsonObjectFieldStringsAreExact(settings, key))
     {
-        LOGF("JSON Error: TlsServer->settings->%s (string field) : The data was empty or invalid", key);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: %s must be a non-empty string", key);
         return false;
     }
-
     return true;
 }
 
-static bool parseOptionalString(char **dest, const cJSON *settings, const char *key, tunnel_t *t)
+static bool readBoolSetting(const cJSON *settings, const char *key, bool default_value, bool *out)
 {
-    if (! getStringFromJsonObject(dest, settings, key))
+    *out = default_value;
+    if (jsonGetObjectBoolean(settings, key, out) == kJsonValueInvalid)
     {
-        return true;
-    }
-
-    if (stringLength(*dest) == 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->%s (string field) : The data was empty or invalid", key);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: %s must be a boolean", key);
         return false;
     }
+    return true;
+}
 
+static bool readCountSetting(const cJSON *settings, const char *key, int default_value, int *out)
+{
+    int64_t value = default_value;
+    if (jsonGetObjectIntegerInRange(settings, key, 0, INT_MAX, &value) == kJsonValueInvalid)
+    {
+        LOGF("TlsServer: %s must be an integer between 0 and %d", key, INT_MAX);
+        return false;
+    }
+    *out = (int) value;
     return true;
 }
 
@@ -176,107 +177,55 @@ static bool parseTlsVersionString(const char *version, int *out)
     return false;
 }
 
-static bool parseTlsVersionSetting(const cJSON *settings, const char *key, int *out, int default_version, tunnel_t *t)
+static bool parseTlsVersionSetting(const cJSON *settings, const char *key, int default_version, int *out)
 {
-    char *value = NULL;
+    const char *value = NULL;
+    if (! readStringSetting(settings, key, false, &value))
+        return false;
 
     *out = default_version;
-
-    if (! getStringFromJsonObject(&value, settings, key))
+    if (value != NULL && ! parseTlsVersionString(value, out))
     {
-        return true;
-    }
-
-    if (! parseTlsVersionString(value, out))
-    {
-        LOGF("JSON Error: TlsServer->settings->%s (string field) : Unsupported TLS version \"%s\"", key, value);
-        memoryFree(value);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: unsupported TLS version for %s", key);
         return false;
     }
-
-    memoryFree(value);
     return true;
 }
 
-static bool parseSessionCacheSetting(tlsserver_tstate_t *ts, const cJSON *settings, tunnel_t *t)
+static bool parseSessionCacheSetting(tlsserver_tstate_t *ts, const cJSON *settings)
 {
-    char *value = NULL;
-
-    ts->session_cache_mode = kTlsServerSessionCacheNone;
-    ts->session_cache_size = 20480;
-
-    if (! getStringFromJsonObject(&value, settings, "session-cache"))
-    {
-        getIntFromJsonObjectOrDefault(&ts->session_cache_size, settings, "session-cache-size", ts->session_cache_size);
-        if (ts->session_cache_size < 0)
-        {
-            LOGF("JSON Error: TlsServer->settings->session-cache-size (number field) : The value was invalid");
-            tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-            return false;
-        }
-        return true;
-    }
+    const char *value = "none";
+    int         size  = kTlsServerDefaultSessionCacheSize;
+    if (! readStringSetting(settings, "session-cache", false, &value))
+        return false;
 
     if (stricmp(value, "none") == 0)
-    {
         ts->session_cache_mode = kTlsServerSessionCacheNone;
-    }
     else if (stricmp(value, "off") == 0)
-    {
         ts->session_cache_mode = kTlsServerSessionCacheOff;
-    }
-    else if (strnicmp(value, "builtin", 7) == 0)
-    {
+    else if (stricmp(value, "builtin") == 0)
         ts->session_cache_mode = kTlsServerSessionCacheBuiltin;
-
-        if (value[7] == ':')
+    else if (strnicmp(value, "builtin:", 8) == 0)
+    {
+        const char *digits = value + 8;
+        uint64_t    parsed;
+        if (strspn(digits, "0123456789") != stringLength(digits) || ! jsonParseUint64String(digits, &parsed) ||
+            parsed > INT_MAX)
         {
-            char *end = NULL;
-            long  sz  = strtol(&value[8], &end, 10);
-            if (end == &value[8] || *end != '\0' || sz < 0 || sz > INT32_MAX)
-            {
-                LOGF("JSON Error: TlsServer->settings->session-cache (string field) : Invalid builtin cache size");
-                memoryFree(value);
-                tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-                return false;
-            }
-            ts->session_cache_size = (int) sz;
-        }
-        else if (value[7] != '\0')
-        {
-            LOGF("JSON Error: TlsServer->settings->session-cache (string field) : Unsupported value \"%s\"", value);
-            memoryFree(value);
-            tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+            LOGF("TlsServer: session-cache builtin size must be an integer between 0 and %d", INT_MAX);
             return false;
         }
-    }
-    else if (strnicmp(value, "shared", 6) == 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->session-cache (string field) : shared cache is not supported yet");
-        memoryFree(value);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
+        size                   = (int) parsed;
+        ts->session_cache_mode = kTlsServerSessionCacheBuiltin;
     }
     else
     {
-        LOGF("JSON Error: TlsServer->settings->session-cache (string field) : Unsupported value \"%s\"", value);
-        memoryFree(value);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: session-cache must be none, off, builtin or builtin:SIZE");
         return false;
     }
 
-    memoryFree(value);
-
-    getIntFromJsonObjectOrDefault(&ts->session_cache_size, settings, "session-cache-size", ts->session_cache_size);
-    if (ts->session_cache_size < 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->session-cache-size (number field) : The value was invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
-    }
-
-    return true;
+    /* A separate size setting takes precedence over the inline size. */
+    return readCountSetting(settings, "session-cache-size", size, &ts->session_cache_size);
 }
 
 static void tlsserverInitializeSessionIdContext(tlsserver_tstate_t *ts, node_t *node)
@@ -296,191 +245,124 @@ static void tlsserverInitializeSessionIdContext(tlsserver_tstate_t *ts, node_t *
     ts->session_id_context_len = (unsigned int) sizeof(sid_ctx);
 }
 
-static bool parseAlpnList(struct tlsserver_alpn_item_s **out, unsigned int *out_length, const cJSON *settings,
-                          const char *key, tunnel_t *t)
+static bool parseAlpns(tlsserver_tstate_t *ts, const cJSON *settings)
 {
-    const cJSON *alpns = cJSON_GetObjectItemCaseSensitive(settings, key);
-    if (alpns == NULL)
+    const cJSON *preferred = cJSON_GetObjectItemCaseSensitive(settings, "select-alpns");
+    const cJSON *alias     = cJSON_GetObjectItemCaseSensitive(settings, "alpns");
+    if (preferred == NULL && alias == NULL)
     {
+        ts->alpns                = memoryAllocate(sizeof(*ts->alpns));
+        ts->alpns[0].name        = stringDuplicate(kTlsServerDefaultAlpn);
+        ts->alpns[0].name_length = sizeof(kTlsServerDefaultAlpn) - 1;
+        ts->alpns_length         = 1;
         return true;
     }
 
-    if (! cJSON_IsArray(alpns))
+    if ((preferred != NULL && ! cJSON_IsArray(preferred)) || (alias != NULL && ! cJSON_IsArray(alias)))
     {
-        LOGF("JSON Error: TlsServer->settings->%s (array field) : The value was invalid", key);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        LOGF("TlsServer: select-alpns and alpns must be arrays");
+        return false;
+    }
+    if (preferred != NULL && preferred->child != NULL && alias != NULL && alias->child != NULL)
+    {
+        LOGF("TlsServer: alpns and select-alpns cannot both be nonempty");
         return false;
     }
 
-    int count = cJSON_GetArraySize(alpns);
-    if (count <= 0)
-    {
+    /* Either spelling can supply the list. An explicit empty list disables selection. */
+    const cJSON *list = alias != NULL && alias->child != NULL ? alias : preferred;
+    if (list == NULL || list->child == NULL)
         return true;
+
+    const int count = cJSON_GetArraySize(list);
+    if (count < 1 || (size_t) count > SIZE_MAX / sizeof(*ts->alpns))
+    {
+        LOGF("TlsServer: too many ALPN protocols");
+        return false;
     }
 
-    *out = memoryAllocateZero((size_t) count * sizeof(**out));
-
-    int          i    = 0;
+    ts->alpns         = memoryAllocate((size_t) count * sizeof(*ts->alpns));
     const cJSON *item = NULL;
-    cJSON_ArrayForEach(item, alpns)
+    cJSON_ArrayForEach(item, list)
     {
-        char *name = NULL;
+        const char *name = NULL;
+        if (cJSON_IsString(item) && (item->type & cJSON_StringHasEmbeddedNul) == 0 && item->valuestring != NULL &&
+            configLexicalCheckEncodingQuiet(item->valuestring, stringLength(item->valuestring)))
+            name = item->valuestring;
+        else if (cJSON_IsObject(item) && ! readStringSetting(item, "value", true, &name))
+            return false;
 
-        if (cJSON_IsString(item) && item->valuestring != NULL)
+        const size_t length = name != NULL ? stringLength(name) : 0;
+        if (length == 0 || length > UINT8_MAX)
         {
-            name = memoryAllocate(stringLength(item->valuestring) + 1);
-            stringCopy(name, item->valuestring);
-        }
-        else if (cJSON_IsObject(item))
-        {
-            if (! getStringFromJsonObject(&name, item, "value"))
-            {
-                name = NULL;
-            }
-        }
-
-        size_t name_len = name != NULL ? stringLength(name) : 0;
-        if (name_len == 0 || name_len > UINT8_MAX)
-        {
-            memoryFree(name);
-            *out_length = (unsigned int) i;
-            LOGF("JSON Error: TlsServer->settings->%s[%d] : The value was empty or invalid", key, i);
-            tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+            LOGF("TlsServer: %s[%u] must contain a protocol name of 1 to 255 bytes", list->string, ts->alpns_length);
             return false;
         }
-
-        (*out)[i].name        = name;
-        (*out)[i].name_length = (unsigned int) name_len;
-        ++i;
-        *out_length = (unsigned int) i;
+        ts->alpns[ts->alpns_length].name        = stringDuplicate(name);
+        ts->alpns[ts->alpns_length].name_length = (unsigned int) length;
+        ++ts->alpns_length;
     }
-
     return true;
 }
 
-static void tlsserverSetDefaultSelectAlpns(tlsserver_tstate_t *ts)
+static bool parseSettings(tlsserver_tstate_t *ts, node_t *node, const cJSON *settings)
 {
-    ts->select_alpns = memoryAllocateZero(ARRAY_SIZE(kTlsServerDefaultSelectAlpns) * sizeof(*ts->select_alpns));
+    const char *cert_file = NULL;
+    const char *key_file  = NULL;
+    const char *sni       = NULL;
+    const char *ciphers   = "HIGH:!aNULL:!MD5";
+    if (! readStringSetting(settings, "cert-file", true, &cert_file) ||
+        ! readStringSetting(settings, "key-file", true, &key_file) ||
+        ! readStringSetting(settings, "sni", false, &sni) || ! readStringSetting(settings, "ciphers", false, &ciphers))
+        return false;
 
-    for (unsigned int i = 0; i < ARRAY_SIZE(kTlsServerDefaultSelectAlpns); ++i)
+    if (sni != NULL && stringLength(sni) > TLSEXT_MAXLEN_host_name)
     {
-        const char *name     = kTlsServerDefaultSelectAlpns[i];
-        size_t      name_len = stringLength(name);
-
-        ts->select_alpns[i].name = memoryAllocate(name_len + 1);
-        stringCopy(ts->select_alpns[i].name, name);
-        ts->select_alpns[i].name_length = (unsigned int) name_len;
-    }
-
-    ts->select_alpns_length = ARRAY_SIZE(kTlsServerDefaultSelectAlpns);
-}
-
-static bool parseAlpns(tlsserver_tstate_t *ts, const cJSON *settings, tunnel_t *t)
-{
-    bool has_alpns        = cJSON_GetObjectItemCaseSensitive(settings, "alpns") != NULL;
-    bool has_select_alpns = cJSON_GetObjectItemCaseSensitive(settings, "select-alpns") != NULL;
-
-    if (! parseAlpnList(&ts->alpns, &ts->alpns_length, settings, "alpns", t) ||
-        ! parseAlpnList(&ts->select_alpns, &ts->select_alpns_length, settings, "select-alpns", t))
-    {
+        LOGF("TlsServer: sni cannot exceed %u bytes", (unsigned int) TLSEXT_MAXLEN_host_name);
         return false;
     }
+    ts->cert_file    = stringDuplicate(cert_file);
+    ts->key_file     = stringDuplicate(key_file);
+    ts->expected_sni = sni != NULL ? stringDuplicate(sni) : NULL;
+    ts->ciphers      = stringDuplicate(ciphers);
 
-    if (ts->alpns_length > 0 && ts->select_alpns_length > 0)
-    {
-        LOGF("TlsServer: alpns and select-alpns cannot be combined");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+    if (! readBoolSetting(settings, "verbose", false, &ts->verbose) ||
+        ! readBoolSetting(settings, "prefer-server-ciphers", false, &ts->prefer_server_ciphers) ||
+        ! readBoolSetting(settings, "session-tickets", true, &ts->session_tickets) ||
+        ! readCountSetting(settings, "session-timeout", kTlsServerDefaultSessionTimeout, &ts->session_timeout) ||
+        ! parseSessionCacheSetting(ts, settings) ||
+        ! parseTlsVersionSetting(settings, "min-version", TLS1_2_VERSION, &ts->min_proto_version) ||
+        ! parseTlsVersionSetting(settings, "max-version", TLS1_3_VERSION, &ts->max_proto_version))
         return false;
-    }
-
-    if (! has_alpns && ! has_select_alpns)
-    {
-        tlsserverSetDefaultSelectAlpns(ts);
-    }
-
-    return true;
-}
-
-static bool parseTlsDefaults(tlsserver_tstate_t *ts, const cJSON *settings, tunnel_t *t)
-{
-    int handshake_timeout_ms                 = kTlsServerDefaultHandshakeTimeoutMs;
-    int fallback_intentional_delay_ms        = kTlsServerDefaultFallbackIntentionalDelayMs;
-    int fallback_intentional_delay_jitter_ms = kTlsServerDefaultFallbackIntentionalDelayJitterMs;
-
-    getBoolFromJsonObjectOrDefault(&ts->prefer_server_ciphers, settings, "prefer-server-ciphers", false);
-    getBoolFromJsonObjectOrDefault(&ts->session_tickets, settings, "session-tickets", true);
-    getIntFromJsonObjectOrDefault(&ts->session_timeout, settings, "session-timeout", kTlsServerDefaultSessionTimeout);
-    getIntFromJsonObjectOrDefault(
-        &handshake_timeout_ms, settings, "handshake-timeout-ms", kTlsServerDefaultHandshakeTimeoutMs);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_ms,
-                                  settings,
-                                  "fallback-intentional-delay-ms",
-                                  kTlsServerDefaultFallbackIntentionalDelayMs);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_jitter_ms,
-                                  settings,
-                                  "fallback-intentional-delay-jitter-ms",
-                                  kTlsServerDefaultFallbackIntentionalDelayJitterMs);
-    getStringFromJsonObjectOrDefault(&ts->ciphers, settings, "ciphers", "HIGH:!aNULL:!MD5");
-
-    if (ts->session_timeout < 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->session-timeout (number field) : The value was invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
-    }
-
-    if (handshake_timeout_ms < 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->handshake-timeout-ms (number field) : The value was invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
-    }
-    ts->handshake_timeout_ms = (uint32_t) handshake_timeout_ms;
-
-    if (fallback_intentional_delay_ms < 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->fallback-intentional-delay-ms (number field) : The value was invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
-    }
-    ts->fallback_replay_config.delay_ms = (uint32_t) fallback_intentional_delay_ms;
-
-    if (fallback_intentional_delay_jitter_ms < 0)
-    {
-        LOGF("JSON Error: TlsServer->settings->fallback-intentional-delay-jitter-ms (number field) : The value was "
-             "invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return false;
-    }
-    ts->fallback_replay_config.jitter_ms       = (uint32_t) fallback_intentional_delay_jitter_ms;
-    ts->fallback_replay_config.max_batch_bytes = kTlsServerMaxFallbackPendingBytes;
-    ts->fallback_replay_config.compact_ordinary = true;
-    ts->fallback_replay_config.zero_delay_mode = kFallbackReplayInlineNested;
-
-    if (ts->fallback_replay_config.delay_ms == 0 && ts->fallback_replay_config.jitter_ms > 0)
-    {
-        LOGD("TlsServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
-    }
-
-    if (! parseTlsVersionSetting(settings, "min-version", &ts->min_proto_version, TLS1_2_VERSION, t) ||
-        ! parseTlsVersionSetting(settings, "max-version", &ts->max_proto_version, TLS1_3_VERSION, t))
-    {
-        return false;
-    }
 
     if (ts->min_proto_version > ts->max_proto_version)
     {
         LOGF("TlsServer: min-version cannot be greater than max-version");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return false;
     }
 
-    if (! parseSessionCacheSetting(ts, settings, t))
-    {
+    int handshake_ms, delay_ms, jitter_ms;
+    if (! readCountSetting(settings, "handshake-timeout-ms", kTlsServerDefaultHandshakeTimeoutMs, &handshake_ms) ||
+        ! readCountSetting(
+            settings, "fallback-intentional-delay-ms", kTlsServerDefaultFallbackIntentionalDelayMs, &delay_ms) ||
+        ! readCountSetting(settings,
+                           "fallback-intentional-delay-jitter-ms",
+                           kTlsServerDefaultFallbackIntentionalDelayJitterMs,
+                           &jitter_ms))
         return false;
-    }
 
-    return true;
+    ts->handshake_timeout_ms   = (uint32_t) handshake_ms;
+    ts->fallback_replay_config = (fallback_replay_config_t) {
+        .delay_ms         = (uint32_t) delay_ms,
+        .jitter_ms        = (uint32_t) jitter_ms,
+        .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
+        .compact_ordinary = true,
+        .zero_delay_mode  = kFallbackReplayInlineNested,
+    };
+    if (delay_ms == 0 && jitter_ms > 0)
+        LOGD("TlsServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
+
+    return parseAlpns(ts, settings) && parseFallbackNode(ts, node, settings);
 }
 
 static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
@@ -504,17 +386,13 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
         ! SSL_CTX_set_max_proto_version(ctx, ts->max_proto_version))
     {
         LOGE("TlsServer: failed to set TLS protocol version range");
-        tlsserverPrintSSLError();
-        SSL_CTX_free(ctx);
-        return NULL;
+        goto fail;
     }
 
     if (SSL_CTX_set_cipher_list(ctx, ts->ciphers) != 1)
     {
         LOGE("TlsServer: failed to set TLS cipher list \"%s\"", ts->ciphers);
-        tlsserverPrintSSLError();
-        SSL_CTX_free(ctx);
-        return NULL;
+        goto fail;
     }
 
     SSL_CTX_set_app_data(ctx, ts);
@@ -548,9 +426,7 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
         if (! SSL_CTX_set_session_id_context(ctx, ts->session_id_context, ts->session_id_context_len))
         {
             LOGE("TlsServer: failed to set TLS session id context");
-            tlsserverPrintSSLError();
-            SSL_CTX_free(ctx);
-            return NULL;
+            goto fail;
         }
         break;
     case kTlsServerSessionCacheNone:
@@ -564,9 +440,13 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
 
     if (! ts->session_tickets)
     {
-#ifdef SSL_OP_NO_TICKET
+        /* TLS 1.3 switches to stateful tickets under NO_TICKET. Set their count separately. */
         SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
-#endif
+        if (SSL_CTX_set_num_tickets(ctx, 0) != 1)
+        {
+            LOGE("TlsServer: failed to disable TLS 1.3 session tickets");
+            goto fail;
+        }
     }
 
     if (ts->expected_sni != NULL)
@@ -583,17 +463,21 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
         }
     }
 
-    if (ts->alpns_length > 0 || ts->select_alpns_length > 0)
+    if (ts->alpns_length > 0)
     {
         if (ts->verbose)
         {
-            LOGD("TlsServer: enabling ALPN selection with %u configured protocol(s)",
-                 ts->alpns_length > 0 ? ts->alpns_length : ts->select_alpns_length);
+            LOGD("TlsServer: enabling ALPN selection with %u configured protocol(s)", ts->alpns_length);
         }
         SSL_CTX_set_alpn_select_cb(ctx, tlsserverOnAlpnSelect, ts);
     }
 
     return ctx;
+
+fail:
+    tlsserverPrintSSLError();
+    SSL_CTX_free(ctx);
+    return NULL;
 }
 
 tunnel_t *tlsserverTunnelCreate(node_t *node)
@@ -612,27 +496,18 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
     if (! checkJsonIsObjectAndHasChild(settings))
     {
         LOGF("JSON Error: TlsServer->settings (object field) : The object was empty or invalid");
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
+        goto fail;
     }
-
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
 
     char shaping_error[kTlsRecordShapingErrorSize];
     if (! tlsrecordshapingParse(settings, kTlsRecordShapingSenderServer, &ts->record_shaping, shaping_error))
     {
         LOGF("TlsServer: invalid tls13-record-shaping configuration: %s", shaping_error);
-        tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
+        goto fail;
     }
 
-    if (! parseRequiredString(&ts->cert_file, settings, "cert-file", t) ||
-        ! parseRequiredString(&ts->key_file, settings, "key-file", t) ||
-        ! parseOptionalString(&ts->expected_sni, settings, "sni", t) || ! parseTlsDefaults(ts, settings, t) ||
-        ! parseAlpns(ts, settings, t) || ! parseFallbackNode(ts, t, node, settings))
-    {
-        return NULL;
-    }
+    if (! parseSettings(ts, node, settings))
+        goto fail;
 
     if (ts->fallback_node != NULL)
     {
@@ -648,7 +523,7 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
             "TlsServer: creating node \"%s\" cert-file=\"%s\" key-file=\"%s\" sni=\"%s\" min-version=%d max-version=%d "
             "ciphers=\"%s\" session-cache=%s session-cache-size=%d session-tickets=%d "
             "handshake-timeout-ms=%u fallback-intentional-delay-ms=%u fallback-intentional-delay-jitter-ms=%u "
-            "alpns=%u select-alpns=%u tls13-record-shaping=%s workers=%d",
+            "select-alpns=%u tls13-record-shaping=%s workers=%d",
             node->name,
             ts->cert_file,
             ts->key_file,
@@ -663,7 +538,6 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
             (unsigned int) ts->fallback_replay_config.delay_ms,
             (unsigned int) ts->fallback_replay_config.jitter_ms,
             ts->alpns_length,
-            ts->select_alpns_length,
             tlsrecordshapingConfigModeName(&ts->record_shaping),
             worker_count);
     }
@@ -676,8 +550,7 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
         if (ts->threadlocal_ssl_contexts[i] == NULL)
         {
             LOGF("TlsServer: failed to create OpenSSL server context for worker %d", i);
-            tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
+            goto fail;
         }
         if (ts->verbose)
         {
@@ -686,4 +559,8 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
     }
 
     return t;
+
+fail:
+    tlsserverTunnelDestroy(t, wwLifecycleStartupRollback());
+    return NULL;
 }
