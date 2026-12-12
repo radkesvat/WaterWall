@@ -4,7 +4,9 @@ add_library(PreConnectClient STATIC
                     instance/node.c
                     instance/start.c
                     instance/stop.c
-                    common/helpers.c
+                    common/spare.c
+                    common/handoff.c
+                    common/refill.c
                     common/line_state.c
                     upstream/init.c
                     upstream/fin.c

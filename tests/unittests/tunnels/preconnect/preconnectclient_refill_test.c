@@ -1,7 +1,8 @@
 /*
  * Covers: failed unused spare admission, increasing jittered retry delays,
  * successful handoff/expiry recovery, single-flight retry, queued-open
- * retirement, immediate fallback, refusal and shutdown cancellation.
+ * retirement, transport selection, fallback and pinned bypass, fresh opening
+ * deadlines, byte and charge refusal, and shutdown cancellation.
  * Est/Pause/Payload handoff reentry closes the exact owned carrier before
  * return, with real owner destruction and no stale spare/backlog access.
  * Setup: Real worker, line, idle table, deadline timer and buffer ownership.
@@ -35,7 +36,8 @@ typedef struct refill_fixture_s
     unsigned         pending_count;
     unsigned         timer_arms;
     uint32_t         retry_delay;
-    unsigned         fallback_opens;
+    unsigned         bypass_opens;
+    bool             bypass_was_fallback;
     unsigned         opens;
     unsigned         finishes;
     unsigned         delivered;
@@ -120,9 +122,9 @@ static preconnectclient_tstate_t *state(void)
     return tunnelGetState(fixture->client);
 }
 
-static preconnectclient_thread_box_t *box(void)
+static preconnectclient_worker_pool_t *box(void)
 {
-    return &state()->threadlocal_pool[0];
+    return &state()->workers[0];
 }
 
 static void nextInit(tunnel_t *t, line_t *l)
@@ -130,7 +132,8 @@ static void nextInit(tunnel_t *t, line_t *l)
     discard t;
     if (! tunnelIsActiveForLine(fixture->client, l))
     {
-        ++fixture->fallback_opens;
+        ++fixture->bypass_opens;
+        fixture->bypass_was_fallback = lineIsFallback(l);
         return;
     }
     fixture->upstream = l;
@@ -188,6 +191,8 @@ static void prevPause(tunnel_t *t, line_t *l)
 static void prevEst(tunnel_t *t, line_t *l)
 {
     discard t;
+    require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp,
+            "handoff did not publish TCP before reporting Est");
     ++fixture->handoff_est;
     if (closeDuringHandoff(l, 1))
         return;
@@ -222,10 +227,11 @@ static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
     f->establish = true;
     f->prev      = tunnelCreate(NULL, 0, 0);
     f->client    = tunnelCreate(NULL,
-                             sizeof(preconnectclient_tstate_t) + sizeof(preconnectclient_thread_box_t),
+                             sizeof(preconnectclient_tstate_t) + sizeof(preconnectclient_worker_pool_t),
                              sizeof(preconnectclient_lstate_t));
     f->next      = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->client != NULL && f->next != NULL, "could not create fixture tunnels");
+    f->client->fnInitU  = preconnectclientTunnelUpStreamInit;
     f->prev->fnEstD     = prevEst;
     f->prev->fnPauseD   = prevPause;
     f->prev->fnFinD     = prevFinish;
@@ -353,7 +359,7 @@ static void testRepeatedRefusal(void)
         require(box()->failure_streak == previous, "Est erased an outstanding failure streak");
         sendHeld(kPreConnectClientHeldBytes / 2);
         require(f.upstream != NULL &&
-                    bufferqueueGetLength(&box()->owned_spares->held) == kPreConnectClientHeldBytes / 2,
+                    bufferqueueGetLength(&box()->owned_spares->pending_payloads) == kPreConnectClientHeldBytes / 2,
                 "valid held bytes were not retained");
         sendHeld(kPreConnectClientHeldBytes / 2 + 1U);
         requireRetired();
@@ -363,11 +369,34 @@ static void testRepeatedRefusal(void)
     fixtureTeardown();
 }
 
+static void testHeldChargeRefusal(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    /* A single byte can retain more capacity than the entire queue permits. */
+    sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(f.upstream), kPreConnectClientHeldCharge, 0);
+    sbufSetLength(buf, 1);
+    sbufWrite(buf, "x", 1);
+    require(sbufGetQueueCharge(buf) > kPreConnectClientHeldCharge, "fixture did not exceed the charge limit");
+    preconnectclientTunnelDownStreamPayload(f.client, f.upstream, buf);
+    requireRetired();
+    require(f.finishes == 1 && f.delivered == 0, "charge refusal did not retire the spare exactly once");
+    requireBackoff(1);
+    fixtureTeardown();
+}
+
 static line_t *applicationLine(void)
 {
     line_t *l = lineCreate(tunnelchainGetLinePools(fixture->chain), 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
     return l;
+}
+
+static void closeBypassedApplication(line_t *application)
+{
+    tunnelNextUpStreamFinish(fixture->prev, application);
+    lineDestroy(application);
 }
 
 static void testRecovery(bool expire, bool close_during_take)
@@ -414,11 +443,11 @@ static void testRecovery(bool expire, bool close_during_take)
 static void exerciseMiss(void)
 {
     line_t        *d      = applicationLine();
-    const unsigned before = fixture->fallback_opens;
-    preconnectclientTunnelUpStreamInit(fixture->client, d);
-    require(! tunnelIsActiveForLine(fixture->client, d) && fixture->fallback_opens == before + 1,
+    const unsigned before = fixture->bypass_opens;
+    require(lineCallWithRef(d, tunnelNextUpStreamInit, fixture->prev), "pool miss closed the application");
+    require(! tunnelIsActiveForLine(fixture->client, d) && fixture->bypass_opens == before + 1,
             "a real application miss waited for the retry deadline");
-    lineDestroy(d);
+    closeBypassedApplication(d);
 }
 
 static void testSingleFlightRecovery(void)
@@ -441,7 +470,7 @@ static void testSingleFlightRecovery(void)
             "queued healthy opens escaped recovery");
 
     // The remaining started connection is allowed to settle, not aborted.
-    f.upstream = box()->owned_spares->u;
+    f.upstream = box()->owned_spares->carrier;
     sendHeld(kPreConnectClientHeldBytes + 1U);
     requireRetired();
     requireBackoff(2);
@@ -556,22 +585,38 @@ static void testExpiredSelection(bool have_fresh)
 
     line_t *d   = applicationLine();
     fake_now_us = deadline * 1000U;
-    preconnectclientTunnelUpStreamInit(f.client, d);
+    require(lineCallWithRef(d, tunnelNextUpStreamInit, f.prev), "spare expiry closed the application");
     fake_now_us = 0;
     require(lineIsAlive(d) && f.finishes == 1 && box()->ready_count == 0, "expired spare was not retired exactly once");
     require(localidletableGetItemCount(box()->unused_spares) == 0, "expired/taken spare retained an idle item");
     if (have_fresh)
     {
         preconnectclient_lstate_t *ls = lineGetState(d, f.client);
-        require(ls->spare == fresh && f.delivered == 4 && f.fallback_opens == 0,
+        require(ls->spare == fresh && f.delivered == 4 && f.bypass_opens == 0,
                 "expired FIFO head prevented the use of a fresh spare");
     }
     else
     {
-        require(! tunnelIsActiveForLine(f.client, d) && f.fallback_opens == 1 && f.delivered == 0,
+        require(! tunnelIsActiveForLine(f.client, d) && f.bypass_opens == 1 && f.delivered == 0,
                 "expired spare was handed to an application instead of a normal open");
-        lineDestroy(d);
+        closeBypassedApplication(d);
     }
+    fixtureTeardown();
+}
+
+static void testFreshOpeningDeadline(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    /* Creating the table refreshes the loop clock. Simulate a long callback
+     * before opening a spare on that existing table. */
+    box()->unused_spares       = localIdleTableCreate(f.env.loop);
+    state()->unused_timeout_ms = 25;
+    fake_now_us                = wloopNowLoopRunTime(f.env.loop) + 35000U;
+    dispatchOpen();
+    fake_now_us = 0;
+    require(box()->ready_count == 1 && f.finishes == 0 && box()->failure_streak == 0,
+            "stale loop time expired a spare on immediate Est");
     fixtureTeardown();
 }
 
@@ -608,8 +653,8 @@ static void testHealthyOpeningWindow(void)
     f.establish = true;
     /* Complete the already-initialized opens, then allow queued healthy
      * replenishments to reach the configured maximum. */
-    for (preconnectclient_spare_t *s = box()->owned_spares; s != NULL; s = s->next)
-        preconnectclientTunnelDownStreamEst(f.client, s->u);
+    for (preconnectclient_spare_t *s = box()->owned_spares; s != NULL; s = s->owned_next)
+        preconnectclientTunnelDownStreamEst(f.client, s->carrier);
     while (f.pending_count != 0)
     {
         require(box()->connecting_count <= kPreConnectClientMaxOpening, "refill exceeded the opening window");
@@ -618,6 +663,42 @@ static void testHealthyOpeningWindow(void)
     require(box()->ready_count == kPreConnectClientMaxMinimumUnused && box()->connecting_count == 0 &&
                 f.opens == kPreConnectClientMaxMinimumUnused,
             "bounded healthy refill did not reach the configured pool size");
+    fixtureTeardown();
+}
+
+static void testFlexibleApplication(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    line_t *miss = applicationLine();
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(miss), kAddressContextTransportBoth);
+    require(lineCallWithRef(miss, tunnelNextUpStreamInit, f.prev), "pool miss closed the application");
+    require(f.bypass_opens == 1 && ! tunnelIsActiveForLine(f.client, miss) &&
+                addresscontextGetTransportOffer(lineGetDestinationAddressContext(miss)) == kAddressContextTransportBoth,
+            "pool miss narrowed the offer before the next node could choose");
+    closeBypassedApplication(miss);
+
+    runOpen();
+    line_t *hit = applicationLine();
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(hit), kAddressContextTransportBoth);
+    require(lineCallWithRef(hit, tunnelNextUpStreamInit, f.prev), "pool hit closed the application");
+    require(f.handoff_est == 1 && box()->ready_count == 0 && f.bypass_opens == 1,
+            "flexible application did not take its TCP spare");
+    fixtureTeardown();
+}
+
+static void testFallbackApplicationBypass(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    line_t *application = applicationLine();
+    lineMarkFallback(application);
+    require(lineCallWithRef(application, tunnelNextUpStreamInit, f.prev), "fallback application closed");
+    require(f.bypass_opens == 1 && box()->ready_count == 1 && ! tunnelIsActiveForLine(f.client, application) &&
+                f.bypass_was_fallback,
+            "fallback application lost its close policy or consumed a spare");
+    closeBypassedApplication(application);
     fixtureTeardown();
 }
 
@@ -632,11 +713,11 @@ static void testPinnedApplicationBypass(void)
     addresscontextSetPort(dest, 1234);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
     addresscontextSetDestinationPinned(dest, true);
-    preconnectclientTunnelUpStreamInit(f.client, d);
-    require(f.fallback_opens == 1 && box()->ready_count == 1 && ! tunnelIsActiveForLine(f.client, d),
+    require(lineCallWithRef(d, tunnelNextUpStreamInit, f.prev), "pinned application closed");
+    require(f.bypass_opens == 1 && box()->ready_count == 1 && ! tunnelIsActiveForLine(f.client, d),
             "pinned application was attached to a context-free spare");
     require(addresscontextDestinationIsPinned(dest) && dest->port == 1234, "normal open lost its destination pin");
-    lineDestroy(d);
+    closeBypassedApplication(d);
     fixtureTeardown();
 }
 
@@ -662,12 +743,41 @@ static void testLateInitAndQueuedOpen(bool have_table)
     line_t *d = applicationLine();
     lineRef(d);
     preconnectclientTunnelUpStreamInit(f.client, d);
-    require(lineIsAlive(d) && f.fallback_opens == 0 &&
+    require(lineIsAlive(d) && f.bypass_opens == 0 &&
                 ((preconnectclient_lstate_t *) lineGetState(d, f.client))->spare != NULL,
             "final normal turn failed to attach an available spare");
     preconnectclientTunnelUpStreamFinish(f.client, d);
     lineDestroy(d);
     lineUnref(d);
+    fixtureTeardown();
+}
+
+static void receiveDuringHandoff(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    discard t;
+    ++fixture->handoff_payload;
+    require(sbufGetLength(buf) == fixture->handoff_payload, "reentrant payload overtook an older buffer");
+    lineReuseBuffer(l, buf);
+    if (fixture->handoff_payload == 1)
+    {
+        sendHeld(3);
+        require(fixture->handoff_payload == 1, "nested payload escaped during replay");
+    }
+}
+
+static void testHandoffOrdering(void)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    f.prev->fnPayloadD = receiveDuringHandoff;
+    runOpen();
+    sendHeld(1);
+    sendHeld(2);
+    line_t *application = applicationLine();
+    require(lineCallWithRef(application, tunnelNextUpStreamInit, f.prev), "handoff closed the application");
+    require(f.handoff_est == 1 && f.handoff_payload == 3, "handoff did not drain all pending input");
+    sendHeld(4);
+    require(f.handoff_payload == 4, "active connection retained new input after handoff");
     fixtureTeardown();
 }
 
@@ -704,6 +814,7 @@ int main(void)
     frandInit();
 
     testRepeatedRefusal();
+    testHeldChargeRefusal();
     testRecovery(true, false);
     testRecovery(false, false);
     testRecovery(false, true);
@@ -714,9 +825,13 @@ int main(void)
     testExpiredSelection(true);
     testLateEst();
     testHealthyOpeningWindow();
+    testFlexibleApplication();
+    testFallbackApplicationBypass();
+    testFreshOpeningDeadline();
     testPinnedApplicationBypass();
     testLateInitAndQueuedOpen(false);
     testLateInitAndQueuedOpen(true);
+    testHandoffOrdering();
     for (unsigned event = 1; event <= 3; ++event)
     {
         testHandoffClose(event, false);

@@ -1,14 +1,13 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
 {
-    preconnectclient_spare_t *spare = ((preconnectclient_lstate_t *) lineGetState(l, t))->spare;
+    preconnectclient_lstate_t *ls    = lineGetState(l, t);
+    preconnectclient_spare_t  *spare = ls->spare;
 
-    spare->held_pause = false;
+    spare->pending_pause = false;
     if (spare->phase == kPreConnectClientSpareActive)
     {
-        tunnelPrevDownStreamResume(t, spare->d);
+        tunnelPrevDownStreamResume(t, spare->application);
     }
 }

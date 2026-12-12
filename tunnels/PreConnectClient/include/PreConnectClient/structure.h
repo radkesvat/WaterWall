@@ -4,7 +4,7 @@
 
 typedef struct preconnectclient_spare_s preconnectclient_spare_t;
 
-typedef struct preconnectclient_thread_box_s
+typedef struct preconnectclient_worker_pool_s
 {
     /* Every spare this worker owns, in any phase; drained on worker stop. */
     preconnectclient_spare_t *owned_spares;
@@ -19,14 +19,14 @@ typedef struct preconnectclient_thread_box_s
     uint32_t ready_count;
     /* Failed unused spares since the last successful handoff or ready expiry. */
     uint32_t failure_streak;
-} preconnectclient_thread_box_t;
+} preconnectclient_worker_pool_t;
 
 typedef struct preconnectclient_tstate_s
 {
     uint32_t minimum_unused;
     uint32_t unused_timeout_ms;
 
-    MSVC_ATTR_ALIGNED_16 preconnectclient_thread_box_t threadlocal_pool[] GNU_ATTR_ALIGNED_16;
+    MSVC_ATTR_ALIGNED_16 preconnectclient_worker_pool_t workers[] GNU_ATTR_ALIGNED_16;
 } preconnectclient_tstate_t;
 
 typedef enum preconnectclient_spare_phase_e
@@ -38,19 +38,19 @@ typedef enum preconnectclient_spare_phase_e
 
 struct preconnectclient_spare_s
 {
-    preconnectclient_spare_t      *next;
-    preconnectclient_spare_t      *prev;
+    preconnectclient_spare_t      *owned_next;
+    preconnectclient_spare_t      *owned_prev;
     preconnectclient_spare_t      *ready_next;
     preconnectclient_spare_t      *ready_prev;
     local_idle_item_t             *idle_handle;
     tunnel_t                      *t;
-    line_t                        *u; /* owned, toward next */
-    line_t                        *d; /* borrowed from prev once taken */
+    line_t                        *carrier;     /* owned, toward next */
+    line_t                        *application; /* borrowed from prev once taken */
     preconnectclient_spare_phase_e phase;
     /* Downstream payload from next before the spare is taken, and during the handoff. */
-    buffer_queue_t  held;
-    buffer_budget_t held_budget;
-    bool            held_pause : 1;
+    buffer_queue_t  pending_payloads;
+    buffer_budget_t pending_budget;
+    bool            pending_pause : 1;
     bool            handing_off : 1;
 };
 
@@ -105,11 +105,14 @@ void preconnectclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
 void preconnectclientLinestateDestroy(preconnectclient_lstate_t *ls);
 
-void preconnectclientCancelRetry(preconnectclient_thread_box_t *box);
 void preconnectclientRefill(tunnel_t *t, wid_t wid);
 void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
+
+void preconnectclientOpenSpare(tunnel_t *t, wid_t wid);
 void preconnectclientMarkReady(preconnectclient_spare_t *spare);
-void preconnectclientTake(preconnectclient_spare_t *spare, line_t *d);
-void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclient_close_origin_e origin);
-void preconnectclientOnUnusedSpareExpire(local_idle_item_t *item);
+void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application);
 void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare);
+void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclient_close_origin_e origin);
+
+/* A failed handoff can retire both lines and free the spare before returning. */
+bool preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);

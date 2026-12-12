@@ -133,7 +133,7 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
 {
     const int wc = getWorkersCount();
     tunnel_t *t  = tunnelCreate(node,
-                               sizeof(preconnectclient_tstate_t) + (wc * sizeof(preconnectclient_thread_box_t)),
+                               sizeof(preconnectclient_tstate_t) + (wc * sizeof(preconnectclient_worker_pool_t)),
                                sizeof(preconnectclient_lstate_t));
     if (! t)
     {

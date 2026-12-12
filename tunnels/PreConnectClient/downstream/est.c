@@ -1,10 +1,9 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
-    preconnectclient_spare_t *spare = ((preconnectclient_lstate_t *) lineGetState(l, t))->spare;
+    preconnectclient_lstate_t *ls    = lineGetState(l, t);
+    preconnectclient_spare_t  *spare = ls->spare;
 
     lineMarkEstablished(l);
     switch (spare->phase)
@@ -15,7 +14,7 @@ void preconnectclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
     case kPreConnectClientSpareReady:
         return;
     case kPreConnectClientSpareActive:
-        tunnelPrevDownStreamEst(t, spare->d);
+        tunnelPrevDownStreamEst(t, spare->application);
         return;
     }
 }

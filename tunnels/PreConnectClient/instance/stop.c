@@ -6,12 +6,12 @@ void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-    preconnectclient_tstate_t     *ts  = tunnelGetState(t);
-    preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
-    preconnectclientCancelRetry(box);
-    if (box->unused_spares != NULL)
+    preconnectclient_tstate_t      *ts   = tunnelGetState(t);
+    preconnectclient_worker_pool_t *pool = &ts->workers[wid];
+    wtimerDeleteAndClear(&pool->retry_timer);
+    if (pool->unused_spares != NULL)
     {
-        localidletableQuiesce(box->unused_spares);
+        localidletableQuiesce(pool->unused_spares);
     }
 }
 
@@ -20,25 +20,25 @@ void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
     discard context;
     assert(currentThreadOwnsWorker(wid));
 
-    preconnectclient_tstate_t     *ts  = tunnelGetState(t);
-    preconnectclient_thread_box_t *box = &ts->threadlocal_pool[wid];
-    while (box->owned_spares != NULL)
+    preconnectclient_tstate_t      *ts   = tunnelGetState(t);
+    preconnectclient_worker_pool_t *pool = &ts->workers[wid];
+    while (pool->owned_spares != NULL)
     {
-        preconnectclientCloseSpare(box->owned_spares, kPreConnectClientCloseInternal);
+        preconnectclientCloseSpare(pool->owned_spares, kPreConnectClientCloseInternal);
     }
-    if (box->unused_spares != NULL)
+    if (pool->unused_spares != NULL)
     {
-        assert(localidletableGetItemCount(box->unused_spares) == 0);
-        localidletableDestroy(box->unused_spares);
-        box->unused_spares = NULL;
+        assert(localidletableGetItemCount(pool->unused_spares) == 0);
+        localidletableDestroy(pool->unused_spares);
+        pool->unused_spares = NULL;
     }
-    if (UNLIKELY(box->retry_timer != NULL || box->connecting_count != 0 || box->ready_count != 0))
+    if (UNLIKELY(pool->retry_timer != NULL || pool->connecting_count != 0 || pool->ready_count != 0))
     {
         LOGF("PreConnectClient: worker %d stopped with %u connecting, %u ready and retry_pending=%d",
              (int) wid,
-             (unsigned int) box->connecting_count,
-             (unsigned int) box->ready_count,
-             (int) (box->retry_timer != NULL));
+             (unsigned int) pool->connecting_count,
+             (unsigned int) pool->ready_count,
+             (int) (pool->retry_timer != NULL));
         abortProgramNow(1);
     }
 }
@@ -49,7 +49,7 @@ void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *con
     preconnectclient_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < getWorkersCount(); wid++)
     {
-        if (UNLIKELY(ts->threadlocal_pool[wid].owned_spares != NULL || ts->threadlocal_pool[wid].unused_spares != NULL))
+        if (UNLIKELY(ts->workers[wid].owned_spares != NULL || ts->workers[wid].unused_spares != NULL))
         {
             LOGF("PreConnectClient: stop observed an undrained spare line on worker %d", (int) wid);
             abortProgramNow(1);
