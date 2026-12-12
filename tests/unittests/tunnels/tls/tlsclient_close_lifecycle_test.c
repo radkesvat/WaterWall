@@ -21,6 +21,7 @@
  * suites.
  */
 #include "TlsClient/structure.h"
+#include "loggers/network_logger.h"
 #include "wevent.h"
 
 #include "test_assert.h"
@@ -61,6 +62,8 @@ typedef struct tlsclient_lifecycle_context_s
 
 typedef struct tlsclient_lifecycle_fixture_s
 {
+    master_pool_t                *line_master;
+    generic_pool_t               *line_pools[1];
     master_pool_t                *large_master;
     master_pool_t                *small_master;
     master_pool_t                *medium_master;
@@ -111,8 +114,8 @@ static tlsclient_lifecycle_context_t *testContext(tunnel_t *t)
 
 static void fakePrevFinish(tunnel_t *t, line_t *l)
 {
-    discard l;
     recordEvent(testContext(t), 'D');
+    lineDestroy(l);
 }
 
 static void fakeNextFinish(tunnel_t *t, line_t *l)
@@ -121,7 +124,7 @@ static void fakeNextFinish(tunnel_t *t, line_t *l)
     recordEvent(context, 'U');
     if (context->kill_on_next_finish)
     {
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -132,7 +135,7 @@ static void fakePrevEst(tunnel_t *t, line_t *l)
     if (context->finish_on_est)
     {
         tlsclientTunnelUpStreamFinish(t->next, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -208,7 +211,7 @@ static void fakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         context->finish_source_on_next_payload = false;
         tlsclientTunnelUpStreamFinish(t->prev, l);
-        l->alive = false;
+        lineDestroy(l);
         return;
     }
     if (is_upstream && context->pending_drain_mode != 0 && ls->plaintext_write_in_progress &&
@@ -296,7 +299,7 @@ static void fakeSourcePause(tunnel_t *t, line_t *l)
     if (context->finish_on_source_pause)
     {
         tlsclientTunnelUpStreamFinish(t->next, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -312,7 +315,7 @@ static void fakeSourceResume(tunnel_t *t, line_t *l)
     if (context->finish_on_source_resume)
     {
         tlsclientTunnelUpStreamFinish(t->next, l);
-        l->alive = false;
+        lineDestroy(l);
     }
 }
 
@@ -369,13 +372,15 @@ static void fixtureInitialize(tlsclient_lifecycle_fixture_t *fixture)
     fixture->context.takeover_tls    = fixture->tls;
     tlsclientTunnelEnableHandshakeTakeover(fixture->tls, fixture->prev, fakeHandshakeReady);
 
-    uint32_t line_size = sizeof(line_t) + fixture->tls->lstate_size;
-    fixture->line      = memoryAllocateCacheAlignedZero(line_size);
-    requireTlsClient(fixture->line != NULL, "failed to allocate TlsClient lifecycle line");
-    atomic_init(&fixture->line->refc, 1);
-    memorySet(fixture->line->active_tunnels_mask, 0xFF, sizeof(fixture->line->active_tunnels_mask));
-    fixture->line->alive = true;
-    fixture->line->wid   = 0;
+    uint32_t line_size;
+    requireTlsClient(tunnelchainTryComputeLineItemSize(fixture->tls->lstate_size, &line_size),
+                     "invalid TlsClient lifecycle line geometry");
+    fixture->line_master = masterpoolCreateWithCapacity(2);
+    fixture->line_pools[0] =
+        genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(fixture->line_master, line_size, 2);
+    requireTlsClient(fixture->line_pools[0] != NULL, "failed to create TlsClient lifecycle line pool");
+    fixture->line = lineCreate(fixture->line_pools, 0);
+    lineRef(fixture->line); /* Observe logical death and cleared TLS state through teardown. */
 
     tlsclient_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
     requireTlsClient(tlsclientLinestateInitialize(ls, fixture->ssl_ctx, fixture->pool, NULL, 0),
@@ -395,9 +400,14 @@ static void fixtureDestroy(tlsclient_lifecycle_fixture_t *fixture)
         requireTlsClient(state[i] == 0, "TlsClient terminal path did not zero line state");
     }
 
+    if (lineIsAlive(fixture->line))
+        lineDestroy(fixture->line);
     requireTlsClient(atomicLoadU32(&fixture->line->refc) == 1, "TlsClient lifecycle line reference leaked");
-
-    memoryFreeAligned(fixture->line);
+    lineUnref(fixture->line);
+    requireTlsClient(masterpoolGetCheckedOut(fixture->line_master) == 0, "TlsClient lifecycle line pool leaked");
+    genericpoolDestroy(fixture->line_pools[0]);
+    masterpoolMakeEmpty(fixture->line_master);
+    masterpoolDestroy(fixture->line_master);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->tls);
     tunnelDestroy(fixture->next);
@@ -997,6 +1007,51 @@ static tlsclient_post_handshake_result_t consumeSingleRealRecord(tlsclient_lifec
     requireTlsClient(sbufGetLength(record) == kTlsClientRecordHeaderSize + declared_len,
                      "TlsClient test expected one complete TLS record");
     return tlsclientTunnelConsumePostHandshakeRecord(fixture->tls, fixture->line, record);
+}
+
+static unsigned peerCloseWarnings;
+
+static void capturePeerCloseWarning(int level, const char *message, int length)
+{
+    discard message;
+    discard length;
+    if (level >= LOG_LEVEL_WARN)
+        ++peerCloseWarnings;
+}
+
+static void testOrdinaryPeerCloseNotify(bool corrupt)
+{
+    tlsclient_lifecycle_fixture_t fixture;
+    fixtureInitialize(&fixture);
+    tlsclient_tstate_t *ts         = tunnelGetState(fixture.tls);
+    tlsclient_lstate_t *ls         = lineGetState(fixture.line, fixture.tls);
+    ts->handshake_takeover_enabled = false;
+    SSL_CTX *server_ctx            = NULL;
+    SSL     *server                = createTls13Server(&server_ctx, 0);
+    requireTlsClient(driveTls13Handshake(ls->ssl, server), "ordinary TLS peer handshake failed");
+    ls->handshake_completed = true;
+    requireTlsClient(SSL_shutdown(server) == 0, "ordinary TLS peer could not send close_notify");
+    sbuf_t *alert = drainBioToBuffer(&fixture, SSL_get_wbio(server));
+    requireTlsClient(alert != NULL, "ordinary peer close_notify is missing");
+    if (corrupt)
+        sbufGetMutablePtr(alert)[sbufGetLength(alert) - 1] ^= 1U;
+
+    logger_t *logger = loggerCreate();
+    requireTlsClient(logger != NULL, "failed to create TLS diagnostic logger");
+    loggerSetHandler(logger, capturePeerCloseWarning);
+    loggerSetLevel(logger, LOG_LEVEL_WARN);
+    setNetworkLogger(logger);
+    peerCloseWarnings = 0;
+    tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, alert);
+    networkloggerDestroy();
+
+    requireScenario(&fixture, "UD");
+    requireTlsClient(! lineIsAlive(fixture.line), "peer close did not finish its owner synchronously");
+    requireTlsClient(corrupt ? peerCloseWarnings > 0 : peerCloseWarnings == 0,
+                     "ordinary TLS read must warn on corruption and remain quiet on clean close_notify");
+    SSL_free(server);
+    SSL_CTX_free(server_ctx);
+    fixtureDestroy(&fixture);
 }
 
 static void testPostHandshakeCloseNotifyClosesDirectly(void)
@@ -1793,6 +1848,8 @@ int main(void)
     testTakeoverDownstreamPathStopsAtRealTls13RecordBoundary();
     testPhasedTakeoverApisWithRealTls13();
     testRealTicketsAndKeyUpdatesAtEveryByteBoundary();
+    testOrdinaryPeerCloseNotify(false);
+    testOrdinaryPeerCloseNotify(true);
     testPostHandshakeCloseNotifyClosesDirectly();
     testPostHandshakeCorruptionClosesFatally();
     testPostHandshakeOutputReentryDestroysStateSafely();

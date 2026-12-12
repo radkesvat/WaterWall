@@ -1,0 +1,140 @@
+#include "structure.h"
+
+#include "loggers/network_logger.h"
+
+static void logHandshakeComplete(line_t *l, tlsclient_lstate_t *ls)
+{
+    const uint8_t *alpn     = NULL;
+    unsigned int   alpn_len = 0;
+
+    SSL_get0_alpn_selected(ls->ssl, &alpn, &alpn_len);
+
+    if (alpn_len > 0)
+    {
+        LOGD("TlsClient: worker %u TLS handshake complete (version=%s, cipher=%s, alpn_bytes=%u)",
+             (unsigned int) lineGetWID(l),
+             SSL_get_version(ls->ssl),
+             SSL_get_cipher_name(ls->ssl),
+             alpn_len);
+        return;
+    }
+
+    LOGD("TlsClient: worker %u TLS handshake complete (version=%s, cipher=%s, alpn=<none>)",
+         (unsigned int) lineGetWID(l),
+         SSL_get_version(ls->ssl),
+         SSL_get_cipher_name(ls->ssl));
+}
+
+static void logHandshakeFailure(SSL *ssl)
+{
+    const long result = SSL_get_verify_result(ssl);
+    if (result != X509_V_OK)
+    {
+        const char *reason = X509_verify_cert_error_string(result);
+        LOGE("TlsClient: certificate verification failed (verify_result=%ld, reason=%s)",
+             result,
+             reason != NULL ? reason : "unknown");
+    }
+    tlsclientPrintSSLError();
+}
+
+static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
+{
+    tlsclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->handshake_takeover_enabled && ! tlsclientSslReadBoundaryIsClean(ls))
+    {
+        LOGW("TlsClient: completing takeover record was not fully consumed");
+        return kTlsClientHandshakeFailed;
+    }
+
+    logHandshakeComplete(l, ls);
+    ls->handshake_completed = true;
+    if (! ts->handshake_takeover_enabled)
+    {
+        return tlsclientDrainPendingPlaintext(t, l) ? kTlsClientHandshakeComplete : kTlsClientHandshakeClosed;
+    }
+
+    /* The owner can immediately release TLS, take the unread wire tail or finish the line. */
+    if (! ls->handshake_ready_sent)
+    {
+        ls->handshake_ready_sent = true;
+        ts->handshake_ready(ts->handshake_owner, l);
+        if (! lineIsAlive(l) || ls->tunnel != t)
+            return kTlsClientHandshakeClosed;
+    }
+
+    if (ls->takeover_phase != kTlsClientTakeoverDrain && ls->takeover_phase != kTlsClientTakeoverPassthrough)
+    {
+        LOGW("TlsClient: takeover owner did not begin or complete the negotiated handoff");
+        return kTlsClientHandshakeFailed;
+    }
+    return kTlsClientHandshakeComplete;
+}
+
+static tlsclient_handshake_result_t advanceHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
+{
+    while (true)
+    {
+        const int n     = SSL_connect(ls->ssl);
+        const int error = SSL_get_error(ls->ssl, n);
+        if (error != SSL_ERROR_NONE && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+        {
+            logHandshakeFailure(ls->ssl);
+            return kTlsClientHandshakeFailed;
+        }
+
+        /* Even WANT_READ can produce a flight. A wire callback may finish the
+         * handshake reentrantly before this frame regains control. */
+        if (! tlsclientFlushSslOutput(t, l, ls))
+        {
+            if (! lineIsAlive(l) || ls->tunnel != t || ls->resources_released)
+                return kTlsClientHandshakeClosed;
+            return kTlsClientHandshakeFailed;
+        }
+        if (ls->handshake_completed)
+            return kTlsClientHandshakeComplete;
+        if (SSL_is_init_finished(ls->ssl))
+            return completeHandshake(t, l, ls);
+
+        if (error == SSL_ERROR_WANT_READ)
+            return kTlsClientHandshakeNeedInput;
+        if (error != SSL_ERROR_WANT_WRITE)
+        {
+            LOGW("TlsClient: SSL_connect returned success before the handshake completed");
+            return kTlsClientHandshakeFailed;
+        }
+    }
+}
+
+tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf)
+{
+    const tlsclient_tstate_t *ts = tunnelGetState(t);
+    if (! ts->handshake_takeover_enabled)
+    {
+        if (! tlsbufferbioFeed(ls->rbio, buf))
+            return kTlsClientHandshakeFailed;
+        return advanceHandshake(t, l, ls);
+    }
+
+    /* Give BoringSSL one complete record at a time so that any coalesced
+     * post-handshake bytes stay in the stream until the owner takes them. */
+    bufferstreamPush(&ls->takeover_stream, buf);
+    while (true)
+    {
+        sbuf_t *record  = NULL;
+        bool    invalid = false;
+        if (! tlsclientTakeoverTryReadRecord(ls, &record, &invalid))
+            return invalid ? kTlsClientHandshakeFailed : kTlsClientHandshakeNeedInput;
+        if (! tlsbufferbioFeed(ls->rbio, record))
+            return kTlsClientHandshakeFailed;
+
+        const tlsclient_handshake_result_t result = advanceHandshake(t, l, ls);
+        if (result != kTlsClientHandshakeNeedInput)
+            return result;
+        if (! tlsclientSslReadBoundaryIsClean(ls))
+        {
+            LOGW("TlsClient: takeover handshake record left unread ciphertext in BoringSSL");
+            return kTlsClientHandshakeFailed;
+        }
+    }
+}

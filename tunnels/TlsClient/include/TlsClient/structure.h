@@ -150,6 +150,17 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void tlsclientTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void tlsclientTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
+typedef enum tlsclient_handshake_result_e
+{
+    kTlsClientHandshakeNeedInput,
+    kTlsClientHandshakeComplete,
+    kTlsClientHandshakeClosed,
+    kTlsClientHandshakeFailed,
+} tlsclient_handshake_result_t;
+
+/* The caller holds a line reference. All results consume the wire buffer. */
+tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf);
+
 bool tlsclientParseAlpnSetting(tlsclient_tstate_t *ts, const cJSON *settings);
 bool tlsclientLinestateInitialize(tlsclient_lstate_t *ls, SSL_CTX *sctx, buffer_pool_t *pool, const uint8_t *alpn_wire,
                                   size_t alpn_wire_len);

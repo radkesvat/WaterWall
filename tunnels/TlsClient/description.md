@@ -678,8 +678,6 @@ SSL/BIO state, submit complete post-handshake records one at a time, discard any
 protocol output generated for messages such as `KeyUpdate`. Only the final completion call releases BoringSSL and enables
 raw pass-through. Ordinary `TlsClient` lines continue using the existing streaming `SSL_read()`/`SSL_write()` path.
 
-When the TLS peer sends `close_notify` or a fatal TLS error occurs, the tunnel destroys its line state and closes both Waterwall directions immediately.
-
 #### Close and shutdown policy
 
 `TlsClient` uses direct transport close semantics. It does not call `SSL_shutdown()`, does not generate a TLS
@@ -693,7 +691,7 @@ The observable policy is:
 
 - upstream normal `Finish`: free TLS state and forward `Finish` only to the next node
 - downstream raw transport `Finish`: free TLS state and forward `Finish` only to the previous node
-- peer `close_notify`: consume it, send no client `close_notify` response, and close both directions immediately
+- an authenticated peer `close_notify` closes both directions immediately without a reply or failure warning
 - fatal TLS, certificate, record, `SSL_write()`, or BIO failure: close every initialized direction immediately
 - TLS 1.2 handshake takeover: release TLS state without closing the underlying line, then continue as raw pass-through
 - TLS 1.3 handshake takeover: retain TLS state during authenticated handoff, process complete post-handshake records,
