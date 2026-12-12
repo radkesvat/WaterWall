@@ -1,0 +1,916 @@
+/*
+ * CTest: waterwall.muxcommon_credit_parent_unit
+ * A real worker loop and pooled lines drive the shared engine in client
+ * orientation. The previous neighbor owns each application line. The fake
+ * carrier captures ordered output and can return frames synchronously. A
+ * wrapped monotonic clock drives real timer dispatch without sleeping.
+ *
+ * Check protected credit, fixed and adaptive working windows, first-frame
+ * boundaries, terminal lifetimes, sparse progress and timeout. No socket timing
+ * or host throughput assumptions enter these checks.
+ */
+#include "MuxCommon/credit/parent.h"
+#include "MuxCommon/credit/wire.h"
+#include "MuxCommon/mux_limits.h"
+
+#include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/protocols/splice_source.h"
+
+enum
+{
+    kFloor      = 16U * 1024U,
+    kWindow     = 1024U * 1024U,
+    kPadding    = 32,
+    kLocalSlots = 4,
+};
+
+typedef struct
+{
+    mux_cid_t        cid;
+    mux_child_flow_t flow;
+    buffer_queue_t   queue;
+} app_state_t;
+
+typedef struct
+{
+    twf_worker_env_t     env;
+    twf_trace_t          trace;
+    tunnel_t            *owner, *mux, *carrier;
+    line_t              *parent;
+    line_t              *app[kLocalSlots + 1];
+    size_t               sent[kLocalSlots + 1], observed[kLocalSlots + 1], delivered;
+    mux_credit_worker_t  worker;
+    mux_credit_parent_t *credit;
+    mux_credit_params_t  local;
+    mux_parent_output_t  output;
+    splice_stream_t     *stream, *capture;
+    buffer_budget_t      inbound;
+    mux_pressure_t       pressure;
+    node_t               node;
+    unsigned             close_depth;
+    bool                 reply, pause_in_sink, expect_loss;
+} engine_fixture_t;
+
+static engine_fixture_t   f;
+static unsigned long long now_us;
+
+unsigned long long __wrap_getHRTimeUs(void);
+unsigned long long __wrap_getHRTimeUs(void)
+{
+    return now_us;
+}
+
+static void advanceClock(uint32_t ms)
+{
+    now_us += (uint64_t) ms * 1000;
+    twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not run the mux deadline");
+}
+
+static sbuf_t *makeBuffer(uint32_t bytes)
+{
+    sbuf_t *buf = bufferpoolGetBestFit(f.env.pool, bytes, kPadding);
+    sbufSetLength(buf, bytes);
+    return buf;
+}
+
+static void receiveFrame(mux_cid_t cid, uint8_t flag, uint32_t value)
+{
+    const uint32_t bytes = flag == kMuxFlagData ? value : flag == kMuxFlagRelease ? kMuxReleaseLength : 0;
+    sbuf_t        *buf   = makeBuffer(bytes);
+    if (flag == kMuxFlagRelease)
+        muxEncodeRelease(sbufGetMutablePtr(buf), value);
+    else if (bytes != 0)
+        memorySet(sbufGetMutablePtr(buf), 0x7b, bytes);
+    muxMakeMuxFrame(buf, cid, flag);
+    muxCreditReceive(f.credit, buf);
+}
+
+static void captureCarrier(tunnel_t *t, line_t *parent, sbuf_t *buf)
+{
+    twfRequire(t == f.carrier && parent == f.parent && ! f.output.transport_paused,
+               "carrier callback ignored transport pressure or used a different line");
+    twfRequire(splicestreamPush(f.capture, buf), "capture refused outgoing wire bytes");
+    if (f.reply)
+    {
+        f.reply = false;
+        // Both replies are legal during the first DATA handoff, before send returns.
+        receiveFrame(1, kMuxFlagRelease, 1);
+        receiveFrame(1, kMuxFlagData, 3);
+    }
+}
+
+static uint8_t pattern(mux_cid_t cid, size_t offset)
+{
+    return (uint8_t) (cid + 97U * offset + (offset >> 8));
+}
+
+static void produce(mux_cid_t cid, uint32_t bytes)
+{
+    twfRequire(f.app[cid] != NULL, "test attempted a late send on a retired line");
+    sbuf_t *buf = makeBuffer(bytes);
+    for (uint32_t i = 0; i < bytes; ++i)
+        sbufGetMutablePtr(buf)[i] = pattern(cid, f.sent[cid] + i);
+    f.sent[cid] += bytes;
+    muxCreditSend(f.credit, cid, buf);
+}
+
+static void expectFrame(mux_cid_t cid, uint8_t flag, uint32_t value)
+{
+    mux_frame_t frame;
+    twfRequire(muxPeekFrameHeader(f.capture, &frame) == kMuxPeekReady && muxCreditFrameValid(&frame),
+               "missing or malformed output frame");
+    twfRequireEqualU32(frame.cid, cid, "carrier output reached the wrong CID");
+    twfRequireEqualU32(frame.flags, flag, "frame order changed");
+    if (flag != kMuxFlagData)
+    {
+        uint64_t released = 0;
+        twfRequire(muxReadCreditControl(f.capture, &frame, &released) && released == value,
+                   "incomplete control or incorrect cumulative offset");
+        return;
+    }
+    twfRequireEqualU32(frame.length, value, "DATA split at the wrong offset");
+    twfRequire(splicestreamBodyBytes(f.capture) >= value, "carrier received a partial DATA frame");
+    sbuf_t *body = splicestreamMoveFrame(f.capture, NULL, value);
+    for (uint32_t i = 0; i < value; ++i)
+        twfRequire(sbufGetRawPtr(body)[i] == pattern(cid, f.observed[cid] + i), "corrupted or repeated DATA");
+    f.observed[cid] += value;
+    bufferpoolReuseBuffer(f.env.pool, body);
+}
+
+static void expectQuiet(void)
+{
+    twfRequire(splicestreamLength(f.capture) == 0, "unexpected wire bytes");
+}
+
+static void sink(tunnel_t *t, line_t *child, sbuf_t *buf)
+{
+    twfRequire(t == f.owner && child == f.app[1], "payload reached a different child");
+    const size_t bytes = sbufGetLength(buf);
+    twfRequire(bytes && ! sbufIsSplice(buf), "ordinary input delivered an empty or pipe-backed body");
+    for (size_t i = 0; i < bytes; ++i)
+        twfRequire(sbufGetRawPtr(buf)[i] == 0x7b, "blocked delivery changed the payload");
+    f.delivered += bytes;
+    lineReuseBuffer(child, buf);
+    if (f.pause_in_sink)
+    {
+        f.pause_in_sink = false;
+        muxCreditSetPaused(f.credit, 1, true);
+    }
+}
+
+static void ownerFinish(tunnel_t *t, line_t *child)
+{
+    twfRequire(t == f.owner, "peer Finish went to the wrong side");
+    twfRequireLineStateZeroed(child, f.mux, "owner-facing Finish preceded application detach");
+    lineDestroy(child);
+}
+
+static void detach(line_t *child, bool notify_owner)
+{
+    app_state_t    *state = lineGetState(child, f.mux);
+    const mux_cid_t cid   = state->cid;
+    twfRequire(cid && f.app[cid] == child, "double child close");
+    muxCreditDetach(f.credit, cid, notify_owner);
+    f.app[cid] = NULL;
+    bufferqueueDestroy(&state->queue);
+    lineZeroState(state, sizeof(*state));
+    if (notify_owner)
+        tunnelPrevDownStreamFinish(f.mux, child);
+    muxCreditPump(f.credit);
+}
+
+static void peerClose(tunnel_t *t, line_t *child)
+{
+    twfRequire(t == f.mux, "wrong mux notified the application");
+    detach(child, true);
+}
+
+static void localFinish(mux_cid_t cid)
+{
+    line_t *child = f.app[cid];
+    lineRef(child);
+    detach(child, false);
+    twfRequire(lineIsAlive(child), "local Finish was reflected to the owner");
+    lineDestroy(child);
+    twfRequire(! lineIsAlive(child), "application death waited for protocol credit");
+    twfRequireLineStateZeroed(child, f.mux, "detached session kept application state");
+    twfRequireOwnedLineReclaimed(child, "application Finish");
+}
+
+static void loseParent(tunnel_t *t, line_t *parent, bool notify)
+{
+    twfRequire(t == f.mux && parent == f.parent && notify && f.expect_loss, "unexpected parent loss");
+    f.expect_loss = false;
+    muxCreditDestroy(f.credit);
+    f.credit = NULL;
+    lineDestroy(parent);
+    f.parent = NULL;
+}
+
+static void setupWithWindow(bool adaptive)
+{
+    memoryZero(&f, sizeof(f));
+    now_us = 1000000000;
+    twfWorkerEnvSetup(&f.env, 128U * 1024U, kPadding);
+    f.node.required_padding_left = 2 * kMuxFrameLength;
+    f.mux                        = tunnelCreate(&f.node, 0, sizeof(app_state_t));
+    twfRequire(f.mux != NULL, "mux fixture tunnel allocation failed");
+    f.owner               = twfCreatePrevTunnel(&f.trace);
+    f.carrier             = twfCreateNextTunnel(&f.trace);
+    f.owner->fnPayloadD   = sink;
+    f.owner->fnFinD       = ownerFinish;
+    f.carrier->fnPayloadU = captureCarrier;
+    tunnelBind(f.owner, f.mux);
+    tunnelBind(f.mux, f.carrier);
+    f.mux->chain                      = tunnelchainCreate(1);
+    f.mux->chain->sum_line_state_size = f.mux->lstate_size;
+    f.mux->chain->sum_padding_left    = kPadding;
+    tunnelchainFinalize(f.mux->chain);
+    f.parent  = lineCreate(f.mux->chain->line_pools, 0);
+    f.stream  = splicestreamCreate(f.env.pool, kMuxFrameLength);
+    f.capture = splicestreamCreate(f.env.pool, kMuxFrameLength);
+    twfRequire(f.stream && f.capture, "mux fixture stream allocation failed");
+    bufferqueueInitEmpty(&f.output.pending);
+    bufferbudgetInit(&f.inbound, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
+    const mux_credit_config_t config = {
+        .worker           = &f.worker,
+        .output           = &f.output,
+        .stream           = f.stream,
+        .pressure         = &f.pressure,
+        .close_depth      = &f.close_depth,
+        .orientation      = kMuxChildrenTowardPrev,
+        .slots            = kLocalSlots,
+        .child_limit      = 4U * kWindow,
+        .parent_limit     = 8U * kWindow,
+        .resume_threshold = kFloor,
+        .write_limit      = kMuxDefaultParentWriteLimit,
+        .adaptive_window  = adaptive,
+        .close            = peerClose,
+        .loss             = loseParent,
+    };
+    f.credit = muxCreditCreate(f.mux, f.parent, &config);
+    twfRequire(f.credit != NULL, "engine refused local geometry");
+    muxCreditStart(f.credit);
+    twfRequire(muxReadCreditPreface(f.capture, &f.local) == kMuxPeekReady && muxCreditValidate(&f.local) &&
+                   f.local.slots == kLocalSlots && ! muxCreditReady(f.credit),
+               "missing initial offer or premature readiness");
+    expectQuiet();
+}
+
+static void setup(void)
+{
+    setupWithWindow(false);
+}
+
+static void negotiateWindow(uint32_t slots, uint32_t child)
+{
+    const mux_credit_params_t peer = {slots, kFloor, child, child + (slots - 1U) * kFloor};
+    uint8_t                   wire[kMuxCreditPrefaceLength];
+    muxEncodeCreditPreface(wire, &peer);
+    for (size_t i = 0; i < sizeof(wire); ++i)
+    {
+        twfRequire(! muxCreditReady(f.credit), "accepted an incomplete offer");
+        expectQuiet();
+        sbuf_t *part = makeBuffer(1);
+        sbufWriteUI8(part, wire[i]);
+        muxCreditReceive(f.credit, part);
+    }
+    twfRequire(muxCreditReady(f.credit), "complete peer preface did not open the carrier");
+}
+
+static void negotiate(uint32_t slots)
+{
+    negotiateWindow(slots, kWindow);
+}
+
+static app_state_t *attach(mux_cid_t cid)
+{
+    twfRequire(muxCreditCanAttach(f.credit), "available slot was not selectable");
+    line_t *child      = lineCreate(f.mux->chain->line_pools, 0);
+    f.app[cid]         = child;
+    app_state_t *state = lineGetState(child, f.mux);
+    state->cid         = cid;
+    bufferqueueInitEmpty(&state->queue);
+    bufferqueueAttachBudget(&state->queue, &f.inbound);
+    muxCreditAttach(f.credit, cid, child, &state->flow, &state->queue);
+    muxChildFlowSync(f.mux, child, &state->flow, true, false, kMuxChildrenTowardPrev);
+    return state;
+}
+
+static void teardown(void)
+{
+    expectQuiet();
+    twfRequire(! f.expect_loss && f.output.charge == 0 && bufferbudgetGetUsage(&f.inbound).charge == 0,
+               "parent retained queued work or missed the expected loss");
+    if (f.credit)
+    {
+        twfRequire(muxCreditCount(f.credit) == 0, "wire session survived both DONEs");
+        muxCreditDestroy(f.credit);
+        lineDestroy(f.parent);
+    }
+    muxCreditQuiesce(&f.worker);
+    twfRequire(! f.worker.parents && ! f.worker.due && ! f.worker.timer, "engine left a worker callback armed");
+    muxParentOutputDestroy(&f.output, f.env.pool);
+    splicestreamDestroy(f.stream);
+    splicestreamDestroy(f.capture);
+    tunnelchainDestroy(f.mux->chain);
+    tunnelDestroy(f.carrier);
+    tunnelDestroy(f.mux);
+    tunnelDestroy(f.owner);
+    twfWorkerEnvTeardown(&f.env);
+}
+
+static void completeClose(mux_cid_t cid)
+{
+    expectFrame(cid, kMuxFlagClose, 0);
+    uint32_t before = muxCreditCount(f.credit);
+    receiveFrame(cid, kMuxFlagClose, 0);
+    expectFrame(cid, kMuxFlagDone, 0);
+    twfRequire(muxCreditCount(f.credit) == before, "slot freed before peer DONE");
+    receiveFrame(cid, kMuxFlagDone, 0);
+    twfRequire(muxCreditCount(f.credit) == before - 1U, "peer DONE failed to free exactly one slot");
+}
+
+static void testProtectedOpenings(void)
+{
+    for (uint32_t gap = 1; gap <= 16; ++gap)
+    {
+        setup();
+        app_state_t *bulk = attach(1);
+        produce(1, kWindow - gap);
+        twfRequire(bulk->flow.source_pause_notified, "producer stayed writable before negotiation");
+        negotiate(3);
+        expectFrame(1, kMuxFlagOpen, 0);
+        expectFrame(1, kMuxFlagData, kWindow - gap);
+        app_state_t *large = attach(2);
+        attach(3);
+        twfRequire(! muxCreditCanAttach(f.credit), "peer's smaller slot count was ignored");
+        produce(2, kFloor + 32);
+        twfRequire(large->flow.source_pause_notified, "unsent first frame did not stop its producer");
+        // Even a single byte here would starve the oldest opening at the
+        // exact-fit update below. CID 3 must still be able to use its floor.
+        produce(1, 1);
+        expectQuiet();
+        produce(3, kFloor);
+        expectFrame(3, kMuxFlagOpen, 0);
+        expectFrame(3, kMuxFlagData, kFloor);
+        // Return just short of the entire first frame twice. The second update is a duplicate.
+        receiveFrame(1, kMuxFlagRelease, 31 - gap);
+        receiveFrame(1, kMuxFlagRelease, 31 - gap);
+        expectQuiet();
+        receiveFrame(1, kMuxFlagRelease, 32 - gap);
+        expectFrame(2, kMuxFlagOpen, 0);
+        expectFrame(2, kMuxFlagData, kFloor + 32);
+
+        // Only DONE refunds CID 2's 32 shared bytes. Reuse its slot with a fresh CID.
+        localFinish(2);
+        twfRequire(! muxCreditCanAttach(f.credit), "application detachment released a closing slot");
+        completeClose(2);
+        expectFrame(1, kMuxFlagData, 1);
+        attach(4);
+        produce(4, kFloor + 31);
+        expectFrame(4, kMuxFlagOpen, 0);
+        expectFrame(4, kMuxFlagData, kFloor + 31);
+        for (mux_cid_t cid = 1; cid <= 4; ++cid)
+            if (f.app[cid])
+            {
+                localFinish(cid);
+                completeClose(cid);
+            }
+        teardown();
+    }
+}
+
+#if WW_HAVE_SPLICE
+static void testSplitSplice(void)
+{
+    setup();
+    negotiate(1);
+    attach(1);
+    produce(1, kWindow - 11);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow - 11);
+
+    // The first credit-limited transfer takes a resident prefix and eight
+    // pipe bytes. Only the pipe suffix survives application Finish.
+    uint8_t bytes[4096];
+    for (size_t i = 0; i < sizeof(bytes); ++i)
+        bytes[i] = pattern(1, f.sent[1] + i);
+    const uint32_t body = sizeof(bytes) - 3;
+    sbuf_t        *buf  = testSpliceSourceBuffer(kPadding, body);
+    twfRequire(write(sbufSpliceMetadata(buf).pipefd[1], bytes + 3, body) == body,
+               "could not populate the private input pipe");
+    buf->capacity = buf->initial_headroom + body;
+    sbufSetLength(buf, body);
+    memoryCopy(sbufShiftLeft(buf, 3), bytes, 3);
+    muxCreditSend(f.credit, 1, buf);
+    expectFrame(1, kMuxFlagData, 11);
+    localFinish(1);
+    expectQuiet();
+    receiveFrame(1, kMuxFlagRelease, kWindow);
+    expectFrame(1, kMuxFlagData, sizeof(bytes) - 11);
+    completeClose(1);
+    teardown();
+}
+#endif
+
+static void testIndependentFinish(void)
+{
+    setup();
+    negotiate(1);
+    app_state_t *app = attach(1);
+    produce(1, kWindow + 37);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow);
+    twfRequire(app->flow.source_pause_notified, "staged suffix did not stop the source");
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagRelease, 37);
+    expectQuiet();
+    twfRequire(app->flow.source_pause_notified, "RELEASE cleared peer pressure");
+    receiveFrame(1, kMuxFlagFlowResume, 0);
+    expectFrame(1, kMuxFlagData, 37);
+    produce(1, 83); // A final callback after advisory Pause remains ordered.
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagFlowResume, 0);
+    expectQuiet();
+    localFinish(1);
+    twfRequire(! muxCreditCanAttach(f.credit), "closing slot disappeared with its application line");
+    expectQuiet();
+    receiveFrame(1, kMuxFlagRelease, 37 + 83);
+    expectFrame(1, kMuxFlagData, 83);
+    completeClose(1);
+    attach(2);
+    localFinish(2);
+    expectFrame(2, kMuxFlagOpen, 0);
+    completeClose(2);
+    teardown();
+}
+
+static void testBothWritersPausedAtFinish(void)
+{
+    setup();
+    negotiate(1);
+    attach(1);
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    muxCreditSetPaused(f.credit, 1, true);
+    expectFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagData, 5);
+    produce(1, 17);
+    localFinish(1);
+    // Both endpoints can have unsent suffixes when their applications
+    // disappear. Each must release its own brake so the peer can drain.
+    expectFrame(1, kMuxFlagFlowResume, 0);
+    expectFrame(1, kMuxFlagRelease, 5);
+    expectQuiet();
+    receiveFrame(1, kMuxFlagFlowResume, 0);
+    expectFrame(1, kMuxFlagData, 17);
+    completeClose(1);
+    teardown();
+}
+
+static void testSharedWakeWithoutSuffix(void)
+{
+    setup();
+    negotiate(2);
+    attach(1);
+    app_state_t *second = attach(2);
+    produce(1, kWindow - 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow - 1);
+    produce(2, kFloor + 1);
+    expectFrame(2, kMuxFlagOpen, 0);
+    expectFrame(2, kMuxFlagData, kFloor + 1);
+    twfRequire(second->flow.source_pause_notified, "last shared byte did not hold the writer");
+    receiveFrame(1, kMuxFlagRelease, 1);
+    twfRequire(! second->flow.source_pause_notified, "sibling release stranded a writer with no staged bytes");
+    localFinish(1);
+    completeClose(1);
+    localFinish(2);
+    completeClose(2);
+    teardown();
+}
+
+// Window boundaries constrain the sum of emitted body lengths. Scheduling
+// may choose smaller frames under contention.
+static void expectDataBytes(mux_cid_t cid, uint32_t bytes)
+{
+    while (bytes)
+    {
+        mux_frame_t frame;
+        twfRequire(muxPeekFrameHeader(f.capture, &frame) == kMuxPeekReady && frame.length && frame.length <= bytes,
+                   "sender stopped short of its window or exceeded the expected credit");
+        expectFrame(cid, kMuxFlagData, frame.length);
+        bytes -= frame.length;
+    }
+    expectQuiet();
+}
+
+static void testFixedWindow(void)
+{
+    setup();
+    negotiateWindow(1, 16 * kWindow);
+    app_state_t *app = attach(1);
+    produce(1, 6 * kWindow + 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectDataBytes(1, 6 * kWindow + 1);
+    twfRequire(! app->flow.source_pause_notified, "default sender used the adaptive starting window");
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testAdaptiveWindow(void)
+{
+    const uint32_t initial = 4 * kWindow;
+    const uint32_t half    = initial / 2;
+    for (unsigned paused = 0; paused <= 1; ++paused)
+    {
+        setupWithWindow(true);
+        negotiateWindow(1, 16 * kWindow);
+        app_state_t *app = attach(1);
+        produce(1, initial + half + 1);
+        expectFrame(1, kMuxFlagOpen, 0);
+        expectDataBytes(1, initial);
+        twfRequire(app->flow.source_pause_notified, "adaptive window failed to stop a backlogged producer");
+        if (paused)
+            receiveFrame(1, kMuxFlagFlowPause, 0);
+        advanceClock(10);
+        receiveFrame(1, kMuxFlagRelease, half);
+        if (paused)
+        {
+            expectQuiet();
+            receiveFrame(1, kMuxFlagFlowResume, 0);
+            // Only the released bytes fit. The peer pause prevented growth.
+            expectDataBytes(1, half);
+        }
+        else
+        {
+            // All queued bytes now fit. Fill the new window to exactly 8 MiB
+            // of debt, leaving the same one-byte suffix as the paused case.
+            expectDataBytes(1, half + 1);
+            twfRequire(! app->flow.source_pause_notified, "timely progress did not release the expanded window");
+            produce(1, initial);
+            expectDataBytes(1, initial - 1);
+        }
+        receiveFrame(1, kMuxFlagRelease, half);
+        expectQuiet();
+        twfRequire(app->flow.source_pause_notified, "duplicate progress granted a second window increase");
+        receiveFrame(1, kMuxFlagRelease, half + 1);
+        expectDataBytes(1, 1);
+        twfRequire(app->flow.source_pause_notified, "full window resumed the source after the suffix drained");
+        receiveFrame(1, kMuxFlagRelease, half + 2);
+        twfRequire(! app->flow.source_pause_notified, "available credit left the producer paused");
+        localFinish(1);
+        completeClose(1);
+        teardown();
+    }
+}
+
+static void testAdaptiveLatePayload(void)
+{
+    setupWithWindow(true);
+    negotiateWindow(1, 16 * kWindow);
+    app_state_t *app = attach(1);
+    produce(1, 4 * kWindow);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectDataBytes(1, 4 * kWindow);
+    twfRequire(app->flow.source_pause_notified, "exact window fill did not pause the writer");
+    // A prior read can complete after the advisory Pause. A single
+    // coalesced release must see the queued demand before starting a new round.
+    produce(1, 3 * kWindow);
+    expectQuiet();
+    advanceClock(5);
+    receiveFrame(1, kMuxFlagRelease, 2 * kWindow);
+    expectDataBytes(1, 3 * kWindow);
+    twfRequire(! app->flow.source_pause_notified, "staged demand after an exact fit did not grow the window");
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testAdaptivePauseAndResume(void)
+{
+    setupWithWindow(true);
+    negotiateWindow(1, 16 * kWindow);
+    app_state_t *app = attach(1);
+    produce(1, 6 * kWindow);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectDataBytes(1, 4 * kWindow);
+    receiveFrame(1, kMuxFlagRelease, 2 * kWindow);
+    expectDataBytes(1, 2 * kWindow);
+    produce(1, 2 * kWindow);
+    expectDataBytes(1, 2 * kWindow);
+    // Six MiB outstanding. A duplicate Pause must not count as a second
+    // stall. The next distinct one halves W to four MiB without a refund.
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagFlowResume, 0);
+    twfRequire(! app->flow.source_pause_notified, "duplicate peer Pause shrank the working window");
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagFlowResume, 0);
+    twfRequire(app->flow.source_pause_notified, "peer Resume bypassed outstanding debt after shrink");
+    produce(1, 1);
+    receiveFrame(1, kMuxFlagRelease, 4 * kWindow);
+    expectQuiet();
+    receiveFrame(1, kMuxFlagRelease, 4 * kWindow + 1);
+    expectDataBytes(1, 1);
+    twfRequire(app->flow.source_pause_notified, "consuming the only free byte resumed the producer");
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testAdaptiveIdleRestart(void)
+{
+    const uint32_t burst = 4 * kWindow + 1;
+    setupWithWindow(true);
+    attach(1);
+    produce(1, burst); // Attached before the peer's offer was known.
+    negotiateWindow(1, 16 * kWindow);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectDataBytes(1, burst - 1);
+    receiveFrame(1, kMuxFlagRelease, 2 * kWindow);
+    expectDataBytes(1, 1);
+    receiveFrame(1, kMuxFlagRelease, burst);
+    advanceClock(29999);
+    produce(1, burst);
+    expectDataBytes(1, burst);
+    receiveFrame(1, kMuxFlagRelease, 2 * burst);
+    advanceClock(20000);
+    receiveFrame(1, kMuxFlagRelease, 2 * burst); // A duplicate cannot refresh idle time.
+    advanceClock(10000);
+    produce(1, burst);
+    expectDataBytes(1, burst - 1);
+    receiveFrame(1, kMuxFlagRelease, 2 * burst + 1);
+    expectDataBytes(1, 1);
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testAdaptiveSharedWake(void)
+{
+    setupWithWindow(true);
+    negotiateWindow(3, 5 * kWindow);
+    app_state_t *limited = attach(1);
+    attach(2);
+    attach(3);
+    produce(1, 4 * kWindow + 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectDataBytes(1, 4 * kWindow);
+    // Exactly 1 MiB remains shared. CID 2 borrows one byte and CID 3 uses
+    // the rest, leaving CIDs 1 and 3 each with one staged byte.
+    produce(2, kFloor + 1);
+    expectFrame(2, kMuxFlagOpen, 0);
+    expectDataBytes(2, kFloor + 1);
+    produce(3, kFloor + kWindow);
+    expectFrame(3, kMuxFlagOpen, 0);
+    expectDataBytes(3, kFloor + kWindow - 1);
+    // CID 1 needs its own RELEASE. It must neither spend CID 2's returned
+    // shared byte nor prevent CID 3 from observing the return.
+    receiveFrame(2, kMuxFlagRelease, 1);
+    expectDataBytes(3, 1);
+    twfRequire(limited->flow.source_pause_notified, "a sibling's progress cleared the working-window hold");
+    receiveFrame(1, kMuxFlagRelease, 1);
+    expectDataBytes(1, 1);
+    for (mux_cid_t cid = 1; cid <= 3; ++cid)
+    {
+        localFinish(cid);
+        completeClose(cid);
+    }
+    teardown();
+}
+
+static void testReentrantProgress(void)
+{
+    setup();
+    negotiate(1);
+    app_state_t *app = attach(1);
+    f.reply          = true;
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+    twfRequire(f.delivered == 3 && ! f.reply, "synchronous peer DATA did not reach the application");
+    advanceClock(2);
+    expectFrame(1, kMuxFlagRelease, 3);
+    f.pause_in_sink = true;
+    receiveFrame(1, kMuxFlagData, 5);
+    expectFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagData, 42);
+    advanceClock(2);
+    twfRequire(f.delivered == 8 && bufferqueueGetLength(&app->queue) == 42,
+               "paused sink lost or received retained input");
+    expectQuiet();
+    f.output.transport_paused = true;
+    muxCreditSetPaused(f.credit, 1, false);
+    advanceClock(2);
+    expectQuiet();
+    twfRequire(f.delivered == 50, "blocked reverse traffic stopped local delivery");
+    f.output.transport_paused = false;
+    muxCreditPump(f.credit);
+    mux_frame_t next;
+    twfRequire(muxPeekFrameHeader(f.capture, &next) == kMuxPeekReady, "transport Resume stranded feedback");
+    if (next.flags == kMuxFlagFlowResume)
+        expectFrame(1, kMuxFlagFlowResume, 0);
+    expectFrame(1, kMuxFlagRelease, 50);
+    if (next.flags != kMuxFlagFlowResume)
+        expectFrame(1, kMuxFlagFlowResume, 0);
+    localFinish(1);
+    completeClose(1);
+    teardown();
+}
+
+static void testHandshakeExpiry(void)
+{
+    setup();
+    advanceClock(9999);
+    f.expect_loss = true;
+    advanceClock(1);
+    twfRequire(! f.credit && ! f.parent, "silent peer retained a parent indefinitely");
+    teardown();
+}
+
+static void testStagingRefusal(void)
+{
+    setup();
+    negotiate(2);
+    attach(1);
+    attach(2);
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+    receiveFrame(1, kMuxFlagFlowPause, 0);
+    line_t *child = f.app[1];
+    lineRef(child);
+    // Neither the peer hold nor a full staging queue may block a RESET.
+    produce(1, 9 * kWindow);
+    twfRequire(! lineIsAlive(child), "staging overflow left the producer alive");
+    twfRequireOwnedLineReclaimed(child, "staging overflow");
+    expectFrame(1, kMuxFlagReset, 0);
+    produce(2, 3);
+    expectFrame(2, kMuxFlagOpen, 0);
+    expectFrame(2, kMuxFlagData, 3);
+    receiveFrame(1, kMuxFlagClose, 0);
+    expectFrame(1, kMuxFlagDone, 0);
+    receiveFrame(1, kMuxFlagDone, 0);
+    localFinish(2);
+    completeClose(2);
+    teardown();
+}
+
+static void testPeerCloseCancelsStaging(void)
+{
+    setup();
+    negotiate(1);
+    attach(1);
+    produce(1, kWindow + 17);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow);
+    line_t *child = f.app[1];
+    lineRef(child);
+    receiveFrame(1, kMuxFlagClose, 0);
+    twfRequire(! lineIsAlive(child), "peer Close waited for credit for canceled reverse bytes");
+    twfRequireOwnedLineReclaimed(child, "peer Close");
+    expectFrame(1, kMuxFlagClose, 0);
+    expectFrame(1, kMuxFlagDone, 0);
+    // Both terminal markers have crossed. A final in-order RELEASE can
+    // still arrive before peer DONE but must never revive the canceled work.
+    receiveFrame(1, kMuxFlagRelease, kWindow);
+    receiveFrame(1, kMuxFlagDone, 0);
+    teardown();
+}
+
+static void testTerminalExpiry(void)
+{
+    setup();
+    negotiate(1);
+    attach(1);
+    produce(1, kWindow + 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow);
+    localFinish(1);
+    expectQuiet();
+    // No new credit. A drain timeout may cancel staging but cannot
+    // refund outstanding bytes or make another opening selectable.
+    advanceClock(29999);
+    expectQuiet();
+    advanceClock(1);
+    expectFrame(1, kMuxFlagReset, 0);
+    twfRequire(muxCreditCount(f.credit) == 1 && ! muxCreditCanAttach(f.credit),
+               "deadline prematurely refunded a pending session");
+    advanceClock(9999);
+    f.expect_loss = true;
+    advanceClock(1);
+    twfRequire(! f.credit && ! f.parent, "peer silence outlived the terminal grace period");
+    teardown();
+}
+
+static void testConfirmationDuringGrace(void)
+{
+    setup();
+    negotiate(2);
+    attach(1);
+    attach(2);
+    produce(1, kWindow + 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, kWindow);
+    localFinish(1);
+    produce(2, 1);
+    expectFrame(2, kMuxFlagOpen, 0);
+    expectFrame(2, kMuxFlagData, 1);
+
+    advanceClock(30000);
+    expectFrame(1, kMuxFlagReset, 0);
+    advanceClock(9999);
+    receiveFrame(1, kMuxFlagClose, 0);
+    expectFrame(1, kMuxFlagDone, 0);
+    receiveFrame(1, kMuxFlagDone, 0);
+    twfRequire(muxCreditCount(f.credit) == 1, "late confirmation retired a healthy sibling");
+
+    // Cross the original grace deadline. The surviving stream can borrow
+    // all returned credit and complete without replacing its carrier.
+    advanceClock(2);
+    produce(2, kWindow - 1);
+    expectFrame(2, kMuxFlagData, kWindow - 1);
+    localFinish(2);
+    completeClose(2);
+    teardown();
+}
+
+static void testUnpublishedProgress(void)
+{
+    setup();
+    negotiate(1);
+    attach(1);
+    localFinish(1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagClose, 0);
+    // Crossed DATA is deliberately discarded after local Finish. The
+    // carrier blocks every RELEASE, so the sender still owes all of it.
+    f.output.transport_paused = true;
+    for (uint32_t remaining = f.local.child; remaining != 0;)
+    {
+        const uint32_t chunk = min(remaining, (uint32_t) kMuxMaxDataFrameLength);
+        receiveFrame(1, kMuxFlagData, chunk);
+        remaining -= chunk;
+    }
+    expectQuiet();
+    mux_wire_header_t header;
+    muxSetMuxFrameHeader(&header, 1, 1, kMuxFlagData);
+    sbuf_t *declaration = makeBuffer(kMuxFrameLength);
+    sbufWrite(declaration, &header, kMuxFrameLength);
+    f.expect_loss = true;
+    muxCreditReceive(f.credit, declaration);
+    twfRequire(! f.credit && ! f.parent, "over-credit declaration waited for its body or used unpublished progress");
+    teardown();
+}
+
+static void testInvalidProgress(void)
+{
+    for (unsigned decreasing = 0; decreasing < 2; ++decreasing)
+    {
+        setup();
+        negotiate(1);
+        attach(1);
+        produce(1, 3);
+        expectFrame(1, kMuxFlagOpen, 0);
+        expectFrame(1, kMuxFlagData, 3);
+        localFinish(1);
+        expectFrame(1, kMuxFlagClose, 0);
+        receiveFrame(1, kMuxFlagRelease, 2);
+        f.expect_loss = true;
+        receiveFrame(1, kMuxFlagRelease, decreasing ? 1 : 4);
+        twfRequire(! f.credit && ! f.parent, "invalid progress accepted while closing");
+        teardown();
+    }
+}
+
+int main(void)
+{
+    TEST_RUN_CASE(testProtectedOpenings);
+    TEST_RUN_CASE(testIndependentFinish);
+    TEST_RUN_CASE(testSharedWakeWithoutSuffix);
+    TEST_RUN_CASE(testFixedWindow);
+    TEST_RUN_CASE(testAdaptiveWindow);
+    TEST_RUN_CASE(testAdaptiveLatePayload);
+    TEST_RUN_CASE(testAdaptivePauseAndResume);
+    TEST_RUN_CASE(testAdaptiveIdleRestart);
+    TEST_RUN_CASE(testAdaptiveSharedWake);
+    TEST_RUN_CASE(testBothWritersPausedAtFinish);
+#if WW_HAVE_SPLICE
+    TEST_RUN_CASE(testSplitSplice);
+#endif
+    TEST_RUN_CASE(testReentrantProgress);
+    TEST_RUN_CASE(testStagingRefusal);
+    TEST_RUN_CASE(testPeerCloseCancelsStaging);
+    TEST_RUN_CASE(testHandshakeExpiry);
+    TEST_RUN_CASE(testTerminalExpiry);
+    TEST_RUN_CASE(testConfirmationDuringGrace);
+    TEST_RUN_CASE(testUnpublishedProgress);
+    TEST_RUN_CASE(testInvalidProgress);
+    puts("muxcommon_credit_parent_test: all cases passed");
+    return 0;
+}

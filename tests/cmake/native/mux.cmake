@@ -1,5 +1,13 @@
 # Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
 if(TARGET MuxCommon)
+  waterwall_add_native_executable(muxcommon_credit_parent_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_credit_parent_test.c
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES}
+    LIBRARIES MuxCommon ww)
+  target_link_options(muxcommon_credit_parent_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=getHRTimeUs")
+  add_waterwall_unit_test(waterwall.muxcommon_credit_parent_unit muxcommon_credit_parent_test
+    "unit;tunnels;mux;credit;flow;reentrant;lifetime;timers")
+
   waterwall_add_native_executable(muxcommon_credit_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_credit_test.c
     LIBRARIES MuxCommon ww)

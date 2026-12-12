@@ -1,12 +1,16 @@
 add_library(MuxCommon STATIC
     src/mux_child_flow.c
     src/mux_deferred_close.c
+    src/mux_pressure.c
+    src/mux_settings.c
     src/mux_wire.c
 
     src/reactive/encode.c
 
+    src/credit/clock.c
     src/credit/ledger.c
     src/credit/packed.c
+    src/credit/parent.c
     src/credit/wire.c
 )
 

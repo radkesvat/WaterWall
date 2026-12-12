@@ -51,7 +51,7 @@ void muxHoldRemove(mux_hold_list_t *list, mux_child_flow_t *child)
 bool muxChildSourcePaused(const mux_child_flow_t *child, bool child_open)
 {
     assert(child != NULL);
-    return child->peer_flow_paused || child->parent_write_paused || ! child_open;
+    return child->peer_flow_paused || child->parent_write_paused || child->wire_paused || ! child_open;
 }
 
 void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open, bool quiescing,

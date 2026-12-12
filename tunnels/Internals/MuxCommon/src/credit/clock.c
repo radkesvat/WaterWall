@@ -1,0 +1,153 @@
+#include "internal.h"
+
+static void muxWake(void *userdata)
+{
+    // The loop unlinks the embedded wake before dispatch. The pump may free it.
+    muxCreditPump(userdata);
+}
+
+void muxCreditDefer(mux_credit_parent_t *p)
+{
+    if (p->destroyed || p->config.worker->quiesced || wloopDeferPending(&p->wake))
+        return;
+
+    // Closed loop admission leaves accepted work in the parent inventory for Stop.
+    discard wloopDefer(p->loop, &p->wake, muxWake, p);
+}
+
+static void muxRemoveDeadline(mux_credit_parent_t *p)
+{
+    if (p->deadline == 0)
+        return;
+
+    if (p->due_prev != NULL)
+        p->due_prev->due_next = p->due_next;
+    else
+        p->config.worker->due = p->due_next;
+    if (p->due_next != NULL)
+        p->due_next->due_prev = p->due_prev;
+    p->due_prev = NULL;
+    p->due_next = NULL;
+    p->deadline = 0;
+}
+
+static void muxDeadlineExpired(wtimer_t *timer);
+
+static bool muxArmDeadline(mux_credit_worker_t *worker)
+{
+    mux_credit_parent_t *head = worker->due;
+    if (head == NULL)
+    {
+        wtimerDeleteAndClear(&worker->timer);
+        worker->deadline = 0;
+        return true;
+    }
+    if (worker->timer != NULL && worker->deadline == head->deadline)
+        return true;
+
+    const uint64_t now   = muxNow(head);
+    const uint32_t delay = head->deadline <= now ? 1U : (uint32_t) MIN_U64(head->deadline - now, UINT32_MAX);
+    if (worker->timer == NULL)
+    {
+        worker->timer = wtimerAddDeadline(head->loop, muxDeadlineExpired, delay);
+        if (worker->timer == NULL)
+            return false;
+        weventSetUserData(worker->timer, worker);
+    }
+    else if (! wtimerReset(worker->timer, delay))
+        return false;
+
+    worker->deadline = head->deadline;
+    return true;
+}
+
+static void muxDeadlineExpired(wtimer_t *timer)
+{
+    mux_credit_worker_t *worker = weventGetUserdata(timer);
+    assert(worker->timer == timer);
+    // Dispatch owns this expired one-shot. Nested work can arm a fresh one.
+    worker->timer    = NULL;
+    worker->deadline = 0;
+    weventSetUserData(timer, NULL);
+
+    for (unsigned n = 0; n < 64 && ! worker->quiesced; ++n)
+    {
+        mux_credit_parent_t *p = worker->due;
+        if (p == NULL || p->deadline > muxNow(p))
+            break;
+        muxRemoveDeadline(p);
+        // Pump may destroy this parent, remove a sibling or change the next deadline.
+        muxCreditPump(p);
+    }
+    if (! muxArmDeadline(worker))
+        muxCreditDefer(worker->due);
+}
+
+bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
+{
+    mux_credit_worker_t *worker = p->config.worker;
+    if (deadline != 0 && (worker->quiesced || p->destroyed))
+        return false;
+    if (p->deadline == deadline && (deadline == 0 || worker->timer != NULL))
+        return true;
+
+    muxRemoveDeadline(p);
+    if (deadline != 0)
+    {
+        // Keep equal deadlines in submission order, including rearmed parents.
+        mux_credit_parent_t *prev = NULL;
+        mux_credit_parent_t *next = worker->due;
+        while (next != NULL && next->deadline <= deadline)
+        {
+            prev = next;
+            next = next->due_next;
+        }
+        p->deadline = deadline;
+        p->due_prev = prev;
+        p->due_next = next;
+        if (prev != NULL)
+            prev->due_next = p;
+        else
+            worker->due = p;
+        if (next != NULL)
+            next->due_prev = p;
+    }
+    if (muxArmDeadline(worker))
+        return true;
+    muxRemoveDeadline(p);
+    return false;
+}
+
+void muxCreditUnlink(mux_credit_parent_t *p)
+{
+    mux_credit_worker_t *worker = p->config.worker;
+    if (wloopDeferPending(&p->wake))
+        discard wloopDeferCancel(p->loop, &p->wake);
+    muxRemoveDeadline(p);
+    if (p->prev != NULL)
+        p->prev->next = p->next;
+    else
+        worker->parents = p->next;
+    if (p->next != NULL)
+        p->next->prev = p->prev;
+    p->prev = NULL;
+    p->next = NULL;
+
+    if (! muxArmDeadline(worker))
+        muxCreditDefer(worker->due);
+}
+
+void muxCreditQuiesce(mux_credit_worker_t *worker)
+{
+    worker->quiesced = true;
+    wtimerDeleteAndClear(&worker->timer);
+    worker->deadline = 0;
+    // Keep parent ownership intact for the independent client and server drains.
+    for (mux_credit_parent_t *p = worker->parents; p != NULL; p = p->next)
+    {
+        if (wloopDeferPending(&p->wake))
+            discard wloopDeferCancel(p->loop, &p->wake);
+        muxRemoveDeadline(p);
+    }
+    assert(worker->due == NULL);
+}

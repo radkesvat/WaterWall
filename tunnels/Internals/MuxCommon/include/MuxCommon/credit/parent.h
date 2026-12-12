@@ -1,0 +1,73 @@
+#pragma once
+
+#include "MuxCommon/credit/wire.h"
+#include "MuxCommon/mux_child_flow.h"
+#include "MuxCommon/mux_pressure.h"
+
+typedef struct mux_credit_parent_s mux_credit_parent_t;
+
+/* Zero-initialized in each node's worker state. One timer covers the next
+ * batching, negotiation or terminal deadline across this worker's parents. */
+typedef struct mux_credit_worker_s
+{
+    mux_credit_parent_t *parents;
+    mux_credit_parent_t *due;
+    wtimer_t            *timer;
+    uint64_t             deadline;
+    bool                 quiesced;
+} mux_credit_worker_t;
+
+typedef struct mux_credit_config_s
+{
+    mux_credit_worker_t *worker;
+    mux_parent_output_t *output;
+    splice_stream_t     *stream;
+    mux_pressure_t      *pressure;
+    unsigned            *close_depth;
+    mux_orientation_t    orientation;
+    uint32_t             slots, child_limit, resume_threshold, parent_limit, write_limit;
+    bool                 keepalive;
+    bool                 adaptive_window; // Local sender only. The peer always validates against H.
+
+    /* Synchronous wrapper operations. open must call muxCreditAttach before
+     * outward Init. Returning without attaching rejects that Open. close
+     * settles a live association using the wrapper's normal local close
+     * path (including muxCreditDetach and notification to the child). */
+    void (*open)(tunnel_t *, line_t *parent, mux_cid_t);
+    void (*close)(tunnel_t *, line_t *child);
+    void (*loss)(tunnel_t *, line_t *parent, bool notify);
+    void (*activity)(tunnel_t *, line_t *child);               // Optional server idle refresh.
+    void (*pong)(tunnel_t *, line_t *parent, mux_cid_t token); // Optional client acknowledgement.
+    void (*idle)(tunnel_t *, line_t *parent);                  // Optional retirement check after last session.
+} mux_credit_config_t;
+
+/** Check all finalized pool paddings during onPrepare. */
+void muxCreditPrepareConfig(uint32_t slots, uint32_t child_limit, uint32_t parent_limit, uint32_t write_limit);
+
+bool muxCreditValidateConfig(uint32_t slots, uint32_t child_limit, uint32_t parent_limit, uint32_t write_limit,
+                             uint16_t padding);
+mux_credit_parent_t *muxCreditCreate(tunnel_t *t, line_t *parent, const mux_credit_config_t *config);
+void                 muxCreditDestroy(mux_credit_parent_t *credit);
+void                 muxCreditQuiesce(mux_credit_worker_t *worker);
+/* Server only, after its owned children drain. Borrowed carrier lines
+ * can remain until their source's worker stop hook runs. */
+void     muxCreditDrainSessions(mux_credit_worker_t *worker);
+bool     muxCreditReady(const mux_credit_parent_t *credit);
+bool     muxCreditCanAttach(const mux_credit_parent_t *credit);
+uint32_t muxCreditCount(const mux_credit_parent_t *credit);
+
+/* No callbacks. Attach after join before Est/Init. Detach before clearing
+ * the child's state (not needed during parent loss). reset only for local
+ * refusals/expiry. Call muxCreditPump after settling the line. */
+void muxCreditAttach(mux_credit_parent_t *credit, mux_cid_t cid, line_t *child, mux_child_flow_t *flow,
+                     buffer_queue_t *queue);
+void muxCreditDetach(mux_credit_parent_t *credit, mux_cid_t cid, bool reset);
+
+/* Each operation below can close either exact line. Input transfers on all
+ * paths. Start after carrier Init (client) or before Est (server). Parent
+ * Resume clears output.transport_paused then calls muxCreditPump. */
+void muxCreditStart(mux_credit_parent_t *credit);
+void muxCreditPump(mux_credit_parent_t *credit);
+void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
+void muxCreditSend(mux_credit_parent_t *credit, mux_cid_t cid, sbuf_t *buf);
+void muxCreditSetPaused(mux_credit_parent_t *credit, mux_cid_t cid, bool paused);

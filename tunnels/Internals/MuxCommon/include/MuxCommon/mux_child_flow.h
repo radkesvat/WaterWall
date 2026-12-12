@@ -12,6 +12,7 @@ typedef struct mux_child_flow_s
     bool                     peer_flow_paused : 1;      // Peer requested the child's producer pause.
     bool                     parent_write_paused : 1;   // Membership in the parent's local hold FIFO.
     bool                     source_pause_notified : 1; // Last effective state emitted to the producer.
+    bool                     wire_paused : 1;           // Credit Mux negotiation, staged data, credit or terminal hold.
     bool                     source_starting : 1;       // Defer notifications until source Init/Est returns.
 } mux_child_flow_t;
 
