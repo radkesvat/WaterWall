@@ -6,6 +6,7 @@
 #include "buffer_queue.h"
 #include "buffer_pool.h"
 #include "loggers/internal_logger.h"
+#include "splice_buffer.h"
 #include "stc/common.h"
 #include "tunnel.h"
 
@@ -258,6 +259,32 @@ const sbuf_t *bufferqueueFront(const buffer_queue_t *self)
         return NULL;
     }
     return *ww_sbuffer_queue_t_front(&self->q);
+}
+
+size_t bufferqueueBackTailroom(const buffer_queue_t *self)
+{
+    if (ww_sbuffer_queue_t_size(&self->q) == 0)
+        return 0;
+    const sbuf_t *tail = *ww_sbuffer_queue_t_back(&self->q);
+    return sbufIsSplice(tail) ? 0 : sbufGetTailroom(tail);
+}
+
+bool bufferqueueTryAppendToBack(buffer_queue_t *self, sbuf_t *source, size_t bytes)
+{
+    if (bytes == 0)
+        return true;
+    if (bytes > sbufGetLength(source) || bytes > bufferqueueBackTailroom(self) || bytes > SIZE_MAX - self->total_len)
+        return false;
+    if (self->budget != NULL && ! bufferbudgetTryAcquire(self->budget, (buffer_budget_cost_t) {bytes, 0}))
+        return false;
+    sbuf_t *tail = *ww_sbuffer_queue_t_back(&self->q);
+    assert(source != tail);
+    if (sbufIsSplice(source))
+        sbufSpliceReadToBuffer(source, tail, bytes);
+    else
+        sbufMoveTo(tail, source, bytes);
+    self->total_len += bytes;
+    return true;
 }
 
 size_t bufferqueueGetEntryCount(const buffer_queue_t *self)

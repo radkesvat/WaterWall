@@ -177,6 +177,17 @@ sbuf_t *bufferqueuePopFront(buffer_queue_t *self);
  */
 const sbuf_t *bufferqueueFront(const buffer_queue_t *self);
 
+/** Available in-place space in the final ordinary entry. Empty queues and
+ * splice tails have no append space. */
+size_t bufferqueueBackTailroom(const buffer_queue_t *self);
+
+/** Consume a prefix of a distinct, caller-owned ordinary or splice source into
+ * the final ordinary entry. The queue keeps exclusive ownership of the entry.
+ * Logical bytes increase in both queue and budget, with no change in charge.
+ * Insufficient source bytes, tailroom or budget leave both owners unchanged.
+ * The caller still owns source, including when it becomes empty. */
+bool bufferqueueTryAppendToBack(buffer_queue_t *self, sbuf_t *source, size_t bytes);
+
 /**
  * @brief Gets the number of retained entries, including empty buffers.
  *

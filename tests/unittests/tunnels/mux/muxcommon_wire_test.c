@@ -4,7 +4,7 @@
  * topology is implied.
  * Cases: testEveryHeaderFlag, testControlAndClientSequences, testCompleteFrameParsing,
  * testSpliceMuxPaths, testBatchFallbackEquality, testBatchWithRetainedIncoming,
- * testEncodedLengthBoundaries, testQueuedSbufCharge; the driver lists the remaining cases
+ * testEncodedLengthBoundaries, testQueuedSbufCharge, packed retention
  * Checks: Assertion labels include: direct splice test payload is too large; encoded data ends inside a
  * header; encoded data contains too many frames; encoded data ends inside a payload
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -835,6 +835,7 @@ static void testQueueCapacityCharge(buffer_pool_t *pool)
 }
 
 #include "mux_candidate_preparation_cases.h"
+#include "mux_packed_cases.h"
 
 static void testRetainedOutputAccounting(buffer_pool_t *pool)
 {
@@ -1058,7 +1059,11 @@ int main(void)
     testEveryHeaderFlag();
     testControlAndClientSequences(test_pool.pool);
     testCompleteFrameParsing(test_pool.pool);
+    testPackedFragments(test_pool.pool);
+    testPackedFirstFrame(test_pool.pool);
+    testPackedSparseQueues(test_pool.pool);
 #if WW_HAVE_SPLICE
+    testPackedSplice(test_pool.pool);
     testLargeMaterialization(test_pool.pool);
     testMaximumSpliceWrapper(test_pool.pool);
     testMaximumMixedFrame(test_pool.pool, false);
