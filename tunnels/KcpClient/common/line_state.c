@@ -180,8 +180,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     transport->prefer_ordinary_read_u = application->prefer_ordinary_read_u;
     transport->prefer_ordinary_read_d = application->prefer_ordinary_read_d;
     transport->fallback_mode          = application->fallback_mode;
-    if (lineHasCloseLingerReason(application, kLineCloseLingerPeerWriteShutdown))
-        lineRequestCloseLinger(transport, kLineCloseLingerPeerWriteShutdown);
+    if (lineHasPeerWriteShutdown(application))
+        lineMarkPeerWriteShutdown(transport);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(transport), IP_PROTO_UDP);
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
 

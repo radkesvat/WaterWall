@@ -801,7 +801,7 @@ static void fallbackInit(tunnel_t *t, line_t *l)
         if (init_action == 5)
         {
             sendBytes(l, true, "raw local reply\r\n");
-            lineRequestCloseLinger(l, kLineCloseLingerPeerWriteShutdown);
+            lineMarkPeerWriteShutdown(l);
             childEof();
         }
     }
@@ -990,7 +990,7 @@ static void fallbackCases(tunnel_chain_t *chain)
         if (paused)
         {
             require(lineIsAlive(client) && ! received_len, "Init EOF lost paused output");
-            require(lineHasCloseLingerReason(client, kLineCloseLingerPeerWriteShutdown),
+            require(lineHasPeerWriteShutdown(client),
                     "paused client lost the fallback child's confirmed write shutdown");
             httpproxyserverTunnelUpStreamResume(proxy, client);
         }

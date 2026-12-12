@@ -8,9 +8,9 @@ line_t *enetserverCreateApplication(tunnel_t *t, line_t *carrier)
     if (lineIsFallback(carrier))
     {
         lineMarkFallback(service);
-        if (lineHasCloseLingerReason(carrier, kLineCloseLingerPeerWriteShutdown))
+        if (lineHasPeerWriteShutdown(carrier))
         {
-            lineRequestCloseLinger(service, kLineCloseLingerPeerWriteShutdown);
+            lineMarkPeerWriteShutdown(service);
         }
     }
     /* The service carries a reliable stream; the carrier stays UDP. */

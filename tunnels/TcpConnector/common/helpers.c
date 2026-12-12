@@ -43,7 +43,7 @@ void tcpconnectorOnClose(wio_t *io)
 
         if (lineIsFallback(l) && wioHasPeerWriteShutdown(io) && wioGetError(io) == 0)
         {
-            lineRequestCloseLinger(l, kLineCloseLingerPeerWriteShutdown);
+            lineMarkPeerWriteShutdown(l);
         }
 
         local_idle_item_t *idle_item = ls->idle_handle;

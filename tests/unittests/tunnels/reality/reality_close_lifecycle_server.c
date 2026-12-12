@@ -272,7 +272,7 @@ static void serverNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void serverNextInit(tunnel_t *t, line_t *l)
 {
     server_lifecycle_context_t *context = serverContext(t);
-    requireServer(! lineIsFallback(l) && ! lineShouldLingerOnClose(l),
+    requireServer(! lineIsFallback(l) && ! lineHasPeerWriteShutdown(l),
                   "camouflage fallback state reached protected Init");
     serverEvent(context, 'I');
     if (context->pause_on_protected_init)
@@ -895,16 +895,16 @@ static void serverDestinationFallbackInit(tunnel_t *t, line_t *l)
 {
     server_lifecycle_context_t *context = serverContext(t);
     realityserver_lstate_t     *ls      = lineGetState(l, context->reality);
-    requireServer(lineIsFallback(l) && ! lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown) &&
-                      ls->mode == kRealityServerModePending && ls->destination_init_sent,
+    requireServer(lineIsFallback(l) && ! lineHasPeerWriteShutdown(l) && ls->mode == kRealityServerModePending &&
+                      ls->destination_init_sent,
                   "destination Init did not receive initialized fallback state");
     serverEvent(context, 'i');
 }
 
 static void serverFallbackPrevFinish(tunnel_t *t, line_t *l)
 {
-    requireServer(lineShouldLingerOnClose(l) && lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown),
-                  "destination half-close lost its linger request before owner Finish");
+    requireServer(lineHasPeerWriteShutdown(l),
+                  "destination half-close lost its peer write-shutdown marker before owner Finish");
     serverPrevFinish(t, l);
 }
 
@@ -932,7 +932,7 @@ static void testServerDestinationFallbackLifecycle(void)
                           "visitor selection lost destination fallback state");
         }
 
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(fixture.line);
         realityserverTunnelDownStreamFinish(fixture.reality, fixture.line);
         requireServer(! lineIsAlive(fixture.line) && strcmp(fixture.context.events, visitor != 0 ? "iTD" : "iD") == 0,
                       "destination half-close did not finish only toward the owner");
@@ -948,7 +948,7 @@ static void testServerTls12AuthorizationClearsFallback(const reality_v2_record_p
     prepareServerPendingProfile(&fixture, kRealityV2Tls12, profile);
     lineMarkFallback(fixture.line);
     if (peer_shutdown)
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(fixture.line);
     fixture.context.expect_authorization_destination_finish = true;
 
     const uint8_t application = 0x5a;
@@ -964,7 +964,7 @@ static void testServerTls12AuthorizationClearsFallback(const reality_v2_record_p
                   "TLS 1.2 fallback fixture did not authorize");
     realityserver_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
     requireServer(ls->mode == kRealityServerModeAuthorized && ls->destination_up_finished && ls->protected_init_sent &&
-                      ! lineIsFallback(fixture.line) && ! lineShouldLingerOnClose(fixture.line) &&
+                      ! lineIsFallback(fixture.line) && ! lineHasPeerWriteShutdown(fixture.line) &&
                       ! fixture.context.expect_authorization_destination_finish &&
                       strcmp(fixture.context.events, "FIA") == 0,
                   "TLS 1.2 authorization did not retire fallback before protected routing");
@@ -2433,13 +2433,13 @@ static void testServerTls13DestinationCallbacksStaySuppressed(void)
                       fixture.context.cover_downstream_bytes == 0 && strcmp(fixture.context.events, "K") == 0,
                   "destination callbacks escaped while the downstream cutoff was active");
 
-    lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    lineMarkPeerWriteShutdown(fixture.line);
     requireServer(
         realityserverProcessUpstream(fixture.reality,
                                      fixture.line,
                                      buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffConfirm, 1)) &&
             ls->mode == kRealityServerModeAuthorized && ls->protected_init_sent &&
-            ! lineShouldLingerOnClose(fixture.line) && strcmp(fixture.context.events, "KI") == 0,
+            ! lineHasPeerWriteShutdown(fixture.line) && strcmp(fixture.context.events, "KI") == 0,
         "cutoff callback suppression prevented clean authorization");
     const uint8_t protected_application = 0x5a;
     requireServer(realityserverProcessUpstream(fixture.reality,
@@ -2458,7 +2458,7 @@ static void testServerTls13DestinationCallbacksStaySuppressed(void)
 
     prepareServerTls13ReentryFixture(&fixture);
     lineMarkFallback(fixture.line);
-    lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    lineMarkPeerWriteShutdown(fixture.line);
     requireServer(
         realityserverProcessUpstream(fixture.reality,
                                      fixture.line,

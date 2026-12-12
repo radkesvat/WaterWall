@@ -13,8 +13,8 @@ void httpproxyserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
         return;
     }
     hpsRetain(s);
-    if (s->phase == kHpsFallback && lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown))
-        lineRequestCloseLinger(s->client, kLineCloseLingerPeerWriteShutdown);
+    if (s->phase == kHpsFallback && lineHasPeerWriteShutdown(l))
+        lineMarkPeerWriteShutdown(s->client);
     hpsCloseChild(s, true); /* The owned child is logically dead before any client-side continuation. */
     s->child_eof = true;
     if (s->phase == kHpsFallback || s->phase == kHpsRelay)

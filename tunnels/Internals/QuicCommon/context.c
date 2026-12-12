@@ -131,8 +131,8 @@ static void quicCopyContext(line_t *next, line_t *previous, const quic_tstate_t 
     if (lineIsFallback(previous))
     {
         lineMarkFallback(next);
-        if (lineHasCloseLingerReason(previous, kLineCloseLingerPeerWriteShutdown))
-            lineRequestCloseLinger(next, kLineCloseLingerPeerWriteShutdown);
+        if (lineHasPeerWriteShutdown(previous))
+            lineMarkPeerWriteShutdown(next);
     }
     if (linePrefersOrdinaryReadUpstream(previous))
         linePreferOrdinaryReadUpstream(next);

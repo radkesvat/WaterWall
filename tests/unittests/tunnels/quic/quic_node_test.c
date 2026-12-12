@@ -438,7 +438,7 @@ static void checkSplitLineContextAtInit(est_fixture_t *f, line_t *l)
     const address_context_t *copied   = lineGetDestinationAddressContext(l);
     twfRequire(lineGetSourceAddressContext(l)->port == 12345 && copied->port == 443 &&
                    strcmp(copied->domain, "fixture.example") == 0 && copied->domain != original->domain &&
-                   (copied->metadata_flags & kAddressContextDetectedProtocolMask) == kAddressContextProtocolTls,
+                   copied->detected_protocols == kAddressContextProtocolTls,
                "split QUIC line lost endpoint identity or aliased owned domain memory");
     twfRequire(addresscontextDestinationIsPinned(original) && addresscontextIsResolverDns(original),
                "QUIC handoff cleared the borrowed line's resolver metadata");
@@ -472,7 +472,7 @@ static void testSplitLineContexts(void)
             addresscontextDomainSetByString(destination, "fixture.example");
             addresscontextSetPort(destination, 443);
             addresscontextSetOnlyProtocol(destination, client ? IP_PROTO_TCP : IP_PROTO_UDP);
-            destination->metadata_flags = kAddressContextProtocolTls;
+            destination->detected_protocols = kAddressContextProtocolTls;
             addresscontextSetDestinationPinned(destination, true);
             addresscontextSetResolverDns(destination, true);
             lineGetRoutingContext(f.line)->local_listener_port = 8443;
@@ -480,7 +480,7 @@ static void testSplitLineContexts(void)
             lineAddAuthenticatedCredentials(f.line, "fixture-user", "fixture-secret");
             lineMarkFallback(f.line);
             if (peer_shutdown)
-                lineRequestCloseLinger(f.line, kLineCloseLingerPeerWriteShutdown);
+                lineMarkPeerWriteShutdown(f.line);
             linePreferOrdinaryReadUpstream(f.line);
             linePreferOrdinaryReadDownstream(f.line);
             f.on_init = checkSplitLineContextAtInit;
@@ -498,9 +498,9 @@ static void testSplitLineContexts(void)
                            lineIsFallback(owned_line) && linePrefersOrdinaryReadUpstream(owned_line) &&
                            linePrefersOrdinaryReadDownstream(owned_line),
                        "split QUIC line lost routing, authentication, fallback or read-preference context");
-            twfRequire(lineShouldLingerOnClose(owned_line) == peer_shutdown &&
-                           lineShouldLingerOnClose(f.line) == peer_shutdown,
-                       "split QUIC line changed the fallback peer write-shutdown decision");
+            twfRequire(lineHasPeerWriteShutdown(owned_line) == peer_shutdown &&
+                           lineHasPeerWriteShutdown(f.line) == peer_shutdown,
+                       "split QUIC line changed the fallback peer write-shutdown marker");
             abortCarrier(&f);
             destroyQuic(&f);
         }

@@ -113,17 +113,11 @@ typedef void (*TunnelFlowRoutineResume)(tunnel_t *, line_t *line);
 typedef splice_retcode_t (*TunnelFlowRoutineSplice)(tunnel_t *, line_t *line, int pipe_fd, size_t len);
 
 /*
-    tunnel_t is part of the external-node ABI. External node libraries allocate
-    tunnels through tunnelCreate(), assign these public callbacks directly, and
-    access the aligned flexible state through the inline helpers below. Do not
-    move historical members. A new member must occupy proven alignment padding
-    or be introduced as an explicit, versioned ABI break.
-
-    Tunnel is just a doubly linked list, it has its own state, per connection state is stored in line structure
-    which later gets accessed by the chain_index which is fixed.
-
-    node(Create) -> onChain -> [solve -> onSolvedTopology]* -> onIndex -> onPrepare -> onStart -> node(Destroy)
-*/
+ * External nodes use this layout for callbacks and inline state access.
+ * Update the external-node ABI revision for incompatible layout changes.
+ * chain_index selects the bypass bit. lstate_offset locates this tunnel's
+ * byte range in each line.
+ */
 struct tunnel_s
 {
     tunnel_t       *next, *prev;
@@ -132,7 +126,6 @@ struct tunnel_s
     uint32_t        lstate_size;
     uint32_t        lstate_offset;
     uint16_t        chain_index;
-    uint16_t        reserved; // historical alignment padding; do not move or remove
 
     // Take ownership of an upstream payload buffer; onward delivery goes toward next.
     TunnelFlowRoutinePayload fnPayloadU;
@@ -159,12 +152,10 @@ struct tunnel_s
     // Handle a downstream establishment notification; onward notification goes toward prev.
     TunnelFlowRoutineEst fnEstD;
 
-    /*
-        These are lifecycle callbacks in correct order, also check onSolvedTopology at the end.
-    */
-
     // Bind neighbours and insert the tunnel into a chain during topology construction.
     TunnelChainFn onChain;
+    // Optional. Return true after changing topology to request another solve before indexing.
+    TunnelSolvedTopologyFn onSolvedTopology;
     // Assign the chain index and per-line state offset once topology and layer resolution are final.
     TunnelIndexFn onIndex;
     // Prepare chain-dependent resources before onStart begins normal operation.
@@ -184,20 +175,6 @@ struct tunnel_s
     TunnelLifecycleCb onStop;
     // Main thread: free remaining resources and the tunnel instance after callbacks, lines, and references are gone.
     TunnelLifecycleCb onDestroy;
-
-    /*
-     * Optional pre-indexing hook for a tunnel whose runtime orientation or
-     * private topology depends on solved adjacent layer domains. See the
-     * TunnelSolvedTopologyFn contract above. Tunnels that only need to consume
-     * the final solution may do so in onIndex instead.
-     *
-     * This pointer occupies historical alignment padding: state[] remains at
-     * the same cache-line-aligned offset, preserving the external tunnel ABI.
-     * Old external nodes leave it NULL, which is the default no-op behavior.
-     */
-    // After each layer solve, before onIndex: inspect the snapshot; return true exactly when topology changes.
-    // May run repeatedly; changing topology invalidates the current snapshot immediately.
-    TunnelSolvedTopologyFn onSolvedTopology;
 
     node_t                   *node;
     atomic_log_rate_limiter_t transport_refusal_log;
@@ -630,7 +607,7 @@ static inline void tunnelBypassLine(tunnel_t *t, line_t *line)
     assert(currentThreadOwnsWorker(line->wid));
     assert(t->chain_index < kMaxChainLen);
     assert(t->prev != NULL && t->next != NULL);
-    debugAssertZeroBuf(((uint8_t *) line->tunnels_line_state) + t->lstate_offset, t->lstate_size);
+    debugAssertZeroBuf(line->tunnels_line_state + t->lstate_offset, t->lstate_size);
     const uint16_t word = t->chain_index / kTunnelMaskWordBits;
     const uint16_t bit  = t->chain_index % kTunnelMaskWordBits;
     line->active_tunnels_mask[word] &= ~(UINT64_C(1) << bit);

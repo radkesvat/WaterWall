@@ -1,10 +1,6 @@
 #include "line.h"
 #include "line_task_internal.h"
 
-/*
- * Implements worker-thread task scheduling helpers for line-bound callbacks.
- */
-
 #include "loggers/internal_logger.h"
 #include "worker_messages_internal.h"
 
@@ -109,11 +105,6 @@ void lineAddAuthenticatedCredentials(line_t *const line, const char *username, c
     lineAddAuthEntry(line, NULL, false, username, password);
 }
 
-void lineSetAuthenticatedCredentials(line_t *const line, const char *username, const char *password)
-{
-    lineAddAuthenticatedCredentials(line, username, password);
-}
-
 void lineCopyUsers(line_t *const dest, const line_t *const src)
 {
     assert(dest != NULL);
@@ -191,7 +182,7 @@ void lineClearUsers(line_t *const line)
     line->user_count = 0;
 }
 
-void lineUnRefInternal(line_t *l)
+void lineUnref(line_t *l)
 {
     /*
      * Reference-count publication is the lifetime edge for a line.  In
@@ -205,7 +196,7 @@ void lineUnRefInternal(line_t *l)
     assert(previous != 0);
     if (UNLIKELY(previous == 0))
     {
-        LOGF("lineUnRefInternal: line reference count underflow");
+        LOGF("lineUnref: line reference count underflow");
         abortProgramNow(1);
     }
     if (previous > 1)
@@ -215,7 +206,7 @@ void lineUnRefInternal(line_t *l)
     assert(! l->alive);
     if (UNLIKELY(l->alive))
     {
-        LOGF("lineUnRefInternal: line reclaimed while still logically alive");
+        LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
 
@@ -223,7 +214,7 @@ void lineUnRefInternal(line_t *l)
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    debugAssertZeroBuf(&l->tunnels_line_state[0], genericpoolGetItemSize(provenance_pool) - sizeof(line_t));
+    debugAssertZeroBuf(l->tunnels_line_state, genericpoolGetItemSize(provenance_pool) - sizeof(line_t));
 
     addresscontextReset(&l->routing_context.src_ctx);
     addresscontextReset(&l->routing_context.dest_ctx);

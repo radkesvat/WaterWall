@@ -149,7 +149,7 @@ static void testClientStartupPressure(void)
 
     ownerFinish(&f, f.line);
     twfRequire(f.up_finish_count == 1 && f.down_finish_count == 0 && resumes == 0 && f.up_len == 1537 &&
-                   ! lineShouldLingerOnClose(f.line),
+                   ! lineHasPeerWriteShutdown(f.line),
                "explicit Finish did not cancel the retained tail");
     destroyFixture(&f, &metadata);
 }
@@ -366,7 +366,7 @@ static void testClientApplicationPause(void)
     twfRequire(resumes == 2 && f->down_len == sizeof(reply) && memcmp(f->down, reply, sizeof(reply)) == 0,
                "client failed to release the remaining decoded bytes in order");
     ownerFinish(f, f->line);
-    twfRequire(f->up_finish_count == 1 && f->down_finish_count == 0 && ! lineShouldLingerOnClose(f->line),
+    twfRequire(f->up_finish_count == 1 && f->down_finish_count == 0 && ! lineHasPeerWriteShutdown(f->line),
                "client application Finish must close only the carrier using its ordinary policy");
     rtmpSessionDestroy(fixture.peer);
     destroyFixture(f, &metadata);
@@ -432,7 +432,7 @@ static void testServerSynchronousBackend(void)
     startServer(&startup, &metadata);
     est_fixture_t *f = &startup.flow;
     tunnelDownStreamFin(f->node, f->line);
-    twfRequire(f->down_finish_count == 1 && f->up_finish_count == 0 && ! lineShouldLingerOnClose(f->line),
+    twfRequire(f->down_finish_count == 1 && f->up_finish_count == 0 && ! lineHasPeerWriteShutdown(f->line),
                "server application Finish must close only the carrier using its ordinary policy");
     rtmpSessionDestroy(startup.peer);
     destroyFixture(f, &metadata);
@@ -518,7 +518,7 @@ static void testServerSendDeadline(void)
     twfRequire(lineIsAlive(f->line), "send deadline expired early");
     now_us += UINT64_C(15001000);
     discard wloopProcessEvents(f->env.loop, 0);
-    twfRequire(! lineIsAlive(f->line) && ! lineShouldLingerOnClose(f->line) && f->up_finish_count == 1 &&
+    twfRequire(! lineIsAlive(f->line) && ! lineHasPeerWriteShutdown(f->line) && f->up_finish_count == 1 &&
                    f->down_finish_count == 1,
                "stalled send did not cancel exactly once at the original deadline");
     rtmpSessionDestroy(startup.peer);

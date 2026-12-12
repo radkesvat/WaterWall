@@ -310,9 +310,9 @@ static void copyServiceContext(line_t *service, line_t *carrier)
     if (lineIsFallback(carrier))
     {
         lineMarkFallback(service);
-        if (lineHasCloseLingerReason(carrier, kLineCloseLingerPeerWriteShutdown))
+        if (lineHasPeerWriteShutdown(carrier))
         {
-            lineRequestCloseLinger(service, kLineCloseLingerPeerWriteShutdown);
+            lineMarkPeerWriteShutdown(service);
         }
     }
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(service), IP_PROTO_TCP);

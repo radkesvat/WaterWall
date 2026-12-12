@@ -447,15 +447,14 @@ static void checkMetadata(line_t *copy, line_t *original, bool udp)
             "split line changed the original destination flags");
     require(addresscontextDestinationIsPinned(dest) == ! udp && addresscontextIsResolverDns(dest) == ! udp,
             "destination flags did not follow the logical application flow");
-    require((dest->metadata_flags & kAddressContextDetectedProtocolMask) == kAddressContextProtocolTls,
-            "split line lost detected-protocol metadata");
+    require(dest->detected_protocols == kAddressContextProtocolTls, "split line lost detected-protocol metadata");
     require(copy->routing_context.local_listener_port == 34567 && copy->routing_context.peer_source_port == 45678,
             "split line lost listener/peer port context");
     require(lineGetUserAuthCount(copy) == 1 && lineHasAuthenticatedUsername(copy, "fixture-user"),
             "split line lost authenticated credentials");
     require(copy->prefer_ordinary_read_u && copy->prefer_ordinary_read_d && lineIsFallback(copy),
             "split line lost routing/read policy fields");
-    require(lineShouldLingerOnClose(copy) && lineShouldLingerOnClose(original),
+    require(lineHasPeerWriteShutdown(copy) && lineHasPeerWriteShutdown(original),
             "split line lost the detected fallback peer write shutdown");
 }
 static void serviceInit(tunnel_t *t, line_t *line)
@@ -752,7 +751,7 @@ static void wireInit(tunnel_t *t, line_t *line)
         lineCopyUsers(active->carrier, line);
         active->carrier->prefer_ordinary_read_u = active->carrier->prefer_ordinary_read_d = true;
         lineMarkFallback(active->carrier);
-        lineRequestCloseLinger(active->carrier, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(active->carrier);
         tunnelNextUpStreamInit(t, active->carrier);
         require(active->service_inits == 0 || active->count > 1, "carrier Init eagerly initialized a service");
         discard notifyFirstCarrierEst(kEstOnCarrierInit);
@@ -967,13 +966,13 @@ static endpoint_t *openApp(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(ep->app), IP_PROTO_TCP);
     addresscontextSetDestinationPinned(lineGetDestinationAddressContext(ep->app), true);
     addresscontextSetResolverDns(lineGetDestinationAddressContext(ep->app), true);
-    lineGetDestinationAddressContext(ep->app)->metadata_flags |= kAddressContextProtocolTls;
+    lineGetDestinationAddressContext(ep->app)->detected_protocols |= kAddressContextProtocolTls;
     ep->app->routing_context.local_listener_port = 34567;
     ep->app->routing_context.peer_source_port    = 45678;
     lineAddAuthenticatedCredentials(ep->app, "fixture-user", "fixture-password");
     ep->app->prefer_ordinary_read_u = ep->app->prefer_ordinary_read_d = true;
     lineMarkFallback(ep->app);
-    lineRequestCloseLinger(ep->app, kLineCloseLingerPeerWriteShutdown);
+    lineMarkPeerWriteShutdown(ep->app);
     tunnelNextUpStreamInit(active->source, ep->app);
     refreshSessions();
     return ep;

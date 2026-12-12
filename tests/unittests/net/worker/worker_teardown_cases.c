@@ -308,8 +308,8 @@ void testLineRefcountPublishesTeardownToFinalReleaser(void)
      * worker mutex, or condition variable publishes them. */
     lineAddUser(line, NULL, "published-user", "published-password");
     line->routing_context.dest_ctx.domain = stringDuplicate("published.example");
-    memorySet(&line->tunnels_line_state[0], 0xA5, kCpuLineCacheSize);
-    memoryZero(&line->tunnels_line_state[0], kCpuLineCacheSize);
+    memorySet(line->tunnels_line_state, 0xA5, kCpuLineCacheSize);
+    memoryZero(line->tunnels_line_state, kCpuLineCacheSize);
 
     const size_t shared_returns_before = atomicLoadExplicit(&master->len, memory_order_acquire);
     lineDestroy(line);

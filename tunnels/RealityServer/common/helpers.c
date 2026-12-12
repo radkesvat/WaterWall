@@ -579,7 +579,7 @@ static bool realityserverSwitchToAuthorized(tunnel_t *t, line_t *l)
     }
     ls->mode         = kRealityServerModeAuthorized;
     l->fallback_mode = false;
-    lineClearCloseLinger(l, kLineCloseLingerPeerWriteShutdown);
+    lineClearPeerWriteShutdown(l);
     ls->protected_init_sent = true;
     return lineCallWithRef(l, tunnelNextUpStreamInit, t) && ls->protected_init_sent;
 }

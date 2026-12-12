@@ -131,7 +131,7 @@ static void appFinish(tunnel_t *t, line_t *line)
 {
     requireApplicationOpen(0);
     gnsRequire(t == active->source && line == active->app, "Finish reached a foreign application line");
-    gnsRequire(! lineShouldLingerOnClose(line), "ordinary application Finish requested TCP close linger");
+    gnsRequire(! lineHasPeerWriteShutdown(line), "ordinary application Finish marked a peer write shutdown");
     active->application_finished[0] = true;
     active->received_at_finish[1]   = active->received[1];
     active->app_finishes += 1;
@@ -411,7 +411,7 @@ static void serviceFinish(tunnel_t *t, line_t *line)
 {
     requireApplicationOpen(1);
     gnsRequire(t == active->service && line == active->service_line, "Finish reached a foreign service line");
-    gnsRequire(! lineShouldLingerOnClose(line), "ordinary service Finish requested TCP close linger");
+    gnsRequire(! lineHasPeerWriteShutdown(line), "ordinary service Finish marked a peer write shutdown");
     active->application_finished[1] = true;
     active->received_at_finish[0]   = active->received[0];
     active->service_finishes += 1;

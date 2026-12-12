@@ -122,9 +122,9 @@ static void copyCompanionContext(line_t *companion, const line_t *original, uint
     if (lineIsFallback(original))
     {
         lineMarkFallback(companion);
-        if (lineHasCloseLingerReason(original, kLineCloseLingerPeerWriteShutdown))
+        if (lineHasPeerWriteShutdown(original))
         {
-            lineRequestCloseLinger(companion, kLineCloseLingerPeerWriteShutdown);
+            lineMarkPeerWriteShutdown(companion);
         }
     }
     if (linePrefersOrdinaryReadUpstream(original))

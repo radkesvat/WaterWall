@@ -1023,7 +1023,8 @@ static void setupBlockedUpload(fixture_t *f)
 static void requireCarrierClosed(fixture_t *f, unsigned next_finish)
 {
     twfRequire(! lineIsAlive(f->carrier), "HttpClient retained its owned carrier after terminal close");
-    twfRequire(! lineShouldLingerOnClose(f->carrier), "HttpClient requested TCP linger on an ordinary carrier");
+    twfRequire(! lineHasPeerWriteShutdown(f->carrier),
+               "HttpClient marked a peer write shutdown on an ordinary carrier");
     twfRequireLineStateZeroed(f->carrier, f->http, "carrier close retained protocol state");
     twfRequireEqualU32(twfLineRefCount(f->carrier), 1, "carrier close leaked a line reference");
     twfRequireEqualU32(f->trace.next_finish, next_finish, "carrier close used the wrong Finish direction/count");

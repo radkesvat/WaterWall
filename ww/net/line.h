@@ -33,29 +33,23 @@ static inline line_t *lineCreateForWorker(wid_t current, generic_pool_t **pools,
 {
     line_t *l = genericpoolGetItem(pools[current]);
 
-    *l = (line_t) {.refc                   = 1,
-                   .user_auths             = {0},
-                   .user_count             = 0,
-                   .wid                    = wid,
-                   .alive                  = true,
-                   .pools                  = pools,
-                   .established            = false,
-                   .prefer_ordinary_read_u = false,
-                   .prefer_ordinary_read_d = false,
-                   .fallback_mode          = false,
-                   .close_linger_reasons   = 0,
-                   // to set a port we need to know the AF family, default v4
-                   .routing_context =
-                       (routing_context_t) {.dest_ctx = (address_context_t) {.ip_address.type = IPADDR_TYPE_V4},
-                                            .src_ctx  = (address_context_t) {.ip_address.type = IPADDR_TYPE_V4},
-                                            .local_listener_port = 0}};
+    *l = (line_t) {
+        .refc  = 1,
+        .wid   = wid,
+        .alive = true,
+        .pools = pools,
+
+        // Port setters need a default address family.
+        .routing_context.src_ctx.ip_address.type  = IPADDR_TYPE_V4,
+        .routing_context.dest_ctx.ip_address.type = IPADDR_TYPE_V4,
+    };
 
     for (size_t word = 0; word < kTunnelMaskWordCount; ++word)
     {
         l->active_tunnels_mask[word] = UINT64_MAX;
     }
 
-    memoryZero((void *) &l->tunnels_line_state[0], genericpoolGetItemSize(pools[current]) - sizeof(line_t));
+    memoryZero(l->tunnels_line_state, genericpoolGetItemSize(pools[current]) - sizeof(line_t));
 
     return l;
 }
@@ -93,17 +87,6 @@ static inline bool lineIsAlive(const line_t *const line)
 }
 
 /**
- * @brief Release one reference and free the line if the count reaches zero.
- *
- * The decrement publishes all preceding writes to the line. Its acquire
- * semantics let the final releaser observe the release sequence before it inspects
- * logical-death state, tunnel storage, routing metadata, or credentials.
- *
- * @param l Pointer to the line.
- */
-void lineUnRefInternal(line_t *l);
-
-/**
  * @brief Acquire one physical line reference.
  *
  * A line reference keeps the underlying allocation memory present, but does
@@ -134,14 +117,10 @@ static inline void lineRef(line_t *const line)
  *
  * A final release reclaims the allocation only after lineDestroy() has marked
  * the line logically dead. Releasing a live line to zero is a fatal contract
- * violation.
- *
- * @param line Pointer to the line.
+ * violation. The acquire-release decrement publishes teardown writes to the
+ * final releaser, which may run on a different thread.
  */
-static inline void lineUnref(line_t *const line)
-{
-    lineUnRefInternal(line);
-}
+void lineUnref(line_t *line);
 
 /**
  * @brief Mark the line logically dead and release its creator reference.
@@ -197,11 +176,6 @@ void lineAddUser(line_t *const line, const user_handle_t *user_handle, const cha
 void lineAddAuthenticatedCredentials(line_t *const line, const char *username, const char *password);
 
 /**
- * @brief Compatibility alias for lineAddAuthenticatedCredentials().
- */
-void lineSetAuthenticatedCredentials(line_t *const line, const char *username, const char *password);
-
-/**
  * @brief Copies all user markers from one line to a newly created companion line.
  *
  * The destination line must not already have user markers or credentials.
@@ -237,7 +211,7 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * before Init. No callback is dispatched and no association is created.
  *
  * Lifetime, pool/worker ownership, established state, tunnel state and bypass
- * mask remain unchanged. Read preferences, fallback and close-linger policy
+ * mask remain unchanged. Read preferences, fallback and peer write-shutdown state
  * remain the caller's responsibility. Select and register independent line roles
  * before Init; never replace the identity of an already initialized path merely
  * to keep protocol work alive after its original line receives Finish.
@@ -345,7 +319,7 @@ static inline const line_user_auth_t *lineGetUserAuthAt(const line_t *const line
  */
 static inline void *lineGetState(line_t *l, tunnel_t *t)
 {
-    return ((uint8_t *) l->tunnels_line_state) + t->lstate_offset;
+    return l->tunnels_line_state + t->lstate_offset;
 }
 
 /**
@@ -357,21 +331,6 @@ static inline void *lineGetState(line_t *l, tunnel_t *t)
 static inline void lineZeroState(void *state, size_t size)
 {
     memoryZeroAligned32(state, tunnelGetCorrectAlignedLineStateSize(size));
-}
-
-/**
- * @brief Clears exactly size bytes of line state in Debug builds.
- *
- * @param state Pointer to the state.
- * @param size Size of the state.
- */
-static inline void lineClearState(void *state, size_t size)
-{
-#ifdef DEBUG
-    memoryZero(state, size);
-#endif
-    discard size;
-    discard state;
 }
 
 /**
@@ -461,37 +420,24 @@ static inline bool lineIsFallback(const line_t *line)
     return line->fallback_mode;
 }
 
-typedef enum line_close_linger_reason_e
-{
-    kLineCloseLingerPeerWriteShutdown = 1U << 1
-} line_close_linger_reason_t;
-
-/* Only a fallback connector that detects peer write shutdown originates this
- * request. A tunnel mapping that fallback path may propagate it to a related
- * line, or clear it when retiring the fallback branch. */
-static inline void lineRequestCloseLinger(line_t *line, line_close_linger_reason_t reason)
+/* A fallback connector records confirmed peer write shutdown. A tunnel
+ * mapping that path may propagate the observation to a companion line
+ * or clear it when retiring the fallback branch. */
+static inline void lineMarkPeerWriteShutdown(line_t *line)
 {
     assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
-    assert(reason == kLineCloseLingerPeerWriteShutdown);
-    line->close_linger_reasons |= (uint8_t) reason;
+    line->peer_write_shutdown = true;
 }
 
-static inline void lineClearCloseLinger(line_t *line, line_close_linger_reason_t reason)
+static inline void lineClearPeerWriteShutdown(line_t *line)
 {
     assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
-    assert(reason == kLineCloseLingerPeerWriteShutdown);
-    line->close_linger_reasons &= (uint8_t) ~reason;
+    line->peer_write_shutdown = false;
 }
 
-static inline bool lineHasCloseLingerReason(const line_t *line, line_close_linger_reason_t reason)
+static inline bool lineHasPeerWriteShutdown(const line_t *line)
 {
-    assert(reason == kLineCloseLingerPeerWriteShutdown);
-    return (line->close_linger_reasons & (uint8_t) reason) != 0;
-}
-
-static inline bool lineShouldLingerOnClose(const line_t *line)
-{
-    return lineHasCloseLingerReason(line, kLineCloseLingerPeerWriteShutdown);
+    return line->peer_write_shutdown;
 }
 
 /**
@@ -796,13 +742,9 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
     lineRef(line);
     task(t, line);
 
-    if (! lineIsAlive(line))
-    {
-        lineUnref(line);
-        return false;
-    }
+    const bool alive = lineIsAlive(line);
     lineUnref(line);
-    return true;
+    return alive;
 }
 
 /**
@@ -827,11 +769,7 @@ static inline bool lineCallWithRefWithBuf(line_t *const line, LineTaskFnWithBuf 
     lineRef(line);
     task(t, line, buf);
 
-    if (! lineIsAlive(line))
-    {
-        lineUnref(line);
-        return false;
-    }
+    const bool alive = lineIsAlive(line);
     lineUnref(line);
-    return true;
+    return alive;
 }

@@ -5,7 +5,7 @@
  * Cases: testIpv4Address, testSockaddrIpv4HashIgnoresUnrelatedBytes,
  * testSockaddrIpv6HashUsesOnlyEndpointFields, testDynamicDomainCopyKeepsMetadata,
  * testConstantDomainCopyKeepsMetadata, testIpCopyKeepsMetadata, testResetClearsOptionalFlags,
- * testClearDetectedProtocolsPreservesRouteControl; the driver lists the remaining cases
+ * testIndependentRoutingMetadata; the driver lists the remaining cases
  * Checks: Assertion labels include: copied domain is NULL; copied domain length changed; copied domain
  * bytes changed; copied port changed
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -34,11 +34,6 @@ static void requireTcpPort(const address_context_t *ctx, uint16_t port)
     require(! ctx->proto_udp, "copied UDP protocol flag was unexpectedly set");
     require(! ctx->proto_icmp, "copied ICMP protocol flag was unexpectedly set");
     require(! ctx->proto_packet, "copied packet protocol flag was unexpectedly set");
-}
-
-static void requireOptionalProtocols(const address_context_t *ctx, uint32_t expected, const char *message)
-{
-    require(ctx->metadata_flags == expected, message);
 }
 
 static ip_addr_t testIpv4Address(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
@@ -111,16 +106,17 @@ static void testDynamicDomainCopyKeepsMetadata(void)
     addresscontextSetPort(&source, 443);
     addresscontextSetOnlyProtocol(&source, IP_PROTO_TCP);
     addresscontextSetDomainStrategy(&source, kDsPreferIpV6);
-    source.metadata_flags = kAddressContextProtocolBittorrent;
+    source.detected_protocols = kAddressContextProtocolBittorrent;
 
-    addresscontextAddrCopy(&copy, &source);
+    addresscontextCopy(&copy, &source);
 
     require(! copy.type_ip, "copied domain context became IP");
     require(! copy.domain_constant, "dynamic domain copy became constant");
     require(copy.domain_strategy == kDsPreferIpV6, "copied domain strategy changed");
     requireDomainEquals(&copy, "example.com");
     requireTcpPort(&copy, 443);
-    requireOptionalProtocols(&copy, kAddressContextProtocolBittorrent, "dynamic domain copy lost optional protocols");
+    require(copy.detected_protocols == kAddressContextProtocolBittorrent,
+            "dynamic domain copy lost detected protocols");
     require(copy.domain != source.domain, "dynamic domain copy reused source storage");
 
     addresscontextReset(&copy);
@@ -136,16 +132,16 @@ static void testConstantDomainCopyKeepsMetadata(void)
     addresscontextDomainSetConstMem(&source, domain, (uint8_t) stringLength(domain));
     addresscontextSetPort(&source, 8443);
     addresscontextSetOnlyProtocol(&source, IP_PROTO_TCP);
-    source.metadata_flags = kAddressContextProtocolTls;
+    source.detected_protocols = kAddressContextProtocolTls;
 
-    addresscontextAddrCopy(&copy, &source);
+    addresscontextCopy(&copy, &source);
 
     require(! copy.type_ip, "copied constant domain context became IP");
     require(copy.domain_constant, "constant domain copy became dynamic");
     require(copy.domain == domain, "constant domain copy did not preserve constant storage");
     requireDomainEquals(&copy, domain);
     requireTcpPort(&copy, 8443);
-    requireOptionalProtocols(&copy, kAddressContextProtocolTls, "constant domain copy lost optional protocols");
+    require(copy.detected_protocols == kAddressContextProtocolTls, "constant domain copy lost detected protocols");
 
     addresscontextReset(&copy);
     addresscontextReset(&source);
@@ -161,15 +157,15 @@ static void testIpCopyKeepsMetadata(void)
     ip.u_addr.ip4.addr = PP_HTONL(LWIP_MAKEU32(127, 0, 0, 1));
     addresscontextSetIpPort(&source, &ip, 8080);
     addresscontextSetOnlyProtocol(&source, IP_PROTO_TCP);
-    source.metadata_flags = kAddressContextProtocolHttp1;
+    source.detected_protocols = kAddressContextProtocolHttp1;
 
-    addresscontextAddrCopy(&copy, &source);
+    addresscontextCopy(&copy, &source);
 
     require(copy.type_ip, "copied IP context became domain");
     require(addresscontextIsIpv4(&copy), "copied IP context is not IPv4");
     require(ip_addr_cmp(&copy.ip_address, &source.ip_address), "copied IP changed");
     requireTcpPort(&copy, 8080);
-    requireOptionalProtocols(&copy, kAddressContextProtocolHttp1, "IP copy lost optional protocols");
+    require(copy.detected_protocols == kAddressContextProtocolHttp1, "IP copy lost detected protocols");
 
     addresscontextReset(&copy);
     addresscontextReset(&source);
@@ -179,25 +175,49 @@ static void testResetClearsOptionalFlags(void)
 {
     address_context_t ctx = {0};
 
-    ctx.metadata_flags = kAddressContextProtocolHttp1 | kAddressContextProtocolTls;
+    ctx.detected_protocols = kAddressContextProtocolHttp1 | kAddressContextProtocolTls;
+    addresscontextSetResolverDns(&ctx, true);
+    addresscontextSetDestinationPinned(&ctx, true);
     addresscontextReset(&ctx);
 
-    requireOptionalProtocols(&ctx, 0, "reset did not clear optional protocols");
+    require(ctx.detected_protocols == 0 && ! addresscontextDestinationIsPinned(&ctx) &&
+                ! addresscontextIsResolverDns(&ctx),
+            "reset retained routing metadata");
 }
 
-static void testClearDetectedProtocolsPreservesRouteControl(void)
+static void testIndependentRoutingMetadata(void)
 {
-    address_context_t ctx = {0};
+    address_context_t source = {0}, copy = {0};
+    ip_addr_t         ip = testIpv4Address(192, 0, 2, 53);
+    addresscontextSetIpPortProtocol(&source, &ip, 53, IP_PROTO_UDP);
 
-    ctx.metadata_flags = kAddressContextDetectedProtocolMask | kAddressContextRouteControlMask;
-    addresscontextClearDetectedProtocols(&ctx);
-    requireOptionalProtocols(&ctx, kAddressContextRouteControlMask, "sniff reset erased route control");
-    addresscontextSetTransportOffer(&ctx, kAddressContextTransportTcp);
-    require(addresscontextDestinationIsPinned(&ctx), "pinned destination marker was not preserved");
+    /* Every protocol bit belongs to sniffers, including bits reserved for future protocols. */
+    source.detected_protocols = UINT32_MAX;
+    require(! addresscontextDestinationIsPinned(&source) && ! addresscontextIsResolverDns(&source),
+            "protocol observations set routing instructions");
+    addresscontextSetDestinationPinned(&source, true);
+    addresscontextSetResolverDns(&source, true);
+    addresscontextCopy(&copy, &source);
+    require(copy.detected_protocols == UINT32_MAX && addresscontextDestinationIsPinned(&copy) &&
+                addresscontextIsResolverDns(&copy),
+            "endpoint copy lost routing metadata");
 
-    addresscontextClearOptionalFlags(&ctx);
-    requireOptionalProtocols(&ctx, 0, "full optional-metadata reset did not clear route control");
-    require(! addresscontextDestinationIsPinned(&ctx), "full optional-metadata reset retained pinned destination");
+    addresscontextSetDestinationPinned(&copy, false);
+    require(! addresscontextDestinationIsPinned(&copy) && addresscontextIsResolverDns(&copy) &&
+                copy.detected_protocols == UINT32_MAX,
+            "consuming the pin changed DNS origin or detected protocols");
+    addresscontextClearDetectedProtocols(&source);
+    require(source.detected_protocols == 0 && addresscontextDestinationIsPinned(&source) &&
+                addresscontextIsResolverDns(&source),
+            "sniff reset changed the destination pin or DNS origin");
+
+    addresscontextSetDestinationPinned(&copy, true);
+    addresscontextClearOptionalFlags(&copy);
+    require(copy.detected_protocols == 0 && ! addresscontextDestinationIsPinned(&copy) &&
+                ! addresscontextIsResolverDns(&copy),
+            "optional metadata clear retained routing metadata");
+    require(copy.port == 53 && copy.proto_udp && ip_addr_cmp(&copy.ip_address, &ip),
+            "optional metadata clear changed the endpoint");
 }
 
 static void testEndpointSettersClearOptionalFlags(void)
@@ -205,13 +225,13 @@ static void testEndpointSettersClearOptionalFlags(void)
     address_context_t ctx = {0};
     ip_addr_t         ip  = testIpv4Address(192, 0, 2, 1);
 
-    ctx.metadata_flags = kAddressContextProtocolTls;
+    ctx.detected_protocols = kAddressContextProtocolTls;
     addresscontextDomainSetByString(&ctx, "example.org");
-    requireOptionalProtocols(&ctx, 0, "domain setter did not clear optional protocols");
+    require(ctx.detected_protocols == 0, "domain setter retained detected protocols");
 
-    ctx.metadata_flags = kAddressContextProtocolBittorrent;
+    ctx.detected_protocols = kAddressContextProtocolBittorrent;
     addresscontextSetIpPortProtocol(&ctx, &ip, 443, IP_PROTO_TCP);
-    requireOptionalProtocols(&ctx, 0, "IP setter did not clear optional protocols");
+    require(ctx.detected_protocols == 0, "IP setter retained detected protocols");
 
     addresscontextReset(&ctx);
 }
@@ -222,12 +242,12 @@ static void testObservedDomainPreservesOptionalFlags(void)
     ip_addr_t         ip  = testIpv4Address(192, 0, 2, 2);
 
     addresscontextSetIpPortProtocol(&ctx, &ip, 443, IP_PROTO_TCP);
-    ctx.metadata_flags = kAddressContextProtocolHttp1;
+    ctx.detected_protocols = kAddressContextProtocolHttp1;
 
     const uint8_t observed[] = "observed.example";
     require(addresscontextSetObservedDomain(&ctx, observed, (uint32_t) sizeof(observed) - 1U),
             "failed to set observed domain");
-    requireOptionalProtocols(&ctx, kAddressContextProtocolHttp1, "observed domain cleared optional protocols");
+    require(ctx.detected_protocols == kAddressContextProtocolHttp1, "observed domain cleared detected protocols");
 
     addresscontextReset(&ctx);
 }
@@ -292,7 +312,7 @@ int main(void)
     testConstantDomainCopyKeepsMetadata();
     testIpCopyKeepsMetadata();
     testResetClearsOptionalFlags();
-    testClearDetectedProtocolsPreservesRouteControl();
+    testIndependentRoutingMetadata();
     testEndpointSettersClearOptionalFlags();
     testObservedDomainPreservesOptionalFlags();
     testResolvedDomainConvertsToSockAddr();

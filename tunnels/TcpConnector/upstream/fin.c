@@ -32,9 +32,7 @@ void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     tcpconnectorFlushWriteQueue(ls);
 
     const uint64_t max_discard_bytes =
-        lineIsFallback(l) || lineHasCloseLingerReason(l, kLineCloseLingerPeerWriteShutdown)
-            ? 0
-            : ts->linger_max_discard_bytes;
+        lineIsFallback(l) || lineHasPeerWriteShutdown(l) ? 0 : ts->linger_max_discard_bytes;
     if (! wioIsConnected(ls->io) || ! tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close) ||
         ! tcpAdapterBeginCloseLinger(ls->io, table, max_discard_bytes))
         wioClose(ls->io);

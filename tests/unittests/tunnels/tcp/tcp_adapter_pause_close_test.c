@@ -783,7 +783,7 @@ static void runPausedLoopbackClose(bool linger_enabled, bool unread_input, bool 
     if (peer_write_shutdown)
     {
         lineMarkFallback(fixture.line);
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(fixture.line);
     }
     twfRequire(wioRead(fixture.io) == 0, "failed to start fixture socket reads");
 #ifdef TCP_PAUSE_TEST_LISTENER
@@ -997,22 +997,23 @@ static void requireDiscardCleanupClosed(tcp_progress_fixture_t *fixture, int fd)
     twfRequire(fixture->finishes == 0 && fixture->resumes == 0, "discard cleanup called a tunnel after Finish");
 }
 
-static void runCloseLingerUncappedCase(bool fallback, bool requested)
+static void runCloseLingerUncappedCase(bool fallback, bool peer_write_shutdown)
 {
-    twfSetCase(fallback    ? "fallback peer shutdown keeps uncapped receive cleanup"
-               : requested ? "propagated peer-shutdown request keeps uncapped receive cleanup"
-                           : "listener or zero-budget connector retains time-bounded receive cleanup");
+    twfSetCase(fallback              ? "fallback peer shutdown keeps uncapped receive cleanup"
+               : peer_write_shutdown ? "propagated peer write shutdown keeps uncapped receive cleanup"
+                                     : "listener or zero-budget connector retains time-bounded receive cleanup");
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
-    configureCloseFixture(&fixture, ! requested);
+    configureCloseFixture(&fixture, ! peer_write_shutdown);
 #ifndef TCP_PAUSE_TEST_LISTENER
     adapter_tstate_t *state         = tunnelGetState(adapter);
-    state->linger_max_discard_bytes = requested ? kCloseDiscardTestBytes : 0;
+    state->linger_max_discard_bytes = peer_write_shutdown ? kCloseDiscardTestBytes : 0;
 #endif
     if (fallback)
         lineMarkFallback(fixture.line);
-    if (requested)
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    if (peer_write_shutdown)
+        lineMarkPeerWriteShutdown(fixture.line);
+    twfRequire(lineIsFallback(fixture.line) == fallback, "propagating peer write shutdown changed fallback mode");
     const int fd = wioGetFD(fixture.io);
     finishLine(fixture.line);
     deliverDiscardBytes(&fixture, kCloseDiscardTestBytes + 1);
@@ -1285,12 +1286,14 @@ static void runOrdinaryCloseCase(bool fallback)
     if (fallback)
     {
         lineMarkFallback(fixture.line);
-        twfRequire(! lineShouldLingerOnClose(fixture.line),
-                   "entering fallback requested socket linger before detection");
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
-        twfRequire(lineShouldLingerOnClose(fixture.line), "missing fallback peer shutdown request");
-        lineClearCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+        twfRequire(! lineHasPeerWriteShutdown(fixture.line),
+                   "entering fallback marked a peer write shutdown before detection");
+        lineMarkPeerWriteShutdown(fixture.line);
+        lineMarkPeerWriteShutdown(fixture.line);
+        twfRequire(lineHasPeerWriteShutdown(fixture.line), "missing fallback peer write shutdown");
+        lineClearPeerWriteShutdown(fixture.line);
+        twfRequire(lineIsFallback(fixture.line) && ! lineHasPeerWriteShutdown(fixture.line),
+                   "clearing peer write shutdown must leave fallback mode intact");
     }
     finishLine(fixture.line);
     twfRequire(! lineIsAlive(fixture.line) && wioIsClosed(fixture.io) &&

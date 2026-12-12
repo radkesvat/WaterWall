@@ -528,13 +528,15 @@ static void verifyServiceInitContext(est_fixture_t *f, line_t *service)
     twfRequire(service_source->type_ip && service_source->domain != NULL && service_source->domain != source->domain &&
                    service_source->domain_len == source->domain_len &&
                    service_source->domain_resolved == source->domain_resolved &&
-                   service_source->metadata_flags == source->metadata_flags &&
+                   service_source->detected_protocols == source->detected_protocols &&
                    memoryEqual(&service_source->ip_address, &source->ip_address, sizeof(ip_addr_t)) &&
                    lineGetRoutingContext(service)->peer_source_port == 1357,
                "TCP service lost independent observed ingress metadata");
     twfRequireEqualText(service_source->domain, "peer.example", "TCP service changed the observed source name");
     const address_context_t *target = lineGetDestinationAddressContext(service);
-    twfRequire(target->metadata_flags == 0, "TCP service leaked pre-auth wire destination metadata");
+    twfRequire(target->detected_protocols == 0 && ! addresscontextDestinationIsPinned(target) &&
+                   ! addresscontextIsResolverDns(target),
+               "TCP service leaked pre-auth wire destination metadata");
     if (wire->request.address_type == kVmessAtypDomain)
         twfRequire(! target->type_ip && target->domain != NULL && target->domain_len == wire->request.address_length &&
                        memoryEqual(target->domain, wire->request.address, target->domain_len),
@@ -566,8 +568,10 @@ static void tcpServiceContextAndSettlement(void)
                        addresscontextSetObservedDomain(source, (const uint8_t *) "peer.example", 12) &&
                        addresscontextSetObservedDomain(wire_target, (const uint8_t *) "cover.example", 13),
                    "TCP context fixture setup failed");
-        source->metadata_flags |= kAddressContextProtocolTls;
-        wire_target->metadata_flags |= kAddressContextProtocolTls;
+        source->detected_protocols |= kAddressContextProtocolTls;
+        wire_target->detected_protocols |= kAddressContextProtocolTls;
+        addresscontextSetDestinationPinned(wire_target, true);
+        addresscontextSetResolverDns(wire_target, true);
         line_mark_t mark = {0};
         lineSetMark(f.line, &mark);
         lineMarkEstablished(f.line);

@@ -37,23 +37,6 @@ typedef struct line_user_auth_s
     line_user_credentials_t credentials;
 } line_user_auth_t;
 
-/*
-    The line struct represents a connection, it has two ends ( Down-end < --------- > Up-end)
-
-    A blocked write on the Down-end emits advisory Pause toward the Up-end source, and vice versa.
-    There is no global paused state here; receivers keep their own limits and endpoint producer control.
-
-    each context creation will increase refc on the line, so the line will never gets destroyed
-    before the contexts that reference it. Every decrement is an acquire-release operation, so
-    the final releaser acquires that release sequence before reading or reclaiming line state. This
-    reference-count edge is what publishes owner teardown to a foreign final releaser.
-
-    line holds all the info such as dest and src contexts, it also contains each tunnel per connection state
-    in tunnels_line_state[(tunnel_index)]
-
-    a line only belongs to 1 thread, but it can cross the threads (if actually needed) using pipe line, easily
-*/
-
 typedef struct routing_context_s
 {
     address_context_t src_ctx;
@@ -63,6 +46,14 @@ typedef struct routing_context_s
 
 } routing_context_t;
 
+/*
+ * Each line belongs to one worker. PipeTunnel creates a separate line on the
+ * destination worker. A foreign thread may release a physical reference, so
+ * the final decrement must acquire teardown writes from earlier releases.
+ *
+ * A blocked writer signals Pause toward the source. Receivers track their
+ * own pressure and admission limits independently on each side.
+ */
 typedef struct line_s
 {
     line_refc_t       refc;
@@ -75,7 +66,7 @@ typedef struct line_s
     uint8_t           prefer_ordinary_read_u : 1;
     uint8_t           prefer_ordinary_read_d : 1;
     uint8_t           fallback_mode : 1;
-    uint8_t           close_linger_reasons : 2;
+    uint8_t           peer_write_shutdown : 1;
     uint8_t           has_mark : 1;
     uint8_t           is_packet_line : 1;
     routing_context_t routing_context;
@@ -83,6 +74,7 @@ typedef struct line_s
     generic_pool_t **pools;
     line_mark_t      mark;
 
-    MSVC_ATTR_ALIGNED_LINE_CACHE uintptr_t *tunnels_line_state[] GNU_ATTR_ALIGNED_LINE_CACHE;
+    // Each tunnel's lstate_offset is a byte offset from this cache-aligned base.
+    MSVC_ATTR_ALIGNED_LINE_CACHE uint8_t tunnels_line_state[] GNU_ATTR_ALIGNED_LINE_CACHE;
 
 } line_t;

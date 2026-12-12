@@ -5,8 +5,7 @@
 
 static inline bool tcpAdapterShouldLingerOnClose(const line_t *line, bool linger_on_normal_close)
 {
-    return lineHasCloseLingerReason(line, kLineCloseLingerPeerWriteShutdown) ||
-           (linger_on_normal_close && ! lineIsFallback(line));
+    return lineHasPeerWriteShutdown(line) || (linger_on_normal_close && ! lineIsFallback(line));
 }
 
 /* Caller runs on the socket/table owner worker, has removed the socket's old

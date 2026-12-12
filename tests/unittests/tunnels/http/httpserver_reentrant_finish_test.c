@@ -355,7 +355,7 @@ static void initializeServiceWithContext(tunnel_t *next, line_t *line)
     twfRequireEqualText(src->domain, "peer.example", "service Init changed the observed source name");
     twfRequire(dest->domain != lineGetDestinationAddressContext(wire)->domain &&
                    addresscontextDestinationIsPinned(dest) && addresscontextIsResolverDns(dest) &&
-                   (dest->metadata_flags & kAddressContextProtocolTls) != 0 && dest->proto_tcp,
+                   (dest->detected_protocols & kAddressContextProtocolTls) != 0 && dest->proto_tcp,
                "service Init lost independent routing metadata storage");
     twfRequireEqualText(lineGetAuthenticatedUsername(line), "test-user", "service Init lost user identity");
     twfRequireEqualText(lineGetAuthenticatedPassword(line), "test-password", "service Init lost credentials");
@@ -365,8 +365,8 @@ static void initializeServiceWithContext(tunnel_t *next, line_t *line)
                    memcmp(line->active_tunnels_mask, wire->active_tunnels_mask, sizeof(line->active_tunnels_mask)) == 0,
                "service Init lost the routing mark or bypass branch");
     twfRequire(line->fallback_mode && line->prefer_ordinary_read_u && line->prefer_ordinary_read_d &&
-                   ! lineHasCloseLingerReason(line, kLineCloseLingerPeerWriteShutdown),
-               "service Init lost read policy or inherited wire close policy");
+                   ! lineHasPeerWriteShutdown(line),
+               "service Init lost read policy or inherited the wire's peer write-shutdown marker");
 }
 
 static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_t mode)
@@ -386,7 +386,7 @@ static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_
                "fixture observed name setup failed");
     addresscontextSetDestinationPinned(dest, true);
     addresscontextSetResolverDns(dest, true);
-    dest->metadata_flags |= kAddressContextProtocolTls;
+    dest->detected_protocols |= kAddressContextProtocolTls;
     fixture.line->routing_context.local_listener_port = 8443;
     fixture.line->routing_context.peer_source_port    = 4040;
     lineAddAuthenticatedCredentials(fixture.line, "test-user", "test-password");
@@ -396,7 +396,7 @@ static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_
     fixture.line->fallback_mode          = true;
     fixture.line->prefer_ordinary_read_u = true;
     fixture.line->prefer_ordinary_read_d = true;
-    lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+    lineMarkPeerWriteShutdown(fixture.line);
     fixture.next->fnInitU = initializeServiceWithContext;
 
     fixtureStartCapable(&fixture, mode);
@@ -816,7 +816,7 @@ static void caseHttp2DiscardsRequestAfterServiceFinish(bool queued_before_finish
     fixtureSetup(&fixture);
     fixtureQueueBlockedResponse(&fixture);
     if (fallback_peer_half_closed)
-        lineRequestCloseLinger(fixture.line, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(fixture.line);
     uint8_t captured[kHttp2BodySize + 4096];
     fixture.trace.capture          = captured;
     fixture.trace.capture_capacity = sizeof(captured);
@@ -838,8 +838,8 @@ static void caseHttp2DiscardsRequestAfterServiceFinish(bool queued_before_finish
     fixtureIncreaseResponseWindow(&fixture, 65535);
 
     fixtureRequireCompleteResponse(&fixture);
-    twfRequire(lineShouldLingerOnClose(fixture.line) == fallback_peer_half_closed,
-               "HttpServer changed the carrier's TCP linger decision");
+    twfRequire(lineHasPeerWriteShutdown(fixture.line) == fallback_peer_half_closed,
+               "HttpServer changed the carrier's peer write-shutdown marker");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "completed response did not close the carrier exactly once");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "completed response reflected Finish toward the service");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "completed deferred response retained HTTP/2 state");

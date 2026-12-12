@@ -32,43 +32,26 @@ enum connection_context_type
 #define kAddressContextProtocolTls        (UINT32_C(1) << 1U)
 #define kAddressContextProtocolBittorrent (UINT32_C(1) << 2U)
 
-/* Stored with optional metadata so an already-negotiated endpoint can survive
- * middle tunnels without changing the line_t ABI. It is not a sniffed
- * application protocol and must never be matched by Router rules. Keep bit 31
- * out of the enum because ISO C requires enumerator values to fit in int. */
-#define kAddressContextRouteFlagPinnedDestination (UINT32_C(1) << 31U)
-
-/* Optional metadata has independent owners. Router/sniffers may clear
- * only observed application protocols; protocol tunnels may carry one-shot
- * route-control data through those middle nodes. */
-#define kAddressContextDetectedProtocolMask                                                                            \
-    (kAddressContextProtocolHttp1 | kAddressContextProtocolTls | kAddressContextProtocolBittorrent)
-#define kAddressContextRouteControlMask kAddressContextRouteFlagPinnedDestination
-
-/**
- * Connction context provieds complete information about a connection. It can be used to connecto to somewhere.
- * in a line, there is 2 of this struct, one for source and one for destination.
- */
+/** A line has separate address contexts for its source and destination. */
 typedef struct address_context_s
 {
-    ip_addr_t            ip_address;      // IP address in network byte order
-    uint16_t             port;            // Port number in host byte order
-    char                *domain;          // Domain name if applicable
-    enum domain_strategy domain_strategy; // DNS resolution strategy
-    uint8_t              domain_len;      // Length of domain name
-    uint32_t             metadata_flags;  // Detected application protocols and route-control flags
+    ip_addr_t            ip_address;         // IP address in network byte order
+    uint16_t             port;               // Port number in host byte order
+    char                *domain;             // Domain name if applicable
+    enum domain_strategy domain_strategy;    // DNS resolution strategy
+    uint8_t              domain_len;         // Length of domain name
+    uint32_t             detected_protocols; // Application protocols observed by sniffers
 
     // Flags for address properties
-    uint8_t type_ip : 1;         // True for IP address, false for domain
-    uint8_t proto_tcp : 1;       // TCP protocol enabled
-    uint8_t proto_udp : 1;       // UDP protocol enabled
-    uint8_t proto_icmp : 1;      // ICMP protocol enabled
-    uint8_t proto_packet : 1;    // Raw packet protocol enabled
-    uint8_t domain_constant : 1; // True if domain points to constant memory, will not free it
-    uint8_t domain_resolved : 1; // True if domain has been resolved and we have its address
-    /* Logical resolver origin, independent of transport and sniff observations.
-     * Use the existing flags byte's spare bit to retain the context layout. */
-    uint8_t resolver_dns : 1;
+    uint8_t type_ip : 1;            // True for IP address, false for domain
+    uint8_t proto_tcp : 1;          // TCP protocol enabled
+    uint8_t proto_udp : 1;          // UDP protocol enabled
+    uint8_t proto_icmp : 1;         // ICMP protocol enabled
+    uint8_t proto_packet : 1;       // Raw packet protocol enabled
+    uint8_t domain_constant : 1;    // True if domain points to constant memory, will not free it
+    uint8_t domain_resolved : 1;    // True if domain has been resolved and we have its address
+    uint8_t resolver_dns : 1;       // This flow originates from a resolver.
+    uint8_t destination_pinned : 1; // The next destination selector must honor this endpoint once.
 
 } address_context_t;
 
@@ -96,20 +79,19 @@ static inline void addresscontextReset(address_context_t *ctx)
  */
 static inline void addresscontextClearOptionalFlags(address_context_t *ctx)
 {
-    ctx->metadata_flags = 0;
-    ctx->resolver_dns   = false;
+    ctx->detected_protocols = 0;
+    ctx->resolver_dns       = false;
+    ctx->destination_pinned = false;
 }
 
 /**
  * @brief Clear only Router/sniffer-owned application-protocol observations.
  *
- * Route-control and resolver metadata intentionally survive this narrow reset.
- * Router must preserve negotiated endpoints and logical resolver origin. Use
- * addresscontextClearOptionalFlags() when replacing the whole context.
+ * Starting a new sniffing window preserves the destination pin and DNS origin.
  */
 static inline void addresscontextClearDetectedProtocols(address_context_t *ctx)
 {
-    ctx->metadata_flags &= ~kAddressContextDetectedProtocolMask;
+    ctx->detected_protocols = 0;
 }
 
 /**
@@ -142,19 +124,12 @@ static inline bool addresscontextIsResolverDns(const address_context_t *ctx)
  */
 static inline void addresscontextSetDestinationPinned(address_context_t *ctx, bool pinned)
 {
-    if (pinned)
-    {
-        ctx->metadata_flags |= kAddressContextRouteFlagPinnedDestination;
-    }
-    else
-    {
-        ctx->metadata_flags &= ~kAddressContextRouteFlagPinnedDestination;
-    }
+    ctx->destination_pinned = pinned;
 }
 
 static inline bool addresscontextDestinationIsPinned(const address_context_t *ctx)
 {
-    return (ctx->metadata_flags & kAddressContextRouteFlagPinnedDestination) != 0;
+    return ctx->destination_pinned;
 }
 
 /**
@@ -667,25 +642,18 @@ static inline void addresscontextCopy(address_context_t *dest, const address_con
     }
 
     // Copy metadata after domain helpers, because they reset the destination.
-    dest->domain_strategy = source->domain_strategy;
-    dest->domain_constant = source->domain_constant;
-    dest->type_ip         = source->type_ip;
-    dest->proto_tcp       = source->proto_tcp;
-    dest->proto_udp       = source->proto_udp;
-    dest->proto_icmp      = source->proto_icmp;
-    dest->proto_packet    = source->proto_packet;
-    dest->domain_resolved = source->domain_resolved;
-    dest->port            = source->port;
-    dest->metadata_flags  = source->metadata_flags;
-    dest->resolver_dns    = source->resolver_dns;
-}
-
-/**
- * @brief Legacy name for addresscontextCopy().
- */
-static inline void addresscontextAddrCopy(address_context_t *dest, const address_context_t *const source)
-{
-    addresscontextCopy(dest, source);
+    dest->domain_strategy    = source->domain_strategy;
+    dest->domain_constant    = source->domain_constant;
+    dest->type_ip            = source->type_ip;
+    dest->proto_tcp          = source->proto_tcp;
+    dest->proto_udp          = source->proto_udp;
+    dest->proto_icmp         = source->proto_icmp;
+    dest->proto_packet       = source->proto_packet;
+    dest->domain_resolved    = source->domain_resolved;
+    dest->port               = source->port;
+    dest->detected_protocols = source->detected_protocols;
+    dest->resolver_dns       = source->resolver_dns;
+    dest->destination_pinned = source->destination_pinned;
 }
 
 // ============================================================================

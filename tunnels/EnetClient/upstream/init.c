@@ -14,9 +14,9 @@ void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
     carrier->prefer_ordinary_read_u = application->prefer_ordinary_read_u;
     carrier->prefer_ordinary_read_d = application->prefer_ordinary_read_d;
     carrier->fallback_mode          = application->fallback_mode;
-    if (lineHasCloseLingerReason(application, kLineCloseLingerPeerWriteShutdown))
+    if (lineHasPeerWriteShutdown(application))
     {
-        lineRequestCloseLinger(carrier, kLineCloseLingerPeerWriteShutdown);
+        lineMarkPeerWriteShutdown(carrier);
     }
     address_context_t *destination = lineGetDestinationAddressContext(carrier);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(carrier), IP_PROTO_UDP);

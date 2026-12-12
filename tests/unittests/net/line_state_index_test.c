@@ -163,8 +163,9 @@ static void testDenseSlots(void)
         line_t *line = lineCreateForWorker(0, pools, 0);
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
-        require(! lineIsFallback(line) && ! lineShouldLingerOnClose(line),
-                "new or recycled line inherited routing or linger state");
+        require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
+                "new or recycled line inherited fallback or peer write-shutdown state");
+        require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
         require(sizeof(line->refc) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->refc) == 1,
                 "new line did not start with one 32-bit reference");
         lineRef(line);
@@ -173,7 +174,9 @@ static void testDenseSlots(void)
         require(atomicLoadU32Relaxed(&line->refc) == 1 && lineIsAlive(line),
                 "lineUnref released the creator reference");
         require((uintptr_t) line % kCpuLineCacheSize == 0, "line allocation is not cache aligned");
-        uint8_t *states = (uint8_t *) line->tunnels_line_state;
+        uint8_t *states = line->tunnels_line_state;
+        require(states == (uint8_t *) line + sizeof(line_t) && (uintptr_t) states % kCpuLineCacheSize == 0,
+                "line-state storage must start at the cache-aligned end of the header");
         for (size_t byte = 0; byte < item_size - sizeof(line_t); ++byte)
         {
             require(states[byte] == 0, "line creation left state or terminal padding dirty");
@@ -182,6 +185,7 @@ static void testDenseSlots(void)
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
         {
             void *state = lineGetState(line, tunnels[i]);
+            require(state == states + tunnels[i]->lstate_offset, "line-state offset is not measured in bytes");
             require((uintptr_t) state % 32 == 0, "line-state pointer is not 32-byte aligned");
             memorySet(state, 0xA5, reserved[i]);
         }
@@ -206,11 +210,12 @@ static void testDenseSlots(void)
             require(lineIsAlive(line) && lineGetWID(line) == 0, "slot clearing damaged the line header");
         }
         // This fixture has no event-worker binding; seed old pooled storage to
-        // prove creation clears both flags without invoking owner-only setters.
+        // prove creation clears the flags without invoking owner-only setters.
         line->prefer_ordinary_read_u = true;
         line->prefer_ordinary_read_d = true;
-        line->fallback_mode              = true;
-        line->close_linger_reasons       = kLineCloseLingerPeerWriteShutdown;
+        line->fallback_mode          = true;
+        line->peer_write_shutdown    = true;
+        line->has_mark               = true;
         lineDestroy(line);
         require(masterpoolGetCheckedOut(master) == 0, "dense line was not returned to its pool");
     }

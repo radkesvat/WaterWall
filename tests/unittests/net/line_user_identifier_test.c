@@ -283,9 +283,9 @@ static void testCredentialCopyFailureTerminates(void)
     lineAddAuthenticatedCredentials(src, "first-user", "first-password");
     lineAddAuthenticatedCredentials(src, "second-user", "second-password");
 
-    for (unsigned api = 0; api < 4; ++api)
+    for (unsigned api = 0; api < 3; ++api)
     {
-        const unsigned copies = api == 3 ? 4 : 2;
+        const unsigned copies = api == 2 ? 4 : 2;
         for (unsigned fail_on = 1; fail_on <= copies; ++fail_on)
         {
             pid_t child = fork();
@@ -303,9 +303,6 @@ static void testCredentialCopyFailureTerminates(void)
                     lineAddAuthenticatedCredentials(dest, "user", "password");
                     break;
                 case 2:
-                    lineSetAuthenticatedCredentials(dest, "user", "password");
-                    break;
-                case 3:
                     lineCopyUsers(dest, src);
                     break;
                 }

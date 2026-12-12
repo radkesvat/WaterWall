@@ -10,7 +10,7 @@
 
 /* The historical descriptor symbol name is retained, but the version gates the
  * complete external-node ABI, including buffer and device APIs. */
-#define WW_EXTERNAL_NODE_ABI_REVISION 14u
+#define WW_EXTERNAL_NODE_ABI_REVISION 15u
 #ifdef OS_WIN
 /* The high bits identify the layout of atomics embedded in public structures.
  * Both tagged values must differ from descriptors built before this check. */
@@ -19,8 +19,7 @@
 #else
 #define WW_EXTERNAL_NODE_ABI_VERSION WW_EXTERNAL_NODE_ABI_REVISION
 #endif
-#define WW_EXTERNAL_NODE_LIFECYCLE_ABI_VERSION WW_EXTERNAL_NODE_ABI_VERSION
-#define WW_EXTERNAL_NODE_LIFECYCLE_ABI_SYMBOL  "waterwallNodeLifecycleAbiVersion"
+#define WW_EXTERNAL_NODE_LIFECYCLE_ABI_SYMBOL "waterwallNodeLifecycleAbiVersion"
 
 typedef uint32_t (*node_lifecycle_abi_version_fn)(void);
 
