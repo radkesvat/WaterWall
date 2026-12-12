@@ -8,13 +8,12 @@ Sync note: Any change to this file must also be applied to WaterWall-Docs/docs/0
 ## Overview
 
 `PreConnectServer` holds each new line and opens its `next` node only when the
-line's first payload arrives. It then forwards that payload and steps out of the
+first byte arrives. It then forwards that payload and steps out of the
 line, so the rest of the connection runs as if the node were absent.
 
-It is the partner of [`PreConnectClient`](./PreConnectClient.mdx): a spare
-line that the client keeps open costs nothing behind `PreConnectServer`, and it
-cannot be closed by a backend's handshake timeout while it waits. It works on
-its own too, wherever opening `next` should wait for the first byte.
+Pair it with [`PreConnectClient`](../PreConnectClient/description.md) so an idle spare
+holds no backend connection and cannot hit the backend's handshake timeout.
+It also works on its own wherever opening `next` should wait for the first byte.
 
 ## Where it can be placed
 
@@ -26,16 +25,15 @@ the backend:
 TcpListener -> TlsServer -> PreConnectServer -> TcpConnector
 ```
 
-Old and new clients interoperate: a line that starts with data is opened at
-once.
-
 ## Behavior
 
-- `next` receives `Init` together with the first payload, followed by any bytes
-  that arrived meanwhile, in order.
-- `Pause` / `Resume` from the previous node before that point are kept and the
-  latest one is replayed after `next` opens.
-- A line that sends no payload before its monotonic
+- While waiting, the server discards empty buffers without extending the
+  deadline or changing a pending `Pause`.
+- The first nonempty payload triggers `Init` toward `next`. After `Init`,
+  the server relays any outstanding `Pause`, then forwards the original
+  payload and any bytes that arrived meanwhile in order. An early `Resume`
+  clears a pending `Pause`.
+- A line that sends no bytes before its monotonic
   `initial-idle-timeout-ms` deadline is closed. Each worker maintains its own
   waiting-line expiry table. If the expiry callback has not run yet, a first
   payload at or after the deadline is still refused. `next` never sees that
@@ -51,11 +49,11 @@ a client byte that never comes, until `initial-idle-timeout-ms` closes the line.
 
 `PreConnectServer` borrows the incoming line throughout waiting and opening; it
 creates no companion line and never destroys the owner's line. Waiting defers
-`Init` toward `next`, so expiry or Finish before the first payload clears local
+`Init` toward `next`, so expiry or Finish before the first byte clears local
 state without notifying a next branch that was never initialized. An expiry
 notifies only the previous direction, where the line's owner settles its lifetime.
 
-The first payload opens the next branch on that same live line. The bounded
+The first nonempty payload opens the next branch on that same live line. The bounded
 next-Init gate preserves the initiating payload, reentrant bytes, and the latest
 flow-control state until the opening callbacks finish. Its checks retain both
 allocation liveness and the local opening phase: a live line can already have
@@ -63,17 +61,23 @@ lost this node's association during a callback. Successful replay clears the
 local slot and permanently bypasses the node. Finish during opening settles the
 initialized direction synchronously and releases queued bytes before returning.
 
-Worker shutdown removes waiting deadlines. These lines remain borrowed, so their
-owners close them through the ordinary owner-worker drain; no delayed Init can
-admit a new backend after normal admission closes.
+Worker quiescence stops waiting deadlines. Worker Stop detaches each remaining
+waiting item, clears its local state, and sends Finish toward the line's owner
+for synchronous settlement before releasing the waiting table. The line remains
+borrowed throughout; PreConnectServer never destroys it or finishes an unopened
+next branch.
 
 ## Settings
 
 - `initial-idle-timeout-ms` `(positive integer, milliseconds)`
-  How long a line may wait for its first payload.
+  How long a line may wait for its first byte, starting at this node's `Init`.
   Default: `60000`
 
-Keep it above the `unused-timeout-ms` of the `PreConnectClient` that feeds it.
+Assigning a spare to an application leaves the server deadline unchanged.
+For example, after 29 seconds of waiting, the default leaves about 31 seconds
+for the first byte. Allow for the client's full `unused-timeout-ms`, the
+expected first-byte delay and a timing margin. Check the receiving
+`TcpListener` idle timeout too.
 
 ## Example
 

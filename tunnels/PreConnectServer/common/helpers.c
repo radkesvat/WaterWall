@@ -23,13 +23,17 @@ void preconnectserverOnWaitExpire(local_idle_item_t *item)
     preconnectserver_lstate_t *ls = item->userdata;
     tunnel_t                  *t  = ls->t;
     line_t                    *l  = ls->l;
-    preconnectserver_tstate_t *ts = tunnelGetState(t);
     assert(ls->idle_handle == item);
     assert(ls->phase == kPreConnectServerPhaseWaiting);
 
     ls->idle_handle = NULL;
 
-    LOGD("PreConnectServer: closing a line that sent no payload within %u ms", ts->initial_idle_timeout_ms);
+    /* Worker Stop also drains waiting lines through this callback. */
+    if (item->expiring)
+    {
+        preconnectserver_tstate_t *ts = tunnelGetState(t);
+        LOGD("PreConnectServer: closing a line that sent no bytes within %u ms", ts->initial_idle_timeout_ms);
+    }
     preconnectserverLinestateDestroy(ls);
     tunnelPrevDownStreamFinish(t, l);
 }
