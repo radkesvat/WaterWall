@@ -403,10 +403,6 @@ If you are matching a public fallback TLS server, also match listener idle timin
 listener values or set `TcpListener`'s `initial-idle-timeout-ms` and `active-idle-timeout-ms` to values that fit the
 service you are imitating.
 
-Fallback `Est` is forwarded only if the line has not already been established. This prevents duplicate `Est` callbacks
-while still allowing fallback to provide the first `Est` in chains where the protected branch would not establish until
-after application data is routed.
-
 The best fallback target is generally not a plain HTTP service. For the strongest camouflage, route fallback to a real
 nginx TLS server with certificate, SNI, ALPN, cipher, session-ticket, and protocol-version behavior close to this
 `TlsServer`. This lets nginx handle invalid traffic with its own public-facing behavior. In particular, when a client
@@ -517,10 +513,9 @@ This means the next node always sees plain application data, not TLS records.
 
 #### `Est` behavior
 
-In Waterwall terms, downstream `Est` still represents the underlying transport becoming established.
-`TlsServer` forwards that `Est` immediately; it does not wait for the TLS handshake.
-
-TLS readiness happens later, when the handshake completes.
+On the protected or fallback branch, `TlsServer` immediately forwards every downstream transport `Est`
+on the continuing line, including repeats. TLS readiness depends on OpenSSL completing the handshake.
+A repeated `Est` neither restarts the handshake nor resets its deadline.
 
 If the next node sends payload before the handshake is finished, `TlsServer` queues that cleartext and flushes it only after the TLS session is ready.
 

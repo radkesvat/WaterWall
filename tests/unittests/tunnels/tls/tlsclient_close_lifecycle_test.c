@@ -921,8 +921,8 @@ static void testServerFinishedAndRealTicketsShareOneCallback(void)
 
         tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
         tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
-        requireTlsClient(fixture.context.downstream_est_count == 1 && fixture.context.handshake_ready_count == 0,
-                         "takeover did not forward transport Est before TLS completion");
+        requireTlsClient(fixture.context.downstream_est_count == 2 && fixture.context.handshake_ready_count == 0,
+                         "takeover did not forward both transport Est notifications before TLS completion");
         fixture.context.begin_takeover_on_ready  = true;
         fixture.context.upstream_capture         = SSL_get_rbio(server);
         fixture.context.coalesced_ticket_server  = server;
@@ -930,7 +930,7 @@ static void testServerFinishedAndRealTicketsShareOneCallback(void)
         tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, server_finished_flight);
 
         requireTlsClient(lineIsAlive(fixture.line) && fixture.context.handshake_ready_count == 1 &&
-                             fixture.context.downstream_est_count == 1 && fixture.context.begin_takeover_succeeded &&
+                             fixture.context.downstream_est_count == 2 && fixture.context.begin_takeover_succeeded &&
                              ! fixture.context.append_coalesced_tickets,
                          "TlsClient did not publish one takeover boundary for the coalesced callback");
         requireTlsClient(fixture.context.coalesced_ticket_records == (ticket_count == 1 ? 1U : 2U),
@@ -1424,6 +1424,8 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
                      "TLS wire Resume released early FIFO pressure");
     tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
     tlsclientTunnelDownStreamEst(fixture.tls, fixture.line);
+    requireTlsClient(fixture.context.downstream_est_count == 2 && fixture.context.handshake_ready_count == 0,
+                     "ordinary TLS suppressed repeated Est or reported handshake readiness early");
     tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
     tlsclientTunnelDownStreamPause(fixture.tls, fixture.line);
     requireTlsClient(fixture.context.source_pause_count == 4 && ! fixture.context.saw_payload &&
@@ -1442,7 +1444,7 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
     fixture.context.finish_on_source_resume  = mode == 2;
     fixture.context.repause_on_source_resume = mode == 3;
     tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, flight);
-    requireTlsClient(fixture.context.pending_drain_mode == 0 && fixture.context.downstream_est_count == 1 &&
+    requireTlsClient(fixture.context.pending_drain_mode == 0 && fixture.context.downstream_est_count == 2 &&
                          fixture.context.handshake_ready_count == 0,
                      "TLS handshake did not drain its early FIFO through advisory Pause");
 

@@ -109,6 +109,7 @@ static void fixtureSetupWithDelay(tlsserver_fallback_fixture_t *fixture, uint32_
     tunnelBind(fixture->node, fixture->protected_next);
     fixture->node->fnFinU = tlsserverTunnelUpStreamFinish;
     fixture->node->fnFinD = tlsserverTunnelDownStreamFinish;
+    fixture->node->fnEstD = tlsserverTunnelDownStreamEst;
 
     fixture->fallback.node                    = fixture->node;
     fixture->fallback.require_node_state_zero = requireTlsStateZero;
@@ -563,16 +564,23 @@ static void caseFallbackPendingCeilingClosesLine(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseEstablishedLineStillForwardsTransportEst(void)
+static void caseEstablishedLineStillForwardsTransportEst(bool fallback)
 {
-    twfSetCase("TlsServer relays marked continuing-line Est exactly once");
+    twfSetCase(fallback ? "TlsServer relays every fallback Est on a marked line"
+                        : "TlsServer relays every protected Est on a marked line");
     tlsserver_fallback_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetupWithDelay(&fixture, 7, fallback);
+    if (! fallback)
+    {
+        tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.node);
+        twfRequire(tlsserverStartProtectedBranch(fixture.node, fixture.line, ls), "protected branch Init failed");
+    }
+    tunnel_t *branch = fallback ? fixture.fallback.fallback : fixture.protected_next;
     // A mapped downstream endpoint (for example Fisher) may mark before forwarding.
     lineMarkEstablished(fixture.line);
-    tlsserverTunnelDownStreamEst(fixture.node, fixture.line);
-    tlsserverTunnelDownStreamEst(fixture.node, fixture.line);
-    twfRequireEqualU32(fixture.trace.prev_est, 1, "shared line marker suppressed or duplicated transport Est");
+    tunnelPrevDownStreamEst(branch, fixture.line);
+    tunnelPrevDownStreamEst(branch, fixture.line);
+    twfRequireEqualU32(fixture.trace.prev_est, 2, "TlsServer did not relay both transport Est notifications");
     closeFromPreviousOwner(&fixture);
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
@@ -580,7 +588,8 @@ static void caseEstablishedLineStillForwardsTransportEst(void)
 
 int main(void)
 {
-    caseEstablishedLineStillForwardsTransportEst();
+    caseEstablishedLineStillForwardsTransportEst(false);
+    caseEstablishedLineStillForwardsTransportEst(true);
     caseNoPendingPayload();
     casePendingFifoFlushAndDeadTask();
     caseReentrantNonterminalCallbacksAreAbsorbed();

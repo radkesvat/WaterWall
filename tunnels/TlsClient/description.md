@@ -617,20 +617,17 @@ The connector can buffer the ClientHello until the actual socket connect complet
 
 #### `Est` versus TLS-ready state
 
-In Waterwall terms, downstream `Est` still represents the underlying transport becoming established.
+On a live, continuing line, `TlsClient` immediately forwards every downstream transport `Est`, including
+repeated notifications in ordinary and takeover modes. TLS readiness depends on handshake completion.
+The dedicated takeover callback registered with `tlsclientTunnelEnableHandshakeTakeover()` runs once
+at the validated TLS record boundary. Completing the handshake never generates an extra `Est`.
 
-Current implementation detail:
+Payload may arrive after adjacent Init, before transport Est or TLS completion. Each line can retain
+up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+Exceeding either limit closes the connection and releases retained buffers. After the handshake,
+`SSL_write()` processes queued plaintext in order without waiting for wire Resume. Local shaping can
+still delay the next write. New input waits behind the active head and older queued bytes.
 
-- `tlsclientTunnelDownStreamEst()` forwards transport `Est` once, including for the internal Reality takeover path
-- TLS handshake completion uses a separate owner callback registered with `tlsclientTunnelEnableHandshakeTakeover()`;
-  it runs once at the validated TLS record boundary and never emits another `Est`
-
-So `Est` does not mean application data is already safe to send immediately on the wire as cleartext.
-Payload is valid after adjacent Init, including before transport Est. Plaintext waiting for TLS readiness or older
-reentrant output is bounded to 2 MiB and 1,024 buffers, including the active retained head. Equality is accepted;
-transactional admission refusal closes the borrowed line through its owner and frees queued data. Handshake completion
-releases this FIFO through `SSL_write()` without waiting for wire Resume; genuine local shaping and ordering barriers
-still apply. New input cannot overtake the retained head. Ciphertext-shaping limits remain separate.
 The first retained plaintext buffer is published before notifying the cleartext source with Pause. Locally originated
 protocol/order and ciphertext-shaping pressure combine with the latest received wire pressure in one source
 notification. The source resumes only when all reasons clear, including after shaping retirement. Received notifications

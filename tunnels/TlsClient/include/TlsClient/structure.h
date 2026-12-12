@@ -69,7 +69,6 @@ typedef struct tlsclient_lstate_s
     bool shaping_timer_failure_logged;
     bool shaping_metadata_error;
     bool verbose;
-    bool transport_est_sent;
     /* Protocol/order, shaping and received wire pressure share one source notification. */
     bool plaintext_producer_paused;
     bool next_paused;

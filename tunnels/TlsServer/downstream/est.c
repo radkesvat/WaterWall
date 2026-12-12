@@ -12,16 +12,10 @@ void tlsserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->prev_est_sent)
-    {
-        return;
-    }
-
     if (ts->verbose)
     {
         LOGD("TlsServer: worker %u forwarding downstream Est", (unsigned int) lineGetWID(l));
     }
 
-    ls->prev_est_sent = true;
     tunnelPrevDownStreamEst(t, l);
 }
