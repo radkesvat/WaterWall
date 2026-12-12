@@ -46,6 +46,10 @@ add_waterwall_mux_credit_case(unlimited_parent mux_parent_buffer_limit_roundtrip
   MuxServer parent-buffer-limit 0 "Mux: \"parent-buffer-limit\"")
 add_waterwall_mux_credit_case(insufficient_budget mux_parent_buffer_limit_roundtrip run_waterwall_case.sh 10 true
   MuxClient child-buffer-limit 1048576 "Credit Mux: infeasible limits")
+add_waterwall_mux_credit_case(parent_pressure_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 true)
+add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_probe "stress")
+add_waterwall_mux_credit_case(parent_pressure_no_splice_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 false)
+add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_no_splice_probe "stress")
 
 add_waterwall_integration_test(waterwall.shutdown_production_sequence shutdown_production_sequence)
 add_waterwall_integration_test(waterwall.config_variables_roundtrip config_variables_roundtrip)
