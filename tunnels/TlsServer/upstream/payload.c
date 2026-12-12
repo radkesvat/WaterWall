@@ -45,11 +45,12 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
         /* During a wire handoff we still have to process control records,
          * especially close_notify. Leave any later plaintext in OpenSSL for
          * the outer reader so it cannot overtake the current delivery. */
-        const bool nested   = ls->plaintext_awaiting_delivery;
-        sbuf_t    *data_buf = nested ? NULL : bufferpoolGetLargeBuffer(pool);
-        uint8_t    peek;
-        int        n = nested ? SSL_peek(ls->ssl, &peek, 1)
-                              : SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), (int) sbufGetWritableCapacity(data_buf));
+        const bool nested = ls->plaintext_awaiting_delivery;
+        sbuf_t    *data_buf =
+            nested ? NULL : bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
+        uint8_t peek;
+        int     n = nested ? SSL_peek(ls->ssl, &peek, 1)
+                           : SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), (int) sbufGetWritableCapacity(data_buf));
 
         if (n > 0)
         {

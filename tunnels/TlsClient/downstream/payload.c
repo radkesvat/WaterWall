@@ -14,9 +14,9 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
     buffer_pool_t *pool = lineGetBufferPool(l);
     while (true)
     {
-        sbuf_t   *data_buf = bufferpoolGetLargeBuffer(pool);
-        const int avail    = (int) sbufGetWritableCapacity(data_buf);
-        const int n        = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), avail);
+        sbuf_t *data_buf = bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
+        const int avail  = (int) sbufGetWritableCapacity(data_buf);
+        const int n      = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), avail);
         if (n <= 0)
         {
             const int error = SSL_get_error(ls->ssl, n);
