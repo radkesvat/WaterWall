@@ -571,7 +571,9 @@ int main(void)
     testRepeatedEst(chain, path);
     testAdvisoryPauseResume(chain, path);
 
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = lineCreateForTunnel(path[0], 0);
+    require(line->pools == chain->line_pools && lineGetWID(line) == 0 && ! line->is_packet_line,
+            "tunnel created a line with the wrong pool, worker or role");
     requireAllEnabled(line, "new line did not enable every tunnel");
 
     path[1]->fnInitU  = bypassDuringInit;

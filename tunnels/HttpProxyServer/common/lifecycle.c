@@ -116,7 +116,7 @@ void hpsClose(hps_session_t *s, bool from_client)
 
 void hpsCreateChild(hps_session_t *s, const char *username, const char *password)
 {
-    line_t       *l  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(s->t)), lineGetWID(s->client));
+    line_t       *l  = lineCreateForTunnel(s->t, lineGetWID(s->client));
     hps_lstate_t *ls = lineGetState(l, s->t);
     *ls              = (hps_lstate_t) {.session = s, .line = l, .child = true};
     hps_worker_t *w  = &hpsSettings(s)->workers[lineGetWID(l)];

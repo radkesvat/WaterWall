@@ -9,7 +9,7 @@ void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
     }
 
     /* Borrow the application line and create the UDP carrier on the same worker. */
-    line_t *carrier = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(application));
+    line_t *carrier = lineCreateForTunnel(t, lineGetWID(application));
     lineCopyContext(carrier, application);
     carrier->prefer_ordinary_read_u = application->prefer_ordinary_read_u;
     carrier->prefer_ordinary_read_d = application->prefer_ordinary_read_d;

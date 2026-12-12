@@ -21,7 +21,7 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
         abortProgramNow(1);
     }
     ++state->carrier_id;
-    line                                   = lineCreate(tunnelchainGetLinePools(state->tunnel->chain), 0);
+    line                                   = lineCreateForTunnel(state->tunnel, 0);
     state->carrier                         = line;
     wireguardclient_carrier_phase_t *phase = lineGetState(line, state->tunnel);
     *phase                                 = kCarrierStarting;

@@ -21,7 +21,7 @@ static line_t *socks5serverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_
     socks5server_remote_key_t *remote_key = memoryAllocate(sizeof(*remote_key));
     *remote_key                           = lookup;
 
-    line_t                *remote_l  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));
+    line_t                *remote_l  = lineCreateForTunnel(t, lineGetWID(client_l));
     socks5server_lstate_t *remote_ls = lineGetState(remote_l, t);
 
     socks5serverLinestateInitialize(remote_ls, t, remote_l, kSocks5ServerLineKindUdpRemote);

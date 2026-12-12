@@ -385,7 +385,7 @@ static void promoteSession(kcpserver_carrier_t *carrier)
         memoryFree(session);
         return;
     }
-    line_t *service  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(carrier->tunnel)), lineGetWID(carrier->line));
+    line_t *service  = lineCreateForTunnel(carrier->tunnel, lineGetWID(carrier->line));
     session->service = service;
     copyServiceContext(service, carrier->line);
     kcpserver_lstate_t *service_ls = lineGetState(service, carrier->tunnel);

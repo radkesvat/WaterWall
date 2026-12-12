@@ -172,7 +172,7 @@ quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     context->pool           = lineGetBufferPool(l);
     context->engine         = ww_quic_engine_create(state->config);
     context->attached       = true;
-    line_t *next            = lineCreate(t->chain->line_pools, context->wid);
+    line_t *next            = lineCreateForTunnel(t, context->wid);
     quicCopyContext(next, l, state);
     context->application_line                          = state->client ? l : next;
     context->carrier_line                              = state->client ? next : l;

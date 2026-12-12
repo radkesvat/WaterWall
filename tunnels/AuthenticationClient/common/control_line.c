@@ -70,9 +70,9 @@ void authenticationclientOpenControlLine(tunnel_t *t)
     mutexUnlock(&ts->control_mutex);
     authenticationclientResetFirstUsagePushRuntime(t);
 
-    line_t                        *line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), 0);
+    line_t *line = lineCreateForTunnel(t, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    authenticationclient_lstate_t *ls   = lineGetState(line, t);
+    authenticationclient_lstate_t *ls = lineGetState(line, t);
     authenticationclientLinestateInitialize(ls, lineGetBufferPool(line));
 
     if (ts->verbose)

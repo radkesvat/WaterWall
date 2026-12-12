@@ -65,7 +65,7 @@ static bool initializeCrypto(vmessserver_lstate_t *ls)
 static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
 {
     const wid_t           wid        = lineGetWID(line);
-    line_t               *service    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t               *service    = lineCreateForTunnel(t, wid);
     vmessserver_lstate_t *service_ls = lineGetState(service, t);
     vmessserver_tstate_t *ts         = tunnelGetState(t);
     vmessserverLinestateInitialize(service_ls, t, service, kVmessServerLineKindTcpService);

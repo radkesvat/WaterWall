@@ -242,8 +242,8 @@ static void testTransportFinishWithWaiters(tunnel_t *next, const asyncdns_option
     twfSetCase("DNS transport Finish unwinds before shared waiter completion");
     domainresolver_transport_t *transport = domainresolverTransportCreate(resolver, next, 0, options);
     twfRequire(transport != NULL, "failed to create shared waiter channel");
-    line_t *retired  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
-    line_t *survivor = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
+    line_t *retired  = lineCreateForTunnel(resolver, 0);
+    line_t *survivor = lineCreateForTunnel(resolver, 0);
     lineRef(retired);
     const unsigned before_results  = results;
     const unsigned before_finishes = finishes;
@@ -632,7 +632,7 @@ static void testQueryFamilies(tunnel_t *next, const asyncdns_options_t *options)
             {
                 workers[0] = domainresolverTransportCreate(resolver, next, 0, options);
                 twfRequire(workers[0] != NULL, "family channel creation failed");
-                line_t         *line     = lineCreate(tunnelchainGetLinePools(tunnelGetChain(resolver)), 0);
+                line_t         *line     = lineCreateForTunnel(resolver, 0);
                 family_result_t result   = {.family = family};
                 const unsigned  before_a = a_questions, before_aaaa = aaaa_questions;
                 ts->use_line_strategy = false;

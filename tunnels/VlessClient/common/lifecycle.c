@@ -17,7 +17,7 @@ void vlessclientTunnelstateDestroy(vlessclient_tstate_t *ts)
 
 void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
-    line_t               *carrier    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(l));
+    line_t               *carrier    = lineCreateForTunnel(t, lineGetWID(l));
     vlessclient_lstate_t *carrier_ls = lineGetState(carrier, t);
     vlessclientLinestateInitialize(carrier_ls, carrier);
     carrier_ls->tunnel           = t;

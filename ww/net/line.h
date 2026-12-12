@@ -74,6 +74,12 @@ static inline line_t *lineCreate(generic_pool_t **pools, wid_t wid)
     return lineCreateForWorker(wid, pools, wid);
 }
 
+/** Create an owned normal line on the calling worker using the tunnel's chain pools. */
+static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
+{
+    return lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+}
+
 /**
  * @brief Checks if the line is alive.
  *

@@ -22,7 +22,7 @@ void vmessclientTunnelstateDestroy(vmessclient_tstate_t *ts)
 
 void vmessclientStartUdpCarrier(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls)
 {
-    line_t               *carrier    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(l));
+    line_t               *carrier    = lineCreateForTunnel(t, lineGetWID(l));
     vmessclient_lstate_t *carrier_ls = lineGetState(carrier, t);
     vmessclientLinestateInitialize(carrier_ls, carrier);
     carrier_ls->tunnel           = t;

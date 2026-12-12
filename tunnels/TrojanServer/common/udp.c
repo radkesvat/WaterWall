@@ -113,9 +113,9 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     if (it.ref != NULL)
         return it.ref->second;
     trojanserver_remote_key_t *key = memoryAllocate(sizeof(*key));
-    *key                          = lookup;
-    line_t                *line   = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));
-    trojanserver_lstate_t *remote = lineGetState(line, t);
+    *key                           = lookup;
+    line_t                *line    = lineCreateForTunnel(t, lineGetWID(client_l));
+    trojanserver_lstate_t *remote  = lineGetState(line, t);
     trojanserverLinestateInitialize(remote, t, line, kTrojanServerLineKindUdpRemote);
     remote->client_line = client_l;
     remote->remote_key  = key;

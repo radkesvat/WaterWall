@@ -105,7 +105,7 @@ static void testerclientStartWorker(void *worker, void *arg1, void *arg2, void *
     tunnel_t *t     = arg1;
     discard   arg2;
     discard   arg3;
-    line_t   *l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), owner->wid);
+    line_t   *l = lineCreateForTunnel(t, owner->wid);
     testerclientStartLine(t, l);
 }
 

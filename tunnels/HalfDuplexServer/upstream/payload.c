@@ -147,7 +147,7 @@ halfduplexserver_pending_decision_t halfduplexserverTestPendingClaim(halfduplexs
 static line_t *createAndInitializeMainLine(tunnel_t *t, line_t *upload_line, line_t *download_line,
                                            halfduplexserver_lstate_t *upload_ls, halfduplexserver_lstate_t *download_ls)
 {
-    line_t *main_line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(upload_line));
+    line_t *main_line = lineCreateForTunnel(t, lineGetWID(upload_line));
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main_line), IP_PROTO_TCP);
 
     upload_ls->main_line   = main_line;
@@ -278,8 +278,8 @@ static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, sbuf_t *buf, h
             tunnelPrevDownStreamFinish(t, l);
             return;
         }
-        tunnel_t                  *owner   = halfduplexserverOwner(t);
-        line_t                    *main    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(owner)), lineGetWID(l));
+        tunnel_t *owner = halfduplexserverOwner(t);
+        line_t   *main  = lineCreateForTunnel(owner, lineGetWID(l));
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main), IP_PROTO_TCP);
         halfduplexserver_lstate_t *service = lineGetState(main, owner);
         halfduplexserverLinestateInitialize(service);

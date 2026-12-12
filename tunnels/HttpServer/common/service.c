@@ -29,7 +29,7 @@ bool httpserverServiceStart(tunnel_t *t, line_t *wire)
         return false;
     }
 
-    line_t              *service    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t              *service    = lineCreateForTunnel(t, wid);
     httpserver_lstate_t *service_ls = lineGetState(service, t);
     *service_ls =
         (httpserver_lstate_t) {.tunnel = t, .line = service, .line_role = kHttpServerLineService, .wire_line = wire};

@@ -320,7 +320,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
      * demultiplex by the full peer (including port), while proxy protocols bind
      * their reply stream to this target. A local source context is not recvfrom
      * metadata and must never be used to authenticate the DNS peer. */
-    line_t *line                = lineCreate(tunnelchainGetLinePools(tunnelGetChain(transport->owner)), transport->wid);
+    line_t *line                = lineCreateForTunnel(transport->owner, transport->wid);
     socket->line                = line;
     domainresolver_lstate_t *ls = lineGetState(line, transport->owner);
     ls->dns_transport           = socket;

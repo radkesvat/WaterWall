@@ -3,7 +3,7 @@
 /* Called only after ENet admits the peer. Common code attaches and initializes the prepared line. */
 line_t *enetserverCreateApplication(tunnel_t *t, line_t *carrier)
 {
-    line_t *service = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(carrier));
+    line_t *service = lineCreateForTunnel(t, lineGetWID(carrier));
     lineCopyContext(service, carrier);
     if (lineIsFallback(carrier))
     {

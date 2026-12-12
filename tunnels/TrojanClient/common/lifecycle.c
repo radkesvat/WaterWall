@@ -18,7 +18,7 @@ void trojanclientTunnelstateDestroy(trojanclient_tstate_t *ts)
 
 void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls)
 {
-    line_t                *carrier    = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(l));
+    line_t                *carrier    = lineCreateForTunnel(t, lineGetWID(l));
     trojanclient_lstate_t *carrier_ls = lineGetState(carrier, t);
     trojanclientLinestateInitialize(carrier_ls, carrier);
     carrier_ls->tunnel           = t;

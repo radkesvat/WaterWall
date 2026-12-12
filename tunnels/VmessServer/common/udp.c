@@ -129,7 +129,7 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     if (client->phase == kVmessServerPhaseClosing)
         return NULL;
     assert(addresscontextHasPort(target));
-    line_t               *remote_l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(client_l));
+    line_t               *remote_l = lineCreateForTunnel(t, lineGetWID(client_l));
     vmessserver_lstate_t *remote   = lineGetState(remote_l, t);
     vmessserverLinestateInitialize(remote, t, remote_l, kVmessServerLineKindUdpRemote);
     remote->client_line          = client_l;

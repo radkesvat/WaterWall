@@ -147,7 +147,7 @@ static void serverPromote(gns_association_t *a)
         gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
-    line_t *service = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), a->wid);
+    line_t *service = lineCreateForTunnel(t, a->wid);
     copyCompanionContext(service, a->carrier, IP_PROTO_TCP);
     gns_endpoint_lstate_t *service_ls = lineGetState(service, t);
     *service_ls                       = (gns_endpoint_lstate_t) {.association = a, .role = kGnsApplicationLine};
@@ -329,7 +329,7 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     }
     addresscontextSetTransportOffer(application_destination, kAddressContextTransportTcp);
 
-    line_t *carrier = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *carrier = lineCreateForTunnel(t, wid);
     copyCompanionContext(carrier, application, IP_PROTO_UDP);
     /* The UDP adapter routes this carrier independently of the application's destination. */
     address_context_t *destination = lineGetDestinationAddressContext(carrier);

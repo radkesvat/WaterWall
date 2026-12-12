@@ -112,7 +112,7 @@ void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
             udppayloadDestroy(data);
             return;
         }
-        line_t *l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+        line_t *l = lineCreateForTunnel(t, wid);
 
         udplistener_lstate_t *ls = lineGetState(l, t);
 

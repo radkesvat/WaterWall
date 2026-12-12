@@ -107,7 +107,7 @@ bool muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
             t, parent_l, parent_ls, cid, "worker idle timer admission is closed", admission.effective_ceiling, true);
     }
 
-    line_t *child_l = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *child_l = lineCreateForTunnel(t, wid);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child_l), IP_PROTO_TCP);
     muxserver_lstate_t *new_child_ls = lineGetState(child_l, t);
     muxserverLinestateInitialize(t, new_child_ls, child_l, true, cid);

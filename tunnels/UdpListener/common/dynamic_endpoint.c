@@ -359,7 +359,7 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
     line_t   *line     = ep->line;
     if (line == NULL)
     {
-        line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(listener)), wid);
+        line = lineCreateForTunnel(listener, wid);
 
         addresscontextFromSockAddrWithProtocol(&line->routing_context.src_ctx, peer_sockaddr, IP_PROTO_UDP);
         line->routing_context.peer_source_port = peer_port;

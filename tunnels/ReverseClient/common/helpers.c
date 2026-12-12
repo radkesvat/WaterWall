@@ -211,8 +211,8 @@ static void reverseclientBeginConnectMessageReceived(worker_t *worker, void *arg
         return;
     }
 
-    line_t *ul = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
-    line_t *dl = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *ul = lineCreateForTunnel(t, wid);
+    line_t *dl = lineCreateForTunnel(t, wid);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(ul), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(dl), IP_PROTO_TCP);
 

@@ -92,8 +92,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
 
     wioAttach(loop, io);
 
-    tunnel_chain_t *chain = tunnelGetChain(t);
-    if (chain->supports_splice)
+    if (tunnelGetChain(t)->supports_splice)
     {
         if (UNLIKELY(wioEnableSplice(io) != 0))
         {
@@ -106,8 +105,8 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     if (UNLIKELY(table == NULL))
         goto refuse_socket;
 
-    line_t               *l     = lineCreate(tunnelchainGetLinePools(chain), wid);
-    tcplistener_lstate_t *ls    = lineGetState(l, t);
+    line_t               *l  = lineCreateForTunnel(t, wid);
+    tcplistener_lstate_t *ls = lineGetState(l, t);
 
     tcplistenerLinestateInitialize(ls, io, t, l);
 

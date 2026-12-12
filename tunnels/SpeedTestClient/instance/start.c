@@ -18,7 +18,7 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
         return;
     }
 
-    line_t                   *l  = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), real_worker->wid);
+    line_t                   *l  = lineCreateForTunnel(t, real_worker->wid);
     speedtestclient_lstate_t *ls = lineGetState(l, t);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l),
                                   state->mode == kSpeedTestClientModeUdp ? IP_PROTO_UDP : IP_PROTO_TCP);

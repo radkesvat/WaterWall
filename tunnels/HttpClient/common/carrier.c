@@ -94,7 +94,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
         return;
     }
 
-    line_t              *carrier = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t              *carrier = lineCreateForTunnel(t, wid);
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
     httpclientLinestateInitialize(ls, t, carrier);
     app_ls->line_role       = kHttpClientLineApplication;

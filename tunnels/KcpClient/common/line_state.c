@@ -172,7 +172,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     }
     addresscontextSetTransportOffer(application_destination, kAddressContextTransportTcp);
 
-    line_t *transport = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *transport = lineCreateForTunnel(t, wid);
     lineCopyContext(transport, application);
     address_context_t *destination = lineGetDestinationAddressContext(transport);
     addresscontextSetDestinationPinned(destination, false);

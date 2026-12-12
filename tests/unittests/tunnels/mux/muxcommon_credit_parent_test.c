@@ -226,7 +226,7 @@ static void setupWithWindow(bool adaptive)
     f.mux->chain->sum_line_state_size = f.mux->lstate_size;
     f.mux->chain->sum_padding_left    = kPadding;
     tunnelchainFinalize(f.mux->chain);
-    f.parent  = lineCreate(f.mux->chain->line_pools, 0);
+    f.parent  = lineCreateForTunnel(f.mux, 0);
     f.stream  = splicestreamCreate(f.env.pool, kMuxFrameLength);
     f.capture = splicestreamCreate(f.env.pool, kMuxFrameLength);
     twfRequire(f.stream && f.capture, "mux fixture stream allocation failed");
@@ -286,7 +286,7 @@ static void negotiate(uint32_t slots)
 static app_state_t *attach(mux_cid_t cid)
 {
     twfRequire(muxCreditCanAttach(f.credit), "available slot was not selectable");
-    line_t *child      = lineCreate(f.mux->chain->line_pools, 0);
+    line_t *child      = lineCreateForTunnel(f.mux, 0);
     f.app[cid]         = child;
     app_state_t *state = lineGetState(child, f.mux);
     state->cid         = cid;

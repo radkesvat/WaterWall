@@ -207,7 +207,7 @@ static void dispatchSplitClose(httpserver_split_callback_fixture_t *fixture)
 
 static line_t *createObservedTransport(httpserver_split_callback_fixture_t *fixture)
 {
-    line_t *line = lineCreate(tunnelchainGetLinePools(fixture->http->chain), 0);
+    line_t *line = lineCreateForTunnel(fixture->http, 0);
     lineRef(line);
     return line;
 }

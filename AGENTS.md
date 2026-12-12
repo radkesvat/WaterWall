@@ -120,8 +120,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
 1. Inspect both scope and worktree, relevant diff and history, callers and
    callees. Search with `rg` or `rg --files` first.
 2. Trace behavior and failure paths. Draw tunnel flow, mark callback direction
-   and transformation ownership, and locate each actual `lineCreate()` or
-   `lineCreateForWorker()`. Check mature examples against contracts and callers.
+   and transformation ownership, and locate each actual `lineCreateForTunnel()`,
+   `lineCreate()` or `lineCreateForWorker()` call. Check mature examples against
+   contracts and callers.
 3. Make the smallest complete root-cause fix. Avoid unrelated cleanup,
    speculative abstractions and duplication of unsafe logic.
 4. Add focused regression coverage for new behavior, contract changes,

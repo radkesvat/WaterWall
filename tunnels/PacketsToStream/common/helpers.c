@@ -278,10 +278,10 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
     bufferstreamEmpty(&ls->read_stream);
     ipv4streamInputReset(&ls->read_input);
 
-    line_t *new_line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), lineGetWID(packet_line));
-    const packetstostream_tstate_t *ts = tunnelGetState(t);
+    line_t                         *new_line = lineCreateForTunnel(t, lineGetWID(packet_line));
+    const packetstostream_tstate_t *ts       = tunnelGetState(t);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(new_line), ts->transport_offer);
-    ls->line         = new_line;
+    ls->line = new_line;
 
     *created = lineCallWithRef(new_line, tunnelNextUpStreamInit, t);
     return ls->line;

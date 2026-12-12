@@ -915,7 +915,7 @@ static void stripeServerReady(stripe_session_t *s)
      * application finishes inside Init. Wire delivery remains behind Init. */
     s->ready = true;
     stripeRemoveDeadline(&s->setup_deadline);
-    line_t *app = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), s->wid);
+    line_t *app = lineCreateForTunnel(t, s->wid);
     stripeLineInit(t, app, s, kStripeApplicationLine, 0);
     s->application = app;
     lineCopyIngressContext(app, s->lanes[0]);
@@ -1072,7 +1072,7 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
     stripeLineInit(t, app, s, kStripeApplicationLine, 0);
     for (unsigned i = 0; i < s->count && ! s->closed; ++i)
     {
-        line_t *lane = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+        line_t *lane = lineCreateForTunnel(t, wid);
         stripeLineInit(t, lane, s, kStripeTransportLine, i);
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(lane), IP_PROTO_TCP);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(lane), IP_PROTO_TCP);
