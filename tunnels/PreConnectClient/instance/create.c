@@ -46,23 +46,48 @@ static bool preconnectclientDynamicEndpoint(const cJSON *settings, const cJSON *
            preconnectclientContextSelector(cJSON_GetObjectItemCaseSensitive(settings, "port"));
 }
 
+static bool preconnectclientConnectorNeedsContext(const cJSON *settings)
+{
+    const cJSON *destinations = getJsonObjectItemByKeys(settings, "addresses", "adresses", "destinations");
+    if (destinations == NULL)
+        return preconnectclientDynamicEndpoint(settings, cJSON_GetObjectItemCaseSensitive(settings, "address"));
+
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, destinations)
+    {
+        if (preconnectclientDynamicEndpoint(entry, cJSON_GetObjectItemCaseSensitive(entry, "address")))
+            return true;
+    }
+    return false;
+}
+
+static bool preconnectclientHeaderNeedsContext(const cJSON *settings)
+{
+    /* HeaderClient has already validated data. A spare has a TCP destination
+     * but no ingress identity or inherited line mark. */
+    const char *mode = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(settings, "data"));
+    if (mode == NULL) // Constant port
+        return false;
+    if (stringCompare(mode, "line-mark") == 0)
+        return cJSON_GetObjectItemCaseSensitive(settings, "mark") == NULL;
+    return stringCompare(mode, "dest_context->protocol") != 0 && stringCompare(mode, "line->dest_ctx->protocol") != 0;
+}
+
 static void preconnectclientTunnelOnPrepare(tunnel_t *t)
 {
-    /* Inspect the actual finalized upstream stream path, including inserted
-     * resolvers. Stop at a carrier endpoint; packet routing beyond CTP is not
-     * routing of the original application line. This rejects known unsafe
-     * placements, not a proof of arbitrary downstream node compatibility. */
+    /* Walk the finalized stream path through inserted resolvers. Stop at the
+     * carrier endpoint because packet routing beyond CTP uses a separate line. */
     for (tunnel_t *next = t->next; next != NULL; next = next->next)
     {
         node_t *node = tunnelGetNode(next);
         if (node == NULL || node->type == NULL)
             continue;
-        const char  *type         = node->type;
-        const cJSON *settings     = node->node_settings_json;
-        bool         incompatible = stringCompare(type, "Router") == 0 || stringCompare(type, "SniffRouter") == 0 ||
-                            stringCompare(type, "SoftIpLimiter") == 0 || stringCompare(type, "UserController") == 0;
-        const bool ctp = stringCompare(type, "ConnectionToPackets") == 0;
-        const bool tcp = stringCompare(type, "TcpConnector") == 0;
+
+        const char  *type     = node->type;
+        const cJSON *settings = node->node_settings_json;
+        const bool   ctp      = stringCompare(type, "ConnectionToPackets") == 0;
+        const bool   tcp      = stringCompare(type, "TcpConnector") == 0 || stringCompare(type, "TcpUdpConnector") == 0;
+        bool         incompatible;
         if (ctp)
         {
             const cJSON *address = cJSON_GetObjectItemCaseSensitive(settings, "target-address");
@@ -72,24 +97,12 @@ static void preconnectclientTunnelOnPrepare(tunnel_t *t)
         }
         else if (tcp)
         {
-            const cJSON *destinations = getJsonObjectItemByKeys(settings, "addresses", "adresses", "destinations");
-            if (destinations != NULL)
-            {
-                const cJSON *entry;
-                cJSON_ArrayForEach(entry, destinations)
-                {
-                    if (preconnectclientDynamicEndpoint(entry, cJSON_GetObjectItemCaseSensitive(entry, "address")))
-                    {
-                        incompatible = true;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                incompatible =
-                    preconnectclientDynamicEndpoint(settings, cJSON_GetObjectItemCaseSensitive(settings, "address"));
-            }
+            /* TcpUdpConnector passes these settings to its private TCP child. */
+            incompatible = preconnectclientConnectorNeedsContext(settings);
+        }
+        else if (stringCompare(type, "HeaderClient") == 0)
+        {
+            incompatible = preconnectclientHeaderNeedsContext(settings);
         }
         else if (stringCompare(type, "Socks5Client") == 0 || stringCompare(type, "TrojanClient") == 0 ||
                  stringCompare(type, "VlessClient") == 0 || stringCompare(type, "VmessClient") == 0)
@@ -97,9 +110,15 @@ static void preconnectclientTunnelOnPrepare(tunnel_t *t)
             incompatible = preconnectclientDynamicEndpoint(
                 settings, getJsonObjectItemByKeys(settings, "target-address", "address", "target"));
         }
+        else
+        {
+            incompatible = stringCompare(type, "Router") == 0 || stringCompare(type, "SniffRouter") == 0 ||
+                           stringCompare(type, "SoftIpLimiter") == 0 || stringCompare(type, "UserController") == 0;
+        }
+
         if (incompatible)
         {
-            LOGF("PreConnectClient: incompatible upstream node %s (%s): spares require a context-independent target",
+            LOGF("PreConnectClient: incompatible upstream node %s (%s): spares require a context-independent path",
                  node->name,
                  type);
             startupFailureRecord(1);

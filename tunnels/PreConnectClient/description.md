@@ -29,27 +29,27 @@ TcpListener -> PreConnectClient -> ConnectionToPackets -> ...
 TcpListener -> PreConnectClient -> TlsClient -> TcpConnector
 ```
 
-A spare is opened before any user line exists, so the upstream path that
-opens its carrier must be able to operate **without per-line context**:
+A spare opens before a user line exists. Its destination protocol is TCP and
+its application context is empty. The nodes after the pool see that same spare
+when the application takes it. **Choose a destination independent of the
+application.** Place routing, authentication, limits and headers that need the
+application's source, destination, user or line mark before the pool.
 
-- a context-independent destination address and port (no source or
-  destination context selectors);
-- no routing, authentication or limits that read the incoming line's
-  destination, source, user or line mark.
+Startup rejects the following placements after the pool.
 
-Spares carry an empty context with TCP as the destination protocol. A line
-served from a spare reaches the nodes after `PreConnectClient` on that spare,
-not with its own context.
+- `Router`, `SniffRouter`, `SoftIpLimiter` and `UserController`.
+- Address or port selectors that depend on the application in `TcpConnector`
+  or `TcpUdpConnector` (including weighted destinations), `Socks5Client`,
+  `TrojanClient`, `VlessClient` and `VmessClient`.
+- Missing or context-dependent targets in `ConnectionToPackets`.
+- `HeaderClient` using the source port, source protocol, PROXY protocol, or
+  `line-mark` without a configured `mark`. You can still send a constant port,
+  a configured mark or the destination protocol. Each spare already uses TCP.
 
-Startup rejects known incompatible nodes on the upstream path (Router,
-SniffRouter, SoftIpLimiter and UserController), context-dependent address/port
-selectors in TcpConnector (including weighted destinations) and the SOCKS5,
-Trojan, Vless and Vmess clients, and missing or context-dependent targets in
-ConnectionToPackets. The check stops at TcpConnector or ConnectionToPackets;
-packet-side routing beyond ConnectionToPackets is not the application-line
-path. This is not a complete compatibility proof for arbitrary other nodes
-or branches; the context-independent placement requirement still applies.
-Perform application-specific routing, authentication and limits before the pool.
+The check stops at `TcpConnector`, `TcpUdpConnector` or `ConnectionToPackets`.
+Packet routing beyond that bridge is independent. Other nodes and branches
+must also work without application context.
+
 Incoming lines with a pinned destination or no TCP transport offer bypass the
 pool and open normally, preserving their own context.
 

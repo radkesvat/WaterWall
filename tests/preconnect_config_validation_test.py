@@ -58,6 +58,43 @@ def run_case(binary, name, pool_settings, suffix, diagnostic=None):
             assert "PreConnectClient" in output, f"{name}: wrong validation path\n{output}"
 
 
+def check_connector(binary, kind):
+    fixed = {"address": "127.0.0.1", "port": 27119}
+    diagnostic = f"incompatible upstream node out ({kind})"
+    run_case(binary, f"{kind}-fixed", {}, [node("out", kind, fixed)])
+    for key, value in (("address", "dest_context->address"),
+                       ("address", "src_context->address"),
+                       ("port", "dest_context->port"),
+                       ("port", "src_context->port")):
+        run_case(binary, f"{kind}-{value}", {}, [node("out", kind, {**fixed, key: value})], diagnostic)
+    run_case(binary, f"{kind}-unused-alias", {}, [
+        node("out", kind, {**fixed, "address": "dest_context->address", "target-address": "127.0.0.1"})
+    ], diagnostic)
+    weighted = {**fixed, "weight": 1}
+    run_case(binary, f"{kind}-fixed-weighted", {}, [
+        node("out", kind, {"addresses": [weighted, {**weighted, "port": 27120}]})
+    ])
+    for key in ("addresses", "adresses", "destinations"):
+        run_case(binary, f"{kind}-dynamic-{key}", {}, [
+            node("out", kind, {key: [weighted, {**weighted, "port": "dest_context->port"}]})
+        ], diagnostic)
+
+
+def check_header_client(binary):
+    def suffix(data, **options):
+        return [node("header", "HeaderClient", {"data": data, **options}, "out"), connector()]
+
+    for data in (27118, "dest_context->protocol", "line->dest_ctx->protocol"):
+        run_case(binary, f"header-{data}", {}, suffix(data))
+    run_case(binary, "header-fixed-mark", {}, suffix("line-mark", mark="0" * 32))
+    diagnostic = "incompatible upstream node header (HeaderClient)"
+    for data in ("src_context->port", "line->src_ctx->port", "src_context->protocol",
+                 "line->src_ctx->protocol", "line-mark"):
+        run_case(binary, f"header-{data}", {}, suffix(data), diagnostic)
+    for data in ("proxy-protocol", "proxy-protocol-v1", "proxy-protocol-v2"):
+        run_case(binary, f"header-{data}", {}, suffix(data, **{"frontend-ipv4": "127.0.0.1"}), diagnostic)
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     for value in (1, 4, 64):
@@ -65,21 +102,11 @@ def main():
     for value in (0, 65, 2147483647):
         run_case(binary, f"invalid-{value}", {"minimum-unused": value}, [connector()],
                  "settings.minimum-unused")
-    fixed = {"address": "127.0.0.1", "port": 27119}
-    for key, value in (("address", "dest_context->address"),
-                       ("address", "src_context->address"),
-                       ("port", "dest_context->port"),
-                       ("port", "src_context->port")):
-        run_case(binary, "dynamic-" + value, {}, [connector(**{**fixed, key: value})],
-                 "incompatible upstream node out (TcpConnector)")
-    run_case(binary, "dynamic-with-unused-alias", {}, [
-        connector(address="dest_context->address", port=27119, **{"target-address": "127.0.0.1"})
-    ], "incompatible upstream node out (TcpConnector)")
-    weighted = {**fixed, "weight": 1}
-    run_case(binary, "fixed-weighted", {}, [connector(addresses=[weighted, {**weighted, "port": 27120}])])
-    run_case(binary, "dynamic-weighted", {}, [
-        connector(addresses=[weighted, {**weighted, "port": "dest_context->port"}])
-    ], "incompatible upstream node out (TcpConnector)")
+    check_connector(binary, "TcpConnector")
+    if "--tcp-udp-connector" in sys.argv:
+        check_connector(binary, "TcpUdpConnector")
+    if "--header-client" in sys.argv:
+        check_header_client(binary)
     if "--router" in sys.argv:
         run_case(binary, "source-routing", {}, [
             node("route", "Router", {"rules": [{"source-ips": "127.0.0.1", "target": "other"}]}, "out"),
