@@ -202,26 +202,14 @@ WaterWall-side pieces that must remain compatible with this patch:
   per-SSL callback early and destroy the queue. The existing NULL-callback API is
   sufficient for this transition; it requires no BoringSSL source or saved-patch
   change.
-- `TlsClient/common/helpers.c` maps callback decisions to complete encrypted TLS
-  records, preserves FIFO release order, enforces the queue limits, and owns the
-  single release timer.
-- `TlsClient/include/TlsClient/structure.h`, `instance/create.c`, and the
-  upstream/downstream payload, pause, resume, and finish handlers carry the
-  per-line shaping state and lifecycle rules.
-- `TlsClient.fnFinU` must remain synchronous: cancel its timer, force-drain in
-  FIFO order only while the wire is writable, discard any paused remainder,
-  destroy state, and forward upstream Finish before returning. Once
-  `upstream_finished` is set, downstream Payload and Est are absorbed and
-  Pause/Resume update only the local wire-paused state; none may reflect toward
-  the finished cleartext owner.
-- A drain attempted while the wire is paused must still run the shaping
-  backpressure updater. It records a high-water producer pause without emitting
-  a second Pause, so the later low-water transition produces exactly one
-  matching Resume.
-- After any drain invoked from downstream Resume, re-read line state and suppress
-  that Resume if a nested wire callback set `shaping_wire_paused` again. A stale
-  outer Resume must not overwrite a re-entrant Pause; only a later genuine wire
-  Resume may be forwarded.
+- `TlsClient/common/record_shaping.c` owns the padding callback, producer
+  pressure and release timer. `common/ssl_output.c` passes owned BIO output to
+  `Internals/TlsRecordShapingCommon` for record admission and FIFO deadlines.
+- Keep upstream Finish synchronous. Cancel the timer, drain accepted output in
+  FIFO order even during advisory Pause, release state and forward Finish.
+  Never reflect callbacks toward the finished owner. For the timing, pressure
+  and final-handshake rules see the TLS and Reality developer guide in
+  `WaterWall-Docs/docs/05-devguides/protocols/tls.mdx`.
 - `RealityClient/instance/create.c` rejects delayed shaping during handshake
   takeover. Padding-only shaping is allowed only at an empty takeover boundary.
 - The conditional common-library registration is in WaterWall's root

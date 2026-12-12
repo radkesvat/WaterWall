@@ -67,6 +67,9 @@ add_library(TlsClient STATIC
     instance/node.c
     common/ech.c
     common/helpers.c
+    common/record_shaping.c
+    common/ssl_output.c
+    common/takeover.c
     common/line_state.c
     common/session_cache.c
     common/trust_anchors.c

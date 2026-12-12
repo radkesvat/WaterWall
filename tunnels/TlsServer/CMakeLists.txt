@@ -6,7 +6,12 @@ add_library(TlsServer STATIC
                     instance/api.c
                     instance/node.c
                     instance/chain.c
+                    common/close.c
+                    common/fallback.c
                     common/helpers.c
+                    common/plaintext.c
+                    common/record_shaping.c
+                    common/ssl_output.c
                     common/line_state.c
                     upstream/init.c
                     upstream/fin.c
