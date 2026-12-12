@@ -17,11 +17,10 @@ static int     tlsclientSessionAdmissionIndex = -1;
 static wonce_t tlsclientSessionIndicesOnce    = WONCE_INIT;
 static char    tlsclientSessionAdmission;
 
-static void tlsclientSessionCacheClear(tlsclient_session_cache_t *cache)
+static void tlsclientSessionCacheDropFirst(tlsclient_session_cache_t *cache)
 {
     SSL_SESSION_free(cache->sessions[0]);
-    SSL_SESSION_free(cache->sessions[1]);
-    cache->sessions[0] = NULL;
+    cache->sessions[0] = cache->sessions[1];
     cache->sessions[1] = NULL;
 }
 
@@ -35,7 +34,8 @@ static void tlsclientSessionCacheFree(void *parent, void *ptr, CRYPTO_EX_DATA *d
     tlsclient_session_cache_t *cache = ptr;
     if (cache != NULL)
     {
-        tlsclientSessionCacheClear(cache);
+        SSL_SESSION_free(cache->sessions[0]);
+        SSL_SESSION_free(cache->sessions[1]);
         memoryFree(cache);
     }
 }
@@ -60,15 +60,14 @@ static bool tlsclientSessionExpired(const SSL_SESSION *session, time_t now)
 static void tlsclientSessionCacheExpire(tlsclient_session_cache_t *cache)
 {
     const time_t now = time(NULL);
-    if (cache->sessions[0] != NULL && tlsclientSessionExpired(cache->sessions[0], now))
-    {
-        tlsclientSessionCacheClear(cache);
-    }
-    else if (cache->sessions[1] != NULL && tlsclientSessionExpired(cache->sessions[1], now))
+    /* Check the older ticket before promoting it. Ticket lifetimes can differ. */
+    if (cache->sessions[1] != NULL && tlsclientSessionExpired(cache->sessions[1], now))
     {
         SSL_SESSION_free(cache->sessions[1]);
         cache->sessions[1] = NULL;
     }
+    if (cache->sessions[0] != NULL && tlsclientSessionExpired(cache->sessions[0], now))
+        tlsclientSessionCacheDropFirst(cache);
 }
 
 static bool tlsclientSessionIdentityMatches(const tlsclient_session_cache_t *cache, SSL *ssl)
@@ -160,14 +159,12 @@ bool tlsclientPrepareSession(SSL *ssl)
 
     tlsclientSessionCacheExpire(cache);
     /* At most two candidates: an unusable cached identity falls back to a full handshake. */
-    for (size_t attempt = 0; attempt < ARRAY_SIZE(cache->sessions) && cache->sessions[0] != NULL; ++attempt)
+    while (cache->sessions[0] != NULL)
     {
         SSL_SESSION *session = cache->sessions[0];
         if (! tlsclientSessionTicketFits(cache, session) || ! tlsclientReverifySession(ssl, session))
         {
-            cache->sessions[0] = cache->sessions[1];
-            cache->sessions[1] = NULL;
-            SSL_SESSION_free(session);
+            tlsclientSessionCacheDropFirst(cache);
             continue;
         }
 
@@ -175,9 +172,7 @@ bool tlsclientPrepareSession(SSL *ssl)
         if (SSL_SESSION_should_be_single_use(session))
         {
             /* Consume even if this connection never sends its ClientHello or the peer declines. */
-            cache->sessions[0] = cache->sessions[1];
-            cache->sessions[1] = NULL;
-            SSL_SESSION_free(session);
+            tlsclientSessionCacheDropFirst(cache);
         }
         return configured == 1;
     }

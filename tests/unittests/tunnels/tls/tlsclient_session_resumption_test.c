@@ -3,7 +3,7 @@
  * and TLS 1.3 ticket processing during handshake takeover.
  * Setup: Real constructor/Init/payload paths, one registered worker, owned scratch normal lines, and
  * an in-memory BoringSSL server. Neighbors copy wire output into the peer BIO and settle buffers.
- * Cases: TLS 1.2/1.3 reuse and refusal, single-use eviction, expiration and future timestamps,
+ * Cases: TLS 1.2/1.3 reuse and refusal, single-use eviction, mixed ticket lifetimes and future timestamps,
  * context/SNI/verify isolation, trust removal, oversized tickets, static-RSA exclusion, and takeover
  * with/without tickets.
  * Checks: Offered ticket bytes, actual SSL_session_reused on both peers, application payloads,
@@ -473,6 +473,28 @@ static void testInvalidLifetime(uint16_t version, bool future)
     fixtureDestroy(&f);
 }
 
+static void testMixedTicketLifetimes(void)
+{
+    for (size_t expired = 0; expired < 2; ++expired)
+    {
+        session_fixture_t f;
+        fixtureSetup(&f, TLS1_3_VERSION, false);
+        connectionStart(&f);
+        requireHandshake(&f, false);
+        collectTickets(&f);
+        require(f.session_count == 2, "mixed lifetime case requires two TLS 1.3 tickets");
+        connectionDestroy(&f);
+
+        /* The fixture keeps independent references in issuance order. */
+        SSL_SESSION_set_time(f.sessions[expired], 1U);
+        SSL_SESSION_set_timeout(f.sessions[expired], 1U);
+        connectionStart(&f);
+        requireTicket(f.hello, f.sessions[1 - expired]);
+        requireHandshake(&f, true);
+        fixtureDestroy(&f);
+    }
+}
+
 static void testOversizedTicket(uint16_t version, bool large_alpn)
 {
     session_fixture_t f;
@@ -648,6 +670,8 @@ int main(void)
     }
     testCaseSet("tls13_single_use_and_eviction");
     testSingleUseAndEviction();
+    testCaseSet("tls13_mixed_ticket_lifetimes");
+    testMixedTicketLifetimes();
     testCaseSet("cache_context_sni_and_verify_isolation");
     testCacheIsolation();
     testCaseSet("static_rsa_cache_exclusion");

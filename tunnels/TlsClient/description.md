@@ -506,10 +506,11 @@ with real ECH, up to 31 bytes for inner padding.
 Oversized tickets are discarded, keeping later ClientHellos within their size limit even with large custom ALPN or
 ECH settings. If no usable session remains, the next connection starts with a fresh handshake.
 
-TLS 1.3 tickets are single-use: selecting one for a connection removes it from the cache, even if that connection fails
-before sending or the server declines resumption. TLS 1.2 ECDHE sessions can be reused. Expiry follows each stored
-session's creation time and timeout. TLS 1.2 sessions have a one-hour timeout; TLS 1.3 follows BoringSSL's session
-lifetime and the server's ticket lifetime. A server can always decline an offered session and perform a full handshake.
+Selecting a TLS 1.3 ticket removes it from the cache, even if the connection fails before sending or the
+server declines resumption. TLS 1.2 ECDHE sessions can be reused. Each cache entry expires independently,
+so an older valid ticket remains available if a newer one expires first. TLS 1.2 sessions have a one-hour
+timeout. TLS 1.3 uses BoringSSL's session lifetime and the server's ticket lifetime. A server may decline an
+offered session and perform a full handshake.
 
 With `verify: true`, the cached peer certificates are revalidated before a session is offered, using the current
 connection's roots, hostname and verification parameters. The pinned TAI intermediates remain untrusted candidates
