@@ -172,6 +172,8 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls);
 bool tlsclientConfigureClientHelloExtensions(SSL *ssl, const uint8_t *alpn_wire, size_t alpn_wire_len);
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l);
 bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, bool *invalid);
+/* Transfers the entire input to the read BIO, including on refusal. */
+bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf);
 /*
  * Transfers all pending bytes from an owned-buffer BIO into one buffer. The
  * first allocation is reused; additional entries are copied only when a complete
@@ -187,7 +189,8 @@ void   tlsclientCancelShapedOutputTimer(tlsclient_lstate_t *ls);
 size_t tlsclientRecordPaddingCallback(SSL *ssl, uint8_t type, size_t plaintext_len, size_t max_padding, void *arg);
 bool   tlsclientSslReadBoundaryIsClean(tlsclient_lstate_t *ls);
 
-void tlsclientPrintSSLState(const SSL *ssl);
+void tlsclientLogSSLState(const tlsclient_lstate_t *ls);
+void tlsclientLogReadFailure(int ssl_error);
 void tlsclientPrintSSLError(void);
 bool tlsclientConfigureTrustAnchors(SSL_CTX *ctx);
 /* Static real ECH is owned by the worker contexts; only Init and startup preflight opt in. */

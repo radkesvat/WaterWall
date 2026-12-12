@@ -29,6 +29,7 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
                 tlsclientCloseLineBidirectional(t, l);
                 return kTlsClientReadClosed;
             }
+            tlsclientLogReadFailure(error);
             return kTlsClientReadFailed;
         }
 
@@ -71,7 +72,7 @@ void tlsclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (result != kTlsClientHandshakeComplete || ts->handshake_takeover_enabled)
             goto done;
     }
-    else if (UNLIKELY(! tlsbufferbioFeed(ls->rbio, buf)))
+    else if (UNLIKELY(! tlsclientFeedCiphertext(ls, buf)))
     {
         goto failed;
     }
@@ -101,8 +102,8 @@ done:
 failed:
     if (lineIsAlive(l) && ls->tunnel == t && ! ls->resources_released)
     {
-        LOGW("TlsClient: downstream TLS processing failed");
-        tlsclientPrintSSLState(ls->ssl);
+        LOGD("TlsClient: downstream TLS processing failed");
+        tlsclientLogSSLState(ls);
         tlsclientCloseLineBidirectional(t, l);
     }
     lineUnref(l);

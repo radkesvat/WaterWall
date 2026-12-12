@@ -262,10 +262,7 @@ tlsclient_post_handshake_result_t tlsclientTunnelConsumePostHandshakeRecord(tunn
 
     ls->post_handshake_consume_in_progress = true;
 
-    bool admitted = tlsbufferbioFeed(ls->rbio, record);
-    record        = NULL;
-
-    if (UNLIKELY(! admitted))
+    if (UNLIKELY(! tlsclientFeedCiphertext(ls, record)))
     {
         ls->post_handshake_consume_in_progress = false;
         lineUnref(l);
@@ -358,8 +355,10 @@ tlsclient_post_handshake_result_t tlsclientTunnelConsumePostHandshakeRecord(tunn
             return kTlsClientPostHandshakeNeedMore;
         }
 
+        const bool clean_close = ssl_error == SSL_ERROR_ZERO_RETURN;
+        if (! clean_close)
+            tlsclientLogReadFailure(ssl_error);
         reuseBuffer(discard_buf);
-        bool clean_close                       = ssl_error == SSL_ERROR_ZERO_RETURN;
         ls->post_handshake_consume_in_progress = false;
         lineUnref(l);
         return tlsclientPostHandshakeClose(t, l, ! clean_close);

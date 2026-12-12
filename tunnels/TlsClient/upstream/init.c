@@ -65,19 +65,10 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ts->verbose)
-    {
-        tlsclientPrintSSLState(ls->ssl);
-    }
-
-    int n = SSL_connect(ls->ssl);
-
-    if (ts->verbose)
-    {
-        tlsclientPrintSSLState(ls->ssl);
-    }
-
+    tlsclientLogSSLState(ls);
+    int            n      = SSL_connect(ls->ssl);
     enum sslstatus status = getSslStatus(ls->ssl, n);
+    tlsclientLogSSLState(ls);
 
     /* Did SSL request to write bytes? */
     if (status == kSslstatusWantIo)
@@ -104,8 +95,7 @@ void tlsclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     abortProgramNow(1);
 
 failed:
-    LOGW("TlsClient: upstream init failed: boringssl state is printed below");
-    tlsclientPrintSSLState(ls->ssl);
+    LOGW("TlsClient: failed to generate the initial TLS handshake flight");
 
     tlsclientCloseLineBidirectional(t, l);
     return;
@@ -116,8 +106,8 @@ failed_before_next_init:
         lineReuseBuffer(l, ech_payload);
     }
 
-    LOGW("TlsClient: upstream init failed: boringssl state is printed below");
-    tlsclientPrintSSLState(ls->ssl);
+    LOGW("TlsClient: failed to configure the TLS connection");
+    tlsclientLogSSLState(ls);
 
     tlsclientLinestateDestroy(ls);
     // the next tunnel never received Init for this line, so only the

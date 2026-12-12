@@ -627,6 +627,41 @@ static void testTakeoverAccumulatorSplitsAndCoalescesRecords(void)
     fixtureDestroy(&fixture);
 }
 
+static struct
+{
+    int  level;
+    char message[512];
+} tlsLogs[8];
+static unsigned tlsLogCount;
+
+static void captureTlsLog(int level, const char *message, int length)
+{
+    requireTlsClient(tlsLogCount < ARRAY_SIZE(tlsLogs), "too many TLS diagnostics");
+    requireTlsClient(length > 0 && (size_t) length < sizeof(tlsLogs[0].message), "unexpected TLS diagnostic length");
+    tlsLogs[tlsLogCount].level = level;
+    memoryCopy(tlsLogs[tlsLogCount].message, message, (size_t) length);
+    tlsLogs[tlsLogCount].message[length] = '\0';
+    ++tlsLogCount;
+}
+
+static void startTlsLogCapture(void)
+{
+    logger_t *logger = createNetworkLogger(NULL, false);
+    requireTlsClient(logger != NULL, "failed to create TLS diagnostic logger");
+    loggerSetHandler(logger, captureTlsLog);
+    loggerSetLevel(logger, LOG_LEVEL_DEBUG);
+    loggerSetFormat(logger, "%s");
+    tlsLogCount = 0;
+}
+
+static void requireTlsLog(int level, const char *text)
+{
+    for (unsigned i = 0; i < tlsLogCount; ++i)
+        if (tlsLogs[i].level == level && strstr(tlsLogs[i].message, text) != NULL)
+            return;
+    requireTlsClient(false, text);
+}
+
 static void testTakeoverAccumulatorRejectsInvalidHeader(void)
 {
     static const uint8_t          invalid_record[] = {0x19, 0x03, 0x03, 0x00, 0x01, 0x00};
@@ -642,7 +677,13 @@ static void testTakeoverAccumulatorRejectsInvalidHeader(void)
     requireTlsClient(bufferstreamGetLength(&ls->takeover_stream) == sizeof(invalid_record),
                      "TlsClient consumed invalid takeover bytes before failure cleanup");
 
-    tlsclientLinestateDestroy(ls);
+    startTlsLogCapture();
+    tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, bufferstreamFullRead(&ls->takeover_stream));
+    networkloggerDestroy();
+    requireScenario(&fixture, "UD");
+    requireTlsClient(tlsLogCount == 2, "invalid takeover header must emit one warning and one debug summary");
+    requireTlsLog(LOG_LEVEL_WARN, "invalid TLS record header");
+    requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
     fixtureDestroy(&fixture);
 }
 
@@ -1009,23 +1050,14 @@ static tlsclient_post_handshake_result_t consumeSingleRealRecord(tlsclient_lifec
     return tlsclientTunnelConsumePostHandshakeRecord(fixture->tls, fixture->line, record);
 }
 
-static unsigned peerCloseWarnings;
-
-static void capturePeerCloseWarning(int level, const char *message, int length)
-{
-    discard message;
-    discard length;
-    if (level >= LOG_LEVEL_WARN)
-        ++peerCloseWarnings;
-}
-
-static void testOrdinaryPeerCloseNotify(bool corrupt)
+static void testOrdinaryPeerCloseNotify(bool corrupt, bool verbose)
 {
     tlsclient_lifecycle_fixture_t fixture;
     fixtureInitialize(&fixture);
     tlsclient_tstate_t *ts         = tunnelGetState(fixture.tls);
     tlsclient_lstate_t *ls         = lineGetState(fixture.line, fixture.tls);
     ts->handshake_takeover_enabled = false;
+    ls->verbose                    = verbose;
     SSL_CTX *server_ctx            = NULL;
     SSL     *server                = createTls13Server(&server_ctx, 0);
     requireTlsClient(driveTls13Handshake(ls->ssl, server), "ordinary TLS peer handshake failed");
@@ -1036,19 +1068,87 @@ static void testOrdinaryPeerCloseNotify(bool corrupt)
     if (corrupt)
         sbufGetMutablePtr(alert)[sbufGetLength(alert) - 1] ^= 1U;
 
-    logger_t *logger = loggerCreate();
-    requireTlsClient(logger != NULL, "failed to create TLS diagnostic logger");
-    loggerSetHandler(logger, capturePeerCloseWarning);
-    loggerSetLevel(logger, LOG_LEVEL_WARN);
-    setNetworkLogger(logger);
-    peerCloseWarnings = 0;
+    startTlsLogCapture();
     tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, alert);
     networkloggerDestroy();
 
     requireScenario(&fixture, "UD");
     requireTlsClient(! lineIsAlive(fixture.line), "peer close did not finish its owner synchronously");
-    requireTlsClient(corrupt ? peerCloseWarnings > 0 : peerCloseWarnings == 0,
-                     "ordinary TLS read must warn on corruption and remain quiet on clean close_notify");
+    if (corrupt)
+    {
+        requireTlsLog(LOG_LEVEL_WARN, "TLS record read failed");
+        requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
+        if (verbose)
+            requireTlsLog(LOG_LEVEL_DEBUG, "BoringSSL State");
+        requireTlsClient(tlsLogCount == (verbose ? 3U : 2U), "unexpected or duplicate TLS read diagnostics");
+    }
+    else
+    {
+        requireTlsClient(tlsLogCount == 0, "clean close_notify must remain quiet");
+    }
+    SSL_free(server);
+    SSL_CTX_free(server_ctx);
+    fixtureDestroy(&fixture);
+}
+
+static void testInputBioLimitWarning(bool handshake_completed)
+{
+    tlsclient_lifecycle_fixture_t fixture;
+    fixtureInitialize(&fixture);
+    tlsclient_tstate_t *ts         = tunnelGetState(fixture.tls);
+    tlsclient_lstate_t *ls         = lineGetState(fixture.line, fixture.tls);
+    ts->handshake_takeover_enabled = false;
+    ls->handshake_completed        = handshake_completed;
+    sbuf_t *input                  = sbufCreate(kTlsBufferBioMaxBytes + 1);
+    sbufSetLength(input, kTlsBufferBioMaxBytes + 1);
+
+    startTlsLogCapture();
+    tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, input);
+    networkloggerDestroy();
+
+    requireScenario(&fixture, "UD");
+    requireTlsClient(tlsLogCount == 2, "input BIO limit must emit one warning and one debug summary");
+    requireTlsLog(LOG_LEVEL_WARN, "TLS input BIO limit exceeded");
+    requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
+    fixtureDestroy(&fixture);
+}
+
+static sbuf_t *getServerHandshakeFlight(tlsclient_lifecycle_fixture_t *fixture, SSL *server)
+{
+    tlsclient_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
+    int                 n  = SSL_connect(ls->ssl);
+    requireTlsClient(n < 0 && SSL_get_error(ls->ssl, n) == SSL_ERROR_WANT_READ &&
+                         transferBio(ls->wbio, SSL_get_rbio(server)),
+                     "TLS fixture did not send ClientHello");
+    n = SSL_accept(server);
+    requireTlsClient(n < 0 && SSL_get_error(server, n) == SSL_ERROR_WANT_READ,
+                     "TLS server did not produce its handshake flight");
+    sbuf_t *flight = drainBioToBuffer(fixture, SSL_get_wbio(server));
+    requireTlsClient(flight != NULL, "TLS server flight missing");
+    return flight;
+}
+
+static void testCertificateFailureLog(void)
+{
+    tlsclient_lifecycle_fixture_t fixture;
+    fixtureInitialize(&fixture);
+    tlsclient_tstate_t *ts         = tunnelGetState(fixture.tls);
+    tlsclient_lstate_t *ls         = lineGetState(fixture.line, fixture.tls);
+    ts->handshake_takeover_enabled = false;
+    SSL_CTX *server_ctx            = NULL;
+    SSL     *server                = createTls13Server(&server_ctx, 0);
+
+    /* The fixture's empty trust store rejects the test server's certificate. */
+    SSL_set_verify(ls->ssl, SSL_VERIFY_PEER, NULL);
+    sbuf_t *flight = getServerHandshakeFlight(&fixture, server);
+
+    startTlsLogCapture();
+    tlsclientTunnelDownStreamPayload(fixture.tls, fixture.line, flight);
+    networkloggerDestroy();
+
+    requireScenario(&fixture, "UD");
+    requireTlsLog(LOG_LEVEL_ERROR, "certificate verification failed");
+    requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
     SSL_free(server);
     SSL_CTX_free(server_ctx);
     fixtureDestroy(&fixture);
@@ -1062,8 +1162,11 @@ static void testPostHandshakeCloseNotifyClosesDirectly(void)
     SSL     *server     = enterRealTls13Drain(&fixture, &server_ctx);
 
     requireTlsClient(SSL_shutdown(server) == 0, "TlsClient test peer did not emit TLS 1.3 close_notify");
+    startTlsLogCapture();
     tlsclient_post_handshake_result_t result =
         consumeSingleRealRecord(&fixture, drainBioToBuffer(&fixture, SSL_get_wbio(server)));
+    networkloggerDestroy();
+    requireTlsClient(tlsLogCount == 0, "takeover close_notify must remain quiet");
     requireTlsClient(result == kTlsClientPostHandshakeClose,
                      "TlsClient did not classify peer close_notify as a clean cover close");
     requireScenario(&fixture, "UD");
@@ -1091,8 +1194,12 @@ static void testPostHandshakeCorruptionClosesFatally(void)
     uint8_t *record_bytes = (uint8_t *) sbufGetMutablePtr(record);
     record_bytes[sbufGetLength(record) - 1] ^= 0x80U;
 
+    startTlsLogCapture();
     requireTlsClient(consumeSingleRealRecord(&fixture, record) == kTlsClientPostHandshakeFatal,
                      "TlsClient did not classify corrupt cover ciphertext as fatal");
+    networkloggerDestroy();
+    requireTlsClient(tlsLogCount == 1, "expected one takeover read warning");
+    requireTlsLog(LOG_LEVEL_WARN, "TLS record read failed");
     requireScenario(&fixture, "UD");
     requireTlsClient(fixture.context.upstream_payload_count == 0,
                      "TlsClient emitted TLS output for corrupt cover ciphertext");
@@ -1488,15 +1595,7 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
     requireTlsClient(fixture.context.source_pause_count == 4 && ! fixture.context.saw_payload &&
                          ! ls->handshake_completed && bufferqueueGetLength(&ls->pending_plaintext_queue) == 32769,
                      "TLS repeated advisory Pause was filtered or released plaintext before handshake");
-    int n = SSL_connect(ls->ssl);
-    requireTlsClient(n < 0 && SSL_get_error(ls->ssl, n) == SSL_ERROR_WANT_READ &&
-                         transferBio(ls->wbio, SSL_get_rbio(server)),
-                     "ordinary TLS fixture did not send ClientHello");
-    n = SSL_accept(server);
-    requireTlsClient(n < 0 && SSL_get_error(server, n) == SSL_ERROR_WANT_READ,
-                     "ordinary TLS server did not produce handshake flight");
-    sbuf_t *flight = drainBioToBuffer(&fixture, SSL_get_wbio(server));
-    requireTlsClient(flight != NULL, "ordinary TLS server flight missing");
+    sbuf_t *flight                           = getServerHandshakeFlight(&fixture, server);
     fixture.context.pending_drain_mode       = mode + 1;
     fixture.context.finish_on_source_resume  = mode == 2;
     fixture.context.repause_on_source_resume = mode == 3;
@@ -1539,7 +1638,7 @@ static void testOrdinaryHandshakePendingDrain(unsigned mode)
         size_t  received = 0;
         while (received < sizeof(plaintext))
         {
-            n = SSL_read(server, plaintext + received, (int) (sizeof(plaintext) - received));
+            int n = SSL_read(server, plaintext + received, (int) (sizeof(plaintext) - received));
             requireTlsClient(n > 0, "TLS ready plaintext was lost at the peer");
             received += (size_t) n;
         }
@@ -1644,16 +1743,7 @@ static sbuf_t *queuePlaintextAndGetServerFlight(tlsclient_lifecycle_fixture_t *f
     tlsclientTunnelUpStreamPayload(fixture->tls, fixture->line, makePattern(fixture, 81920));
     tlsclientTunnelUpStreamPayload(fixture->tls, fixture->line, makeRepeatedPlaintext(fixture, 1, 'B'));
 
-    int n = SSL_connect(ls->ssl);
-    requireTlsClient(n < 0 && SSL_get_error(ls->ssl, n) == SSL_ERROR_WANT_READ &&
-                         transferBio(ls->wbio, SSL_get_rbio(server)),
-                     "TLS fixture did not send ClientHello");
-    n = SSL_accept(server);
-    requireTlsClient(n < 0 && SSL_get_error(server, n) == SSL_ERROR_WANT_READ,
-                     "TLS server did not produce its handshake flight");
-    sbuf_t *flight = drainBioToBuffer(fixture, SSL_get_wbio(server));
-    requireTlsClient(flight != NULL, "TLS server flight missing");
-    return flight;
+    return getServerHandshakeFlight(fixture, server);
 }
 
 static void testFinishDuringFinalHandshakeFlight(bool shaped)
@@ -1848,8 +1938,12 @@ int main(void)
     testTakeoverDownstreamPathStopsAtRealTls13RecordBoundary();
     testPhasedTakeoverApisWithRealTls13();
     testRealTicketsAndKeyUpdatesAtEveryByteBoundary();
-    testOrdinaryPeerCloseNotify(false);
-    testOrdinaryPeerCloseNotify(true);
+    testOrdinaryPeerCloseNotify(false, true);
+    testOrdinaryPeerCloseNotify(true, false);
+    testOrdinaryPeerCloseNotify(true, true);
+    testInputBioLimitWarning(false);
+    testInputBioLimitWarning(true);
+    testCertificateFailureLog();
     testPostHandshakeCloseNotifyClosesDirectly();
     testPostHandshakeCorruptionClosesFatally();
     testPostHandshakeOutputReentryDestroysStateSafely();

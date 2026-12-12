@@ -20,10 +20,30 @@ void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l)
     lineUnref(l);
 }
 
-void tlsclientPrintSSLState(const SSL *ssl)
+bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf)
 {
-    const char *current_state = SSL_state_string_long(ssl);
-    LOGD("TlsClient: BoringSSL State: %s", current_state);
+    const size_t incoming = sbufGetLength(buf);
+    if (tlsbufferbioFeed(ls->rbio, buf))
+        return true;
+
+    LOGW("TlsClient: TLS input BIO limit exceeded (pending_bytes=%zu, incoming_bytes=%zu)",
+         BIO_ctrl_pending(ls->rbio),
+         incoming);
+    return false;
+}
+
+void tlsclientLogSSLState(const tlsclient_lstate_t *ls)
+{
+    if (ls->verbose)
+        LOGD("TlsClient: BoringSSL State: %s", SSL_state_string_long(ls->ssl));
+}
+
+void tlsclientLogReadFailure(int ssl_error)
+{
+    const uint32_t error = ERR_peek_error();
+    LOGW("TlsClient: TLS record read failed (ssl_error=%d, reason=%s)",
+         ssl_error,
+         error != 0 ? ERR_reason_error_string(error) : "no BoringSSL error queued");
 }
 
 void tlsclientPrintSSLError(void)

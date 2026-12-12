@@ -47,7 +47,8 @@ static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tl
         return kTlsClientHandshakeFailed;
     }
 
-    logHandshakeComplete(l, ls);
+    if (ls->verbose)
+        logHandshakeComplete(l, ls);
     ls->handshake_completed = true;
     if (! ts->handshake_takeover_enabled)
     {
@@ -111,7 +112,7 @@ tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, t
     const tlsclient_tstate_t *ts = tunnelGetState(t);
     if (! ts->handshake_takeover_enabled)
     {
-        if (! tlsbufferbioFeed(ls->rbio, buf))
+        if (! tlsclientFeedCiphertext(ls, buf))
             return kTlsClientHandshakeFailed;
         return advanceHandshake(t, l, ls);
     }
@@ -124,8 +125,13 @@ tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, t
         sbuf_t *record  = NULL;
         bool    invalid = false;
         if (! tlsclientTakeoverTryReadRecord(ls, &record, &invalid))
-            return invalid ? kTlsClientHandshakeFailed : kTlsClientHandshakeNeedInput;
-        if (! tlsbufferbioFeed(ls->rbio, record))
+        {
+            if (! invalid)
+                return kTlsClientHandshakeNeedInput;
+            LOGW("TlsClient: invalid TLS record header during handshake takeover");
+            return kTlsClientHandshakeFailed;
+        }
+        if (! tlsclientFeedCiphertext(ls, record))
             return kTlsClientHandshakeFailed;
 
         const tlsclient_handshake_result_t result = advanceHandshake(t, l, ls);
