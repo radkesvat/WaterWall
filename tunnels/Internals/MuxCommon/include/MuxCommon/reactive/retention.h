@@ -1,7 +1,28 @@
 #pragma once
 
-#include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_wire.h"
+
+/* Only paused-child queue admission should trade an ordinary allocation for a
+ * smaller retained tier. Immediately forwarded frames keep their whole-chunk
+ * fast path. Candidate sizes come from reusable small/medium/large tiers. */
+static inline sbuf_t *muxPrepareQueuedPayload(buffer_pool_t *pool, sbuf_t *buf)
+{
+    if (sbufIsSplice(buf))
+        return buf;
+    const uint32_t    length  = sbufGetLength(buf);
+    const uint16_t    padding = sbufGetInitialHeadroom(buf);
+    buffer_pool_fit_t fit;
+    if (! bufferpoolQueryBestFit(pool, length, padding, &fit) || ! fit.pooled ||
+        fit.allocation_charge >= sbufGetAllocationCharge(buf))
+        return buf;
+
+    sbuf_t *retained = bufferpoolGetBestFit(pool, fit.payload_capacity, fit.left_padding);
+    assert(length <= sbufGetWritableCapacity(retained));
+    memoryCopyLarge(sbufGetMutablePtr(retained), sbufGetRawPtr(buf), length);
+    sbufSetLength(retained, length);
+    bufferpoolReuseBuffer(pool, buf);
+    return retained;
+}
 
 /* Ordinary paused-child candidates may compact to a cheaper pooled tier.
  * Valid splice sources retain their representation independently of other queues. */

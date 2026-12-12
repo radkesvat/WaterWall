@@ -606,10 +606,9 @@ EXCLUSIONS = [
     # close only the affected line. Every one of them is pinned at zero calls to
     # all three process APIs.
     # ------------------------------------------------------------------
-    # The per-tunnel Mux encoders were consolidated into MuxCommon, and the
-    # "closing this child" verdict now lives in the two callers, so the encoder
-    # and both callers are pinned where the code actually is.
-    ("tunnels/Internals/MuxCommon/src/mux_wire.c", "muxEncodeChildPayload",
+    # Pin the shared frame writer, Reactive Mux batch encoder, and each
+    # endpoint's dispatch and encoding failure paths.
+    ("tunnels/Internals/MuxCommon/src/reactive/encode.c", "muxEncodeChildPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      (),
      "Category-C: oversized valid Mux payload is fragmented, never fatal"),

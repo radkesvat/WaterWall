@@ -2,6 +2,8 @@ add_library(MuxCommon STATIC
     src/mux_child_flow.c
     src/mux_deferred_close.c
     src/mux_wire.c
+
+    src/reactive/encode.c
 )
 
 target_include_directories(MuxCommon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

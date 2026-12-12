@@ -21,8 +21,9 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "MuxCommon/mux_parent_output.h"
-#include "MuxCommon/mux_retention.h"
 #include "MuxCommon/mux_wire.h"
+#include "MuxCommon/reactive/encode.h"
+#include "MuxCommon/reactive/retention.h"
 #include "wwapi.h"
 
 #if WW_HAVE_SPLICE

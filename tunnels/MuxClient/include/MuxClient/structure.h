@@ -4,8 +4,9 @@
 #include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_limits.h"
 #include "MuxCommon/mux_parent_output.h"
-#include "MuxCommon/mux_retention.h"
 #include "MuxCommon/mux_wire.h"
+#include "MuxCommon/reactive/encode.h"
+#include "MuxCommon/reactive/retention.h"
 #include "wwapi.h"
 
 typedef struct muxclient_lstate_s muxclient_lstate_t;
