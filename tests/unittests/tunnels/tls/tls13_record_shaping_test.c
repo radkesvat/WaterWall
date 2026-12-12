@@ -4,7 +4,7 @@
  * Setup: The included implementation/API and the deterministic inputs shown below; no integration
  * topology is implied.
  * Cases: testAbsentAndNormalization, testDeterministicBoundariesAndScope, testInvalidConfigurations,
- * testOutputFramingAndDeadlines, testOutputMetadataMismatch
+ * testOutputFramingAndDeadlines, testOutputStorage, testOutputMetadataMismatch
  * Checks: Assertion labels include: test JSON did not parse as an object; invalid shaping configuration was
  * accepted; invalid shaping configuration returned no diagnostic; absent shaping setting was not
  * disabled
@@ -324,6 +324,59 @@ static void testOutputFramingAndDeadlines(void)
     destroyPool(&pool);
 }
 
+static void testOutputStorage(void)
+{
+    shaping_pool_t                  pool = createPool();
+    tlsrecordshaping_output_queue_t queue;
+    tlsrecordshapingOutputQueueInitialize(&queue, pool.pool);
+    uint8_t wire[2048];
+    char    error[kTlsRecordShapingErrorSize];
+
+    const size_t small = appendRecord(wire, 100, 0x11);
+    require(tlsrecordshapingOutputQueuePushMetadata(&queue, 10), "missing delay");
+    require(tlsrecordshapingOutputQueueFeed(&queue, makeBuffer(pool.pool, wire, small), 0, error), error);
+    sbuf_t *record = tlsrecordshapingOutputQueuePopReady(&queue, 10, false);
+    require(record != NULL && sbufGetTotalCapacityNoPadding(record) == bufferpoolGetSmallBufferSize(pool.pool) &&
+                sbufGetHeadroom(record) >= bufferpoolGetLargeBufferPadding(pool.pool) &&
+                memoryEqual(wire, sbufGetRawPtr(record), small),
+            "delayed record did not retain compact padded storage");
+    bufferpoolReuseBuffer(pool.pool, record);
+
+    /* A record larger than the small tier uses 32 KiB here. Its allocation
+     * reaches the charge watermark well before the logical byte watermark. */
+    const size_t length = appendRecord(wire, 1500, 0x22);
+    bool         paused = false;
+    for (size_t i = 0; i < kTlsRecordShapingMaxApplicationRecords; ++i)
+    {
+        require(tlsrecordshapingOutputQueuePushMetadata(&queue, 20), "missing storage-test delay");
+        if (! tlsrecordshapingOutputQueueFeed(&queue, makeBuffer(pool.pool, wire, length), 0, error))
+        {
+            require(strstr(error, "storage limit") != NULL && tlsrecordshapingOutputQueueCount(&queue) == i,
+                    "refusal published an extra record");
+            break;
+        }
+        const buffer_budget_cost_t used = bufferbudgetGetUsage(&queue.budget);
+        paused                          = tlsrecordshapingOutputQueueShouldPause(&queue, paused);
+        require(used.bytes < kTlsRecordShapingQueueHighWatermark &&
+                    paused == (used.charge >= kTlsRecordShapingChargeHighWatermark),
+                "incorrect storage pressure");
+    }
+    require(paused && tlsrecordshapingOutputQueueCount(&queue) < kTlsRecordShapingMaxApplicationRecords &&
+                bufferbudgetGetUsage(&queue.budget).charge <= kTlsRecordShapingChargeHardLimit,
+            "shaping storage limit was not enforced");
+    require(tlsrecordshapingOutputQueuePopReady(&queue, 19, false) == NULL, "storage pressure bypassed the delay");
+    while ((record = tlsrecordshapingOutputQueuePopReady(&queue, 20, false)) != NULL)
+    {
+        bufferpoolReuseBuffer(pool.pool, record);
+        paused = tlsrecordshapingOutputQueueShouldPause(&queue, paused);
+        require(paused == (bufferbudgetGetUsage(&queue.budget).charge > kTlsRecordShapingChargeLowWatermark),
+                "incorrect storage release watermark");
+    }
+    bufferbudgetAssertEmpty(&queue.budget);
+    tlsrecordshapingOutputQueueDestroy(&queue);
+    destroyPool(&pool);
+}
+
 static void testOutputMetadataMismatch(void)
 {
     shaping_pool_t                  pool = createPool();
@@ -348,6 +401,7 @@ int main(void)
     testDeterministicBoundariesAndScope();
     testInvalidConfigurations();
     testOutputFramingAndDeadlines();
+    testOutputStorage();
     testOutputMetadataMismatch();
     return 0;
 }

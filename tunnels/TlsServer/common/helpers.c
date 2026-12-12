@@ -195,14 +195,7 @@ static void tlsserverHandshakeDeadlineTimerCallback(wtimer_t *timer)
 
 void tlsserverDisarmHandshakeDeadline(tlsserver_lstate_t *ls)
 {
-    if (ls->handshake_deadline_timer == NULL)
-    {
-        return;
-    }
-
-    weventSetUserData(ls->handshake_deadline_timer, NULL);
-    wtimerDelete(ls->handshake_deadline_timer);
-    ls->handshake_deadline_timer = NULL;
+    wtimerDeleteAndClear(&ls->handshake_deadline_timer);
 }
 
 bool tlsserverArmHandshakeDeadline(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)

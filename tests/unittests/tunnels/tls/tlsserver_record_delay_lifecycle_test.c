@@ -534,9 +534,10 @@ static void serverQueueRecordWithDelay(server_delay_fixture_t *fixture, uint32_t
     sbufSetLength(buf, body_length + kTlsRecordShapingRecordHeaderSize);
 
     char error[kTlsRecordShapingErrorSize];
-    requireServer(tlsrecordshapingOutputQueuePushMetadata(&ls->shaping_output, delay_ms) &&
-                      tlsrecordshapingOutputQueueFeed(&ls->shaping_output, buf, wloopNowMS(fixture->loops[0]), error),
-                  "failed to queue server lifecycle TLS record");
+    requireServer(
+        tlsrecordshapingOutputQueuePushMetadata(&ls->shaping_output, delay_ms) &&
+            tlsrecordshapingOutputQueueFeed(&ls->shaping_output, buf, wloopNowMonotonicMS(fixture->loops[0]), error),
+        "failed to queue server lifecycle TLS record");
 }
 
 static void serverQueueRecord(server_delay_fixture_t *fixture, uint32_t body_length)
@@ -550,6 +551,31 @@ static void serverUseSingleRecordScope(server_delay_fixture_t *fixture, uint32_t
     ts->record_shaping.first_application_records    = 1;
     ts->record_shaping.outcomes[0].delay_ms.minimum = delay_ms;
     ts->record_shaping.outcomes[0].delay_ms.maximum = delay_ms;
+}
+
+static void testServerDelayedOutputAtLimit(void)
+{
+    server_delay_fixture_t fixture;
+    serverFixtureSetup(&fixture);
+    tlsserver_lstate_t *ls          = lineGetState(fixture.line, fixture.tls);
+    const uint32_t      record_size = 16384;
+    for (size_t i = 0; i < kTlsRecordShapingQueueHardLimit / record_size; ++i)
+        serverQueueRecord(&fixture, record_size - kTlsRecordShapingRecordHeaderSize);
+
+    requireServer(tlsserverFlushSslOutput(fixture.tls, fixture.line, ls) &&
+                      tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
+                      fixture.context.prev_payload == 0 && ls->shaping_output_timer != NULL &&
+                      ls->shaping_producer_paused,
+                  "the exact ciphertext limit must preserve the delayed FIFO");
+
+    char    error[kTlsRecordShapingErrorSize];
+    sbuf_t *extra = bufferpoolGetSmallBuffer(fixture.pool);
+    sbufSetLength(extra, 1);
+    sbufWriteUI8(extra, 0x17);
+    requireServer(! tlsrecordshapingOutputQueueFeed(&ls->shaping_output, extra, 0, error) &&
+                      tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit,
+                  "the shaping queue exceeded its ciphertext limit");
+    serverFixtureTeardown(&fixture);
 }
 
 static void testServerImmediateRetirementAndDirectOutput(void)
@@ -813,10 +839,10 @@ static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
 
     wloop_t *loop = fixture.loops[0];
     wloopUpdateTime(loop);
-    const uint64_t enqueue_time_ms = wloopNowMS(loop);
+    const uint64_t enqueue_time_us = loop->cur_hrtime;
     tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, first, sizeof(first)));
     // Arming the timer refreshes the loop clock. Queue both records at the same cached time.
-    loop->cur_time_ms = enqueue_time_ms;
+    loop->cur_hrtime = enqueue_time_us;
     tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
@@ -869,6 +895,12 @@ static void testServerReadyDrainContinuesThroughReentrantPause(void)
                       tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.prev_payload == 2 &&
                       fixture.context.next_pause == 2 && fixture.context.next_resume == 0,
                   "server ready ciphertext waited for Resume after reentrant Pause");
+
+    serverQueueRecordWithDelay(&fixture, 32, 0);
+    serverQueueRecordWithDelay(&fixture, 32, 1000);
+    requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls) && fixture.context.prev_payload == 3 &&
+                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 && ls->shaping_output_timer != NULL,
+                  "ready prefix left its delayed suffix without a timer");
     tlsserverLinestateDestroy(ls);
     serverFixtureTeardown(&fixture);
 }
@@ -1066,6 +1098,7 @@ int main(void)
     requireServer(frandGlobalInit(), "fast random global initialization failed");
     frandInit();
     requireServer(wCryptoGlobalInit() == kWCryptoOk, "OpenSSL global initialization failed");
+    testServerDelayedOutputAtLimit();
     testServerImmediateRetirementAndDirectOutput();
     testServerFullRecordFallbackRetires();
     testServerRetiresBeforeReentrantProducerResume();

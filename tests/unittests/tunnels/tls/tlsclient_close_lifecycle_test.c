@@ -1676,7 +1676,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
                          "TLS final drain retained a timer or failed to hand off ciphertext");
         requireTlsClient(fixture.context.upstream_payload_count == handoffs_before + expected_records,
                          "TLS final drain lost or duplicated a ciphertext handoff");
-        loops[0]->cur_time_ms += 2000;
+        loops[0]->cur_hrtime += 2000000;
         requireTlsClient(wloopProcessEvents(loops[0], 0) >= 0 &&
                              fixture.context.upstream_payload_count == handoffs_before + expected_records,
                          "TLS shaping timer produced a late handoff");
@@ -1685,7 +1685,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
 
     /* Make queued ciphertext due without dispatching the timer: an inbound
      * callback must release plaintext even when it wins the final-record drain. */
-    loops[0]->cur_time_ms += 2000;
+    loops[0]->cur_hrtime += 2000000;
     requireTlsClient(SSL_write(server, "peer", 4) == 4,
                      "TLS receive-retirement server could not send its application record");
     sbuf_t *incoming = drainBioToBuffer(&fixture, SSL_get_wbio(server));

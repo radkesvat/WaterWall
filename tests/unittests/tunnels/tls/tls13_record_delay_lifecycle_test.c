@@ -331,9 +331,10 @@ static void clientQueueRecordWithDelayAndFill(client_delay_fixture_t *fixture, u
     sbufSetLength(buf, body_length + kTlsRecordShapingRecordHeaderSize);
 
     char error[kTlsRecordShapingErrorSize];
-    requireClient(tlsrecordshapingOutputQueuePushMetadata(&ls->shaping_output, delay_ms) &&
-                      tlsrecordshapingOutputQueueFeed(&ls->shaping_output, buf, wloopNowMS(fixture->loops[0]), error),
-                  "failed to queue client lifecycle TLS record");
+    requireClient(
+        tlsrecordshapingOutputQueuePushMetadata(&ls->shaping_output, delay_ms) &&
+            tlsrecordshapingOutputQueueFeed(&ls->shaping_output, buf, wloopNowMonotonicMS(fixture->loops[0]), error),
+        "failed to queue client lifecycle TLS record");
 }
 
 static void clientQueueRecordWithDelay(client_delay_fixture_t *fixture, uint32_t body_length, uint32_t delay_ms)
@@ -368,6 +369,31 @@ static void clientWriteRecordToBio(client_delay_fixture_t *fixture, uint8_t fill
     requireClient(tlsrecordshapingOutputQueuePushMetadata(&ls->shaping_output, 0) &&
                       BIO_write(ls->wbio, record, (int) sizeof(record)) == (int) sizeof(record),
                   "failed to prepare client TLS BIO record");
+}
+
+static void testClientDelayedOutputAtLimit(void)
+{
+    client_delay_fixture_t fixture;
+    clientFixtureSetup(&fixture);
+    tlsclient_lstate_t *ls          = lineGetState(fixture.line, fixture.tls);
+    const uint32_t      record_size = 16384;
+    for (size_t i = 0; i < kTlsRecordShapingQueueHardLimit / record_size; ++i)
+        clientQueueRecord(&fixture, record_size - kTlsRecordShapingRecordHeaderSize);
+
+    requireClient(tlsclientFlushSslOutput(fixture.tls, fixture.line, ls) &&
+                      tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
+                      fixture.context.next_payload == 0 && ls->shaping_output_timer != NULL &&
+                      ls->shaping_producer_paused,
+                  "the exact ciphertext limit must preserve the delayed FIFO");
+
+    char    error[kTlsRecordShapingErrorSize];
+    sbuf_t *extra = bufferpoolGetSmallBuffer(fixture.pool);
+    sbufSetLength(extra, 1);
+    sbufWriteUI8(extra, 0x17);
+    requireClient(! tlsrecordshapingOutputQueueFeed(&ls->shaping_output, extra, 0, error) &&
+                      tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit,
+                  "the shaping queue exceeded its ciphertext limit");
+    clientFixtureTeardown(&fixture);
 }
 
 static void testClientImmediateRetirementAndDirectOutput(void)
@@ -577,12 +603,19 @@ static void testClientReadyDrainContinuesThroughReentrantPause(void)
                       tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && fixture.context.next_payload == 2 &&
                       fixture.context.prev_pause == 2 && fixture.context.prev_resume == 0,
                   "client ready ciphertext waited for Resume after reentrant Pause");
+
+    clientQueueRecordWithDelay(&fixture, 32, 0);
+    clientQueueRecordWithDelay(&fixture, 32, 1000);
+    requireClient(tlsclientScheduleShapedOutput(fixture.tls, fixture.line, ls) && fixture.context.next_payload == 3 &&
+                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 && ls->shaping_output_timer != NULL,
+                  "ready prefix left its delayed suffix without a timer");
     tlsclientLinestateDestroy(ls);
     clientFixtureTeardown(&fixture);
 }
 
 void tls13RecordDelayClientCases(void)
 {
+    testClientDelayedOutputAtLimit();
     testClientImmediateRetirementAndDirectOutput();
     testClientDrainBarrierHoldsUntilRetirement();
     testClientRetiresBeforeReentrantProducerResume();

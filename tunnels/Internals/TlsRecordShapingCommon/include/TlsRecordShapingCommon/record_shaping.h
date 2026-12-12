@@ -13,6 +13,9 @@ enum
     kTlsRecordShapingQueueHardLimit        = 8 * 1024 * 1024,
     kTlsRecordShapingQueueHighWatermark    = 6 * 1024 * 1024,
     kTlsRecordShapingQueueLowWatermark     = 3 * 1024 * 1024,
+    kTlsRecordShapingChargeHardLimit       = 32 * 1024 * 1024,
+    kTlsRecordShapingChargeHighWatermark   = 24 * 1024 * 1024,
+    kTlsRecordShapingChargeLowWatermark    = 12 * 1024 * 1024,
     kTlsRecordShapingErrorSize             = 256,
 };
 
@@ -81,7 +84,7 @@ typedef struct tlsrecordshaping_output_queue_s
     size_t                            metadata_count;
     size_t                            pending_metadata_count;
     size_t                            output_count;
-    size_t                            queued_ciphertext_bytes;
+    buffer_budget_t                   budget;
     uint64_t                          previous_release_at_ms;
     bool                              initialized;
 } tlsrecordshaping_output_queue_t;
@@ -94,20 +97,20 @@ bool tlsrecordshapingSelectDeterministic(const tlsrecordshaping_config_t *config
                                          uint32_t delay_draw, tlsrecordshaping_decision_t *decision);
 bool tlsrecordshapingSample(const tlsrecordshaping_config_t *config, tlsrecordshaping_state_t *state,
                             tlsrecordshaping_decision_t *decision);
-bool tlsrecordshapingScopeIsExhausted(const tlsrecordshaping_config_t *config,
-                                      const tlsrecordshaping_state_t  *state);
+bool tlsrecordshapingScopeIsExhausted(const tlsrecordshaping_config_t *config, const tlsrecordshaping_state_t *state);
 void tlsrecordshapingRecordEffectivePadding(tlsrecordshaping_state_t          *state,
                                             const tlsrecordshaping_decision_t *decision,
                                             uint32_t                           effective_padding_bytes);
 const char *tlsrecordshapingConfigModeName(const tlsrecordshaping_config_t *config);
 bool        tlsrecordshapingConfigCanDelay(const tlsrecordshaping_config_t *config);
 
-void    tlsrecordshapingOutputQueueInitialize(tlsrecordshaping_output_queue_t *queue, buffer_pool_t *pool);
-void    tlsrecordshapingOutputQueueDestroy(tlsrecordshaping_output_queue_t *queue);
-bool    tlsrecordshapingOutputQueuePushMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t delay_ms);
-bool    tlsrecordshapingOutputQueuePushPendingMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t delay_ms);
-bool    tlsrecordshapingOutputQueueHasPendingMetadata(const tlsrecordshaping_output_queue_t *queue);
-bool    tlsrecordshapingOutputQueueCommitMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t fallback_delay_ms);
+void tlsrecordshapingOutputQueueInitialize(tlsrecordshaping_output_queue_t *queue, buffer_pool_t *pool);
+void tlsrecordshapingOutputQueueDestroy(tlsrecordshaping_output_queue_t *queue);
+bool tlsrecordshapingOutputQueuePushMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t delay_ms);
+bool tlsrecordshapingOutputQueuePushPendingMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t delay_ms);
+bool tlsrecordshapingOutputQueueHasPendingMetadata(const tlsrecordshaping_output_queue_t *queue);
+bool tlsrecordshapingOutputQueueCommitMetadata(tlsrecordshaping_output_queue_t *queue, uint32_t fallback_delay_ms);
+/* Feed consumes the buffer on every result. Refusal is terminal for this queue. */
 bool    tlsrecordshapingOutputQueueFeed(tlsrecordshaping_output_queue_t *queue, sbuf_t *ciphertext, uint64_t now_ms,
                                         char error[kTlsRecordShapingErrorSize]);
 bool    tlsrecordshapingOutputQueueFinishFeed(const tlsrecordshaping_output_queue_t *queue,
@@ -115,6 +118,7 @@ bool    tlsrecordshapingOutputQueueFinishFeed(const tlsrecordshaping_output_queu
 sbuf_t *tlsrecordshapingOutputQueuePopReady(tlsrecordshaping_output_queue_t *queue, uint64_t now_ms, bool force);
 bool    tlsrecordshapingOutputQueueNextDelay(const tlsrecordshaping_output_queue_t *queue, uint64_t now_ms,
                                              uint32_t *delay_ms);
+bool    tlsrecordshapingOutputQueueShouldPause(const tlsrecordshaping_output_queue_t *queue, bool was_paused);
 size_t  tlsrecordshapingOutputQueueBytes(const tlsrecordshaping_output_queue_t *queue);
 size_t  tlsrecordshapingOutputQueueCount(const tlsrecordshaping_output_queue_t *queue);
 bool    tlsrecordshapingOutputQueueIsEmpty(const tlsrecordshaping_output_queue_t *queue);

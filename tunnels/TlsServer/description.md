@@ -271,27 +271,27 @@ Every eligible record consumes one scope position even when its roll selects no 
 Only the custom `scope` plus `outcomes` form is currently accepted. The `profile` key is rejected until representative
 capture, overhead, connection-success, and classifier measurements justify publishing a versioned preset.
 
-Padding is standard zero-valued TLS 1.3 `TLSInnerPlaintext` padding and adds the selected number of bytes to ciphertext,
-subject to the remaining legal TLS record capacity. Delay starts after encryption and adds up to the selected latency.
-Records stay in wire order with `release_at = max(now + delay, previous_release_at)`. Queued ciphertext is bounded to 8
-MiB per line, with local producer pressure set at 6 MiB and cleared at 3 MiB. The producer remains paused while
-local pressure or the latest received Pause is active. A received Resume cannot release local pressure, and clearing
-local pressure cannot release a received Pause. Repeated received notifications still pass through when no local hold
-blocks them. Due ciphertext drains keep their existing timing and FIFO order without
-waiting for Resume; Pause does not cancel the release timer. After peer `close_notify` finishes the cleartext side, `TlsServer` sends no Payload, Pause, or Resume
-toward it; application bytes received later or already decrypted by an outer callback are discarded. On either peer
-`close_notify` or cleartext-side finish, the pending shaping timer is canceled and already accepted server ciphertext
-followed by an unpadded `close_notify` is handed downstream synchronously before `Finish`. Terminal handoff bypasses any
-remaining record delay, including during advisory Pause; ordinary traffic keeps its configured shaping schedule. A
-wire-side finish cancels and discards queued output and is propagated only toward cleartext. Timer allocation failure
-drains immediately in order.
+TLS 1.3 padding adds zero-valued bytes to `TLSInnerPlaintext` up to the remaining legal record capacity.
+After encryption, the sender schedules each record at `max(now + delay, previous_release_at)` using a
+monotonic clock. Later records cannot overtake a delayed record.
 
-After the configured application-record scope is consumed, the current shaping queue first drains completely so no later
-TLS record can overtake delayed ciphertext. While that ordering barrier is active, the node retains its local shaping
-hold even below the normal low watermark; received Resume does not release it. At an empty queue and complete write-BIO boundary, the timer and per-line shaping
-queue are released; later TLS output is forwarded directly without record parsing or shaping metadata, including during
-advisory Pause. The 8 MiB limit and 6/3 MiB watermarks therefore bound only the finite active shaping window. TLS record
-encryption and decryption remain active, so shaping retirement does not permanently bypass the tunnel.
+Each line can queue up to 8 MiB of ciphertext and 32 MiB of allocation charge for the buffers holding those
+records. A short record can occupy a much larger buffer. Exceeding either limit closes the connection.
+Reaching a limit never releases delayed records early.
+
+The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
+24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
+less. A received Pause remains in effect independently. Repeated notifications pass through when no local
+hold blocks them. Pause leaves the release timer active and due records drain in order without waiting
+for Resume. If the event loop refuses a new timer, queued records drain immediately in order.
+
+After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
+even below the low watermark. Once the queue and write BIO are empty, the sender releases the timer and
+queue. Later traffic continues through TLS without record shaping.
+
+A backend `Finish` or peer `close_notify` cancels the timer and sends accepted ciphertext in order without
+the remaining delay. A raw wire `Finish` discards queued output. See [Finish behavior](#finish-behavior)
+for the handling of pending plaintext and the closing alert.
 
 Record shaping can make early sizes and timings less deterministic, but it cannot remove an inner handshake round trip,
 make a burst smaller, or hide every direction and timing feature. Combine it with `MuxClient`/`MuxServer` when
