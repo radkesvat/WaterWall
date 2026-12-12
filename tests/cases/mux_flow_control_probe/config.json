@@ -1,0 +1,45 @@
+{
+  "name": "mux-flow-control",
+  "nodes": [
+    {"name": "reactive-in", "type": "TcpListener", "next": "reactive-server",
+     "settings": {"address": "127.0.0.1", "port": 26914}},
+    {"name": "reactive-server", "type": "MuxServer", "next": "reactive-out"},
+    {"name": "reactive-out", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26916, "fastopen": false}},
+
+    {"name": "credit-in", "type": "TcpListener", "next": "credit-server",
+     "settings": {"address": "127.0.0.1", "port": 26915}},
+    {"name": "credit-server", "type": "MuxServer", "next": "credit-out",
+     "settings": {"wire-version": 2, "adaptive-window": true}},
+    {"name": "credit-out", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26916, "fastopen": false}},
+
+    {"name": "reactive-app", "type": "TcpListener", "next": "reactive-client",
+     "settings": {"address": "127.0.0.1", "port": 26910}},
+    {"name": "reactive-client", "type": "MuxClient", "next": "reactive-carrier",
+     "settings": {"mode": "fixed-connections-count", "per-worker-connections-count": 1, "flow-control": "reactive"}},
+    {"name": "reactive-carrier", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26914, "fastopen": false}},
+
+    {"name": "credit-app", "type": "TcpListener", "next": "credit-client",
+     "settings": {"address": "127.0.0.1", "port": 26911}},
+    {"name": "credit-client", "type": "MuxClient", "next": "credit-carrier",
+     "settings": {"mode": "fixed-connections-count", "per-worker-connections-count": 1, "flow-control": "credit"}},
+    {"name": "credit-carrier", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26915, "fastopen": false}},
+
+    {"name": "reactive-to-credit", "type": "TcpListener", "next": "mismatch-reactive",
+     "settings": {"address": "127.0.0.1", "port": 26912}},
+    {"name": "mismatch-reactive", "type": "MuxClient", "next": "to-credit",
+     "settings": {"mode": "counter", "connection-capacity": 8, "flow-control": "reactive", "wire-version": 1}},
+    {"name": "to-credit", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26915, "fastopen": false}},
+
+    {"name": "credit-to-reactive", "type": "TcpListener", "next": "mismatch-credit",
+     "settings": {"address": "127.0.0.1", "port": 26913}},
+    {"name": "mismatch-credit", "type": "MuxClient", "next": "to-reactive",
+     "settings": {"mode": "counter", "connection-capacity": 8, "flow-control": "credit", "wire-version": 2}},
+    {"name": "to-reactive", "type": "TcpConnector",
+     "settings": {"address": "127.0.0.1", "port": 26914, "fastopen": false}}
+  ]
+}

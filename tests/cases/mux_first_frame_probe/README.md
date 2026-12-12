@@ -15,6 +15,7 @@ Configured nodes and onward edges (`next`; listeners/connectors form the OS tran
 
 CTest selections and overrides:
 
-- `waterwall.mux_first_frame_probe` — default runner settings.
+- `waterwall.mux_first_frame_probe` uses Reactive Mux by default.
+- `waterwall.mux_credit_first_frame_probe` selects Credit Mux with `"flow-control": "credit"` on both endpoints in a [private copy](../../mux_credit_case.py).
 
 Success: every round's request and response arrive unchanged. Without whole first frames `VlessServer` logs `rejected segmented UUID authentication` and closes the line.

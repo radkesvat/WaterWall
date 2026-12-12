@@ -1,0 +1,50 @@
+{
+  "name": "mux-credit-wire-probe",
+  "nodes": [
+    {
+      "name": "mux-listener",
+      "type": "TcpListener",
+      "settings": {"address": "127.0.0.1", "port": 26780, "nodelay": true},
+      "next": "mux-server"
+    },
+    {
+      "name": "mux-server",
+      "type": "MuxServer",
+      "settings": {
+        "wire-version": 2,
+        "max-children": 2,
+        "max-live-children": 2,
+        "memory-fallback-max-live-children": 2,
+        "memory-high-watermark-percent": 99,
+        "memory-low-watermark-percent": 98,
+        "memory-reserve": 0,
+        "initial-child-idle-timeout-ms": 250,
+        "active-child-idle-timeout-ms": 5000
+      },
+      "next": "parking-router"
+    },
+    {"name": "parking-router", "type": "Router", "next": "destination"},
+    {
+      "name": "destination",
+      "type": "TcpConnector",
+      "settings": {"address": "127.0.0.1", "port": 26781, "nodelay": true, "fastopen": false}
+    },
+    {
+      "name": "application",
+      "type": "TcpListener",
+      "settings": {"address": "127.0.0.1", "port": 26782, "nodelay": true},
+      "next": "mux-client"
+    },
+    {
+      "name": "mux-client",
+      "type": "MuxClient",
+      "settings": {"wire-version": 2, "mode": "fixed-connections-count", "per-worker-connections-count": 1},
+      "next": "carrier"
+    },
+    {
+      "name": "carrier",
+      "type": "TcpConnector",
+      "settings": {"address": "127.0.0.1", "port": 26783, "nodelay": true, "fastopen": false}
+    }
+  ]
+}

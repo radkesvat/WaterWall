@@ -20,8 +20,9 @@ Scenario choices: `speedtest-client.allow-early-response=true`, `mux-client.mode
 
 CTest selections and overrides:
 
-- `waterwall.mux_tcp_splice_roundtrip` — WATERWALL_TEST_SPLICE=true.
-- `waterwall.mux_tcp_no_splice_roundtrip` — WATERWALL_TEST_SPLICE=false.
+- `waterwall.mux_tcp_splice_roundtrip` uses Reactive Mux with WATERWALL_TEST_SPLICE=true.
+- `waterwall.mux_tcp_no_splice_roundtrip` uses Reactive Mux with WATERWALL_TEST_SPLICE=false.
+- `waterwall.mux_credit_tcp_splice_roundtrip` and `waterwall.mux_credit_tcp_no_splice_roundtrip` select Credit Mux with `"flow-control": "credit"` in [private copies](../../mux_credit_case.py) with splice enabled and disabled respectively.
 
 Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
 

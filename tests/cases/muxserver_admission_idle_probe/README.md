@@ -14,7 +14,8 @@ The [probe](probe.py) describes the exchange and its byte/order/exit assertions.
 
 CTest selections and overrides:
 
-- `waterwall.muxserver_admission_idle_probe` — default runner settings.
+- `waterwall.muxserver_admission_idle_probe` uses Reactive Mux by default.
+- [`waterwall.mux_credit_wire_probe`](../mux_credit_wire_probe/) checks Credit Mux admission and idle policies across two negotiated parents.
 
 Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
 

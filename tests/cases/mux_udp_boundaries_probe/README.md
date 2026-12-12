@@ -24,8 +24,9 @@ The [probe](probe.py) describes the exchange and its byte/order/exit assertions.
 
 CTest selections and overrides:
 
-- `waterwall.mux_udp_boundaries_probe` — WATERWALL_TEST_SPLICE=true.
-- `waterwall.mux_udp_boundaries_no_splice_probe` — WATERWALL_TEST_SPLICE=false.
+- `waterwall.mux_udp_boundaries_probe` uses Reactive Mux with WATERWALL_TEST_SPLICE=true.
+- `waterwall.mux_udp_boundaries_no_splice_probe` uses Reactive Mux with WATERWALL_TEST_SPLICE=false.
+- `waterwall.mux_credit_udp_boundaries_probe` and `waterwall.mux_credit_udp_boundaries_no_splice_probe` select Credit Mux with `"flow-control": "credit"` in [private copies](../../mux_credit_case.py) with splice enabled and disabled respectively.
 
 Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
 

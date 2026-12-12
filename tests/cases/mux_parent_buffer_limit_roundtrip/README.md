@@ -14,11 +14,23 @@ Scenario choices: `mux-client.mode="fixed-connections-count"`, `mux-client.per-w
 
 CTest selections and overrides:
 
-- `waterwall.mux_parent_buffer_limit_roundtrip` — default runner settings.
+- `waterwall.mux_parent_buffer_limit_roundtrip` uses Reactive Mux by default.
+- `waterwall.mux_credit_parent_buffer_limit_roundtrip` selects Credit Mux with `"flow-control": "credit"` on both endpoints in a [private copy](../../mux_credit_case.py). Both receivers use eight slots, a 3 MiB child limit and a finite 16 MiB parent limit to allow full first-frame reconstruction.
+
+The following cases change one setting on that Credit Mux pair. Each must
+produce the matching startup diagnostic and exit status 1.
+
+| CTest | Refused setting |
+| --- | --- |
+| `waterwall.mux_credit_invalid_version` | Boolean `wire-version` |
+| `waterwall.mux_credit_invalid_flow_control` | `"flow-control": "adaptive"` |
+| `waterwall.mux_credit_conflicting_selectors` | `"wire-version": 1` alongside `"flow-control": "credit"` |
+| `waterwall.mux_credit_unlimited_parent` | Zero parent receive limit |
+| `waterwall.mux_credit_insufficient_budget` | 1 MiB child budget |
 
 Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
 
-Success: TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
+For the two positive cases, TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
 
 Discover properties with `ctest --preset linux -N -V -R '^waterwall\.mux_parent_buffer_limit_roundtrip$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
 

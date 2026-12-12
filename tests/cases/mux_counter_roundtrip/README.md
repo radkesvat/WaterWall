@@ -14,7 +14,8 @@ Scenario choices: `mux-client.mode="counter"`. These values define the workload/
 
 CTest selections and overrides:
 
-- `waterwall.mux_counter_roundtrip` — default runner settings.
+- `waterwall.mux_counter_roundtrip` uses Reactive Mux by default.
+- `waterwall.mux_credit_counter_roundtrip` selects Credit Mux with `"flow-control": "credit"` on both endpoints in a [private copy](../../mux_credit_case.py).
 
 Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
 
