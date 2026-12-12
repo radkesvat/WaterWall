@@ -10,6 +10,7 @@
  */
 #include "MuxServer/structure.h"
 
+#include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
 
 enum
@@ -25,8 +26,7 @@ static mxb_fixture_t *mxbServerFixtureFromEndpoint(tunnel_t *endpoint)
 static void mxbServerParentPayload(tunnel_t *endpoint, line_t *parent, sbuf_t *buf)
 {
     mxb_fixture_t *fixture = mxbServerFixtureFromEndpoint(endpoint);
-    ++fixture->parent_control_payloads;
-    lineReuseBuffer(parent, buf);
+    mxbObserveParent(fixture, parent, buf);
 }
 
 static void mxbServerParentFinish(tunnel_t *endpoint, line_t *parent)
@@ -62,6 +62,15 @@ void mxbMuxServerCreate(mxb_fixture_t *fixture)
     ts->detached_buffer_limit         = kMxbRetainedChargeLimit;
     ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
+    ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
+    if (fixture->credit)
+    {
+        ts->max_children                      = 16;
+        ts->memory_fallback_max_live_children = 16;
+        ts->initial_child_idle_timeout_ms     = kMuxDefaultInitialChildIdleTimeoutMs;
+        ts->active_child_idle_timeout_ms      = kMuxDefaultActiveChildIdleTimeoutMs;
+        fixture->mux->fnInitU                 = muxserverTunnelUpStreamInit;
+    }
     bufferbudgetInit(&ts->worker_states[0].detached_registry.queue_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
 }
@@ -78,7 +87,7 @@ void mxbMuxServerInitializeLines(mxb_fixture_t *fixture)
 void mxbMuxServerFeedParent(mxb_fixture_t *fixture, bool include_close)
 {
     muxserverTunnelUpStreamPayload(
-        fixture->mux, fixture->parent, mxbMakeParentBatch(fixture, kMxbServerCid, include_close));
+        fixture->mux, fixture->parent, mxbMakeParentBatch(fixture, fixture->credit ? 1 : kMxbServerCid, include_close));
 }
 
 void mxbMuxServerFinishParent(mxb_fixture_t *fixture)
@@ -93,8 +102,10 @@ bool mxbMuxServerChildIsPaused(const mxb_fixture_t *fixture)
 
 bool mxbMuxServerChildIsPeerDraining(const mxb_fixture_t *fixture)
 {
-    return ((muxserver_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
-           kMuxServerChildClosePeerDraining;
+    muxserver_lstate_t *child = lineGetState(fixture->child, fixture->mux);
+    if (fixture->credit)
+        return child->parent && child->paused && child->child_flow.source_pause_notified;
+    return child->close_state == kMuxServerChildClosePeerDraining;
 }
 
 bool mxbMuxServerChildIsParentGoneDraining(const mxb_fixture_t *fixture)
@@ -159,12 +170,21 @@ void mxbMuxServerDestroy(mxb_fixture_t *fixture)
         if (parent_ls->l != NULL)
         {
             mxbRequire(parent_ls->children_count == 0, "MuxServer composition parent retained a child at teardown");
-            muxserverLinestateDestroy(fixture->mux, parent_ls);
+            if (fixture->credit)
+            {
+                mxbRequire(muxCreditCount(parent_ls->parent_state->credit) == 0, "peer DONE did not reclaim the slot");
+                tunnelNextUpStreamFinish(fixture->parent_peer, fixture->parent);
+                mxbRequire(mxbLineStateIsZero(fixture->parent, fixture->mux), "MuxServer did not retire the parent");
+            }
+            else
+                muxserverLinestateDestroy(fixture->mux, parent_ls);
         }
         lineDestroy(fixture->parent);
         fixture->parent = NULL;
     }
 
+    if (fixture->credit)
+        muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->parent_peer);
     tunnelDestroy(fixture->mux);
     fixture->parent_peer = NULL;

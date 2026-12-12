@@ -9,12 +9,17 @@
  * or application-throughput behavior.
  * CTest: waterwall.muxserver_tlsclient_close_backpressure_unit
  */
+#include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
 
-static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
+static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause, uint8_t flow_control)
 {
+    const bool credit = flow_control == kMuxCredit;
+    testCaseSet(credit ? (cause == kMxbTerminalParentLoss ? "Credit Mux parent loss" : "Credit Mux peer close")
+                       : (cause == kMxbTerminalParentLoss ? "Reactive Mux parent loss" : "Reactive Mux peer close"));
     mxb_fixture_t fixture;
     memoryZero(&fixture, sizeof(fixture));
+    fixture.credit = credit;
 
     mxbMuxServerCreate(&fixture);
     mxbTlsClientCreate(&fixture);
@@ -25,17 +30,23 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
     const uint32_t combined_lstate_size = fixture.mux->lstate_size + fixture.tls->lstate_size;
     mxbSetupEnvironment(&fixture, combined_lstate_size);
 
-    fixture.parent = mxbCreateLine(&fixture);
-    fixture.child  = mxbCreateLine(&fixture);
-    lineRef(fixture.child);
-    mxbMuxServerInitializeLines(&fixture);
-    mxbTlsClientInitializeLine(&fixture);
+    if (credit)
+        mxbStartCredit(&fixture, false, mxbTlsClientInitializeLine);
+    else
+    {
+        fixture.parent = mxbCreateLine(&fixture);
+        fixture.child  = mxbCreateLine(&fixture);
+        lineRef(fixture.child);
+        mxbMuxServerInitializeLines(&fixture);
+        mxbTlsClientInitializeLine(&fixture);
+    }
 
     mxbTlsClientPauseWire(&fixture);
     mxbRequire(mxbMuxServerChildIsPaused(&fixture),
                "real TlsClient wire Pause did not synchronously pause the MuxServer child");
 
     mxbMuxServerFeedParent(&fixture, cause == kMxbTerminalPeerClose);
+    mxbRunCreditContinuations(&fixture);
     if (cause == kMxbTerminalParentLoss)
     {
         mxbMuxServerFinishParent(&fixture);
@@ -60,7 +71,7 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
     if (cause == kMxbTerminalPeerClose)
     {
         mxbRequire(mxbMuxServerChildIsPeerDraining(&fixture),
-                   "MuxServer peer Close did not publish PeerDraining before TLS callbacks");
+                   "MuxServer did not hold the producer while draining a peer Close");
         mxbRequire(mxbMuxServerParentQueueCharge(&fixture) == retained_charge,
                    "MuxServer peer Close lost exact parent queue-charge accounting");
     }
@@ -75,10 +86,13 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
     }
 
     mxbTlsClientResumeWire(&fixture);
+    mxbRunCreditContinuations(&fixture);
 
     mxbRequire(lineIsAlive(fixture.child), "MuxServer/TlsClient drained all pressure in the first Resume unexpectedly");
-    mxbRequire(fixture.tls_plaintext_calls > 0 && fixture.tls_plaintext_calls < fixture.expected_mux_data_frames,
-               "nested TLS shaping Pause did not stop MuxServer between queued Data frames");
+    mxbRequire(fixture.tls_plaintext_calls > 0 &&
+                   (credit ? fixture.tls_plaintext_bytes < kMxbPlaintextLength
+                           : fixture.tls_plaintext_calls < fixture.expected_mux_data_frames),
+               "nested TLS shaping Pause did not stop MuxServer during queued DATA");
     mxbRequire(mxbTlsClientProducerPaused(&fixture) && mxbMuxServerChildIsPaused(&fixture),
                "TlsClient high-water Pause was not retained by MuxServer");
     mxbRequire(mxbMuxServerChildQueuedBytes(&fixture) > 0, "MuxServer popped a second tranche after nested TLS Pause");
@@ -98,10 +112,11 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
     for (uint32_t attempt = 0; attempt < kMxbMaximumDriveAttempts && lineIsAlive(fixture.child); ++attempt)
     {
         discard mxbTlsClientForceReadyOutput(&fixture);
+        mxbRunCreditContinuations(&fixture);
     }
 
     mxbRequire(! lineIsAlive(fixture.child), "MuxServer/TlsClient did not complete after deterministic output drains");
-    mxbRequire(fixture.tls_plaintext_calls == fixture.expected_mux_data_frames &&
+    mxbRequire((credit || fixture.tls_plaintext_calls == fixture.expected_mux_data_frames) &&
                    fixture.tls_plaintext_bytes == kMxbPlaintextLength,
                "MuxServer/TlsClient did not accept every MUX Data frame exactly once");
     mxbRequire(fixture.wire_finish_calls == 1,
@@ -123,6 +138,8 @@ static void runMuxServerTlsClientCase(mxb_terminal_cause_t cause)
                    "MuxServer detached registry survived terminal completion");
     }
     mxbRequirePlaintext(&fixture);
+    if (credit)
+        mxbFinishCredit(&fixture);
 
     lineUnref(fixture.child);
     fixture.child = NULL;
@@ -136,8 +153,10 @@ int main(void)
     mxbRequire(globalstateInitializeSecureRandom(), "secure random provider initialization failed");
     mxbRequire(frandGlobalInit(), "fast random global initialization failed");
     frandInit();
-    runMuxServerTlsClientCase(kMxbTerminalPeerClose);
-    runMuxServerTlsClientCase(kMxbTerminalParentLoss);
+    runMuxServerTlsClientCase(kMxbTerminalPeerClose, kMuxReactive);
+    runMuxServerTlsClientCase(kMxbTerminalParentLoss, kMuxReactive);
+    runMuxServerTlsClientCase(kMxbTerminalPeerClose, kMuxCredit);
+    runMuxServerTlsClientCase(kMxbTerminalParentLoss, kMuxCredit);
     frandThreadCleanup();
     frandGlobalCleanup();
     globalstateDestroySecureRandom();

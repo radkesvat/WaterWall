@@ -83,9 +83,22 @@ typedef struct mxb_fixture_s
     uint32_t child_owner_finish_calls;
     uint32_t parent_control_payloads;
     bool     child_owner_destroyed;
+
+    bool            credit;
+    bool            client;
+    bool            saw_close;
+    bool            saw_done;
+    uint64_t        released;
+    tunnel_chain_t *chain;
+    node_t          mux_node;
+    void (*start_tls)(struct mxb_fixture_s *);
 } mxb_fixture_t;
 
 #define mxbRequire(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
+void    mxbStartCredit(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *));
+void    mxbRunCreditContinuations(mxb_fixture_t *fixture);
+void    mxbObserveParent(mxb_fixture_t *fixture, line_t *parent, sbuf_t *buf);
+void    mxbFinishCredit(mxb_fixture_t *fixture);
 void    mxbSetupEnvironment(mxb_fixture_t *fixture, uint32_t combined_lstate_size);
 void    mxbTeardownEnvironment(mxb_fixture_t *fixture);
 line_t *mxbCreateLine(mxb_fixture_t *fixture);

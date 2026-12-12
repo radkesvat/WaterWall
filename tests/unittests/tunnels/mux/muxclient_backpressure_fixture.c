@@ -10,6 +10,7 @@
  */
 #include "MuxClient/structure.h"
 
+#include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
 
 enum
@@ -25,8 +26,7 @@ static mxb_fixture_t *mxbClientFixtureFromEndpoint(tunnel_t *endpoint)
 static void mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, sbuf_t *buf)
 {
     mxb_fixture_t *fixture = mxbClientFixtureFromEndpoint(endpoint);
-    ++fixture->parent_control_payloads;
-    lineReuseBuffer(parent, buf);
+    mxbObserveParent(fixture, parent, buf);
 }
 
 static void mxbClientParentFinish(tunnel_t *endpoint, line_t *parent)
@@ -64,6 +64,13 @@ void mxbMuxClientCreate(mxb_fixture_t *fixture)
     ts->detached_buffer_limit         = kMxbRetainedChargeLimit;
     ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
     ts->workers_count                 = 1;
+    ts->flow_control                  = fixture->credit ? kMuxCredit : kMuxReactive;
+    if (fixture->credit)
+    {
+        ts->max_children         = 16;
+        fixture->mux->fnInitU    = muxclientTunnelUpStreamInit;
+        fixture->mux->fnPayloadU = muxclientTunnelUpStreamPayload;
+    }
     bufferbudgetInit(&ts->worker_states[0].detached_queue_budget,
                      (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     bufferbudgetInit(&ts->worker_states[0].pending_loss_queue_budget,
@@ -85,7 +92,7 @@ void mxbMuxClientInitializeLines(mxb_fixture_t *fixture)
 void mxbMuxClientFeedParent(mxb_fixture_t *fixture, bool include_close)
 {
     muxclientTunnelDownStreamPayload(
-        fixture->mux, fixture->parent, mxbMakeParentBatch(fixture, kMxbClientCid, include_close));
+        fixture->mux, fixture->parent, mxbMakeParentBatch(fixture, fixture->credit ? 1 : kMxbClientCid, include_close));
 }
 
 void mxbMuxClientFinishParent(mxb_fixture_t *fixture)
@@ -100,8 +107,10 @@ bool mxbMuxClientChildIsPaused(const mxb_fixture_t *fixture)
 
 bool mxbMuxClientChildIsPeerDraining(const mxb_fixture_t *fixture)
 {
-    return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
-           kMuxClientChildClosePeerDraining;
+    muxclient_lstate_t *child = lineGetState(fixture->child, fixture->mux);
+    if (fixture->credit)
+        return child->parent && child->paused && child->child_flow.source_pause_notified;
+    return child->close_state == kMuxClientChildClosePeerDraining;
 }
 
 bool mxbMuxClientChildIsParentGoneDraining(const mxb_fixture_t *fixture)
@@ -156,16 +165,28 @@ void mxbMuxClientDestroy(mxb_fixture_t *fixture)
     {
         mxbRequire(lineIsAlive(fixture->parent), "MuxClient composition retained a dead parent pointer");
         muxclient_lstate_t *parent_ls = lineGetState(fixture->parent, fixture->mux);
-        if (parent_ls->l != NULL)
+        if (fixture->credit)
         {
-            mxbRequire(parent_ls->children_count == 0, "MuxClient composition parent retained a child at teardown");
-            muxclientUnregisterParent(tunnelGetState(fixture->mux), parent_ls);
-            muxclientLinestateDestroy(parent_ls);
+            mxbRequire(muxCreditCount(parent_ls->parent_state->credit) == 0, "peer DONE did not reclaim the slot");
+            tunnelPrevDownStreamFinish(fixture->parent_peer, fixture->parent);
+            mxbRequire(! lineIsAlive(fixture->parent), "MuxClient did not retire the parent");
+            lineUnref(fixture->parent);
         }
-        lineDestroy(fixture->parent);
+        else
+        {
+            if (parent_ls->l != NULL)
+            {
+                mxbRequire(parent_ls->children_count == 0, "MuxClient composition parent retained a child at teardown");
+                muxclientUnregisterParent(tunnelGetState(fixture->mux), parent_ls);
+                muxclientLinestateDestroy(parent_ls);
+            }
+            lineDestroy(fixture->parent);
+        }
         fixture->parent = NULL;
     }
 
+    if (fixture->credit)
+        muxclientTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->parent_peer);
     tunnelDestroy(fixture->mux);
     fixture->parent_peer = NULL;

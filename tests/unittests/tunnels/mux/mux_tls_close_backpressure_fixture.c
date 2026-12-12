@@ -10,6 +10,8 @@
  * waterwall.muxserver_tlsclient_close_backpressure_unit
  */
 #include "mux_tls_close_backpressure_fixture.h"
+#include "MuxCommon/credit/wire.h"
+#include "MuxCommon/mux_wire.h"
 
 #include "test_assert.h"
 
@@ -85,6 +87,8 @@ void mxbTeardownEnvironment(mxb_fixture_t *fixture)
     mxbRequire(fixture->parent == NULL && fixture->child == NULL,
                "Mux/TLS fixture retained a line at environment teardown");
 
+    if (fixture->chain != NULL)
+        tunnelchainDestroy(fixture->chain);
     memoryFree(fixture->decrypted);
     fixture->decrypted = NULL;
     genericpoolDestroy(env->line_pools[0]);
@@ -192,4 +196,169 @@ void mxbRequirePlaintext(const mxb_fixture_t *fixture)
             mxbRequire(false, "the TLS peer received reordered or corrupted plaintext");
         }
     }
+}
+
+/* Credit Mux must see an actual Open. Capture the line allocated by Mux during
+ * Init, leaving only the opposite peer and the TLS handshake synthetic. */
+static void mxbCaptureParent(tunnel_t *peer, line_t *parent)
+{
+    mxb_fixture_t *fixture = *(mxb_fixture_t **) tunnelGetState(peer);
+    mxbRequire(fixture->parent == NULL, "MuxClient unexpectedly replaced the parent");
+    fixture->parent = parent;
+    lineRef(parent);
+}
+
+static void mxbCaptureChild(tunnel_t *tls, line_t *child)
+{
+    mxb_fixture_t *fixture = *(mxb_fixture_t **) tunnelGetState(tls->next);
+    mxbRequire(fixture->child == NULL, "MuxServer created a second child");
+    fixture->child = child;
+    lineRef(child);
+    fixture->start_tls(fixture);
+}
+
+static void mxbObserveEst(tunnel_t *receiver, line_t *l)
+{
+    discard receiver;
+    mxbRequire(lineIsAlive(l), "Est reached a retired line");
+}
+
+static void mxbFeedCreditPeer(mxb_fixture_t *fixture, sbuf_t *buf)
+{
+    if (fixture->client)
+        tunnelPrevDownStreamPayload(fixture->parent_peer, fixture->parent, buf);
+    else
+        tunnelNextUpStreamPayload(fixture->parent_peer, fixture->parent, buf);
+}
+
+void mxbStartCredit(mxb_fixture_t *fixture, bool client, void (*start_tls)(mxb_fixture_t *))
+{
+    fixture->start_tls                  = start_tls;
+    fixture->client                     = client;
+    fixture->chain                      = tunnelchainCreate(1);
+    fixture->chain->sum_line_state_size = fixture->tls->lstate_size + fixture->mux->lstate_size;
+    fixture->chain->sum_padding_left    = 64;
+    tunnelchainFinalize(fixture->chain);
+    fixture->mux->chain                     = fixture->chain;
+    fixture->mux_node.required_padding_left = client ? 16 : 8;
+    fixture->mux->node                      = &fixture->mux_node;
+
+    if (client)
+    {
+        fixture->tls->fnEstD          = mxbObserveEst;
+        fixture->parent_peer->fnInitU = mxbCaptureParent;
+        fixture->child                = mxbCreateLine(fixture);
+        lineRef(fixture->child);
+        start_tls(fixture);
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->child), IP_PROTO_TCP);
+        tunnelNextUpStreamInit(fixture->tls, fixture->child);
+        mxbRequire(fixture->parent != NULL && fixture->parent_control_payloads == 1,
+                   "MuxClient failed to send its preface before child traffic");
+    }
+    else
+    {
+        fixture->tls->fnInitU        = mxbCaptureChild;
+        fixture->parent_peer->fnEstD = mxbObserveEst;
+        fixture->parent              = mxbCreateLine(fixture);
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parent), IP_PROTO_TCP);
+        tunnelNextUpStreamInit(fixture->parent_peer, fixture->parent);
+        mxbRequire(fixture->parent_control_payloads == 0, "MuxServer sent a preface before the client");
+    }
+
+    sbuf_t                   *preface = bufferpoolGetSmallBuffer(fixture->env.pool);
+    const mux_credit_params_t offer   = {.slots = 16, .floor = 16384, .child = 16U << 20, .parent = 64U << 20};
+    muxEncodeCreditPreface(sbufAppendSpaceInPlace(preface, kMuxCreditPrefaceLength), &offer);
+    if (! client)
+        mxbWriteFrameHeader(sbufAppendSpaceInPlace(preface, kMuxFrameLength), 0, kMuxFlagOpen, 1);
+    mxbFeedCreditPeer(fixture, preface);
+    mxbRequire(fixture->child != NULL && lineIsAlive(fixture->child) && fixture->parent_control_payloads == 1,
+               "Credit Mux negotiation failed to establish one child");
+
+    if (client)
+    {
+        sbuf_t *request = bufferpoolGetSmallBuffer(fixture->env.pool);
+        sbufAppendBytesInPlace(request, "x", 1);
+        tunnelNextUpStreamPayload(fixture->tls, fixture->child, request);
+        mxbRequire(fixture->parent_control_payloads > 1, "MuxClient did not open its child");
+    }
+}
+
+void mxbObserveParent(mxb_fixture_t *fixture, line_t *parent, sbuf_t *buf)
+{
+    ++fixture->parent_control_payloads;
+    if (fixture->credit)
+    {
+        const uint8_t *raw    = sbufGetRawPtr(buf);
+        size_t         length = sbufGetLength(buf);
+        if (fixture->parent_control_payloads == 1)
+        {
+            mxbRequire(length == kMuxCreditPrefaceLength && memcmp(raw, "WWMUX2\r\n", 8) == 0,
+                       "expected Credit Mux preface before mux controls");
+            length = 0;
+        }
+        while (length)
+        {
+            mux_frame_t frame;
+            mxbRequire(! fixture->saw_done && length >= kMuxFrameLength, "invalid frame after DONE or short header");
+            muxDecodeFrameHeader(raw, &frame);
+            raw += kMuxFrameLength;
+            length -= kMuxFrameLength;
+            mxbRequire(frame.cid == 1 && muxCreditFrameValid(&frame) && frame.length <= length,
+                       "invalid Credit Mux output");
+            mxbRequire(frame.flags != kMuxFlagReset, "unexpected RESET during TLS drain");
+            if (frame.flags == kMuxFlagRelease)
+            {
+                uint64_t released = 0;
+                for (size_t i = 0; i < kMuxReleaseLength; ++i)
+                    released = (released << 8U) | raw[i];
+                mxbRequire(released >= fixture->released && released <= fixture->tls_plaintext_bytes,
+                           "published TLS credit before handoff or decreased the release offset");
+                fixture->released = released;
+            }
+            if (frame.flags == kMuxFlagClose)
+            {
+                mxbRequire(! fixture->saw_close, "duplicate Credit Mux terminal marker");
+                fixture->saw_close = true;
+            }
+            if (frame.flags == kMuxFlagDone)
+            {
+                mxbRequire(fixture->saw_close && fixture->released == kMxbPlaintextLength,
+                           "DONE preceded Close or the final TLS handoff");
+                fixture->saw_done = true;
+            }
+            raw += frame.length;
+            length -= frame.length;
+        }
+    }
+    lineReuseBuffer(parent, buf);
+}
+
+/* Packing can turn this batch into more blocks than one mux turn may
+ * deliver. Run only ready continuations without waiting out any TLS delay. */
+void mxbRunCreditContinuations(mxb_fixture_t *fixture)
+{
+    if (! fixture->credit)
+        return;
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        const int n = wloopProcessEvents(fixture->env.loop, 0);
+        mxbRequire(n >= 0, "could not run the mux continuation");
+        if (! n)
+            return;
+    }
+    mxbRequire(false, "blocked TLS peer kept mux busy");
+}
+
+void mxbFinishCredit(mxb_fixture_t *fixture)
+{
+    if (fixture->parent == NULL || mxbLineStateIsZero(fixture->parent, fixture->mux))
+    {
+        mxbRequire(! fixture->saw_done && ! fixture->saw_close && ! fixture->released,
+                   "detached drain emitted feedback");
+        return;
+    }
+    mxbRequire(fixture->saw_done, "TLS drain did not settle Credit Mux release and terminal feedback");
+    sbuf_t *done = bufferpoolGetSmallBuffer(fixture->env.pool);
+    mxbWriteFrameHeader(sbufAppendSpaceInPlace(done, kMuxFrameLength), 0, kMuxFlagDone, 1);
+    mxbFeedCreditPeer(fixture, done);
 }
