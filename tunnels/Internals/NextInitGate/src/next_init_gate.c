@@ -4,10 +4,10 @@ void nextinitgateInit(next_init_gate_t *gate, size_t max_bytes, size_t max_charg
 {
     assert(gate != NULL);
     *gate = (next_init_gate_t) {
-        .pending = bufferqueueCreate(2),
-        .limits  = {.bytes = max_bytes, .charge = max_charge},
-        .phase   = kNextInitGateWaiting,
+        .limits = {.bytes = max_bytes, .charge = max_charge},
+        .phase  = kNextInitGateWaiting,
     };
+    bufferqueueInitEmpty(&gate->pending);
 }
 
 void nextinitgateDestroy(next_init_gate_t *gate, buffer_pool_t *pool)

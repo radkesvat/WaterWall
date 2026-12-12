@@ -111,6 +111,7 @@ static void setup(est_fixture_t *f, size_t bytes, size_t charge)
     state->owner        = f->node;
     nextinitgateInit(&state->gate, bytes, charge);
     twfRequire(state->gate.phase == kNextInitGateWaiting, "new gate is not waiting for next Init");
+    twfRequire(state->gate.pending.q.cbuf == NULL, "waiting gate allocated a FIFO before any nested input");
     f->on_init         = initialized;
     f->on_up           = payload;
     f->next->fnPauseU  = paused;
