@@ -7,6 +7,10 @@ typedef uint32_t mux_length_t;
 typedef uint32_t mux_cid_t;
 #define kMuxCidMax UINT32_MAX
 
+/* Both decoders recognize this marker. Reactive Mux checks it only
+ * when diagnosing a rejected oversized frame. */
+#define MUX_CREDIT_MAGIC "WWMUX2\r\n"
+
 /* Network bytes: 24-bit payload length, 8-bit flags, 32-bit CID. */
 typedef struct
 {
@@ -52,12 +56,17 @@ typedef enum mux_peek_result_e
 {
     kMuxPeekNeedMore,
     kMuxPeekReady,
-    kMuxPeekInvalidLength
+    kMuxPeekInvalidLength,
+    kMuxPeekInvalidMagic
 } mux_peek_result_t;
 
 /** No I/O or consumption. Reject an oversized length as soon as the header is
  * complete, for every frame type. Ready does not require any body bytes. */
 WW_EXPORT mux_peek_result_t muxPeekFrameHeader(const splice_stream_t *stream, mux_frame_t *frame);
+/** Diagnose kMuxPeekInvalidLength on a Reactive Mux carrier before teardown. */
+void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const splice_stream_t *stream,
+                                  mux_length_t length);
+
 /** Consume header and exact body. Returns only the owned body with onward
  * padding; optional splice assembly may return a complete ordinary fallback. */
 WW_EXPORT sbuf_t *muxReadFrameBody(splice_stream_t *stream, const mux_frame_t *frame, bool prefer_splice);

@@ -5,7 +5,9 @@ add_library(MuxCommon STATIC
 
     src/reactive/encode.c
 
+    src/credit/ledger.c
     src/credit/packed.c
+    src/credit/wire.c
 )
 
 target_include_directories(MuxCommon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

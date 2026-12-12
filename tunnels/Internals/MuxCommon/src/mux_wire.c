@@ -1,4 +1,23 @@
 #include "MuxCommon/mux_wire.h"
+#include "loggers/network_logger.h"
+
+void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const splice_stream_t *stream,
+                                  mux_length_t length)
+{
+    // Credit magic is already invalid as a Reactive frame length. Identify
+    // the mismatch only on that error path, without consuming any input.
+    const uint8_t *header = splicestreamPeekHeader(stream);
+    assert(header && length > kMuxMaxDataFrameLength);
+    if (memoryEqual(header, MUX_CREDIT_MAGIC, kMuxFrameLength))
+        LOGW("%s: Reactive Mux received Credit Mux preface. Both endpoints must select matching flow-control (node=%s)",
+             role,
+             node_label);
+    else
+        LOGW("%s: invalid frame payload length %u (maximum %u)",
+             role,
+             (unsigned) length,
+             (unsigned) kMuxMaxDataFrameLength);
+}
 
 void muxSetMuxFrameHeader(mux_wire_header_t *frame, mux_length_t length, mux_cid_t cid, uint8_t flag)
 {

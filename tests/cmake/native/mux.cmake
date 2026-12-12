@@ -1,5 +1,11 @@
 # Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
 if(TARGET MuxCommon)
+  waterwall_add_native_executable(muxcommon_credit_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_credit_test.c
+    LIBRARIES MuxCommon ww)
+  add_waterwall_unit_test(waterwall.muxcommon_credit_unit muxcommon_credit_test
+    "unit;tunnels;mux;credit;geometry")
+
   waterwall_add_native_executable(muxcommon_child_flow_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_child_flow_test.c)
   target_link_libraries(muxcommon_child_flow_test PRIVATE MuxCommon ww)
