@@ -1,6 +1,6 @@
 /*
- * Covers: tlsserver record delay lifecycle; the explicit inputs, callbacks and expected results below
- * define this suite.
+ * Covers: TlsServer record delays, plaintext ordering across reentrant callbacks, large writes
+ * and synchronous shutdown during handshake, application and timer output.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testServerImmediateRetirementAndDirectOutput, testServerFullRecordFallbackRetires,
@@ -43,9 +43,11 @@ typedef struct server_delay_context_s
     SSL      *capture_client;
     uint8_t   captured_plaintext[128];
     size_t    captured_length;
+    size_t    pattern_remaining;
     bool      captured_close_notify;
     bool      finish_on_prev_payload;
     bool      cleartext_finish_on_prev_payload;
+    bool      finish_on_next_resume;
     bool      fatal_on_prev_payload;
     bool      resume_on_prev_payload;
     bool      pause_on_prev_payload;
@@ -98,6 +100,11 @@ static server_delay_context_t *serverContext(tunnel_t *t)
     return *(server_delay_context_t **) tunnelGetState(t);
 }
 
+static uint8_t serverPatternByte(size_t remaining)
+{
+    return (uint8_t) (remaining % 251U);
+}
+
 static void serverCaptureOutput(server_delay_context_t *context, const sbuf_t *buf)
 {
     if (context->capture_client == NULL)
@@ -108,16 +115,26 @@ static void serverCaptureOutput(server_delay_context_t *context, const sbuf_t *b
     const int length = (int) sbufGetLength(buf);
     requireServer(BIO_write(SSL_get_rbio(context->capture_client), sbufGetRawPtr(buf), length) == length,
                   "server lifecycle client rejected captured ciphertext");
+    /* The handshake driver advances the client until its Finished is ready. */
+    if (! SSL_is_init_finished(context->capture_client))
+        return;
     while (true)
     {
-        uint8_t plaintext[128];
+        uint8_t plaintext[4096];
         int     read_length = SSL_read(context->capture_client, plaintext, sizeof(plaintext));
         if (read_length > 0)
         {
-            requireServer((size_t) read_length <= sizeof(context->captured_plaintext) - context->captured_length,
+            /* Check a large patterned prefix as it arrives, then capture the short suffix. */
+            size_t prefix = min((size_t) read_length, context->pattern_remaining);
+            for (size_t i = 0; i < prefix; ++i)
+                requireServer(plaintext[i] == serverPatternByte(context->pattern_remaining - i),
+                              "server changed the byte order of a multi-record write");
+            context->pattern_remaining -= prefix;
+            size_t length_to_copy = (size_t) read_length - prefix;
+            requireServer(length_to_copy <= sizeof(context->captured_plaintext) - context->captured_length,
                           "server lifecycle plaintext capture overflowed");
-            memoryCopy(context->captured_plaintext + context->captured_length, plaintext, (size_t) read_length);
-            context->captured_length += (size_t) read_length;
+            memoryCopy(context->captured_plaintext + context->captured_length, plaintext + prefix, length_to_copy);
+            context->captured_length += length_to_copy;
             continue;
         }
         const int error = SSL_get_error(context->capture_client, read_length);
@@ -225,6 +242,13 @@ static void serverNextResume(tunnel_t *t, line_t *l)
         context->downstream_resume_payload_sent    = true;
         tlsserverTunnelDownStreamPayload(context->tls, l, payload);
     }
+    if (context->finish_on_next_resume)
+    {
+        requireServer(lineIsAlive(l), "server closed before the backend could finish its write");
+        context->finish_on_next_resume = false;
+        tlsserverTunnelDownStreamFinish(context->tls, l);
+        requireServer(! lineIsAlive(l), "server deferred a backend Finish during output");
+    }
 }
 
 static void serverNextFinish(tunnel_t *t, line_t *l)
@@ -316,7 +340,7 @@ static void serverDriveHandshake(server_delay_fixture_t *fixture, tlsserver_lsta
     requireServer(false, "delay lifecycle TLS 1.3 handshake did not complete");
 }
 
-static void serverFixtureSetupWithShaping(server_delay_fixture_t *fixture, bool shape_records)
+static void serverFixtureBeforeHandshake(server_delay_fixture_t *fixture, bool shape_records)
 {
     memoryZero(fixture, sizeof(*fixture));
 
@@ -419,7 +443,12 @@ static void serverFixtureSetupWithShaping(server_delay_fixture_t *fixture, bool 
     BIO_set_mem_eof_return(SSL_get_wbio(ls->ssl), -1);
     SSL_set_bio(fixture->client, client_rbio, client_wbio);
     SSL_set_connect_state(fixture->client);
-    serverDriveHandshake(fixture, ls);
+}
+
+static void serverFixtureSetupWithShaping(server_delay_fixture_t *fixture, bool shape_records)
+{
+    serverFixtureBeforeHandshake(fixture, shape_records);
+    serverDriveHandshake(fixture, lineGetState(fixture->line, fixture->tls));
 }
 
 static void serverFixtureSetup(server_delay_fixture_t *fixture)
@@ -551,6 +580,134 @@ static void serverUseSingleRecordScope(server_delay_fixture_t *fixture, uint32_t
     ts->record_shaping.first_application_records    = 1;
     ts->record_shaping.outcomes[0].delay_ms.minimum = delay_ms;
     ts->record_shaping.outcomes[0].delay_ms.maximum = delay_ms;
+}
+
+/* Stop with the client's Finished still in hand. The next upstream Payload
+ * will complete SSL_accept and run the actual server handshake callbacks. */
+static sbuf_t *serverPrepareClientFinished(server_delay_fixture_t *fixture, size_t tickets)
+{
+    serverFixtureBeforeHandshake(fixture, false);
+    tlsserver_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
+    requireServer(SSL_set_num_tickets(ls->ssl, tickets) == 1, "failed to configure the final ticket flight");
+    fixture->context.capture_client = fixture->client;
+    bool complete                   = false;
+    for (unsigned step = 0; step < 10; ++step)
+    {
+        requireServer(serverAdvanceHandshake(fixture->client, &complete), "client handshake failed before Finished");
+        sbuf_t *flight = serverDrainBio(fixture, SSL_get_wbio(fixture->client));
+        if (complete)
+            return flight;
+        tlsserverTunnelUpStreamPayload(fixture->tls, fixture->line, flight);
+        requireServer(lineIsAlive(fixture->line) && ! ls->handshake_completed,
+                      "server closed or completed without client Finished");
+    }
+    requireServer(false, "client did not produce Finished");
+    return NULL;
+}
+
+static void testServerHandshakeBacklogOrder(void)
+{
+    server_delay_fixture_t fixture;
+    /* No tickets, so the first post-Finished handoff carries A. Its wire
+     * Resume causes C to arrive while the older B is still pending. */
+    sbuf_t *finished = serverPrepareClientFinished(&fixture, 0);
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "A", 1));
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "B", 1));
+    fixture.context.downstream_payload_on_next_resume = serverMakeBytes(&fixture, (const uint8_t *) "C", 1);
+    fixture.context.pause_on_prev_payload             = true;
+    fixture.context.resume_on_prev_payload            = true;
+    tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, finished);
+
+    requireServer(lineIsAlive(fixture.line) && fixture.context.downstream_resume_payload_sent &&
+                      fixture.context.captured_length == 3 && memcmp(fixture.context.captured_plaintext, "ABC", 3) == 0,
+                  "reentrant backend write overtook a queued handshake payload");
+    serverFixtureTeardown(&fixture);
+}
+
+static void testServerFinishDuringHandshakeOutput(void)
+{
+    server_delay_fixture_t fixture;
+    /* SSL_accept finishes while the server is handing its ticket to the wire. */
+    sbuf_t *finished                       = serverPrepareClientFinished(&fixture, 1);
+    fixture.context.pause_on_prev_payload  = true;
+    fixture.context.resume_on_prev_payload = true;
+    fixture.context.finish_on_next_resume  = true;
+    tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, finished);
+    requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && fixture.context.next_resume == 1 &&
+                      fixture.context.captured_close_notify && fixture.context.prev_finish == 1 &&
+                      fixture.context.next_finish == 0,
+                  "backend Finish during the ticket handoff lost close_notify or reflected Finish");
+    serverFixtureTeardown(&fixture);
+}
+
+static void testServerLargeWrite(bool finish_on_resume)
+{
+    server_delay_fixture_t fixture;
+    serverFixtureSetupWithShaping(&fixture, false);
+    /* Record headers and tags make a single write this large exceed the BIO
+     * limit. A returning Resume appends a suffix during the first handoff. */
+    const size_t length = kTlsBufferBioMaxBytes;
+    sbuf_t      *input  = bufferpoolGetBestFit(fixture.pool, length, bufferpoolGetLargeBufferPadding(fixture.pool));
+    sbufSetLength(input, length);
+    uint8_t *bytes = sbufGetMutablePtr(input);
+    for (size_t i = 0; i < length; ++i)
+        bytes[i] = serverPatternByte(length - i);
+
+    fixture.context.capture_client                    = fixture.client;
+    fixture.context.pattern_remaining                 = length;
+    fixture.context.downstream_payload_on_next_resume = serverMakeBytes(&fixture, (const uint8_t *) "end", 3);
+    fixture.context.pause_on_prev_payload             = true;
+    fixture.context.resume_on_prev_payload            = true;
+    fixture.context.finish_on_next_resume             = finish_on_resume;
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, input);
+    requireServer(fixture.context.downstream_resume_payload_sent && fixture.context.pattern_remaining == 0 &&
+                      fixture.context.captured_length == 3 && memcmp(fixture.context.captured_plaintext, "end", 3) == 0,
+                  "server lost the active write or its reentrant suffix");
+    if (finish_on_resume)
+    {
+        requireServer(! lineIsAlive(fixture.line) && serverStateIsZero(&fixture) && fixture.context.prev_finish == 1 &&
+                          fixture.context.next_finish == 0 && fixture.context.captured_close_notify,
+                      "reentrant backend Finish did not close after all accepted plaintext");
+    }
+    else
+    {
+        requireServer(lineIsAlive(fixture.line) && fixture.context.prev_finish == 0 &&
+                          ! fixture.context.captured_close_notify,
+                      "large plaintext handoff unexpectedly closed the server");
+    }
+    serverFixtureTeardown(&fixture);
+}
+
+static void serverCaptureBackend(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    server_delay_context_t *context = serverContext(t);
+    requireServer(sbufGetLength(buf) <= sizeof(context->captured_plaintext) - context->captured_length,
+                  "unexpected backend data");
+    memoryCopy(context->captured_plaintext + context->captured_length, sbufGetRawPtr(buf), sbufGetLength(buf));
+    context->captured_length += sbufGetLength(buf);
+    lineReuseBuffer(l, buf);
+}
+
+static void testServerReentrantReadOrder(void)
+{
+    server_delay_fixture_t fixture;
+    serverFixtureSetup(&fixture);
+    fixture.next->fnPayloadU = serverCaptureBackend;
+    requireServer(SSL_write(fixture.client, "A", 1) == 1, "could not encrypt initial client payload");
+    sbuf_t *first = serverDrainBio(&fixture, SSL_get_wbio(fixture.client));
+    requireServer(SSL_write(fixture.client, "B", 1) == 1, "could not encrypt nested client payload");
+    fixture.context.upstream_payload_on_prev_payload = serverDrainBio(&fixture, SSL_get_wbio(fixture.client));
+
+    /* A makes a response ready before its timer runs. The wire callback for
+     * that response delivers B while A is still awaiting backend delivery. */
+    tlsserverTunnelDownStreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, (const uint8_t *) "X", 1));
+    requireServer(fixture.context.prev_payload == 0 && fixture.loops[0]->ntimers == 1, "response was not delayed");
+    fixture.loops[0]->cur_hrtime += 1000U * 1000U;
+    tlsserverTunnelUpStreamPayload(fixture.tls, fixture.line, first);
+    requireServer(lineIsAlive(fixture.line) && fixture.context.upstream_payload_on_prev_payload == NULL &&
+                      fixture.context.captured_length == 2 && memcmp(fixture.context.captured_plaintext, "AB", 2) == 0,
+                  "nested wire data overtook older decrypted plaintext");
+    serverFixtureTeardown(&fixture);
 }
 
 static void testServerDelayedOutputAtLimit(void)
@@ -1098,6 +1255,11 @@ int main(void)
     requireServer(frandGlobalInit(), "fast random global initialization failed");
     frandInit();
     requireServer(wCryptoGlobalInit() == kWCryptoOk, "OpenSSL global initialization failed");
+    testServerHandshakeBacklogOrder();
+    testServerFinishDuringHandshakeOutput();
+    testServerLargeWrite(false);
+    testServerLargeWrite(true);
+    testServerReentrantReadOrder();
     testServerDelayedOutputAtLimit();
     testServerImmediateRetirementAndDirectOutput();
     testServerFullRecordFallbackRetires();

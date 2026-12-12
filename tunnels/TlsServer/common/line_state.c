@@ -107,6 +107,12 @@ void tlsserverLinestateRelease(tlsserver_lstate_t *ls)
         ls->wbio = NULL;
     }
 
+    if (ls->active_down != NULL)
+    {
+        lineReuseBuffer(ls->line, ls->active_down);
+        ls->active_down = NULL;
+        bufferbudgetReservationRelease(&ls->active_down_reservation);
+    }
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
     bufferstreamDestroy(&ls->fallback_probe);

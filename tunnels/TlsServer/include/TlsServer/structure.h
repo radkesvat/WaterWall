@@ -51,6 +51,8 @@ typedef struct tlsserver_lstate_s
     wtimer_t                       *shaping_output_timer;
     buffer_queue_t                  pending_down;
     buffer_budget_t                 pending_down_budget;
+    sbuf_t                         *active_down;
+    buffer_budget_reservation_t     active_down_reservation;
     fallback_replay_t               fallback;
     buffer_budget_t                 fallback_budget;
     buffer_stream_t                 fallback_probe;
@@ -58,6 +60,7 @@ typedef struct tlsserver_lstate_s
     tlsrecordshaping_state_t        shaping_state;
 
     bool handshake_completed;
+    bool plaintext_awaiting_delivery;
     bool tls_committed;
     bool fallback_probe_tls_like;
     bool sni_fallback_requested;
@@ -88,11 +91,12 @@ enum
     kTlsServerPendingPlaintextBytes   = 2 * 1024 * 1024,
 };
 
-enum sslstatus
+enum tlsserver_handshake_result_e
 {
-    kSslstatusOk,
-    kSslstatusWantIo,
-    kSslstatusFail
+    kTlsServerHandshakeFatal    = -1,
+    kTlsServerHandshakeWantMore = 0,
+    kTlsServerHandshakeProgress = 1,
+    kTlsServerHandshakeFallback = 2,
 };
 
 enum
@@ -102,21 +106,7 @@ enum
     kTlsServerSessionCacheBuiltin
 };
 
-static inline enum sslstatus getSslStatus(SSL *ssl, int n)
-{
-    switch (SSL_get_error(ssl, n))
-    {
-    case SSL_ERROR_NONE:
-        return kSslstatusOk;
-    case SSL_ERROR_WANT_WRITE:
-    case SSL_ERROR_WANT_READ:
-        return kSslstatusWantIo;
-    case SSL_ERROR_ZERO_RETURN:
-    case SSL_ERROR_SYSCALL:
-    default:
-        return kSslstatusFail;
-    }
-}
+enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 
 WW_EXPORT void         tlsserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tlsserverTunnelCreate(node_t *node);
@@ -152,7 +142,6 @@ void   tlsserverPrintSSLError(void);
 bool   tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverEncryptAndSendApplicationData(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf);
 bool   tlsserverFlushPendingDownQueue(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
-bool   tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force);
 bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);

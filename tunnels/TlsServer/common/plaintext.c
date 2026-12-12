@@ -2,90 +2,70 @@
 
 #include "loggers/network_logger.h"
 
-bool tlsserverEncryptAndSendApplicationData(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf)
+/* OpenSSL may fill the write BIO with the entire call before returning. Keep
+ * ordinary records coalesced in small batches, but check a live shaper after
+ * each record so its own admission and retirement boundaries stay visible. */
+static bool tlsserverWritePlaintextChunk(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    int len = (int) sbufGetLength(buf);
-    if (ls->verbose)
+    sbuf_t      *buf   = ls->active_down;
+    const size_t limit = ls->shaping_output.initialized ? SSL3_RT_MAX_PLAIN_LENGTH : 4U * SSL3_RT_MAX_PLAIN_LENGTH;
+    const int    count = (int) min(sbufGetLength(buf), limit);
+
+    ls->shaping_writing_application = true;
+    const int written               = SSL_write(ls->ssl, sbufGetRawPtr(buf), count);
+    ls->shaping_writing_application = false;
+    if (UNLIKELY(written <= 0))
     {
-        LOGD("TlsServer: worker %u encrypting %d cleartext bytes for downstream", (unsigned int) lineGetWID(l), len);
+        /* No I/O event can make progress inside this synchronous BIO pump. */
+        LOGW("TlsServer: SSL_write failed (ssl_error=%d)", SSL_get_error(ls->ssl, written));
+        tlsserverPrintSSLError();
+        return false;
     }
 
-    while (len > 0)
+    /* A nested backend Finish takes over this exact remainder. The active
+     * allocation stays charged until recycled, even on the last chunk. */
+    sbufShiftRight(buf, (size_t) written);
+    if (ls->active_down_reservation.budget != NULL)
     {
-        ls->shaping_writing_application = true;
-        int n                           = SSL_write(ls->ssl, sbufGetRawPtr(buf), len);
-        ls->shaping_writing_application = false;
-        enum sslstatus status           = getSslStatus(ls->ssl, n);
-
-        if (n > 0)
-        {
-            sbufShiftRight(buf, n);
-            len -= n;
-
-            if (! tlsserverFlushSslOutput(t, l, ls))
-            {
-                reuseBuffer(buf);
-                return false;
-            }
-            if (ls->upstream_finished)
-            {
-                break;
-            }
-        }
-
-        if (status == kSslstatusFail)
-        {
-            LOGW("TlsServer: SSL_write failed while encrypting cleartext payload");
-            tlsserverPrintSSLError();
-            reuseBuffer(buf);
-            return false;
-        }
-
-        if (n < 0)
-        {
-            // WANT_READ/WANT_WRITE can never be satisfied inside this
-            // synchronous mem-BIO loop; spinning here would hang the worker
-            LOGW("TlsServer: SSL_write made no progress while encrypting cleartext payload");
-            reuseBuffer(buf);
-            return false;
-        }
-
-        if (n == 0)
-        {
-            if (ls->verbose)
-            {
-                LOGD("TlsServer: SSL_write produced no progress while encrypting cleartext payload");
-            }
-            break;
-        }
+        bufferbudgetReservationSetBytes(&ls->active_down_reservation, sbufGetLength(buf));
     }
-
-    lineReuseBuffer(l, buf);
-    return true;
+    return tlsserverFlushSslOutput(t, l, ls);
 }
 
 bool tlsserverFlushPendingDownQueue(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    size_t pending_count = bufferqueueGetEntryCount(&ls->pending_down);
-    if (pending_count > 0 && ls->verbose)
+    assert(ls->handshake_completed);
+    for (;;)
     {
-        LOGD("TlsServer: worker %u flushing %u queued downstream payload buffers after handshake",
-             (unsigned int) lineGetWID(l),
-             (unsigned int) pending_count);
-    }
-
-    while (bufferqueueGetEntryCount(&ls->pending_down) > 0)
-    {
-        if (ls->upstream_finished)
+        if (ls->active_down == NULL)
         {
-            break;
+            ls->active_down = bufferqueuePopFrontReserved(&ls->pending_down, &ls->active_down_reservation);
+            if (ls->active_down == NULL)
+            {
+                return true;
+            }
         }
-        sbuf_t *buf = bufferqueuePopFront(&ls->pending_down);
-        if (! tlsserverEncryptAndSendApplicationData(t, l, ls, buf))
-        {
-            return false;
-        }
-    }
 
-    return true;
+        while (sbufGetLength(ls->active_down) != 0)
+        {
+            if (! tlsserverWritePlaintextChunk(t, l, ls))
+            {
+                /* A failed handoff can already have destroyed the entire line.
+                 * The terminal path owns the active buffer in either case. */
+                return false;
+            }
+        }
+        lineReuseBuffer(l, ls->active_down);
+        ls->active_down = NULL;
+        bufferbudgetReservationRelease(&ls->active_down_reservation);
+    }
+}
+
+bool tlsserverEncryptAndSendApplicationData(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf)
+{
+    assert(ls->active_down == NULL && bufferqueueGetEntryCount(&ls->pending_down) == 0);
+    /* One synchronous input can exceed the backlog budget. Only inputs that
+     * have to wait for the handshake or an older write enter pending_down. */
+    ls->active_down = buf;
+    return tlsserverFlushPendingDownQueue(t, l, ls);
 }

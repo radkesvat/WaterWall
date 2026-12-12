@@ -2,61 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-enum tlsserver_handshake_result_e
-{
-    kTlsServerHandshakeFatal    = -1,
-    kTlsServerHandshakeWantMore = 0,
-    kTlsServerHandshakeProgress = 1,
-    kTlsServerHandshakeFallback = 2,
-};
-
 enum tlsserver_probe_classification_e
 {
     kTlsServerProbeNeedMore,
     kTlsServerProbePlaintext,
     kTlsServerProbeTlsLike
 };
-
-static void tlsserverLogHandshakeComplete(line_t *l, tlsserver_lstate_t *ls)
-{
-    const SSL           *ssl    = ls->ssl;
-    const char          *sni    = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-    const unsigned char *alpn   = NULL;
-    unsigned int         alpn_l = 0;
-
-    SSL_get0_alpn_selected(ssl, &alpn, &alpn_l);
-
-    if (alpn_l > 0)
-    {
-        LOGD("TlsServer: worker %u TLS handshake complete (version=%s, cipher=%s, sni_bytes=%zu, alpn_bytes=%u)",
-             (unsigned int) lineGetWID(l),
-             SSL_get_version(ssl),
-             SSL_get_cipher_name(ssl),
-             tlsserverLogTextBytes(sni),
-             alpn_l);
-        return;
-    }
-
-    LOGD("TlsServer: worker %u TLS handshake complete (version=%s, cipher=%s, sni_bytes=\"%zu\", alpn=<none>)",
-         (unsigned int) lineGetWID(l),
-         SSL_get_version(ssl),
-         SSL_get_cipher_name(ssl),
-         tlsserverLogTextBytes(sni));
-}
-
-static bool tlsserverPendingOutputStartsServerHello(tlsserver_lstate_t *ls)
-{
-    BIO *wbio = SSL_get_wbio(ls->ssl);
-    assert(wbio != NULL);
-
-    uint8_t record[6];
-    if (tlsbufferbioPeek(wbio, record, sizeof(record)) != sizeof(record))
-    {
-        return false;
-    }
-
-    return record[0] == 0x16 && record[1] == 0x03 && record[2] <= 0x04 && record[5] == 0x02;
-}
 
 static enum tlsserver_probe_classification_e tlsserverClassifyFallbackProbe(tlsserver_lstate_t *ls, sbuf_t *buf)
 {
@@ -65,132 +16,25 @@ static enum tlsserver_probe_classification_e tlsserverClassifyFallbackProbe(tlss
         return kTlsServerProbeTlsLike;
     }
 
-    const size_t saved_len = bufferstreamGetLength(&ls->fallback_probe);
-    const size_t buf_len   = sbufGetLength(buf);
-
-    if (saved_len >= 2)
+    /* The only incomplete prefix retained across calls is a lone 0x16. */
+    const uint8_t *data = sbufGetRawPtr(buf);
+    assert(sbufGetLength(buf) != 0);
+    if (! bufferstreamIsEmpty(&ls->fallback_probe))
     {
-        return bufferstreamViewByteAt(&ls->fallback_probe, 0) == 0x16 &&
-                       bufferstreamViewByteAt(&ls->fallback_probe, 1) == 0x03
-                   ? kTlsServerProbeTlsLike
-                   : kTlsServerProbePlaintext;
-    }
-
-    if (saved_len == 1)
-    {
-        if (bufferstreamViewByteAt(&ls->fallback_probe, 0) != 0x16)
-        {
-            return kTlsServerProbePlaintext;
-        }
-        if (buf_len == 0)
-        {
-            return kTlsServerProbeNeedMore;
-        }
-        const uint8_t *data = sbufGetRawPtr(buf);
+        assert(bufferstreamGetLength(&ls->fallback_probe) == 1 &&
+               bufferstreamViewByteAt(&ls->fallback_probe, 0) == 0x16);
         return data[0] == 0x03 ? kTlsServerProbeTlsLike : kTlsServerProbePlaintext;
     }
-
-    if (buf_len == 0)
-    {
-        return kTlsServerProbeNeedMore;
-    }
-
-    const uint8_t *data = sbufGetRawPtr(buf);
     if (data[0] != 0x16)
-    {
         return kTlsServerProbePlaintext;
-    }
-    if (buf_len < 2)
-    {
+    if (sbufGetLength(buf) == 1)
         return kTlsServerProbeNeedMore;
-    }
     return data[1] == 0x03 ? kTlsServerProbeTlsLike : kTlsServerProbePlaintext;
-}
-
-static int tlsserverPerformHandshake(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
-{
-    tlsserver_tstate_t *ts     = tunnelGetState(t);
-    int                 n      = SSL_accept(ls->ssl);
-    enum sslstatus      status = getSslStatus(ls->ssl, n);
-    int                 sslerr = SSL_get_error(ls->ssl, n);
-
-    if (ls->verbose)
-    {
-        LOGD("TlsServer: worker %u SSL_accept returned %d (ssl_error=%d, state=\"%s\")",
-             (unsigned int) lineGetWID(l), n, sslerr, SSL_state_string_long(ls->ssl));
-    }
-
-    if (ls->sni_fallback_requested)
-    {
-        return kTlsServerHandshakeFallback;
-    }
-
-    if (! ls->tls_committed && tlsserverPendingOutputStartsServerHello(ls))
-    {
-        ls->tls_committed = true;
-        bufferstreamEmpty(&ls->fallback_probe);
-
-        if (! tlsserverStartProtectedBranch(t, l, ls))
-        {
-            return kTlsServerHandshakeFatal;
-        }
-    }
-
-    if (status == kSslstatusFail && ! ls->tls_committed && ts->fallback_tunnel != NULL)
-    {
-        if (! ls->fallback_probe_tls_like && bufferstreamIsEmpty(&ls->fallback_probe))
-        {
-            if (ls->verbose)
-            {
-                LOGD("TlsServer: OpenSSL rejected non-TLS bytes before ServerHello; switching to fallback");
-            }
-            return kTlsServerHandshakeFallback;
-        }
-
-        LOGW("TlsServer: OpenSSL rejected TLS-looking bytes before ServerHello; closing connection");
-        discard tlsserverFlushSslOutput(t, l, ls);
-        return kTlsServerHandshakeFatal;
-    }
-
-    if (! tlsserverFlushSslOutput(t, l, ls))
-    {
-        LOGW("TlsServer: TLS handshake failed while flushing handshake output");
-        return kTlsServerHandshakeFatal;
-    }
-
-    if (SSL_is_init_finished(ls->ssl))
-    {
-        ls->handshake_completed = true;
-        tlsserverDisarmHandshakeDeadline(ls);
-        tlsserverLogHandshakeComplete(l, ls);
-
-        if (! tlsserverFlushPendingDownQueue(t, l, ls))
-        {
-            return kTlsServerHandshakeFatal;
-        }
-    }
-
-    if (status == kSslstatusFail)
-    {
-        LOGW("TlsServer: SSL_accept failed (ssl_error=%d, state=\"%s\")", sslerr, SSL_state_string_long(ls->ssl));
-        tlsserverPrintSSLError();
-        return kTlsServerHandshakeFatal;
-    }
-
-    if (! ls->handshake_completed && status == kSslstatusWantIo && sslerr == SSL_ERROR_WANT_READ)
-    {
-        if (ls->verbose)
-        {
-            LOGD("TlsServer: worker %u TLS handshake wants more upstream bytes", (unsigned int) lineGetWID(l));
-        }
-        return kTlsServerHandshakeWantMore;
-    }
-
-    return kTlsServerHandshakeProgress;
 }
 
 static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
+    buffer_pool_t *pool = lineGetBufferPool(l);
     while (true)
     {
         if (ls->upstream_finished)
@@ -198,25 +42,32 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
             return true;
         }
 
-        sbuf_t *data_buf = bufferpoolGetLargeBuffer(lineGetBufferPool(l));
-        int     avail    = (int) sbufGetWritableCapacity(data_buf);
-        int     n        = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), avail);
+        /* During a wire handoff we still have to process control records,
+         * especially close_notify. Leave any later plaintext in OpenSSL for
+         * the outer reader so it cannot overtake the current delivery. */
+        const bool nested   = ls->plaintext_awaiting_delivery;
+        sbuf_t    *data_buf = nested ? NULL : bufferpoolGetLargeBuffer(pool);
+        uint8_t    peek;
+        int        n = nested ? SSL_peek(ls->ssl, &peek, 1)
+                              : SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), (int) sbufGetWritableCapacity(data_buf));
 
         if (n > 0)
         {
+            if (nested)
+                return true;
             sbufSetLength(data_buf, n);
             if (ls->verbose)
             {
                 LOGD("TlsServer: worker %u decrypted %d TLS application bytes", (unsigned int) lineGetWID(l), n);
             }
 
+            ls->plaintext_awaiting_delivery = true;
             if (! tlsserverFlushSslOutput(t, l, ls))
             {
-                reuseBuffer(data_buf);
+                bufferpoolReuseBuffer(pool, data_buf);
                 return false;
             }
-
-            ls = lineGetState(l, t);
+            ls->plaintext_awaiting_delivery = false;
             if (ls->upstream_finished)
             {
                 lineReuseBuffer(l, data_buf);
@@ -241,7 +92,8 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
          * flush below touches OpenSSL and may also re-enter this TLS state.
          */
         int ssl_error = SSL_get_error(ls->ssl, n);
-        lineReuseBuffer(l, data_buf);
+        if (data_buf != NULL)
+            bufferpoolReuseBuffer(pool, data_buf);
 
         if (! tlsserverFlushSslOutput(t, l, ls))
         {
@@ -373,7 +225,7 @@ void tlsserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     while (UNLIKELY(! ls->handshake_completed))
     {
-        int handshake_result = tlsserverPerformHandshake(t, l, ls);
+        enum tlsserver_handshake_result_e handshake_result = tlsserverPerformHandshake(t, l, ls);
 
         if (handshake_result == kTlsServerHandshakeFallback)
         {

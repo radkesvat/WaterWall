@@ -8,6 +8,7 @@ add_library(TlsServer STATIC
                     instance/chain.c
                     common/close.c
                     common/fallback.c
+                    common/handshake.c
                     common/helpers.c
                     common/plaintext.c
                     common/record_shaping.c

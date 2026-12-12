@@ -501,13 +501,14 @@ On upstream `Init`, `TlsServer` creates per-line OpenSSL state. Without fallback
 node immediately. With fallback configured, it waits until the first bytes show whether the line belongs to the protected
 TLS branch or the fallback branch.
 
-After that:
+On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
+including when a wire callback supplies another TLS record during delivery.
 
-- encrypted bytes coming from the previous node are fed into the TLS server handshake and record layer
-- decrypted application bytes are forwarded upstream to the next node
-- cleartext payload coming back from the next node is encrypted and sent downstream to the previous node
-
-This means the next node always sees plain application data, not TLS records.
+Backend plaintext waits in order during the handshake or behind an active write. Each line can retain
+up to 2 MiB of pending plaintext and 8 MiB of queue charge, including the active head of the queue.
+Exceeding either limit closes the connection. When TLS is ready and the queue is empty, the server can
+process a larger direct payload synchronously. It encrypts in bounded chunks and drains the write BIO
+between chunks, so the complete encrypted payload need not fit in the BIO.
 
 #### `Est` behavior
 
@@ -515,21 +516,21 @@ On the protected or fallback branch, `TlsServer` immediately forwards every down
 on the continuing line, including repeats. TLS readiness depends on OpenSSL completing the handshake.
 A repeated `Est` neither restarts the handshake nor resets its deadline.
 
-If the next node sends payload before the handshake is finished, `TlsServer` queues that cleartext and flushes it only after the TLS session is ready.
-
 #### Finish behavior
 
-`TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation. A clean downstream
-`Finish` synchronously hands already accepted ciphertext to the wire side, followed by a TLS `close_notify` alert when
-the handshake completed. It cancels the shaping timer and bypasses any remaining record delay during this final handoff,
-including during advisory Pause. Normal traffic still uses the configured record delays. The node then destroys local
-TLS state and propagates WaterWall `Finish` downstream before its handler returns. This handoff does not wait for peer
-acknowledgement or TCP delivery.
+`TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation.
+On the TLS branch, a backend `Finish` and a peer `close_notify` both cancel the shaping timer and send
+accepted ciphertext in order without waiting for any remaining delay or Resume.
 
-Peer `close_notify` starts the same synchronous local graceful termination: `TlsServer` first sends upstream `Finish`
-once to the initialized cleartext branch, then sends its own `close_notify` after accepted ciphertext and completes
-downstream `Finish`. It does not wait for the client to close TCP or for an idle timeout after retiring the cleartext
-branch. No further callbacks go toward that branch, and reentrant application bytes are discarded during closure.
+- **Backend `Finish`.** Once OpenSSL has negotiated TLS, the server sends any remaining handshake bytes,
+  finishes encrypting accepted backend plaintext in order and sends an unpadded `close_notify`. This also
+  applies if the backend finishes during delivery of the final handshake flight. An incomplete handshake
+  discards pending plaintext.
+- **Peer `close_notify`.** The server finishes the initialized backend once and discards undelivered
+  application data. It sends its reciprocal `close_notify` after the accepted ciphertext.
+
+The server releases TLS state and delivers downstream `Finish` before returning, without waiting for a peer
+acknowledgement, TCP delivery or an idle timeout. No further callbacks go to the finished branch.
 
 Raw upstream `Finish` instead cancels pending output and destroys TLS state without sending an alert or reflecting
 callbacks toward the finished wire side. Raw fallback continues to relay the selected service's bytes and closure.

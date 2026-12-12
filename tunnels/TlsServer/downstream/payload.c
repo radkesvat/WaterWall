@@ -19,8 +19,6 @@ void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
-
     if (ls->verbose)
     {
         LOGD("TlsServer: worker %u received %zu downstream cleartext bytes",
@@ -28,38 +26,25 @@ void tlsserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              sbufGetLength(buf));
     }
 
-    if (! ls->handshake_completed)
+    /* A wire callback may submit a new reply while an earlier one is still being encrypted. */
+    if (! ls->handshake_completed || ls->active_down != NULL)
     {
-        if (ls->verbose)
-        {
-            LOGD("TlsServer: worker %u queueing downstream payload until TLS handshake completes",
-                 (unsigned int) lineGetWID(l));
-        }
         if (UNLIKELY(! bufferqueueTryPushBack(&ls->pending_down, &buf)))
         {
-            LOGW("TlsServer: pre-handshake plaintext queue limit exceeded");
+            LOGW("TlsServer: pending downstream plaintext queue limit exceeded");
             lineReuseBuffer(l, buf);
             tlsserverCloseLineFatal(t, l);
         }
-        lineUnref(l);
         return;
     }
 
-    if (! tlsserverEncryptAndSendApplicationData(t, l, ls, buf))
+    lineRef(l);
+    if (! tlsserverEncryptAndSendApplicationData(t, l, ls, buf) && lineIsAlive(l) && ls->tunnel == t &&
+        ! ls->resources_released)
     {
-        if (lineIsAlive(l))
-        {
-            ls = lineGetState(l, t);
-            if (ls->tunnel == t && ! ls->resources_released)
-            {
-                LOGW("TlsServer: failed to encrypt downstream payload; closing line");
-                tlsserverPrintSSLState(ls->ssl);
-                tlsserverCloseLineFatal(t, l);
-            }
-        }
-        lineUnref(l);
-        return;
+        LOGW("TlsServer: failed to encrypt downstream payload; closing line");
+        tlsserverPrintSSLState(ls->ssl);
+        tlsserverCloseLineFatal(t, l);
     }
-
     lineUnref(l);
 }
