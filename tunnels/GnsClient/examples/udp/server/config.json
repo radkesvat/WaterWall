@@ -16,7 +16,9 @@
       "next": "destination",
       "settings": {
         "send-mtu": 1400,
-        "send-rate": 4194304
+        "send-rate": 4194304,
+        "send-buffer-limit": 1048576,
+        "receive-buffer-limit": 2097152
       }
     },
     {

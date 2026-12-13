@@ -18,7 +18,8 @@ boundaries are not preserved: the next node receives the same bytes in the same
 order.
 
 GameNetworkingSockets sends at a configured rate and has no congestion control.
-Set `send-rate` for the path; the default is about 2 Mbit/s.
+Set `send-rate` for the path. The default is about 2 Mbit/s per stream in
+each direction.
 
 The server selects UDP from the incoming carrier offer before initializing
 the association. Its separate application line offers TCP.
@@ -47,7 +48,9 @@ the association. Its separate application line offers TCP.
   "next": "destination",
   "settings": {
     "send-mtu": 1400,
-    "send-rate": 4194304
+    "send-rate": 4194304,
+    "send-buffer-limit": 1048576,
+    "receive-buffer-limit": 2097152
   }
 }
 ```
@@ -108,8 +111,13 @@ fixed IPv4 allowance, and tunnels before this node add their own bytes. Lower
 
 ## Send rate
 
-GNS sends at `send-rate` whenever it has data, and it does not slow down when
-packets are lost. The rate is per connection and per direction.
+Choose a rate that the path can sustain across all active streams. GNS uses
+a fixed rate per direction, even when packets are lost.
+
+The example above budgets 4 MiB/s per direction. Its 1 MiB send threshold
+holds a quarter second of data at that rate. The peer allows 2 MiB for
+reordering. Use these as starting points. Check throughput and memory per
+connection before raising either limit, especially on high-latency paths.
 
 - **Below the path's capacity the connection carries the rate.** Between two
   hosts with a round trip of 44 ms, one connection carried 2.0 Mbit/s at the
@@ -117,13 +125,14 @@ packets are lost. The rate is per connection and per direction.
   larger buffers, 129.5 Mbit/s at `16777216`. That is 92 to 97% of the
   configured rate; packet headers take the rest. At `33554432` the same
   connection carried 209 to 228 Mbit/s, about 80% of the rate.
-- **Raise the buffer limits with the rate.** The next node is paused at
-  `send-buffer-limit`, so that limit has to hold what is in flight during a
-  round trip. On the same path, `8388608` carried 41 Mbit/s with the default
-  limits, 62 Mbit/s with a `send-buffer-limit` of 1 MiB and 65 Mbit/s with 2 MiB;
-  `16777216` carried 47, 123 and 130 Mbit/s with the default, 2 MiB and 4 MiB.
-  A quarter of a second of `send-rate` was enough there. Set
-  `receive-buffer-limit` on the other side to twice that.
+- **Raise the buffer limits with the rate.** Multiply `send-rate` by the
+  round-trip time in seconds to estimate bytes in flight.
+  Leave room for those bytes in `send-buffer-limit`. On the same path,
+  `8388608` carried 41 Mbit/s with the default limits, 62 Mbit/s with
+  a `send-buffer-limit` of 1 MiB and 65 Mbit/s with 2 MiB.
+  At `16777216` the rates were 47, 123 and 130 Mbit/s with the default,
+  2 MiB and 4 MiB, respectively.
+  A quarter of a second of `send-rate` was enough there.
 - **GNS does not slow down for a full path.** What does not fit is dropped on
   the way and sent again at the same rate. Through a bottleneck of 20 Mbit/s, a
   connection set to 16.8 Mbit/s carried 16.2 Mbit/s, and connections set to
