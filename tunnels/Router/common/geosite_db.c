@@ -154,22 +154,22 @@ static bool geositeDuplicateOptionalBytes(const cJSON *object, const char *key, 
 
 static bool geositeDomainTypeParse(const char *text, geosite_domain_type_t *out)
 {
-    if (geositeStringEqualsIgnoreCase(text, "plain") || geositeStringEqualsIgnoreCase(text, "keyword"))
+    if (stringAsciiCaseEquals(text, "plain") || stringAsciiCaseEquals(text, "keyword"))
     {
         *out = kGeositeDomainPlain;
         return true;
     }
-    if (geositeStringEqualsIgnoreCase(text, "regex") || geositeStringEqualsIgnoreCase(text, "regexp"))
+    if (stringAsciiCaseEquals(text, "regex") || stringAsciiCaseEquals(text, "regexp"))
     {
         *out = kGeositeDomainRegex;
         return true;
     }
-    if (geositeStringEqualsIgnoreCase(text, "domain") || geositeStringEqualsIgnoreCase(text, "root_domain"))
+    if (stringAsciiCaseEquals(text, "domain") || stringAsciiCaseEquals(text, "root_domain"))
     {
         *out = kGeositeDomainRootDomain;
         return true;
     }
-    if (geositeStringEqualsIgnoreCase(text, "full"))
+    if (stringAsciiCaseEquals(text, "full"))
     {
         *out = kGeositeDomainFull;
         return true;
@@ -199,7 +199,7 @@ static bool geositeParseAttribute(geosite_attribute_t *attr, const cJSON *json, 
     }
 
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(json, "value");
-    if (geositeStringEqualsIgnoreCase(type->valuestring, "bool"))
+    if (stringAsciiCaseEquals(type->valuestring, "bool"))
     {
         if (! cJSON_IsBool(value))
         {
@@ -212,16 +212,15 @@ static bool geositeParseAttribute(geosite_attribute_t *attr, const cJSON *json, 
         return true;
     }
 
-    if (geositeStringEqualsIgnoreCase(type->valuestring, "int64"))
+    if (stringAsciiCaseEquals(type->valuestring, "int64"))
     {
-        if (! cJSON_IsNumber(value) || value->valuedouble != (double) value->valueint)
+        if (! cJSON_GetInt64Value(value, &attr->value.int64_value))
         {
             LOGF("Router: invalid GeoSite DB \"%s\": int64 attribute \"value\" must be an integer", path);
             return false;
         }
 
-        attr->value_type        = kGeositeAttrInt64;
-        attr->value.int64_value = value->valueint;
+        attr->value_type = kGeositeAttrInt64;
         return true;
     }
 
@@ -398,14 +397,17 @@ static bool geositeDbLoadFromJsonFile(const char *path, geosite_db_t **out_db)
 {
     *out_db = NULL;
 
-    char *json_text = readFile(path);
+    size_t length;
+    char  *json_text = readFileWithLength(path, &length);
     if (json_text == NULL)
     {
         LOGF("Router: failed to read GeoSite DB JSON \"%s\"", path);
         return false;
     }
 
-    cJSON *root = cJSON_ParseWithLength(json_text, stringLength(json_text));
+    // Keep accepting a leading UTF-8 BOM. Validate all file bytes, including any embedded NUL.
+    const size_t bom  = length >= 3 && memoryCompare(json_text, "\xef\xbb\xbf", 3) == 0 ? 3 : 0;
+    cJSON       *root = configLexicalParseQuiet(json_text + bom, length - bom, CJSON_NESTING_LIMIT);
     memoryFree(json_text);
 
     if (root == NULL)
@@ -419,22 +421,11 @@ static bool geositeDbLoadFromJsonFile(const char *path, geosite_db_t **out_db)
     return ok;
 }
 
-static bool geositePatternListName(const char *pattern, const char **out_name)
-{
-    if (! stringStartsWithIgnoreCase(pattern, "geosite:"))
-    {
-        return false;
-    }
-
-    *out_name = pattern + sizeof("geosite:") - 1U;
-    return true;
-}
-
 static bool geositeListNameAlreadyCollected(const char **names, uint32_t count, const char *name)
 {
     for (uint32_t i = 0; i < count; ++i)
     {
-        if (geositeStringEqualsIgnoreCase(names[i], name))
+        if (stringAsciiCaseEquals(names[i], name))
         {
             return true;
         }
@@ -450,22 +441,10 @@ static bool geositeCollectReferencedListNames(router_tstate_t *ts, const char **
     uint32_t tokens_count = 0;
     for (uint32_t i = 0; i < ts->rules_count; ++i)
     {
-        router_match_destination_domain_t *condition = &ts->rules[i].destination_domain;
-        if (! condition->present)
-        {
-            continue;
-        }
-
-        for (uint32_t j = 0; j < condition->patterns.count; ++j)
-        {
-            const char *name = NULL;
-            if (geositePatternListName(condition->patterns.items[j], &name))
-            {
-                if (UNLIKELY(tokens_count == UINT32_MAX))
-                    return false;
-                ++tokens_count;
-            }
-        }
+        const uint32_t count = ts->rules[i].destination_domain.geosite_names.count;
+        if (UNLIKELY(count > UINT32_MAX - tokens_count))
+            return false;
+        tokens_count += count;
     }
 
     if (tokens_count == 0)
@@ -481,20 +460,10 @@ static bool geositeCollectReferencedListNames(router_tstate_t *ts, const char **
     uint32_t names_count = 0;
     for (uint32_t i = 0; i < ts->rules_count; ++i)
     {
-        router_match_destination_domain_t *condition = &ts->rules[i].destination_domain;
-        if (! condition->present)
+        const router_string_list_t *tokens = &ts->rules[i].destination_domain.geosite_names;
+        for (uint32_t j = 0; j < tokens->count; ++j)
         {
-            continue;
-        }
-
-        for (uint32_t j = 0; j < condition->patterns.count; ++j)
-        {
-            const char *name = NULL;
-            if (! geositePatternListName(condition->patterns.items[j], &name))
-            {
-                continue;
-            }
-
+            const char *name = tokens->items[j];
             if (name[0] == '\0')
             {
                 LOGF("JSON Error: Router->settings->rules[]->destination-domain : geosite token requires a list name");
@@ -786,9 +755,8 @@ static bool geositeRegexParseNumber(const char *pattern, uint32_t len, uint32_t 
     return true;
 }
 
-static bool geositeRegexParseBoundedRepeat(const char *pattern, uint32_t len, uint32_t open_index,
-                                           bool *out_is_repeat, uint32_t *out_end, uint32_t *out_min,
-                                           uint32_t *out_max, bool *out_unbounded)
+static bool geositeRegexParseBoundedRepeat(const char *pattern, uint32_t len, uint32_t open_index, bool *out_is_repeat,
+                                           uint32_t *out_end, uint32_t *out_min, uint32_t *out_max, bool *out_unbounded)
 {
     *out_is_repeat = false;
     *out_unbounded = false;
@@ -858,8 +826,8 @@ static bool geositeRegexAppendExpandedRepeat(geosite_regex_builder_t *builder, u
     char    *atom     = memoryAllocate((size_t) atom_len + 1U);
 
     memoryCopy(atom, builder->data + atom_start, atom_len);
-    atom[atom_len]           = '\0';
-    builder->len             = atom_start;
+    atom[atom_len]            = '\0';
+    builder->len              = atom_start;
     builder->data[atom_start] = '\0';
 
     bool ok = true;
@@ -884,8 +852,7 @@ static bool geositeRegexAppendExpandedRepeat(geosite_regex_builder_t *builder, u
     return ok;
 }
 
-static bool geositeRegexCopyEscape(geosite_regex_builder_t *builder, const char *pattern, uint32_t len,
-                                   uint32_t *index)
+static bool geositeRegexCopyEscape(geosite_regex_builder_t *builder, const char *pattern, uint32_t len, uint32_t *index)
 {
     uint32_t start = *index;
     uint32_t end   = start + 1U;
@@ -949,8 +916,8 @@ static bool geositeRegexNormalizeForStc(const char *pattern, char **out)
 {
     *out = NULL;
 
-    geosite_regex_builder_t builder = {0};
-    uint32_t                len     = (uint32_t) stringLength(pattern);
+    geosite_regex_builder_t builder                   = {0};
+    uint32_t                len                       = (uint32_t) stringLength(pattern);
     uint32_t                groups[CREG_MAX_CAPTURES] = {0};
     uint32_t                groups_count              = 0;
     uint32_t                atom_start                = 0;
@@ -1070,8 +1037,7 @@ static bool geositeRegexNormalizeForStc(const char *pattern, char **out)
     return true;
 }
 
-static bool geositeCompiledListAddRegexRule(router_geosite_compiled_list_t *compiled,
-                                            const geosite_domain_rule_t     *rule)
+static bool geositeCompiledListAddRegexRule(router_geosite_compiled_list_t *compiled, const geosite_domain_rule_t *rule)
 {
     char *pattern = NULL;
     if (! geositeRegexNormalizeForStc(rule->value, &pattern))
@@ -1225,7 +1191,7 @@ static router_geosite_compiled_list_t *geositeFindCompiledList(router_tstate_t *
 {
     for (uint32_t i = 0; i < ts->geosite_lists_count; ++i)
     {
-        if (geositeStringEqualsIgnoreCase(ts->geosite_lists[i].name, name))
+        if (stringAsciiCaseEquals(ts->geosite_lists[i].name, name))
         {
             return &ts->geosite_lists[i];
         }
@@ -1264,19 +1230,9 @@ static bool geositeAttachCompiledListsToRules(router_tstate_t *ts)
     for (uint32_t i = 0; i < ts->rules_count; ++i)
     {
         router_match_destination_domain_t *condition = &ts->rules[i].destination_domain;
-        if (! condition->present)
+        for (uint32_t j = 0; j < condition->geosite_names.count; ++j)
         {
-            continue;
-        }
-
-        for (uint32_t j = 0; j < condition->patterns.count; ++j)
-        {
-            const char *name = NULL;
-            if (! geositePatternListName(condition->patterns.items[j], &name))
-            {
-                continue;
-            }
-
+            const char                     *name     = condition->geosite_names.items[j];
             router_geosite_compiled_list_t *compiled = geositeFindCompiledList(ts, name);
             if (UNLIKELY(compiled == NULL))
             {
@@ -1461,19 +1417,8 @@ bool routerRuleTableNeedsGeosite(const router_tstate_t *ts)
 {
     for (uint32_t i = 0; i < ts->rules_count; ++i)
     {
-        const router_rule_t *rule = &ts->rules[i];
-        if (! rule->destination_domain.present)
-        {
-            continue;
-        }
-
-        for (uint32_t j = 0; j < rule->destination_domain.patterns.count; ++j)
-        {
-            if (stringStartsWithIgnoreCase(rule->destination_domain.patterns.items[j], "geosite:"))
-            {
-                return true;
-            }
-        }
+        if (ts->rules[i].destination_domain.geosite_names.count > 0)
+            return true;
     }
 
     return false;

@@ -3,7 +3,8 @@
  * this suite.
  * Cases: caseClassificationStopsAtEvaluationError, caseUndecidedLineIsClosedSafely,
  * caseHealthyGeoipStillRoutes, caseInitMetadataErrorBeforeProtocol, caseGeoipLookupOutcome,
- * caseNoEligibleAddress, caseNumericShortCircuit, caseTokenOrAndRuleOrdering, caseGeoipRecordStructure
+ * caseNoEligibleAddress, caseGeoipLookupCache, caseNumericShortCircuit, caseTokenOrAndRuleOrdering,
+ * caseGeoipRecordStructure
  * CTest: waterwall.router_evaluation_failure_unit
  */
 /*
@@ -57,7 +58,6 @@ MMDB_lookup_result_s __wrap_MMDB_lookup_sockaddr(const MMDB_s *const mmdb, const
                                                  int *const mmdb_error)
 {
     discard mmdb;
-    discard sockaddr;
     ++g_lookup_calls;
 
     MMDB_lookup_result_s result;
@@ -68,7 +68,7 @@ MMDB_lookup_result_s __wrap_MMDB_lookup_sockaddr(const MMDB_s *const mmdb, const
         *mmdb_error = MMDB_INVALID_DATA_ERROR;
         return result;
     }
-    if (g_injection == kInjectIpv6InIpv4Database)
+    if (g_injection == kInjectIpv6InIpv4Database && sockaddr->sa_family == AF_INET6)
     {
         *mmdb_error = MMDB_IPV6_LOOKUP_IN_IPV4_DATABASE_ERROR;
         return result;
@@ -98,7 +98,7 @@ int __wrap_MMDB_get_value(MMDB_entry_s *const start, MMDB_entry_data_s *const en
         va_end(args);
         return status;
     }
-    const char *map_name = va_arg(args, const char *);
+    const char *map_name   = va_arg(args, const char *);
     const char *field_name = map_name != NULL ? va_arg(args, const char *) : NULL;
     va_end(args);
     memoryZero(entry_data, sizeof(*entry_data));
@@ -182,11 +182,9 @@ typedef struct router_fixture_s
     tunnel_t        *next;
     tunnel_t        *rule_target;
 
-    router_rule_t                   rules[2];
-    router_geoip_code_t             geoip_code;
-    router_geosite_compiled_list_t  geosite_list;
-    router_geosite_compiled_list_t *geosite_list_slot[1];
-    cregex                          regex_slot[1];
+    router_rule_t                  rules[2];
+    router_geosite_compiled_list_t geosite_list;
+    cregex                         regex_slot[1];
 } router_fixture_t;
 
 static void fixtureSetup(router_fixture_t *fixture)
@@ -222,16 +220,26 @@ static void fixtureSetup(router_fixture_t *fixture)
     ts->geoip_db_opened = true; // every MaxMind entry point is wrapped, so no real database is needed
 
     // rule 0 is the one that fails to evaluate, rule 1 is an unconditional catch-all that must never be reached.
-    fixture->geoip_code             = (router_geoip_code_t) {.code = {'I', 'R', '\0'}, .negated = false};
     fixture->rules[1].target_tunnel = fixture->rule_target;
 }
 
-static void useGeoipRule(router_fixture_t *fixture)
+static void parseFixtureRule(router_rule_t *rule, const char *text, tunnel_t *target)
 {
-    fixture->rules[0].destination_ip.present           = true;
-    fixture->rules[0].destination_ip.geoip_codes       = &fixture->geoip_code;
-    fixture->rules[0].destination_ip.geoip_codes_count = 1;
-    fixture->rules[0].target_tunnel                    = fixture->rule_target;
+    cJSON   *json = cJSON_Parse(text);
+    uint32_t present;
+    twfRequire(json != NULL && routerRuleParseConditions(rule, json, 0, &present) && present > 0,
+               "failed to compile Router fixture rule");
+    cJSON_Delete(json);
+    rule->target_tunnel = target;
+}
+
+static void useGeoipRule(router_fixture_t *fixture, bool source, bool negated)
+{
+    const char    *json = source ? "{\"source-ips\":\"geoip:ir\"}" : "{\"destination-ip\":\"geoip:ir\"}";
+    router_rule_t *rule = &fixture->rules[0];
+    parseFixtureRule(rule, json, fixture->rule_target);
+    router_match_ip_t *field      = source ? &rule->source_ips : &rule->destination_ip;
+    field->geoip_codes[0].negated = negated;
 }
 
 static void useGeositeRule(router_fixture_t *fixture)
@@ -239,16 +247,18 @@ static void useGeositeRule(router_fixture_t *fixture)
     fixture->geosite_list.name                 = (char *) (uintptr_t) "test-list";
     fixture->geosite_list.regex_patterns       = fixture->regex_slot;
     fixture->geosite_list.regex_patterns_count = 1;
-    fixture->geosite_list_slot[0]              = &fixture->geosite_list;
 
-    fixture->rules[0].destination_domain.present             = true;
-    fixture->rules[0].destination_domain.geosite_lists       = fixture->geosite_list_slot;
-    fixture->rules[0].destination_domain.geosite_lists_count = 1;
-    fixture->rules[0].target_tunnel                          = fixture->rule_target;
+    router_rule_t *rule = &fixture->rules[0];
+    parseFixtureRule(rule, "{\"destination-domain\":\"geosite:test-list\"}", fixture->rule_target);
+    rule->destination_domain.geosite_lists       = memoryAllocate(sizeof(*rule->destination_domain.geosite_lists));
+    rule->destination_domain.geosite_lists[0]    = &fixture->geosite_list;
+    rule->destination_domain.geosite_lists_count = 1;
 }
 
 static void fixtureTeardown(router_fixture_t *fixture)
 {
+    routerRuleDestroyConditions(&fixture->rules[0]);
+    routerRuleDestroyConditions(&fixture->rules[1]);
     twfRequireNoLeakedBuffers();
     memoryFree(fixture->prev);
     memoryFree(fixture->router);
@@ -319,15 +329,7 @@ static void caseClassificationStopsAtEvaluationError(router_injection_t injectio
     }
     else
     {
-        useGeoipRule(&fixture);
-        fixture.geoip_code.negated = negated;
-        if (source)
-        {
-            fixture.rules[0].destination_ip.present       = false;
-            fixture.rules[0].source_ips.present           = true;
-            fixture.rules[0].source_ips.geoip_codes       = &fixture.geoip_code;
-            fixture.rules[0].source_ips.geoip_codes_count = 1;
-        }
+        useGeoipRule(&fixture, source, negated);
         l = makeIpv4Line(&fixture);
     }
 
@@ -361,8 +363,7 @@ static void caseUndecidedLineIsClosedSafely(bool negated)
 
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    useGeoipRule(&fixture);
-    fixture.geoip_code.negated = negated;
+    useGeoipRule(&fixture, false, negated);
 
     /* Root sniffing deliberately makes this configuration payload-dependent.
      * Metadata-only GeoIP rules now commit during Init, while this fixture must
@@ -423,7 +424,7 @@ static void caseHealthyGeoipStillRoutes(void)
 
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    useGeoipRule(&fixture);
+    useGeoipRule(&fixture, false, false);
 
     line_t *l = makeIpv4Line(&fixture);
     routerLinestateInitialize(lineGetState(l, fixture.router), lineGetDestinationAddressContext(l));
@@ -445,12 +446,10 @@ static void caseInitMetadataErrorBeforeProtocol(bool negated)
     twfSetCase("metadata evaluation error closes before a later protocol rule");
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    useGeoipRule(&fixture);
-    fixture.geoip_code.negated             = negated;
-    fixture.rules[1].protocol.present      = true;
-    fixture.rules[1].protocol.wanted_flags = kAddressContextProtocolTls;
-    router_tstate_t *ts                    = tunnelGetState(fixture.router);
-    ts->needed_protocols                   = kAddressContextProtocolTls;
+    useGeoipRule(&fixture, false, negated);
+    parseFixtureRule(&fixture.rules[1], "{\"protocol\":\"tls\"}", fixture.rule_target);
+    router_tstate_t *ts  = tunnelGetState(fixture.router);
+    ts->needed_protocols = kAddressContextProtocolTls;
 
     line_t        *line               = makeIpv4Line(&fixture);
     const uint32_t initial_references = twfLineRefCount(line);
@@ -472,15 +471,7 @@ static void caseGeoipLookupOutcome(router_injection_t injection, bool negated, b
     twfSetCase(case_name);
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    useGeoipRule(&fixture);
-    fixture.geoip_code.negated = negated;
-    if (source)
-    {
-        fixture.rules[0].destination_ip.present       = false;
-        fixture.rules[0].source_ips.present           = true;
-        fixture.rules[0].source_ips.geoip_codes       = &fixture.geoip_code;
-        fixture.rules[0].source_ips.geoip_codes_count = 1;
-    }
+    useGeoipRule(&fixture, source, negated);
     router_tstate_t *ts = tunnelGetState(fixture.router);
     ts->rules_count     = 1;
     line_t *line        = makeIpv4Line(&fixture);
@@ -515,8 +506,10 @@ static void caseNoEligibleAddress(void)
     twfSetCase("missing, domain-only and unsupported addresses cannot match negative countries");
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    router_tstate_t  *ts  = tunnelGetState(fixture.router);
-    address_context_t ctx = {0};
+    router_tstate_t    *ts    = tunnelGetState(fixture.router);
+    address_context_t   ctx   = {0};
+    router_geoip_code_t code  = {.code = "IR"};
+    router_match_ip_t   field = {.present = true, .geoip_codes = &code, .geoip_codes_count = 1};
     for (unsigned kind = 0; kind < 3; ++kind)
     {
         if (kind == 1)
@@ -529,16 +522,61 @@ static void caseNoEligibleAddress(void)
         }
         for (unsigned negated = 0; negated < 2; ++negated)
         {
-            fixture.geoip_code.negated = negated != 0;
-            bool failed                = false;
-            g_injection                = kInjectLookupError;
-            bool matched               = routerGeoipCodesMatch(ts, &ctx, &fixture.geoip_code, 1, &failed);
-            g_injection                = kInjectNothing;
-            twfRequire(! matched && ! failed, "ineligible address became a country match or evaluation failure");
+            code.negated            = negated != 0;
+            router_match_ctx_t mctx = {.router_state = ts};
+            g_injection             = kInjectLookupError;
+            bool matched            = routerIpConditionMatch(&field, &ctx, &mctx, &mctx.source_geoip);
+            g_injection             = kInjectNothing;
+            twfRequire(! matched && ! mctx.evaluation_failed,
+                       "ineligible address became a country match or evaluation failure");
         }
     }
     twfRequireEqualU32(g_lookup_calls, 0, "ineligible address reached MaxMind");
     addresscontextReset(&ctx);
+    fixtureTeardown(&fixture);
+}
+
+static void caseGeoipLookupCache(void)
+{
+    twfSetCase("GeoIP looks up each endpoint once per classification, including no-country results");
+    router_fixture_t fixture;
+    fixtureSetup(&fixture);
+    const char *rules[] = {
+        "{\"source-ips\":\"!geoip:de\",\"destination-ip\":\"geoip:de\"}",
+        "{\"source-ips\":\"!geoip:de\",\"destination-ip\":\"!geoip:de\"}",
+    };
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        cJSON   *json    = cJSON_Parse(rules[i]);
+        uint32_t present = 0;
+        twfRequire(json != NULL && routerRuleParseConditions(&fixture.rules[i], json, i, &present) && present == 2,
+                   "failed to parse repeated GeoIP fields");
+        cJSON_Delete(json);
+    }
+    fixture.rules[0].target_tunnel = fixture.next;
+    line_t *line                   = makeIpv4Line(&fixture);
+    twfRequire(addresscontextSetIpAddress(&line->routing_context.src_ctx, "::ffff:192.0.2.1"),
+               "failed to set mapped source IP");
+    twfRequire(addresscontextSetIpAddressPortProtocol(
+                   &line->routing_context.dest_ctx, "::ffff:203.0.113.7", 443, IP_PROTO_TCP),
+               "failed to set mapped destination IP");
+    routerLinestateInitialize(lineGetState(line, fixture.router), lineGetDestinationAddressContext(line));
+
+    g_injection          = kInjectIpv6InIpv4Database;
+    router_match_t match = classify(&fixture, line);
+    twfRequire(match.target == fixture.rule_target, "wrong branch after checking both countries");
+    twfRequireEqualU32(g_lookup_calls, 2, "repeated country rules did not share lookups per endpoint");
+    twfRequireEqualU32(g_value_calls, 2, "mapped peers did not reach IPv4 country records");
+
+    g_injection = kInjectNoEntry;
+    match       = classify(&fixture, line);
+    g_injection = kInjectNothing;
+    twfRequire(match.target == fixture.rule_target, "wrong branch when both addresses have no country");
+    twfRequireEqualU32(g_lookup_calls, 4, "no-country lookups were repeated or shared across classifications");
+    twfRequireEqualU32(g_value_calls, 2, "missing country record triggered an ISO code lookup");
+
+    routerLinestateDestroy(line, lineGetState(line, fixture.router));
+    twfLineDestroy(line);
     fixtureTeardown(&fixture);
 }
 
@@ -567,7 +605,6 @@ static void caseNumericShortCircuit(void)
     twfRequire(match.result == kRouterClassifyError && match.target == NULL,
                "numeric miss did not propagate the negative GeoIP evaluation error");
     twfRequireEqualU32(g_lookup_calls, 1, "numeric miss did not perform exactly one GeoIP lookup");
-    routerRuleDestroyConditions(&fixture.rules[0]);
     routerLinestateDestroy(line, lineGetState(line, fixture.router));
     twfLineDestroy(line);
     fixtureTeardown(&fixture);
@@ -578,15 +615,10 @@ static void caseTokenOrAndRuleOrdering(void)
     twfSetCase("GeoIP token OR, field AND and first-match ordering");
     router_fixture_t fixture;
     fixtureSetup(&fixture);
-    useGeoipRule(&fixture);
+    parseFixtureRule(&fixture.rules[0], "{\"destination-ip\":[\"geoip:ir\",\"!geoip:ir\"]}", fixture.rule_target);
     fixture.rules[1].target_tunnel = fixture.next;
-    router_geoip_code_t codes[]    = {
-        {.code = "IR", .negated = false},
-        {.code = "IR", .negated = true},
-    };
-    fixture.rules[0].destination_ip.geoip_codes       = codes;
-    fixture.rules[0].destination_ip.geoip_codes_count = 2;
-    line_t *line                                      = makeIpv4Line(&fixture);
+    router_geoip_code_t *codes     = fixture.rules[0].destination_ip.geoip_codes;
+    line_t              *line      = makeIpv4Line(&fixture);
     routerLinestateInitialize(lineGetState(line, fixture.router), lineGetDestinationAddressContext(line));
     router_match_t match = classify(&fixture, line);
     twfRequire(match.result == kRouterClassifyTarget && match.target == fixture.rule_target,
@@ -612,11 +644,10 @@ static void caseTokenOrAndRuleOrdering(void)
     match           = classify(&fixture, line);
     twfRequire(match.target == fixture.rule_target, "negative country match did not win over a later rule");
 
-    router_port_range_t port                       = {.low = 443, .high = 443};
-    fixture.rules[0].destination_port.present      = true;
-    fixture.rules[0].destination_port.ranges       = &port;
-    fixture.rules[0].destination_port.ranges_count = 1;
-    match                                          = classify(&fixture, line);
+    routerRuleDestroyConditions(&fixture.rules[0]);
+    parseFixtureRule(
+        &fixture.rules[0], "{\"destination-ip\":\"!geoip:us\",\"destination-port\":443}", fixture.rule_target);
+    match = classify(&fixture, line);
     twfRequire(match.target == fixture.next, "negative GeoIP match bypassed another field's constraint");
     line->routing_context.dest_ctx.port = 443;
     match                               = classify(&fixture, line);
@@ -670,15 +701,7 @@ static void caseGeoipRecordStructure(void)
                 twfSetCase(cases[i].name);
                 router_fixture_t fixture;
                 fixtureSetup(&fixture);
-                useGeoipRule(&fixture);
-                fixture.geoip_code.negated = negated != 0;
-                if (source)
-                {
-                    fixture.rules[0].destination_ip.present       = false;
-                    fixture.rules[0].source_ips.present           = true;
-                    fixture.rules[0].source_ips.geoip_codes       = &fixture.geoip_code;
-                    fixture.rules[0].source_ips.geoip_codes_count = 1;
-                }
+                useGeoipRule(&fixture, source, negated != 0);
                 fixture.rules[1].target_tunnel = fixture.next;
                 router_tstate_t *ts            = tunnelGetState(fixture.router);
                 line_t          *line          = makeIpv4Line(&fixture);
@@ -760,6 +783,7 @@ int main(void)
     caseInitMetadataErrorBeforeProtocol(false);
     caseInitMetadataErrorBeforeProtocol(true);
     caseNoEligibleAddress();
+    caseGeoipLookupCache();
     caseNumericShortCircuit();
     caseTokenOrAndRuleOrdering();
 

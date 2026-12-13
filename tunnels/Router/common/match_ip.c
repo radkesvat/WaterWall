@@ -2,120 +2,100 @@
 
 #include "loggers/network_logger.h"
 
-static bool routerHasChar(const char *s, char c)
+static bool routerCompileIpPatterns(router_match_ip_t *field, const router_string_list_t *patterns, const char *key)
 {
-    for (uint32_t i = 0; s[i] != '\0'; ++i)
+    uint32_t countries = 0;
+    for (uint32_t i = 0; i < patterns->count; ++i)
     {
-        if (s[i] == c)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool routerParseIpEntry(const char *pattern, router_ip_range_t *out)
-{
-    if (routerHasChar(pattern, '/'))
-    {
-        int family = parseIPWithSubnetMask(pattern, &out->ip, &out->mask);
-        if (family != 4 && family != 6)
-        {
-            return false;
-        }
-        out->family = (uint8_t) family;
-        return true;
+        if (routerGeoipTokenHasPrefix(patterns->items[i]))
+            ++countries;
     }
 
-    int type = parseIpAddress(pattern, &out->ip);
-    if (type == IPADDR_TYPE_V4)
-    {
-        out->mask.type            = IPADDR_TYPE_V4;
-        out->mask.u_addr.ip4.addr = 0xFFFFFFFFU;
-        out->family               = 4;
-        return true;
-    }
-    if (type == IPADDR_TYPE_V6)
-    {
-        out->mask.type = IPADDR_TYPE_V6;
-        for (int i = 0; i < 4; ++i)
-        {
-            out->mask.u_addr.ip6.addr[i] = 0xFFFFFFFFU;
-        }
-        out->family = 6;
-        return true;
-    }
-
-    return false;
-}
-
-bool routerIpRangesParse(const router_string_list_t *patterns, router_ip_range_t **out_ranges, uint32_t *out_count,
-                         const char *json_path)
-{
-    *out_ranges = NULL;
-    *out_count  = 0;
-
-    if (patterns->count == 0)
-    {
-        return true;
-    }
-
-    router_ip_range_t *ranges = memoryAllocateZero(sizeof(*ranges) * (size_t) patterns->count);
-    uint32_t           count  = 0;
+    if (countries > 0)
+        field->geoip_codes = memoryAllocateZero(sizeof(*field->geoip_codes) * countries);
+    if (patterns->count > countries)
+        field->ranges = memoryAllocateZero(sizeof(*field->ranges) * (patterns->count - countries));
 
     for (uint32_t i = 0; i < patterns->count; ++i)
     {
         const char *pattern = patterns->items[i];
-
         if (routerGeoipTokenHasPrefix(pattern))
         {
-            continue;
+            if (! routerGeoipCodeParse(pattern, &field->geoip_codes[field->geoip_codes_count], key))
+                return false;
+            ++field->geoip_codes_count;
         }
-
-        if (! routerParseIpEntry(pattern, &ranges[count]))
+        else
         {
-            LOGF("JSON Error: %s : \"%s\" is not a valid IP, CIDR range, geoip:<cc> or !geoip:<cc> token",
-                 json_path,
-                 pattern);
-            memoryFree(ranges);
-            return false;
+            if (! parseIpOrCidr(pattern, &field->ranges[field->ranges_count]))
+            {
+                LOGF("JSON Error: Router->settings->rules[]->%s : \"%s\" is not a valid IP, CIDR range, geoip:<cc> or "
+                     "!geoip:<cc> token",
+                     key,
+                     pattern);
+                return false;
+            }
+            ++field->ranges_count;
         }
-        ++count;
     }
-
-    *out_ranges = ranges;
-    *out_count  = count;
     return true;
 }
 
-bool routerIpRangesMatch(const address_context_t *ctx, const router_ip_range_t *ranges, uint32_t count)
+router_field_parse_t routerIpConditionParse(router_match_ip_t *field, const cJSON *rule_json, const char *key,
+                                            uint32_t rule_index)
 {
-    if (! addresscontextIsIpType(ctx))
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(rule_json, key);
+    if (value == NULL)
+        return kRouterFieldAbsent;
+
+    router_string_list_t patterns = {0};
+    const bool valid = routerStringListParse(&patterns, value, key) && routerCompileIpPatterns(field, &patterns, key);
+    routerStringListDestroy(&patterns);
+    if (! valid)
     {
-        return false;
+        LOGW("Router: rule %u has an invalid \"%s\" condition", (unsigned int) rule_index, key);
+        routerIpConditionDestroy(field);
+        return kRouterFieldError;
     }
 
-    const ip_addr_t *test = &ctx->ip_address;
+    field->present = true;
+    return kRouterFieldPresent;
+}
 
-    for (uint32_t i = 0; i < count; ++i)
+bool routerIpConditionMatch(const router_match_ip_t *field, const address_context_t *ctx, router_match_ctx_t *mctx,
+                            router_geoip_cache_t *cache)
+{
+    if (! field->present)
+        return true;
+
+    const ip_addr_t *ip = addresscontextIsIpType(ctx) ? &ctx->ip_address : NULL;
+    ip_addr_t        normalized;
+    if (ip != NULL && ip->type == IPADDR_TYPE_V6)
     {
-        const router_ip_range_t *range = &ranges[i];
-
-        if (range->family == 4 && test->type == IPADDR_TYPE_V4)
-        {
-            if (checkIPRange4(test->u_addr.ip4, range->ip.u_addr.ip4, range->mask.u_addr.ip4))
-            {
-                return true;
-            }
-        }
-        else if (range->family == 6 && test->type == IPADDR_TYPE_V6)
-        {
-            if (checkIPRange6(test->u_addr.ip6, range->ip.u_addr.ip6, range->mask.u_addr.ip6))
-            {
-                return true;
-            }
-        }
+        // Dual-stack listeners can supply ::ffff:a.b.c.d. Keep the original
+        // address for explicit IPv6 rules and use IPv4 for IPv4 rules and GeoIP.
+        normalized = *ip;
+        normalizeIpAddr(&normalized);
+        ip = &normalized;
     }
 
-    return false;
+    for (uint32_t i = 0; ip != NULL && i < field->ranges_count; ++i)
+    {
+        const ipmask_t *range = &field->ranges[i];
+        if (range->ip.type == IPADDR_TYPE_V4 && ip->type == IPADDR_TYPE_V4 &&
+            checkIPRange4(ip->u_addr.ip4, range->ip.u_addr.ip4, range->mask.u_addr.ip4))
+            return true;
+        if (range->ip.type == IPADDR_TYPE_V6 && ctx->ip_address.type == IPADDR_TYPE_V6 &&
+            checkIPRange6(ctx->ip_address.u_addr.ip6, range->ip.u_addr.ip6, range->mask.u_addr.ip6))
+            return true;
+    }
+
+    return field->geoip_codes_count != 0 && routerGeoipCodesMatch(field, ip, mctx, cache);
+}
+
+void routerIpConditionDestroy(router_match_ip_t *field)
+{
+    memoryFree(field->ranges);
+    memoryFree(field->geoip_codes);
+    *field = (router_match_ip_t) {0};
 }

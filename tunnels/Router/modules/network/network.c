@@ -98,14 +98,14 @@ router_field_parse_t routerNetworkParse(router_rule_t *rule, const cJSON *rule_j
         return kRouterFieldAbsent;
     }
 
-    if (! routerStringListParse(&rule->network.values, value, "Router->settings->rules[]->network"))
+    const char          *path = "Router->settings->rules[]->network";
+    router_string_list_t values;
+    const bool           valid =
+        routerStringListParse(&values, value, path) && routerNetworkMaskParse(&values, &rule->network.wanted, path);
+    routerStringListDestroy(&values);
+    if (! valid)
     {
         LOGW("Router: rule %u has an invalid \"network\" condition", (unsigned int) rule_index);
-        return kRouterFieldError;
-    }
-
-    if (! routerNetworkMaskParse(&rule->network.values, &rule->network.wanted, "Router->settings->rules[]->network"))
-    {
         return kRouterFieldError;
     }
 
@@ -132,7 +132,6 @@ bool routerNetworkMatch(const router_rule_t *rule, router_match_ctx_t *mctx)
 
 void routerNetworkDestroy(router_rule_t *rule)
 {
-    routerStringListDestroy(&rule->network.values);
     rule->network.wanted  = 0;
     rule->network.present = false;
 }

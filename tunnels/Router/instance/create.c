@@ -11,17 +11,14 @@ static bool routerLoadResolveDomains(router_tstate_t *ts, const cJSON *settings)
         .strategy      = GSTATE.domain_strategy,
         .core_strategy = GSTATE.domain_strategy,
     };
-    if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "Router->settings->dns-behaviour"))
-        return false;
-    ts->resolve_domains = ts->dns_policy.resolve;
-    return true;
+    return dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "Router->settings->dns-behaviour");
 }
 
 static bool routerCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     router_tstate_t *ts = tunnelGetState(t);
 
-    if (! ts->resolve_domains)
+    if (! ts->dns_policy.resolve)
     {
         return true;
     }
@@ -52,7 +49,7 @@ static bool routerCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 tunnel_t *routerTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(router_tstate_t), sizeof(router_lstate_t));
-    if (! t)
+    if (t == NULL)
     {
         return NULL;
     }
@@ -62,68 +59,36 @@ tunnel_t *routerTunnelCreate(node_t *node)
     t->fnPayloadU = &routerTunnelUpStreamPayload;
     t->fnPauseU   = &routerTunnelUpStreamPause;
     t->fnResumeU  = &routerTunnelUpStreamResume;
-    t->fnFinD = &routerTunnelDownStreamFinish;
-
-    t->onChain   = &routerTunnelOnChain;
-
-    t->onDestroy = &routerTunnelDestroy;
+    t->fnFinD     = &routerTunnelDownStreamFinish;
+    t->onChain    = &routerTunnelOnChain;
+    t->onDestroy  = &routerTunnelDestroy;
 
     if (! nodeHasNext(node))
     {
         LOGF("Router: must have a \"next\" fallback node (the default route)");
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
+        goto fail;
     }
 
     const cJSON *settings = node->node_settings_json;
     if (settings != NULL && ! cJSON_IsObject(settings))
     {
         LOGF("JSON Error: Router->settings (object field) : expected an object");
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
+        goto fail;
     }
 
     router_tstate_t *ts = tunnelGetState(t);
-    if (! routerLoadResolveDomains(ts, settings))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (! routerCreateInternalDomainResolver(t, node))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (! routerLoadSniffing(ts, settings))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (settings != NULL && ! routerRuleTableLoad(ts, node, settings))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
+    if (! routerLoadResolveDomains(ts, settings) || ! routerCreateInternalDomainResolver(t, node))
+        goto fail;
+    if (! routerLoadSniffing(ts, settings) || ! routerRuleTableLoad(ts, node, settings))
+        goto fail;
 
     if (ts->needs_http_upgrade_attribute && (ts->sniffing_modes & kRouterSniffHttp1) == 0)
     {
         LOGW("Router: attribute \"http_upgrade_present\" requires root sniffing mode \"http1\" to match");
     }
 
-    if (! routerGeositeOpenIfNeeded(ts, settings))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (! routerGeoipOpenIfNeeded(ts, settings))
-    {
-        routerTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
+    if (! routerGeositeOpenIfNeeded(ts, settings) || ! routerGeoipOpenIfNeeded(ts, settings))
+        goto fail;
 
     if (ts->rules_count == 0)
     {
@@ -131,4 +96,8 @@ tunnel_t *routerTunnelCreate(node_t *node)
     }
 
     return t;
+
+fail:
+    routerTunnelDestroy(t, wwLifecycleStartupRollback());
+    return NULL;
 }

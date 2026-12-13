@@ -1076,6 +1076,10 @@ if(INCLUDE_REVERSE_CLIENT)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} ReverseClient)
 endif()
 
+if(INCLUDE_ROUTER OR INCLUDE_SNIFF_ROUTER)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tunnels/Internals/RouterInput)
+endif()
+
 #sniff router
 if(INCLUDE_SNIFF_ROUTER)
   if(NOT TARGET ReverseClient)

@@ -37,7 +37,7 @@ router_field_parse_t routerAttributesParse(router_rule_t *rule, const cJSON *rul
             return kRouterFieldError;
         }
 
-        if (routerStringEqualsIgnoreCase(attribute, "http_upgrade_present"))
+        if (stringAsciiCaseEquals(attribute, "http_upgrade_present"))
         {
             rule->attributes.required_flags |= kRouterAttributeHttpUpgradePresent;
         }
@@ -68,8 +68,7 @@ bool routerAttributesMatch(const router_rule_t *rule, router_match_ctx_t *mctx)
         return false;
     }
 
-    return (mctx->line_state->sniffed_attributes & rule->attributes.required_flags) ==
-           rule->attributes.required_flags;
+    return (mctx->line_state->sniffed_attributes & rule->attributes.required_flags) == rule->attributes.required_flags;
 }
 
 void routerAttributesDestroy(router_rule_t *rule)

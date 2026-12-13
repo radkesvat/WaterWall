@@ -2,22 +2,9 @@
 
 void routerTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
-    router_lstate_t *ls = lineGetState(l, t);
-
-    uint8_t   route  = ls->route;
-    tunnel_t *target = ls->target;
-
-    lineRef(l);
+    router_lstate_t *ls       = lineGetState(l, t);
+    tunnel_t        *selected = ls->selected;
     routerLinestateDestroy(l, ls);
-
-    if (route == kRouterRouteTarget)
-    {
-        tunnelUpStreamFin(target, l);
-    }
-    else if (route == kRouterRouteDefault)
-    {
-        tunnelNextUpStreamFinish(t, l);
-    }
-
-    lineUnref(l);
+    if (selected != NULL)
+        tunnelUpStreamFin(selected, l);
 }

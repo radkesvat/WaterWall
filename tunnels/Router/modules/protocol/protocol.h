@@ -14,8 +14,8 @@ typedef generic_sniffer_result_t (*router_generic_sniffer_fn)(const uint8_t *pay
 
 typedef struct router_protocol_descriptor_s
 {
-    const char              *name;
-    uint32_t                 flag;
+    const char               *name;
+    uint32_t                  flag;
     router_generic_sniffer_fn sniff;
 } router_protocol_descriptor_t;
 

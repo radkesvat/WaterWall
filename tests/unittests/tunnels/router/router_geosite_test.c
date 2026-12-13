@@ -2,7 +2,7 @@
  * Covers: router geosite.
  * Cases: testNoGeositeRuleDoesNotRequirePath, testGeositeRuleRequiresPath,
  * testMissingReferencedListFails, testCompiledGeositeMatchesSupportedRuleTypes,
- * testMixedNormalAndGeositeOrSemantics, testRepeatedListCompilesOnceAndAttachesBothRules,
+ * testOrdinaryDomainPatterns, testMixedNormalAndGeositeOrSemantics, testRepeatedListCompilesOnceAndAttachesBothRules,
  * testCompiledGeositeStcReadLookupsDoNotMutateSets, testDomainlessDestinationDoesNotMatch; the driver
  * lists the remaining cases
  * CTest: waterwall.router_geosite_unit
@@ -216,7 +216,7 @@ static const char *validGeositeJson(void)
     return "{\"format\":\"waterwall-router-geosite-v1\",\"lists\":["
            "{\"name\":\"azure\",\"code\":null,\"file_path\":null,\"resource_hash\":null,\"domains\":["
            "{\"type\":\"domain\",\"value\":\"azure.com.\",\"attributes\":[{\"key\":\"test\",\"type\":\"bool\","
-           "\"value\":true}]},"
+           "\"value\":true},{\"key\":\"rank\",\"type\":\"int64\",\"value\":9223372036854775807}]},"
            "{\"type\":\"full\",\"value\":\"login.azure.com.\",\"attributes\":[]},"
            "{\"type\":\"plain\",\"value\":\"cdn\",\"attributes\":[]},"
            "{\"type\":\"regex\",\"value\":\"^ignored\\\\.example$\",\"attributes\":[]},"
@@ -363,23 +363,71 @@ static void testPlainPatternsPreservePunctuation(void)
     remove(path);
 }
 
+static void testOrdinaryDomainPatterns(void)
+{
+    // Router preserves trailing dots in ordinary settings. Sharing the matcher
+    // with SniffRouter must not widen a literal "*." into a catch-all.
+    router_rule_t rule =
+        parseDestinationDomainRule("{\"destination-domain\":[\"EXACT.test.\",\"*.SuFfix.test.\",\"*.\",\"x*y.test\"]}");
+    router_tstate_t ts = geositeStateWithRule(&rule);
+    require(! routerRuleTableNeedsGeosite(&ts), "ordinary patterns requested a GeoSite database");
+    require(ruleMatchesDomain(&ts, &rule, "exact.TEST."), "literal pattern lost its trailing dot");
+    require(! ruleMatchesDomain(&ts, &rule, "exact.test"), "literal pattern incorrectly trimmed its trailing dot");
+    require(ruleMatchesDomain(&ts, &rule, "sub.suffix.test."), "suffix pattern lost its trailing dot");
+    require(! ruleMatchesDomain(&ts, &rule, "sub.suffix.test"), "suffix pattern incorrectly trimmed its trailing dot");
+    require(! ruleMatchesDomain(&ts, &rule, "suffix.test."), "suffix pattern matched the root");
+    require(ruleMatchesDomain(&ts, &rule, "*."), "literal star-dot pattern lost its dot");
+    require(ruleMatchesDomain(&ts, &rule, "x*y.test"), "interior star was not matched literally");
+    require(! ruleMatchesDomain(&ts, &rule, "xay.test"), "interior star acted as a wildcard");
+    routerDestinationDomainDestroy(&rule);
+
+    rule = parseDestinationDomainRule("{\"destination-domain\":\"*\"}");
+    require(ruleMatchesDomain(&ts, &rule, "any.test"), "catch-all failed to match a domain");
+    line_t            *line = testLineCreate();
+    router_match_ctx_t mctx = {.router_state = &ts, .line = line};
+    require(! routerDestinationDomainMatch(&rule, &mctx), "catch-all matched an absent domain");
+    testLineDestroy(line);
+    routerDestinationDomainDestroy(&rule);
+}
+
 static void testMixedNormalAndGeositeOrSemantics(void)
 {
     char path[256];
     makeTestPath(path, sizeof(path), "mixed");
     writeTestFile(path, validGeositeJson());
 
-    router_rule_t rule =
-        parseDestinationDomainRule("{\"destination-domain\":[\"plain.example.test\",\"geosite:azure\"]}");
+    cJSON *json =
+        parseJsonObject("{\"destination-domain\":[\"geosite:azure\",\"plain.example.test\",\"*.wildcard.test\"]}");
+    router_rule_t rule = {0};
+    uint32_t      count;
+    require(routerRuleParseConditions(&rule, json, 0, &count) && count == 1, "failed to parse mixed rule");
+    cJSON_Delete(json);
     router_tstate_t ts       = geositeStateWithRule(&rule);
     cJSON          *settings = settingsWithPath(path);
 
     require(routerGeositeOpenIfNeeded(&ts, settings), "failed to compile mixed geosite rule");
-    require(ruleMatchesDomain(&ts, &rule, "plain.example.test"), "normal destination-domain branch stopped matching");
-    require(ruleMatchesDomain(&ts, &rule, "www.azure.com"), "geosite destination-domain branch did not match");
-    require(! ruleMatchesDomain(&ts, &rule, "other.example.test"), "unmatched domain unexpectedly matched mixed rule");
+    line_t            *line = testLineCreate();
+    router_lstate_t    ls   = {.network_offer = kRouterNetworkTcp};
+    router_match_ctx_t mctx = {.router_state = &ts, .line = line, .line_state = &ls};
+    setDestinationDomain(line, "PLAIN.example.test");
+    require(routerClassifyDuringInit(&ts, &mctx).result == kRouterClassifyTarget, "literal domain did not match");
+    require(! mctx.geosite_host.ready, "literal domain match unnecessarily prepared a GeoSite lookup");
 
-    routerDestinationDomainDestroy(&rule);
+    setDestinationDomain(line, "WWW.AZURE.COM.");
+    require(routerClassifyDuringInit(&ts, &mctx).result == kRouterClassifyTarget, "GeoSite domain did not match");
+    require(mctx.geosite_host.ready && stringCompare(mctx.geosite_host.host, "www.azure.com") == 0,
+            "normalized GeoSite host was not saved for later rules");
+
+    setDestinationDomain(line, "other.example.test");
+    require(routerClassifyDuringInit(&ts, &mctx).result == kRouterClassifyDefault,
+            "new decision reused a previous GeoSite host");
+    testLineDestroy(line);
+
+    require(ruleMatchesDomain(&ts, &rule, "sub.WILDCARD.test"), "wildcard suffix did not match");
+    require(! ruleMatchesDomain(&ts, &rule, "wildcard.test"), "wildcard matched the root domain");
+    require(! ruleMatchesDomain(&ts, &rule, ".wildcard.test"), "wildcard accepted an empty subdomain");
+
+    routerRuleDestroyConditions(&rule);
     routerGeositeClose(&ts);
     cJSON_Delete(settings);
     remove(path);
@@ -511,22 +559,55 @@ static void testInvalidJsonFailsAndCleansState(void)
     char path[256];
     makeTestPath(path, sizeof(path), "invalid");
 
-    const char *json =
-        "{\"format\":\"waterwall-router-geosite-v1\",\"lists\":[{\"name\":\"broken\",\"domains\":[{\"type\":"
-        "\"bogus\",\"value\":\"example.com\",\"attributes\":[]}]}]}";
-    writeTestFile(path, json);
-
-    router_rule_t   rule     = parseDestinationDomainRule("{\"destination-domain\":\"geosite:broken\"}");
+    router_rule_t   rule     = parseDestinationDomainRule("{\"destination-domain\":\"geosite:azure\"}");
     router_tstate_t ts       = geositeStateWithRule(&rule);
     cJSON          *settings = settingsWithPath(path);
 
-    require(! routerGeositeOpenIfNeeded(&ts, settings), "invalid geosite JSON was accepted");
-    require(ts.geosite_lists == NULL, "compiled geosite lists leaked after invalid JSON");
-    require(ts.geosite_db_path == NULL, "geosite DB path leaked after invalid JSON");
+    static const char *const invalid[] = {
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[{\"type\":\"bogus\",\"value\":\"example.com\"}]}]}",
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[{\"type\":\"full\",\"value\":\"example.com\","
+        "\"attributes\":[{\"key\":\"rank\",\"type\":\"int64\",\"value\":1.0}]}]}]}",
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[]}]}oops",
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[]}]} {}",
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[]}]}\v",
+        "{\"lists\":[{\"name\":\"azure\",\"domains\":[]}],\"lists\":[]}",
+        "{\"lists\":[{\"name\":\"azure\\u0000suffix\",\"domains\":[]}]}",
+        "{\"lists\":[{\"name\":\"azure\",\"code\":\"\xff\",\"domains\":[]}]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        writeTestFile(path, invalid[i]);
+        require(! routerGeositeOpenIfNeeded(&ts, settings), "invalid GeoSite document was accepted");
+        require(ts.geosite_lists == NULL && ts.geosite_db_path == NULL, "invalid GeoSite document leaked state");
+    }
 
+    static const char document[] = "{\"lists\":[{\"name\":\"azure\",\"domains\":[]}]}";
+    require(writeFile(path, document, sizeof(document)), "failed to append NUL to GeoSite test file");
+    require(! routerGeositeOpenIfNeeded(&ts, settings), "trailing NUL after GeoSite DB was accepted");
+
+    writeTestFile(path, "\xef\xbb\xbf{\"lists\":[{\"name\":\"azure\",\"domains\":[]}]} \r\n\t");
+    require(routerGeositeOpenIfNeeded(&ts, settings), "valid GeoSite DB with BOM and JSON whitespace failed");
     routerDestinationDomainDestroy(&rule);
+    routerGeositeClose(&ts);
     cJSON_Delete(settings);
     remove(path);
+}
+
+static void testNegatedGeositeTokenFails(void)
+{
+    static const char *const cases[] = {
+        "{\"destination-domain\":\"!geosite:azure\"}",
+        "{\"destination-domain\":[\"example.com\",\"!GeoSite:Azure\"]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        router_rule_t rule = {0};
+        cJSON        *json = parseJsonObject(cases[i]);
+        require(routerDestinationDomainParse(&rule, json, 0) == kRouterFieldError,
+                "negated GeoSite token accepted as a literal domain");
+        routerDestinationDomainDestroy(&rule);
+        cJSON_Delete(json);
+    }
 }
 
 static void testInvalidRegexFailsAndCleansState(void)
@@ -577,11 +658,13 @@ int main(void)
     testMissingReferencedListFails();
     testCompiledGeositeMatchesSupportedRuleTypes();
     testPlainPatternsPreservePunctuation();
+    testOrdinaryDomainPatterns();
     testMixedNormalAndGeositeOrSemantics();
     testRepeatedListCompilesOnceAndAttachesBothRules();
     testCompiledGeositeStcReadLookupsDoNotMutateSets();
     testDomainlessDestinationDoesNotMatch();
     testInvalidJsonFailsAndCleansState();
+    testNegatedGeositeTokenFails();
     testInvalidRegexFailsAndCleansState();
     testEmptyGeositeTokenFails();
 

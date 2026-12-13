@@ -11,7 +11,7 @@ A layer-4 **rule-based router**. It sits in a chain like a middle tunnel and
 walks an ordered list of rules to decide where each connection should go. Without
 root `sniffing`, it evaluates the leading metadata-only rules during `Init`.
 Later payload rules do not delay an earlier metadata match. When the ordered
-search reaches a payload-dependent rule, selection waits for upstream data:
+search reaches an eligible payload-dependent rule, selection waits for upstream data.
 
 - the **first** rule whose conditions **all** match (logical `AND`) wins, and the
   connection is handed to that rule's `target` node;
@@ -91,8 +91,8 @@ Matching a hostname with `destination-domain` needs no DNS lookup. To match an
 unresolved hostname against IP or GeoIP rules, first resolve it to an IP; an
 existing IP needs no lookup. See [DNS resolution before routing](#resolving-domains-before-routing).
 
-The node must define a top-level `next` (the **default route**) and a `settings`
-object:
+The top-level `next` defines the required default route. The `settings` object
+may be omitted or empty.
 
 | key | type | required | description |
 |-----|------|----------|-------------|
@@ -207,8 +207,9 @@ does not encrypt traffic.
 With no root `sniffing`, the leading DNS rule commits during Init, even though
 the later `protocol: "tls"` rule needs payload. A non-DNS line fails the first
 rule and waits at the TLS rule. Moving the TLS rule above the DNS rule also
-defers DNS branch selection. An earlier payload-dependent rule can defer the decision when its network and line-mark conditions permit a match. A rule combining `resolver-dns` with
-`protocol` or `attributes` also needs payload. Explicit root `sniffing` still
+defers DNS branch selection. Add `"resolver-dns": false` to an earlier TLS
+rule to skip it for resolver traffic. A matching DNS marker alone cannot
+settle a rule that also requires `protocol` or `attributes`. Explicit root `sniffing` still
 defers classification so its domain observation or rewrite can run. TCP DNS
 can supply query bytes while Router is waiting to select a branch.
 
@@ -463,6 +464,11 @@ and two ASCII country letters are case-insensitive, so `!GeoIP:iR` is valid.
 Exactly one optional `!` is accepted; whitespace, negated IPs/CIDRs and negated
 GeoSite tokens are invalid.
 
+A dual-stack listener can report an IPv4 peer as `::ffff:192.0.2.5`.
+Router compares that address with IPv4 rules such as `192.0.2.0/24` and uses
+`192.0.2.5` for GeoIP. Explicit IPv6 rules still see the original address.
+This applies to both source and destination and leaves the line unchanged.
+
 A readable MaxMind country database must be configured with `geoip-db-path`
 whenever any parsed rule uses either form, including negative-only rules.
 Router reads `country.iso_code`, falling back to `registered_country.iso_code`
@@ -544,6 +550,17 @@ configuration. Both referenced branches are defined in the example.
 - At startup Router resolves the referenced list names once, compiles only
   those lists (exact-domain and suffix-domain hash sets, plain substring
   patterns, and STC `cregex` programs), then releases the raw JSON database.
+
+The generator keeps the previous database if the input directory contains no
+lists or generation fails. A NUL byte in list data, including an attribute,
+stops generation. Comments are ignored. The generator replaces the output
+only after a successful write.
+
+Router expects one UTF-8 JSON document. A leading UTF-8 BOM and trailing JSON
+whitespace are allowed. Duplicate keys, NUL characters, invalid UTF-8 and extra
+data after the document fail startup. An `int64` attribute requires a signed
+64-bit integer token, so use `1` instead of `1.0`. Router rejects negated lists
+such as `!geosite:azure` in `destination-domain`.
 
 Entry types inside a list:
 
@@ -667,15 +684,15 @@ Router preserves JSON rule order while choosing as early as possible:
    order. It skips nonmatches and initializes the first matching target, even
    when later rules use `protocol` or `attributes`. If all rules are metadata-only
    and none matches, it initializes the default `next`.
-3. A rule containing `protocol` or `attributes` waits for payload only if
-   its `network` and `line-mark` conditions permit a match. If either condition
-   fails, Router considers the next rule during Init. A metadata-evaluation error
-   closes the line.
+3. Before waiting for a protocol or attribute, Router checks the network,
+   line mark, source and destination ports (including ranges) and
+   `resolver-dns` conditions. If any of these fails, Router considers the
+   next rule. A metadata-evaluation error closes the line.
 4. Explicit root `sniffing` retains payload-based classification so domain
    observation or rewriting occurs before branch Init.
-5. For a deferred line, the first upstream payload is buffered, sniffed and
-   classified. Detectors that need more bytes retain the bounded sniff window.
-   Rules are evaluated in JSON order, and the first full match wins.
+5. On a deferred line, Router inspects the buffered bytes and checks the rules
+   in order. It waits at the first eligible rule that needs more bytes. A
+   later detector cannot delay an earlier match.
 6. The selected branch receives Init and the buffered bytes in their original
    order. Later payloads follow that branch; downstream traffic returns toward
    the previous node.
@@ -694,7 +711,8 @@ behind the accepted first delivery. For stream input, the temporary nested-input
 backlog is one ordinary buffer with a 2 MiB logical-byte limit. This limit does
 not shrink the existing accepted first sniffing delivery. When the incoming
 offer allows UDP, Router keeps each delivery, including empty ones, in a FIFO
-and copies the bytes into a sniffing view. The FIFO admits at most 2 MiB of
+and inspects the first entry directly. Only a decision spanning multiple
+deliveries needs a separate inspection copy. The FIFO admits at most 2 MiB of
 payload, 4 MiB of buffer capacity charge, and 1,024 deliveries, including startup
 reentry. Overflow closes the line through its initialized directions. Replay
 drains the original deliveries in order even when the selected branch uses TCP
@@ -892,25 +910,26 @@ carries an `Upgrade:` header (e.g. a WebSocket or other protocol upgrade):
 
 #### The sniff window
 
-Every detector reads the payload Router has buffered so far. When a detector
-reports **"needs more bytes"** — a partial HTTP request, a split TLS
-ClientHello, a partial HTTP/2 preface/HEADERS block — Router keeps the pending
-buffer and re-runs classification when the next payload arrives.
+A line that selects a branch during `Init` skips payload inspection. On a
+deferred line, Router runs the configured detectors against the same buffered
+bytes. Router rechecks the same metadata conditions as in Init before
+waiting for a pending protocol or HTTP Upgrade check.
 
-The wait is **bounded**:
+For example, consider a TCP-only HTTP rule followed by a UDP BitTorrent rule.
+A UDP datagram containing just `P` rules out BitTorrent. Although `P` could
+begin `POST`, the HTTP rule cannot match UDP, so Router sends that datagram to
+`next` immediately. An eligible HTTP rule would still wait for more bytes.
+Explicit root domain sniffing can also require more bytes before branch Init.
 
-- Non-matching payloads are rejected on their first bytes: an HTTP detector
-  bails the moment the bytes are not a method, a TLS detector the moment byte 0
-  is not `0x16`, and so on.
-- A plausible-but-incomplete payload can delay classification only up to the
-  shared sniff window of **8 KiB** (`kGenericSnifferMaxWindowBytes`). Once the
-  buffered bytes reach that size, detectors report their fact as absent and
-  Router classifies with the facts it has.
+When a rule requires both a protocol and an HTTP Upgrade header, a definite
+miss on either condition rules it out. For example, with only `http1` domain
+sniffing enabled, a TLS prefix rules out Upgrade immediately, even if a
+`protocol` alternative still needs more bytes to confirm TLS.
 
-One more consequence: Router makes **one shared decision per connection**, so a
-single rule with `protocol` or `http_upgrade_present` means Router inspects the
-first-payload window of **every** connection on that node — not just the
-connections that end up matching that rule.
+The **8 KiB** window limits how long detectors keep asking for bytes on
+incomplete input. Router checks for complete HTTP headers or a complete
+single-record ClientHello before applying that cutoff. The byte limit does
+not impose a separate wall-clock deadline.
 
 ## Implementation details
 
@@ -927,6 +946,7 @@ modules/
   line_mark/
   network/              #   <field>Match   -> test the condition
   protocol/             #   <field>Destroy -> free owned memory
+  resolver_dns/
   attributes/
   destination_ip/
   destination_domain/
@@ -944,15 +964,14 @@ bool                  <field>Match  (const router_rule_t *rule, router_match_ctx
 void                  <field>Destroy(router_rule_t *rule);
 ```
 
-`router_match_ctx_t` carries the `line_t` (for routing metadata: source/destination
-address, ports, network type, optional detected protocols, and authenticated user)
-plus the buffered first-payload window used by sniffing before the matcher table
-runs. It is passed non-const because a matcher that hits a *runtime evaluation
-error* (a MaxMind lookup failure, a regex engine failure) must set
-`mctx->evaluation_failed` instead of reporting "did not match": a failed
-evaluation may not fall through to a later rule or to the default route. `modules/matchers.c` is the single registry of matchers; adding a condition
-type is: create `modules/<field>/`, then add one row to the `kRouterMatchers`
-table.
+`modules/matchers.c` registers the condition handlers in `kRouterMatchers`.
+`routerRuleParseConditions()` saves only the indices of configured matchers,
+in registry order. Username and password share one check when both are set.
+Destroy still visits every module so a partially parsed field is cleaned up.
+
+`router_match_ctx_t` holds the line, the inspection bytes and lookup results
+for this decision. A MaxMind or regex error sets `mctx->evaluation_failed`.
+Router stops immediately and closes the line without trying another rule.
 
 ### Splice Support
 

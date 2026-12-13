@@ -23,25 +23,28 @@
 
 int tunnelsAbortRouterGeoipUnopenedDatabaseCase(void)
 {
-    router_tstate_t ts;
-    memoryZero(&ts, sizeof(ts));
-    ts.geoip_db_opened = false;
-
-    address_context_t ctx;
-    memoryZero(&ctx, sizeof(ctx));
-
-    router_geoip_code_t code           = {.code = {'I', 'R', '\0'}, .negated = true};
-    bool                evaluation_bad = false;
-
-    discard routerGeoipCodesMatch(&ts, &ctx, &code, 1, &evaluation_bad);
+    router_tstate_t     ts    = {0};
+    router_match_ctx_t  mctx  = {.router_state = &ts};
+    address_context_t   ctx   = {0};
+    router_geoip_code_t code  = {.code = "IR", .negated = true};
+    router_match_ip_t   field = {.present = true, .geoip_codes = &code, .geoip_codes_count = 1};
+    discard             routerIpConditionMatch(&field, &ctx, &mctx, &mctx.source_geoip);
 
     return 0;
 }
 
+static void acceptForwardedEst(tunnel_t *t, line_t *l)
+{
+    discard t;
+    discard l;
+}
+
 int tunnelsAbortRouterTargetEstCase(void)
 {
-    // This valid line state previously absorbed the callback without terminating.
-    tunnel_t *t = tunnelCreate(NULL, sizeof(router_tstate_t), sizeof(router_lstate_t));
+    // Exercise Router's callback registration. A regression that forwards
+    // upstream Est to either branch must return normally and fail this case.
+    node_t    node = {.name = (char *) "route", .next = (char *) "default"};
+    tunnel_t *t    = routerTunnelCreate(&node);
     if (t == NULL)
     {
         return kAbortCaseAllocationFailed;
@@ -49,18 +52,22 @@ int tunnelsAbortRouterTargetEstCase(void)
     line_t *l = memoryAllocateCacheAlignedZero(sizeof(line_t) + t->lstate_size);
     if (l == NULL)
     {
-        tunnelDestroy(t);
+        t->onDestroy(t, wwLifecycleStartupRollback());
         return kAbortCaseAllocationFailed;
     }
     atomic_init(&l->refc, 1);
     memorySet(l->active_tunnels_mask, 0xFF, sizeof(l->active_tunnels_mask));
-    l->alive            = true;
-    l->wid              = 0;
-    router_lstate_t *ls = lineGetState(l, t);
-    ls->route           = kRouterRouteTarget;
-    t->fnEstU(t, l);
+    l->alive                  = true;
+    l->wid                    = 0;
+    router_lstate_t *ls       = lineGetState(l, t);
+    tunnel_t         fallback = {.fnEstU = acceptForwardedEst};
+    tunnel_t         branch   = {.fnEstU = acceptForwardedEst};
+    tunnelBind(t, &fallback);
+    tunnelBindDown(t, &branch);
+    ls->selected = &branch;
+    tunnelUpStreamEst(t, l);
 
     memoryFreeAligned(l);
-    tunnelDestroy(t);
+    t->onDestroy(t, wwLifecycleStartupRollback());
     return 0;
 }

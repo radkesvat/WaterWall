@@ -22,8 +22,6 @@ void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
         .router_state = ts,
         .line         = l,
         .line_state   = ls,
-        .payload      = NULL,
-        .payload_len  = 0,
     };
     const router_match_t match = routerClassifyDuringInit(ts, &mctx);
     if (match.result == kRouterClassifyNeedMore)
@@ -38,5 +36,5 @@ void routerTunnelUpStreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    routerCommitRoute(t, l, ls, match, NULL);
+    routerCommitRoute(t, l, ls, match);
 }

@@ -57,7 +57,7 @@ bool routerLoadSniffing(router_tstate_t *ts, const cJSON *settings)
             return false;
         }
 
-        if (routerStringEqualsIgnoreCase(value, "http"))
+        if (stringAsciiCaseEquals(value, "http"))
         {
 #ifdef ROUTER_ENABLE_HTTP2_SNIFFING
             ts->sniffing_modes |= kRouterSniffHttp1 | kRouterSniffHttp2;
@@ -68,11 +68,11 @@ bool routerLoadSniffing(router_tstate_t *ts, const cJSON *settings)
             return false;
 #endif
         }
-        else if (routerStringEqualsIgnoreCase(value, "http1"))
+        else if (stringAsciiCaseEquals(value, "http1"))
         {
             ts->sniffing_modes |= kRouterSniffHttp1;
         }
-        else if (routerStringEqualsIgnoreCase(value, "http2"))
+        else if (stringAsciiCaseEquals(value, "http2"))
         {
 #ifdef ROUTER_ENABLE_HTTP2_SNIFFING
             ts->sniffing_modes |= kRouterSniffHttp2;
@@ -83,11 +83,11 @@ bool routerLoadSniffing(router_tstate_t *ts, const cJSON *settings)
             return false;
 #endif
         }
-        else if (routerStringEqualsIgnoreCase(value, "tls"))
+        else if (stringAsciiCaseEquals(value, "tls"))
         {
             ts->sniffing_modes |= kRouterSniffTls;
         }
-        else if (routerStringEqualsIgnoreCase(value, "quic") || routerStringEqualsIgnoreCase(value, "http3"))
+        else if (stringAsciiCaseEquals(value, "quic") || stringAsciiCaseEquals(value, "http3"))
         {
 #ifdef ROUTER_ENABLE_QUIC_SNIFFING
             ts->sniffing_modes |= kRouterSniffQuic;
@@ -114,230 +114,138 @@ bool routerLoadSniffing(router_tstate_t *ts, const cJSON *settings)
     return true;
 }
 
-typedef generic_sniffer_result_t (*router_domain_sniff_fn)(const uint8_t *payload, uint32_t payload_len,
-                                                           uint8_t         scratch[kGenericSnifferMaxWindowBytes],
-                                                           const uint8_t **host, uint32_t *host_len);
-
-typedef struct router_domain_sniffer_s
-{
-    const char            *name;
-    uint8_t                mode_flag;
-    uint8_t                networks;
-    router_domain_sniff_fn sniff;
-} router_domain_sniffer_t;
-
-static bool routerLineHasKnownDomain(line_t *line)
-{
-    address_context_t *dest = lineGetDestinationAddressContext(line);
-    return dest->domain != NULL && dest->domain_len > 0;
-}
-
-static generic_sniffer_result_t routerSniffAdapterHttp1Host(const uint8_t *payload, uint32_t payload_len,
-                                                            uint8_t         scratch[kGenericSnifferMaxWindowBytes],
-                                                            const uint8_t **host, uint32_t *host_len)
-{
-    discard scratch;
-    return genericsnifferSniffHttp1Host(payload, payload_len, host, host_len);
-}
-
-#ifdef ROUTER_ENABLE_HTTP2_SNIFFING
-static generic_sniffer_result_t routerSniffAdapterHttp2Domain(const uint8_t *payload, uint32_t payload_len,
-                                                              uint8_t         scratch[kGenericSnifferMaxWindowBytes],
-                                                              const uint8_t **host, uint32_t *host_len)
-{
-    generic_sniffer_result_t result =
-        routerHttp2SniffDomain(payload, payload_len, scratch, UINT8_MAX + 1U, host_len);
-    if (result == kGenericSnifferFound)
-    {
-        *host = scratch;
-    }
-    return result;
-}
-#endif
-
-static generic_sniffer_result_t routerSniffAdapterTlsSni(const uint8_t *payload, uint32_t payload_len,
-                                                         uint8_t         scratch[kGenericSnifferMaxWindowBytes],
-                                                         const uint8_t **host, uint32_t *host_len)
-{
-    return genericsnifferSniffTlsClientHelloSni(payload, payload_len, scratch, host, host_len);
-}
-
-#ifdef ROUTER_ENABLE_QUIC_SNIFFING
-static generic_sniffer_result_t routerSniffAdapterQuicSni(const uint8_t *payload, uint32_t payload_len,
-                                                          uint8_t         scratch[kGenericSnifferMaxWindowBytes],
-                                                          const uint8_t **host, uint32_t *host_len)
-{
-    generic_sniffer_result_t result =
-        routerQuicSniffClientHelloSni(payload, payload_len, scratch, UINT8_MAX + 1U, host_len);
-    if (result == kGenericSnifferFound)
-    {
-        *host = scratch;
-    }
-    return result;
-}
-#endif
-
-static const router_domain_sniffer_t kRouterDomainSniffers[] = {
-    {"http1", kRouterSniffHttp1, 0, routerSniffAdapterHttp1Host},
-#ifdef ROUTER_ENABLE_HTTP2_SNIFFING
-    {"http2", kRouterSniffHttp2, kRouterNetworkTcp, routerSniffAdapterHttp2Domain},
-#endif
-    {"tls", kRouterSniffTls, 0, routerSniffAdapterTlsSni},
-#ifdef ROUTER_ENABLE_QUIC_SNIFFING
-    {"quic", kRouterSniffQuic, kRouterNetworkUdp, routerSniffAdapterQuicSni},
-#endif
-};
-
-enum
-{
-    kRouterDomainSniffersCount = (int) (sizeof(kRouterDomainSniffers) / sizeof(kRouterDomainSniffers[0]))
-};
-
-static router_sniff_result_t routerSniffResult(bool need_more)
-{
-    return need_more ? kRouterSniffNeedMore : kRouterSniffDone;
-}
-
-static bool routerShouldSniffHttpUpgrade(const router_tstate_t *ts, router_match_ctx_t *mctx)
-{
-    return (ts->sniffing_modes & kRouterSniffHttp1) != 0 && ts->needs_http_upgrade_attribute &&
-           mctx->line_state != NULL && (mctx->line_state->sniffed_attributes & kRouterAttributeHttpUpgradePresent) == 0;
-}
-
-static bool routerStoreSniffedDomain(line_t *line, const uint8_t *host, uint32_t host_len)
+static void routerStoreSniffedDomain(address_context_t *dest, const uint8_t *host, uint32_t host_len)
 {
     if (host_len > UINT8_MAX)
     {
         LOGW("Router: sniffed destination domain is longer than %u bytes; ignoring", (unsigned int) UINT8_MAX);
-        return false;
+        return;
     }
-
-    address_context_t *dest = lineGetDestinationAddressContext(line);
     if (! addresscontextSetObservedDomain(dest, host, host_len))
-    {
         LOGW("Router: failed to store sniffed destination domain; ignoring");
-        return false;
-    }
-
-    return true;
 }
 
-static bool routerSniffDetectProtocols(router_tstate_t *ts, router_match_ctx_t *mctx)
+// A detector can need more input even when none of its rules apply to this line.
+// Keep the pending bits separate so the ordered rule scan decides when to wait.
+static uint32_t routerSniffDetectProtocols(router_match_ctx_t *mctx, uint32_t missing)
 {
-    uint32_t needed_protocols = ts->needed_protocols;
-    if (needed_protocols == 0)
+    address_context_t                  *dest      = lineGetDestinationAddressContext(mctx->line);
+    uint32_t                            pending   = 0;
+    uint32_t                            count     = 0;
+    const router_protocol_descriptor_t *protocols = routerProtocolDescriptors(&count);
+    for (uint32_t i = 0; i < count; ++i)
     {
-        return false;
-    }
-
-    address_context_t *dest              = lineGetDestinationAddressContext(mctx->line);
-    uint32_t           missing_protocols = needed_protocols & ~dest->detected_protocols;
-    bool               need_more         = false;
-
-    uint32_t                            protocol_count = 0;
-    const router_protocol_descriptor_t *protocols      = routerProtocolDescriptors(&protocol_count);
-    for (uint32_t i = 0; i < protocol_count; ++i)
-    {
-        uint32_t flag = protocols[i].flag;
-        if ((missing_protocols & flag) == 0)
-        {
+        const uint32_t flag = protocols[i].flag;
+        if ((missing & flag) == 0)
             continue;
-        }
 
-        switch (protocols[i].sniff(mctx->payload, mctx->payload_len))
-        {
-        case kGenericSnifferFound:
+        const generic_sniffer_result_t result = protocols[i].sniff(mctx->payload, mctx->payload_len);
+        if (result == kGenericSnifferFound)
             dest->detected_protocols |= flag;
-            break;
-        case kGenericSnifferNeedMore:
-            need_more = true;
-            break;
-        case kGenericSnifferMissing:
-        default:
-            break;
-        }
+        else if (result == kGenericSnifferNeedMore)
+            pending |= flag;
     }
+    return pending;
+}
+
+static bool routerSniffDetectDomain(uint8_t modes, router_match_ctx_t *mctx, uint32_t *missing_protocols)
+{
+    address_context_t *dest    = lineGetDestinationAddressContext(mctx->line);
+    const uint8_t     *payload = mctx->payload;
+    const uint32_t     len     = mctx->payload_len;
+    uint8_t            scratch[kGenericSnifferMaxWindowBytes];
+    const uint8_t     *host      = NULL;
+    uint32_t           host_len  = 0;
+    bool               need_more = false;
+
+#ifdef ROUTER_ENABLE_HTTP2_SNIFFING
+    if ((modes & kRouterSniffHttp2) != 0 && (mctx->line_state->network_offer & kRouterNetworkTcp) != 0)
+    {
+        const generic_sniffer_result_t result =
+            routerHttp2SniffDomain(payload, len, scratch, UINT8_MAX + 1U, &host_len);
+        if (result == kGenericSnifferFound)
+        {
+            routerStoreSniffedDomain(dest, scratch, host_len);
+            return need_more;
+        }
+        need_more |= result == kGenericSnifferNeedMore;
+    }
+#endif
+
+    if ((modes & kRouterSniffTls) != 0)
+    {
+        // This parse also decides the TLS protocol condition. Incomplete SNI
+        // inspection already delays all routes, even a route with no TLS rule.
+        const generic_sniffer_result_t result =
+            genericsnifferInspectTlsClientHello(payload, len, scratch, &host, &host_len);
+        if (result == kGenericSnifferFound)
+            dest->detected_protocols |= *missing_protocols & kAddressContextProtocolTls;
+        *missing_protocols &= ~kAddressContextProtocolTls;
+        if (result == kGenericSnifferFound && host != NULL)
+        {
+            routerStoreSniffedDomain(dest, host, host_len);
+            return need_more;
+        }
+        need_more |= result == kGenericSnifferNeedMore;
+    }
+
+#ifdef ROUTER_ENABLE_QUIC_SNIFFING
+    if ((modes & kRouterSniffQuic) != 0 && (mctx->line_state->network_offer & kRouterNetworkUdp) != 0)
+    {
+        const generic_sniffer_result_t result =
+            routerQuicSniffClientHelloSni(payload, len, scratch, UINT8_MAX + 1U, &host_len);
+        if (result == kGenericSnifferFound)
+            routerStoreSniffedDomain(dest, scratch, host_len);
+        need_more |= result == kGenericSnifferNeedMore;
+    }
+#endif
 
     return need_more;
 }
 
-static bool routerSniffDetectHttpUpgrade(router_match_ctx_t *mctx)
-{
-    switch (genericsnifferSniffHttp1UpgradeHeader(mctx->payload, mctx->payload_len))
-    {
-    case kGenericSnifferFound:
-        mctx->line_state->sniffed_attributes |= kRouterAttributeHttpUpgradePresent;
-        break;
-    case kGenericSnifferNeedMore:
-        return true;
-    case kGenericSnifferMissing:
-    default:
-        break;
-    }
-
-    return false;
-}
-
-static bool routerSniffDetectDomain(router_tstate_t *ts, router_match_ctx_t *mctx, bool *need_more)
-{
-    uint8_t scratch[kGenericSnifferMaxWindowBytes];
-
-    for (int i = 0; i < kRouterDomainSniffersCount; ++i)
-    {
-        const router_domain_sniffer_t *sniffer = &kRouterDomainSniffers[i];
-
-        if ((ts->sniffing_modes & sniffer->mode_flag) == 0 ||
-            (sniffer->networks != 0 && (sniffer->networks & mctx->line_state->network_offer) == 0))
-        {
-            continue;
-        }
-
-        const uint8_t *host     = NULL;
-        uint32_t       host_len = 0;
-
-        switch (sniffer->sniff(mctx->payload, mctx->payload_len, scratch, &host, &host_len))
-        {
-        case kGenericSnifferFound:
-            discard routerStoreSniffedDomain(mctx->line, host, host_len);
-            return true;
-        case kGenericSnifferNeedMore:
-            *need_more = true;
-            break;
-        case kGenericSnifferMissing:
-        default:
-            break;
-        }
-    }
-
-    return false;
-}
-
 router_sniff_result_t routerSniffRun(router_tstate_t *ts, router_match_ctx_t *mctx)
 {
-    bool need_more = routerSniffDetectProtocols(ts, mctx);
+    address_context_t    *dest              = lineGetDestinationAddressContext(mctx->line);
+    uint32_t              missing_protocols = ts->needed_protocols & ~dest->detected_protocols;
+    router_sniff_result_t result            = {0};
 
-    if (ts->sniffing_modes == 0)
+    uint8_t domain_modes = ts->sniffing_modes;
+    if (! ts->sniff_even_if_domain_is_already_provided && dest->domain != NULL && dest->domain_len != 0)
+        domain_modes = 0;
+
+    // A supplied domain can disable Host inspection while Upgrade still matters.
+    unsigned headers = (domain_modes & kRouterSniffHttp1) != 0 ? kGenericSnifferHttp1Host : 0U;
+    if ((ts->sniffing_modes & kRouterSniffHttp1) != 0 && ts->needs_http_upgrade_attribute && mctx->line_state != NULL &&
+        (mctx->line_state->sniffed_attributes & kRouterAttributeHttpUpgradePresent) == 0)
+        headers |= kGenericSnifferHttp1Upgrade;
+
+    if (headers != 0)
     {
-        return routerSniffResult(need_more);
+        const generic_sniffer_http1_t http = genericsnifferInspectHttp1(mctx->payload, mctx->payload_len, headers);
+        if (http.method == kGenericSnifferFound)
+            dest->detected_protocols |= missing_protocols & kAddressContextProtocolHttp1;
+        else if (http.method == kGenericSnifferNeedMore)
+            result.pending_protocols |= missing_protocols & kAddressContextProtocolHttp1;
+        missing_protocols &= ~kAddressContextProtocolHttp1;
+
+        if (http.upgrade == kGenericSnifferFound)
+            mctx->line_state->sniffed_attributes |= kRouterAttributeHttpUpgradePresent;
+        result.pending_upgrade = http.upgrade == kGenericSnifferNeedMore;
+
+        domain_modes &= ~kRouterSniffHttp1;
+        if (http.host_result == kGenericSnifferFound)
+        {
+            routerStoreSniffedDomain(dest, http.host, http.host_len);
+            domain_modes = 0;
+        }
+        result.pending_domain = http.host_result == kGenericSnifferNeedMore;
     }
 
-    bool sniff_domain = ts->sniff_even_if_domain_is_already_provided || ! routerLineHasKnownDomain(mctx->line);
-    bool sniff_upgrade = routerShouldSniffHttpUpgrade(ts, mctx);
+    if (domain_modes != 0)
+        result.pending_domain |= routerSniffDetectDomain(domain_modes, mctx, &missing_protocols);
 
-    if (! sniff_domain && ! sniff_upgrade)
-    {
-        return routerSniffResult(need_more);
-    }
+    if (missing_protocols != 0)
+        result.pending_protocols |= routerSniffDetectProtocols(mctx, missing_protocols);
 
-    if (sniff_upgrade)
-    {
-        need_more = routerSniffDetectHttpUpgrade(mctx) || need_more;
-    }
-
-    if (sniff_domain)
-    {
-        discard routerSniffDetectDomain(ts, mctx, &need_more);
-    }
-
-    return routerSniffResult(need_more);
+    return result;
 }

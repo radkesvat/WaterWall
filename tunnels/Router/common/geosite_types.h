@@ -64,30 +64,6 @@ typedef struct geosite_db_s
     uint32_t        lists_count;
 } geosite_db_t;
 
-static inline bool geositeStringEqualsIgnoreCase(const char *left, const char *right)
-{
-    if (left == NULL || right == NULL)
-    {
-        return false;
-    }
-
-    uint32_t i = 0;
-    for (; left[i] != '\0' && right[i] != '\0'; ++i)
-    {
-        if (asciiLower((uint8_t) left[i]) != asciiLower((uint8_t) right[i]))
-        {
-            return false;
-        }
-    }
-
-    return left[i] == '\0' && right[i] == '\0';
-}
-
-/*
- * This lookup used to be named geositeDbFindSite(country_code). That was
- * misleading because domain-list-community entries are named domain lists
- * such as "azure", "cn", and "category-ads-all", not only country/site data.
- */
 static inline const geosite_list_t *geositeDbFindListByName(const geosite_db_t *db, const char *list_name)
 {
     if (db == NULL || list_name == NULL)
@@ -97,32 +73,11 @@ static inline const geosite_list_t *geositeDbFindListByName(const geosite_db_t *
 
     for (uint32_t i = 0; i < db->lists_count; ++i)
     {
-        if (geositeStringEqualsIgnoreCase(db->lists[i].name, list_name))
+        if (stringAsciiCaseEquals(db->lists[i].name, list_name))
         {
             return &db->lists[i];
         }
     }
 
     return NULL;
-}
-
-static inline bool geositeDomainRuleHasBoolAttribute(const geosite_domain_rule_t *rule, const char *key,
-                                                     bool wanted_value)
-{
-    if (rule == NULL || key == NULL)
-    {
-        return false;
-    }
-
-    for (uint32_t i = 0; i < rule->attributes_count; ++i)
-    {
-        const geosite_attribute_t *attr = &rule->attributes[i];
-        if (attr->value_type == kGeositeAttrBool && geositeStringEqualsIgnoreCase(attr->key, key) &&
-            attr->value.bool_value == wanted_value)
-        {
-            return true;
-        }
-    }
-
-    return false;
 }

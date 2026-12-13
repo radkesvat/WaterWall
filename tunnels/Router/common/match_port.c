@@ -2,12 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-static bool routerParsePortNumber(const cJSON *item, uint16_t *out, const char *json_path)
+static bool routerParsePortNumber(const cJSON *item, uint16_t *out, const char *key)
 {
     int64_t val = 0;
     if (! jsonGetIntegerInRange(item, 0, UINT16_MAX, &val))
     {
-        LOGF("JSON Error: %s : expected a port integer in range 0-65535", json_path);
+        LOGF("JSON Error: Router->settings->rules[]->%s : expected a port integer in range 0-65535", key);
         return false;
     }
 
@@ -15,176 +15,94 @@ static bool routerParsePortNumber(const cJSON *item, uint16_t *out, const char *
     return true;
 }
 
-static bool routerParseSinglePortItem(const cJSON *item, router_port_range_t *out, const char *json_path)
+static bool routerParseExactPort(const cJSON *item, router_port_range_t *out, const char *key)
 {
-    uint16_t port = 0;
-    if (! routerParsePortNumber(item, &port, json_path))
-    {
+    if (! routerParsePortNumber(item, &out->low, key))
         return false;
-    }
 
-    out->low  = port;
-    out->high = port;
+    out->high = out->low;
     return true;
 }
 
-static bool routerExactPortsParse(const cJSON *value_json, router_port_range_t **out_ranges, uint32_t *out_count,
-                                  const char *json_path)
+static bool routerParsePortRange(const cJSON *value, router_port_range_t *out, const char *key)
 {
-    *out_ranges = NULL;
-    *out_count  = 0;
-
-    if (cJSON_IsNumber(value_json))
+    if (! cJSON_IsArray(value) || cJSON_GetArraySize(value) != 2)
     {
-        router_port_range_t *ranges = memoryAllocateZero(sizeof(*ranges));
-        if (! routerParseSinglePortItem(value_json, &ranges[0], json_path))
+        LOGF("JSON Error: Router->settings->rules[]->%s : expected an array with exactly two port integers", key);
+        return false;
+    }
+
+    if (! routerParsePortNumber(cJSON_GetArrayItem(value, 0), &out->low, key) ||
+        ! routerParsePortNumber(cJSON_GetArrayItem(value, 1), &out->high, key))
+        return false;
+
+    if (out->low > out->high)
+    {
+        LOGF("JSON Error: Router->settings->rules[]->%s : port range start is greater than end", key);
+        return false;
+    }
+    return true;
+}
+
+router_field_parse_t routerPortConditionParse(router_match_port_t *field, const cJSON *rule_json, const char *ports_key,
+                                              const char *range_key, uint32_t rule_index)
+{
+    const cJSON *ports = cJSON_GetObjectItemCaseSensitive(rule_json, ports_key);
+    const cJSON *range = cJSON_GetObjectItemCaseSensitive(rule_json, range_key);
+    if (ports == NULL && range == NULL)
+        return kRouterFieldAbsent;
+
+    // Exact ports are singleton ranges. Reserve space for both settings in one array.
+    const bool array = cJSON_IsArray(ports);
+    const int  count = array ? cJSON_GetArraySize(ports) : (ports != NULL);
+    if (array && count <= 0)
+    {
+        LOGF("JSON Error: Router->settings->rules[]->%s : expected one or more port integers", ports_key);
+        return kRouterFieldError;
+    }
+
+    field->ranges_count = (uint32_t) count + (range != NULL);
+    field->ranges       = memoryAllocateZero(sizeof(*field->ranges) * field->ranges_count);
+    if (array)
+    {
+        uint32_t     index = 0;
+        const cJSON *item  = NULL;
+        cJSON_ArrayForEach(item, ports)
         {
-            memoryFree(ranges);
-            return false;
+            if (! routerParseExactPort(item, &field->ranges[index++], ports_key))
+                goto fail;
         }
-
-        *out_ranges = ranges;
-        *out_count  = 1;
-        return true;
     }
+    else if (ports != NULL && ! routerParseExactPort(ports, &field->ranges[0], ports_key))
+        goto fail;
 
-    if (! cJSON_IsArray(value_json))
-    {
-        LOGF("JSON Error: %s : expected a port integer or array of port integers", json_path);
-        return false;
-    }
+    if (range != NULL && ! routerParsePortRange(range, &field->ranges[count], range_key))
+        goto fail;
 
-    int n = cJSON_GetArraySize(value_json);
-    if (n <= 0)
-    {
-        LOGF("JSON Error: %s (array field) : expected one or more port integers", json_path);
-        return false;
-    }
+    field->present = true;
+    return kRouterFieldPresent;
 
-    router_port_range_t *ranges = memoryAllocateZero(sizeof(*ranges) * (size_t) n);
-    uint32_t             index  = 0;
-    const cJSON         *item   = NULL;
-    cJSON_ArrayForEach(item, value_json)
-    {
-        if (! routerParseSinglePortItem(item, &ranges[index], json_path))
-        {
-            memoryFree(ranges);
-            return false;
-        }
-        ++index;
-    }
-
-    *out_ranges = ranges;
-    *out_count  = (uint32_t) n;
-    return true;
+fail:
+    LOGW("Router: rule %u has an invalid \"%s\" or \"%s\" condition", (unsigned int) rule_index, ports_key, range_key);
+    routerPortConditionDestroy(field);
+    return kRouterFieldError;
 }
 
-static bool routerInclusivePortRangeParse(const cJSON *value_json, router_port_range_t **out_ranges,
-                                          uint32_t *out_count, const char *json_path)
+bool routerPortConditionMatch(const router_match_port_t *field, uint16_t port)
 {
-    *out_ranges = NULL;
-    *out_count  = 0;
-
-    if (! cJSON_IsArray(value_json))
-    {
-        LOGF("JSON Error: %s : expected an array with exactly two port integers", json_path);
-        return false;
-    }
-
-    if (cJSON_GetArraySize(value_json) != 2)
-    {
-        LOGF("JSON Error: %s (array field) : expected exactly two port integers", json_path);
-        return false;
-    }
-
-    uint16_t     low   = 0;
-    uint16_t     high  = 0;
-    const cJSON *first = cJSON_GetArrayItem(value_json, 0);
-    const cJSON *last  = cJSON_GetArrayItem(value_json, 1);
-    if (! routerParsePortNumber(first, &low, json_path) || ! routerParsePortNumber(last, &high, json_path))
-    {
-        return false;
-    }
-
-    if (low > high)
-    {
-        LOGF("JSON Error: %s : port range start is greater than end", json_path);
-        return false;
-    }
-
-    router_port_range_t *ranges = memoryAllocateZero(sizeof(*ranges));
-    ranges[0].low               = low;
-    ranges[0].high              = high;
-
-    *out_ranges = ranges;
-    *out_count  = 1;
-    return true;
-}
-
-bool routerPortRangesParse(const cJSON *ports_json, const cJSON *range_json, router_port_range_t **out_ranges,
-                           uint32_t *out_count, const char *ports_json_path, const char *range_json_path)
-{
-    *out_ranges = NULL;
-    *out_count  = 0;
-
-    router_port_range_t *ports       = NULL;
-    uint32_t             ports_count = 0;
-    if (ports_json != NULL && ! routerExactPortsParse(ports_json, &ports, &ports_count, ports_json_path))
-    {
-        return false;
-    }
-
-    router_port_range_t *range       = NULL;
-    uint32_t             range_count = 0;
-    if (range_json != NULL && ! routerInclusivePortRangeParse(range_json, &range, &range_count, range_json_path))
-    {
-        if (ports != NULL)
-        {
-            memoryFree(ports);
-        }
-        return false;
-    }
-
-    uint32_t total_count = ports_count + range_count;
-    if (total_count == 0)
-    {
+    if (! field->present)
         return true;
-    }
 
-    if (ports_count == 0)
+    for (uint32_t i = 0; i < field->ranges_count; ++i)
     {
-        *out_ranges = range;
-        *out_count  = range_count;
-        return true;
-    }
-
-    if (range_count == 0)
-    {
-        *out_ranges = ports;
-        *out_count  = ports_count;
-        return true;
-    }
-
-    router_port_range_t *ranges = memoryAllocateZero(sizeof(*ranges) * (size_t) total_count);
-    memoryCopy(ranges, ports, sizeof(*ranges) * (size_t) ports_count);
-    memoryCopy(ranges + ports_count, range, sizeof(*ranges) * (size_t) range_count);
-
-    memoryFree(ports);
-    memoryFree(range);
-
-    *out_ranges = ranges;
-    *out_count  = total_count;
-    return true;
-}
-
-bool routerPortRangesMatch(uint16_t port, const router_port_range_t *ranges, uint32_t count)
-{
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        if (port >= ranges[i].low && port <= ranges[i].high)
-        {
+        if (port >= field->ranges[i].low && port <= field->ranges[i].high)
             return true;
-        }
     }
     return false;
+}
+
+void routerPortConditionDestroy(router_match_port_t *field)
+{
+    memoryFree(field->ranges);
+    *field = (router_match_port_t) {0};
 }

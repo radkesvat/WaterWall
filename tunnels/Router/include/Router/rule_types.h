@@ -1,5 +1,6 @@
 #pragma once
 
+#include "domain_pattern.h"
 #include "geosite.h"
 
 typedef enum router_field_parse_e
@@ -14,13 +15,6 @@ typedef struct router_string_list_s
     char   **items;
     uint32_t count;
 } router_string_list_t;
-
-typedef struct router_ip_range_s
-{
-    ip_addr_t ip;
-    ip_addr_t mask;
-    uint8_t   family;
-} router_ip_range_t;
 
 typedef struct router_geoip_code_s
 {
@@ -42,42 +36,26 @@ enum
     kRouterNetworkPacket = 1U << 3U
 };
 
-static inline bool routerStringEqualsIgnoreCase(const char *value, const char *expected)
+typedef struct router_match_ip_s
 {
-    uint32_t i = 0;
-    while (value[i] != '\0' && expected[i] != '\0')
-    {
-        if (asciiLower((uint8_t) value[i]) != (uint8_t) expected[i])
-        {
-            return false;
-        }
-        ++i;
-    }
-    return value[i] == '\0' && expected[i] == '\0';
-}
-
-typedef struct router_match_source_ips_s
-{
-    bool                 present;
-    router_string_list_t patterns;
-    router_ip_range_t   *ranges;
-    uint32_t             ranges_count;
+    ipmask_t            *ranges;
     router_geoip_code_t *geoip_codes;
+    uint32_t             ranges_count;
     uint32_t             geoip_codes_count;
-} router_match_source_ips_t;
-
-typedef struct router_match_source_port_s
-{
     bool                 present;
+} router_match_ip_t;
+
+typedef struct router_match_port_s
+{
     router_port_range_t *ranges;
     uint32_t             ranges_count;
-} router_match_source_port_t;
+    bool                 present;
+} router_match_port_t;
 
 typedef struct router_match_network_s
 {
-    bool                 present;
-    router_string_list_t values;
-    uint8_t              wanted;
+    bool    present;
+    uint8_t wanted;
 } router_match_network_t;
 
 typedef struct router_match_line_mark_s
@@ -88,9 +66,8 @@ typedef struct router_match_line_mark_s
 
 typedef struct router_match_protocol_s
 {
-    bool                 present;
-    router_string_list_t values;
-    uint32_t             wanted_flags;
+    bool     present;
+    uint32_t wanted_flags;
 } router_match_protocol_t;
 
 typedef struct router_match_resolver_dns_s
@@ -105,74 +82,61 @@ typedef struct router_match_attributes_s
     uint32_t required_flags;
 } router_match_attributes_t;
 
-typedef struct router_match_destination_ip_s
-{
-    bool                 present;
-    router_string_list_t patterns;
-    router_ip_range_t   *ranges;
-    uint32_t             ranges_count;
-    router_geoip_code_t *geoip_codes;
-    uint32_t             geoip_codes_count;
-} router_match_destination_ip_t;
-
 typedef struct router_match_destination_domain_s
 {
-    bool                             present;
-    router_string_list_t             patterns;
+    domain_pattern_t                *patterns;
+    uint32_t                         patterns_count;
+    router_string_list_t             geosite_names;
     router_geosite_compiled_list_t **geosite_lists;
     uint32_t                         geosite_lists_count;
+    bool                             present;
 } router_match_destination_domain_t;
 
-typedef struct router_match_username_s
+typedef struct router_match_credential_s
 {
-    bool                 present;
     router_string_list_t values;
-} router_match_username_t;
-
-typedef struct router_match_password_s
-{
     bool                 present;
-    router_string_list_t values;
-} router_match_password_t;
+} router_match_credential_t;
 
-typedef struct router_match_destination_port_s
+enum
 {
-    bool                 present;
-    router_port_range_t *ranges;
-    uint32_t             ranges_count;
-} router_match_destination_port_t;
+    kRouterMaxMatchers = 12
+};
 
 typedef struct router_rule_s
 {
     node_t   *target_node;
     tunnel_t *target_tunnel;
 
-    router_match_source_ips_t         source_ips;
-    router_match_source_port_t        source_port;
+    // Indices into kRouterMatchers in evaluation order. A credential pair runs once.
+    uint8_t matcher_indices[kRouterMaxMatchers];
+    uint8_t matcher_count;
+
+    router_match_ip_t                 source_ips;
+    router_match_port_t               source_port;
     router_match_network_t            network;
     router_match_line_mark_t          line_mark;
     router_match_protocol_t           protocol;
     router_match_resolver_dns_t       resolver_dns;
     router_match_attributes_t         attributes;
-    router_match_destination_ip_t     destination_ip;
+    router_match_ip_t                 destination_ip;
     router_match_destination_domain_t destination_domain;
-    router_match_username_t           username;
-    router_match_password_t           password;
-    router_match_destination_port_t   destination_port;
+    router_match_credential_t         username;
+    router_match_credential_t         password;
+    router_match_port_t               destination_port;
 } router_rule_t;
 
 bool routerStringListParse(router_string_list_t *list, const cJSON *value_json, const char *json_path);
 void routerStringListDestroy(router_string_list_t *list);
 
-bool routerIpRangesParse(const router_string_list_t *patterns, router_ip_range_t **out_ranges, uint32_t *out_count,
-                         const char *json_path);
-bool routerIpRangesMatch(const address_context_t *ctx, const router_ip_range_t *ranges, uint32_t count);
-bool routerGeoipTokenHasPrefix(const char *pattern);
-bool routerGeoipCodesParse(const router_string_list_t *patterns, router_geoip_code_t **out_codes, uint32_t *out_count,
-                           const char *json_path);
-void routerGeoipCodesDestroy(router_geoip_code_t **codes, uint32_t *count);
-bool routerAuthenticatedCredentialsMatch(const router_rule_t *rule, const line_t *line);
+router_field_parse_t routerIpConditionParse(router_match_ip_t *field, const cJSON *rule_json, const char *key,
+                                            uint32_t rule_index);
+void                 routerIpConditionDestroy(router_match_ip_t *field);
+bool                 routerGeoipTokenHasPrefix(const char *pattern);
+bool                 routerGeoipCodeParse(const char *pattern, router_geoip_code_t *out, const char *json_path);
+bool                 routerAuthenticatedCredentialsMatch(const router_rule_t *rule, const line_t *line);
 
-bool routerPortRangesParse(const cJSON *ports_json, const cJSON *range_json, router_port_range_t **out_ranges,
-                           uint32_t *out_count, const char *ports_json_path, const char *range_json_path);
-bool routerPortRangesMatch(uint16_t port, const router_port_range_t *ranges, uint32_t count);
+router_field_parse_t routerPortConditionParse(router_match_port_t *field, const cJSON *rule_json, const char *ports_key,
+                                              const char *range_key, uint32_t rule_index);
+bool                 routerPortConditionMatch(const router_match_port_t *field, uint16_t port);
+void                 routerPortConditionDestroy(router_match_port_t *field);

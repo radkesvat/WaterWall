@@ -5,26 +5,16 @@
 void routerLinestateInitialize(router_lstate_t *ls, const address_context_t *dest)
 {
     const uint8_t offer = routerNetworkOffer(dest);
-    *ls                 = (router_lstate_t) {
-                        .route               = kRouterRouteUndecided,
-                        .network_offer       = offer,
-                        .preserve_deliveries = (offer & kRouterNetworkUdp) != 0,
+
+    *ls = (router_lstate_t) {
+        .network_offer       = offer,
+        .preserve_deliveries = (offer & kRouterNetworkUdp) != 0,
     };
-    bufferqueueInitEmpty(&ls->datagrams);
+    routerinputInit(&ls->input);
 }
 
 void routerLinestateDestroy(line_t *l, router_lstate_t *ls)
 {
-    bufferqueueDestroy(&ls->datagrams);
-    if (ls->pending != NULL)
-    {
-        // A UDP inspection view is a private allocation.
-        if (ls->preserve_deliveries)
-            sbufDestroy(ls->pending);
-        else
-            lineReuseBuffer(l, ls->pending);
-        ls->pending = NULL;
-    }
-
+    routerinputDestroy(&ls->input, l);
     lineZeroState(ls, sizeof(*ls));
 }

@@ -112,7 +112,7 @@ void routerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
 {
     router_tstate_t *ts = tunnelGetState(t);
 
-    if (ts->resolve_domains)
+    if (ts->dns_policy.resolve)
     {
         if (routerDeferUntilPrevious(t, chain))
         {

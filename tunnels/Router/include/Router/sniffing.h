@@ -2,10 +2,11 @@
 
 #include "wwapi.h"
 
-typedef enum router_sniff_result_e
+typedef struct router_sniff_result_s
 {
-    kRouterSniffDone     = 0,
-    kRouterSniffNeedMore = 1
+    uint32_t pending_protocols;
+    bool     pending_domain;
+    bool     pending_upgrade;
 } router_sniff_result_t;
 
 enum

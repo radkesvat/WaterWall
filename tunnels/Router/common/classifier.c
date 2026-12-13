@@ -1,80 +1,84 @@
 #include "structure.h"
 
-#include "modules/line_mark/line_mark.h"
-#include "modules/network/network.h"
+#include "modules/attributes/attributes.h"
+#include "modules/protocol/protocol.h"
 
-static void routerClassifyPrepareGeositeHost(router_tstate_t *ts, router_match_ctx_t *mctx)
+// Before the first payload there are no observations. After that, a pending
+// detector matters only if it can still change this rule's result.
+static bool routerRuleNeedsPayload(const router_rule_t *rule, router_match_ctx_t *mctx,
+                                   const router_sniff_result_t *sniff)
 {
-    if (ts->geosite_lists_count == 0)
-    {
-        return;
-    }
+    if (sniff == NULL)
+        return rule->protocol.present || rule->attributes.present;
 
-    const address_context_t *dest = lineGetDestinationAddressContext(mctx->line);
-    routerGeositeHostCachePrepare(&mctx->geosite_host, (const uint8_t *) dest->domain, (uint32_t) dest->domain_len);
+    const bool pending_protocol = (rule->protocol.wanted_flags & sniff->pending_protocols) != 0;
+    const bool pending_upgrade  = rule->attributes.present && sniff->pending_upgrade;
+    if (! pending_protocol && ! pending_upgrade)
+        return false;
+
+    // Both fields are required. A failed Upgrade probe rules out the rule
+    // even if a protocol alternative still looks like a partial handshake.
+    if (rule->attributes.present && ! pending_upgrade && ! routerAttributesMatch(rule, mctx))
+        return false;
+
+    // Protocol values are alternatives. One confirmed value settles the field.
+    if (rule->protocol.present && ! routerProtocolMatch(rule, mctx))
+        return pending_protocol;
+    return pending_upgrade;
 }
 
-static router_match_t routerClassifyRules(router_tstate_t *ts, router_match_ctx_t *mctx, bool during_init)
+static router_match_t routerClassifyRules(router_tstate_t *ts, router_match_ctx_t *mctx,
+                                          const router_sniff_result_t *sniff)
 {
-    router_match_t match = {
-        .result            = kRouterClassifyDefault,
-        .eligible_networks = mctx->line_state->network_offer,
-    };
+    // A caller can reuse its context for another classification, even after a destination change.
+    mctx->geosite_host.ready = false;
+    mctx->source_geoip       = (router_geoip_cache_t) {0};
+    mctx->destination_geoip  = (router_geoip_cache_t) {0};
+    mctx->evaluation_failed  = false;
 
-    routerClassifyPrepareGeositeHost(ts, mctx);
-
-    for (uint32_t ri = 0; ri < ts->rules_count; ++ri)
+    for (uint32_t i = 0; i < ts->rules_count; ++i)
     {
-        router_rule_t *rule = &ts->rules[ri];
-
-        /* A later payload condition must not delay a conclusive earlier rule.
-         * Stop at the first rule requiring payload rather than treating absent
-         * sniff observations as a mismatch and incorrectly skipping that rule. */
-        if (during_init && (rule->protocol.present || rule->attributes.present))
+        const router_rule_t *rule = &ts->rules[i];
+        if (routerRuleNeedsPayload(rule, mctx, sniff))
         {
-            if (! routerNetworkMatch(rule, mctx) || ! routerLineMarkMatch(rule, mctx))
+            if (! routerRuleCanWaitForPayload(rule, mctx))
                 continue;
-            match.result = kRouterClassifyNeedMore;
-            return match;
+            return (router_match_t) {.result = kRouterClassifyNeedMore};
         }
 
         if (routerRuleMatches(rule, mctx))
         {
-            match.result            = kRouterClassifyTarget;
-            match.target            = rule->target_tunnel;
-            match.eligible_networks = mctx->eligible_networks;
-            return match;
+            return (router_match_t) {
+                .result            = kRouterClassifyTarget,
+                .target            = rule->target_tunnel,
+                .eligible_networks = mctx->eligible_networks,
+            };
         }
 
         if (UNLIKELY(mctx->evaluation_failed))
-        {
-            // stop at the first evaluation error: neither a later rule nor the default route may be selected
-            // on facts we could not establish
-            match.result = kRouterClassifyError;
-            match.target = NULL;
-            return match;
-        }
+            return (router_match_t) {.result = kRouterClassifyError};
     }
 
-    return match;
+    return (router_match_t) {
+        .result            = kRouterClassifyDefault,
+        .eligible_networks = mctx->line_state->network_offer,
+    };
 }
 
 router_match_t routerClassifyDuringInit(router_tstate_t *ts, router_match_ctx_t *mctx)
 {
-    /* Explicit domain sniffing also prepares the destination for the selected
-     * target. Preserve that work even when its rules use only known metadata. */
+    // Explicit domain sniffing also prepares the destination for the selected branch.
     if (ts->sniffing_modes != 0)
         return (router_match_t) {.result = kRouterClassifyNeedMore};
 
-    return routerClassifyRules(ts, mctx, true);
+    return routerClassifyRules(ts, mctx, NULL);
 }
 
-/* First matching rule wins; once payload inspection has completed, every rule
- * can be evaluated and exhausting the table selects the ordinary next path. */
 router_match_t routerClassify(router_tstate_t *ts, router_match_ctx_t *mctx)
 {
-    if (routerSniffRun(ts, mctx) == kRouterSniffNeedMore)
+    const router_sniff_result_t sniff = routerSniffRun(ts, mctx);
+    if (sniff.pending_domain)
         return (router_match_t) {.result = kRouterClassifyNeedMore};
 
-    return routerClassifyRules(ts, mctx, false);
+    return routerClassifyRules(ts, mctx, &sniff);
 }

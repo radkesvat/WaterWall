@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ReverseClient/reverseclient_handshake.h"
+#include "RouterInput/router_input.h"
+#include "domain_pattern.h"
 #include "wwapi.h"
 
 // A layer-4 selector on a borrowed line. Route targets share the chain for
@@ -30,27 +32,13 @@ enum sniffrouter_detection_e
     kSniffDetectionReverse = 1U << 2U
 };
 
-enum sniffrouter_domain_kind_e
-{
-    kSniffDomainExact,
-    kSniffDomainSuffix,
-    kSniffDomainAny
-};
-
-typedef struct sniffrouter_domain_s
-{
-    char                          *value; // lowercase, including the leading dot for a suffix
-    uint32_t                       length;
-    enum sniffrouter_domain_kind_e kind;
-} sniffrouter_domain_t;
-
 typedef struct sniffrouter_route_s
 {
-    node_t               *node;
-    tunnel_t             *tunnel;
-    sniffrouter_domain_t *domains;
-    uint32_t              domains_count;
-    uint8_t               detection;
+    node_t           *node;
+    tunnel_t         *tunnel;
+    domain_pattern_t *domains;
+    uint32_t          domains_count;
+    uint8_t           detection;
 } sniffrouter_route_t;
 
 typedef struct sniffrouter_match_s
@@ -71,8 +59,7 @@ typedef struct sniffrouter_tstate_s
 
 typedef struct sniffrouter_lstate_s
 {
-    buffer_queue_t datagrams; // UDP deliveries, including empty datagrams
-    sbuf_t        *pending;   // stream input or a private view spanning multiple datagrams
+    router_input_t input;
     wtimer_t      *sniff_timer;
     // The timer is disarmed before publishing the branch, so its callback
     // context and the selected target never need storage at the same time.
@@ -92,11 +79,8 @@ typedef struct sniffrouter_lstate_s
 
 enum
 {
-    kTunnelStateSize              = sizeof(sniffrouter_tstate_t),
-    kLineStateSize                = sizeof(sniffrouter_lstate_t),
-    kSniffRouterMaxReplayBytes    = 2U * 1024U * 1024U,
-    kSniffRouterMaxDatagramCharge = 4U * 1024U * 1024U,
-    kSniffRouterMaxDatagrams      = 1024U
+    kTunnelStateSize = sizeof(sniffrouter_tstate_t),
+    kLineStateSize   = sizeof(sniffrouter_lstate_t)
 };
 
 WW_EXPORT void         sniffrouterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);

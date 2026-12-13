@@ -7,15 +7,16 @@ bool routerGeoipTokenHasPrefix(const char *pattern)
     return stringStartsWithIgnoreCase(pattern + (pattern[0] == '!'), "geoip:");
 }
 
-static bool routerGeoipCodeParse(const char *pattern, router_geoip_code_t *out, const char *json_path)
+bool routerGeoipCodeParse(const char *pattern, router_geoip_code_t *out, const char *key)
 {
     const bool  negated = pattern[0] == '!';
     const char *token   = pattern + negated;
     if (stringLength(token) != 8U || ! stringStartsWithIgnoreCase(token, "geoip:") ||
         ! asciiIsAlpha((uint8_t) token[6]) || ! asciiIsAlpha((uint8_t) token[7]))
     {
-        LOGF("JSON Error: %s : \"%s\" is not a valid geoip:<ISO-3166-alpha-2> or !geoip:<ISO-3166-alpha-2> token",
-             json_path,
+        LOGF("JSON Error: Router->settings->rules[]->%s : \"%s\" is not a valid geoip:<ISO-3166-alpha-2> or "
+             "!geoip:<ISO-3166-alpha-2> token",
+             key,
              pattern);
         return false;
     }
@@ -25,51 +26,6 @@ static bool routerGeoipCodeParse(const char *pattern, router_geoip_code_t *out, 
     out->code[2] = '\0';
     out->negated = negated;
     return true;
-}
-
-bool routerGeoipCodesParse(const router_string_list_t *patterns, router_geoip_code_t **out_codes, uint32_t *out_count,
-                           const char *json_path)
-{
-    *out_codes = NULL;
-    *out_count = 0;
-
-    if (patterns->count == 0)
-    {
-        return true;
-    }
-
-    router_geoip_code_t *codes = memoryAllocateZero(sizeof(*codes) * (size_t) patterns->count);
-    uint32_t             count = 0;
-
-    for (uint32_t i = 0; i < patterns->count; ++i)
-    {
-        const char *pattern = patterns->items[i];
-        if (! routerGeoipTokenHasPrefix(pattern))
-        {
-            continue;
-        }
-
-        if (! routerGeoipCodeParse(pattern, &codes[count], json_path))
-        {
-            memoryFree(codes);
-            return false;
-        }
-        ++count;
-    }
-
-    *out_codes = codes;
-    *out_count = count;
-    return true;
-}
-
-void routerGeoipCodesDestroy(router_geoip_code_t **codes, uint32_t *count)
-{
-    if (*codes != NULL)
-    {
-        memoryFree(*codes);
-        *codes = NULL;
-    }
-    *count = 0;
 }
 
 bool routerRuleTableNeedsGeoip(const router_tstate_t *ts)
@@ -82,31 +38,6 @@ bool routerRuleTableNeedsGeoip(const router_tstate_t *ts)
             return true;
         }
     }
-    return false;
-}
-
-static bool routerGeoipContextToSockaddr(const address_context_t *ctx, sockaddr_u *addr)
-{
-    if (! addresscontextIsIpType(ctx))
-    {
-        return false;
-    }
-
-    *addr = (sockaddr_u) {0};
-    if (ctx->ip_address.type == IPADDR_TYPE_V4)
-    {
-        addr->sin.sin_family      = AF_INET;
-        addr->sin.sin_addr.s_addr = ctx->ip_address.u_addr.ip4.addr;
-        return true;
-    }
-
-    if (ctx->ip_address.type == IPADDR_TYPE_V6)
-    {
-        addr->sin6.sin6_family = AF_INET6;
-        memoryCopy(&addr->sin6.sin6_addr.s6_addr, &ctx->ip_address.u_addr.ip6, sizeof(addr->sin6.sin6_addr.s6_addr));
-        return true;
-    }
-
     return false;
 }
 
@@ -180,84 +111,70 @@ static bool routerGeoipReadIsoCode(MMDB_entry_s *entry, const char *map_name, ch
     return true;
 }
 
-static bool routerGeoipLookupCountry(router_tstate_t *ts, const address_context_t *ctx, char out_code[3],
-                                     bool *out_evaluation_failed)
+// A successful lookup can leave the country empty. Negative tokens may match
+// that result, but never a missing address or a database error.
+static bool routerGeoipLookupCountry(router_match_ctx_t *mctx, const ip_addr_t *ip, char country[3])
 {
-    if (UNLIKELY(ts == NULL || ! ts->geoip_db_opened))
+    if (UNLIKELY(mctx->router_state == NULL || ! mctx->router_state->geoip_db_opened))
     {
-        // startup refuses to run a geoip rule table without opening the database, so this is a lifecycle
-        // invariant violation and not something a peer address can provoke
+        // A table requiring GeoIP must have an open database, even for an absent address.
         LOGF("Router: GeoIP rule evaluated without an open MaxMind database");
         abortProgramNow(1);
     }
 
-    sockaddr_u addr = {0};
-    if (! routerGeoipContextToSockaddr(ctx, &addr))
-    {
+    // Only a supported IP can match a negative token.
+    if (ip == NULL || (ip->type != IPADDR_TYPE_V4 && ip->type != IPADDR_TYPE_V6))
         return false;
+
+    sockaddr_u addr = {0};
+    if (ip->type == IPADDR_TYPE_V4)
+    {
+        addr.sin.sin_family      = AF_INET;
+        addr.sin.sin_addr.s_addr = ip->u_addr.ip4.addr;
+    }
+    else
+    {
+        addr.sin6.sin6_family = AF_INET6;
+        memoryCopy(addr.sin6.sin6_addr.s6_addr, &ip->u_addr.ip6, sizeof(addr.sin6.sin6_addr.s6_addr));
     }
 
     int                  mmdb_error = MMDB_SUCCESS;
-    MMDB_lookup_result_s result     = MMDB_lookup_sockaddr(&ts->geoip_db, &addr.sa, &mmdb_error);
-
+    MMDB_lookup_result_s result     = MMDB_lookup_sockaddr(&mctx->router_state->geoip_db, &addr.sa, &mmdb_error);
     if (mmdb_error == MMDB_IPV6_LOOKUP_IN_IPV4_DATABASE_ERROR)
-    {
-        // An IPv6 address in an IPv4-only database has no country; negative tokens may still match.
-        return false;
-    }
+        return true;
 
     if (UNLIKELY(mmdb_error != MMDB_SUCCESS))
     {
         LOGE("Router: MaxMind IP lookup failed: %s", MMDB_strerror(mmdb_error));
-        *out_evaluation_failed = true;
+        mctx->evaluation_failed = true;
         return false;
     }
 
-    if (! result.found_entry)
+    if (result.found_entry && ! routerGeoipReadIsoCode(&result.entry, "country", country, &mctx->evaluation_failed) &&
+        ! mctx->evaluation_failed)
     {
-        return false;
+        discard routerGeoipReadIsoCode(&result.entry, "registered_country", country, &mctx->evaluation_failed);
     }
-
-    if (routerGeoipReadIsoCode(&result.entry, "country", out_code, out_evaluation_failed))
-    {
-        return true;
-    }
-
-    if (*out_evaluation_failed)
-    {
-        return false;
-    }
-
-    return routerGeoipReadIsoCode(&result.entry, "registered_country", out_code, out_evaluation_failed);
+    return ! mctx->evaluation_failed;
 }
 
-bool routerGeoipCodesMatch(router_tstate_t *ts, const address_context_t *ctx, const router_geoip_code_t *codes,
-                           uint32_t count, bool *out_evaluation_failed)
+bool routerGeoipCodesMatch(const router_match_ip_t *field, const ip_addr_t *ip, router_match_ctx_t *mctx,
+                           router_geoip_cache_t *cache)
 {
-    if (count == 0)
+    if (! cache->ready)
     {
-        return false;
+        if (! routerGeoipLookupCountry(mctx, ip, cache->country))
+            return false;
+        cache->ready = true;
     }
 
-    char       country_code[3] = {0};
-    const bool has_country     = routerGeoipLookupCountry(ts, ctx, country_code, out_evaluation_failed);
-    // Lookup checks the required-open-database invariant even for an absent address.
-    // Only an actual IP can match a negative token; lookup errors never become matches.
-    if (*out_evaluation_failed || ! addresscontextIsIpType(ctx) ||
-        (ctx->ip_address.type != IPADDR_TYPE_V4 && ctx->ip_address.type != IPADDR_TYPE_V6))
+    for (uint32_t i = 0; i < field->geoip_codes_count; ++i)
     {
-        return false;
-    }
-
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        const bool equal = has_country && codes[i].code[0] == country_code[0] && codes[i].code[1] == country_code[1];
-        if (equal != codes[i].negated)
-        {
+        const router_geoip_code_t *token = &field->geoip_codes[i];
+        const bool                 equal = token->code[0] == cache->country[0] && token->code[1] == cache->country[1];
+        if (equal != token->negated)
             return true;
-        }
     }
-
     return false;
 }
 

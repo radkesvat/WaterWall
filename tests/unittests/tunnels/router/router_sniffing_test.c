@@ -20,7 +20,6 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "generic_sniffer.h"
 #include "modules/attributes/attributes.h"
-#include "modules/destination_domain/destination_domain.h"
 #include "modules/destination_port/destination_port.h"
 #include "modules/password/password.h"
 #include "modules/protocol/protocol.h"
@@ -72,8 +71,7 @@ static cJSON *parseJsonObject(const char *text)
 
 static uint32_t makeClientHello(uint8_t *buf, const char *sni)
 {
-    uint8_t *cursor  = buf;
-    uint32_t sni_len = (uint32_t) stringLength(sni);
+    uint8_t *cursor = buf;
 
     *cursor++           = 0x16;
     *cursor++           = 0x03;
@@ -104,17 +102,21 @@ static uint32_t makeClientHello(uint8_t *buf, const char *sni)
     uint8_t *extensions_len = cursor;
     cursor += 2;
 
-    PUT_BE16(cursor, 0x0000);
-    cursor += 2;
-    PUT_BE16(cursor, (uint16_t) (2U + 3U + sni_len));
-    cursor += 2;
-    PUT_BE16(cursor, (uint16_t) (3U + sni_len));
-    cursor += 2;
-    *cursor++ = 0;
-    PUT_BE16(cursor, (uint16_t) sni_len);
-    cursor += 2;
-    memoryCopy(cursor, sni, sni_len);
-    cursor += sni_len;
+    if (sni != NULL)
+    {
+        const uint32_t sni_len = (uint32_t) stringLength(sni);
+        PUT_BE16(cursor, 0x0000);
+        cursor += 2;
+        PUT_BE16(cursor, (uint16_t) (2U + 3U + sni_len));
+        cursor += 2;
+        PUT_BE16(cursor, (uint16_t) (3U + sni_len));
+        cursor += 2;
+        *cursor++ = 0;
+        PUT_BE16(cursor, (uint16_t) sni_len);
+        cursor += 2;
+        memoryCopy(cursor, sni, sni_len);
+        cursor += sni_len;
+    }
 
     uint32_t ext_len  = (uint32_t) (cursor - extensions_len - 2);
     uint32_t body_len = (uint32_t) (cursor - body);
@@ -148,7 +150,8 @@ static void appendHttp2Wire(uint8_t **wire, size_t *wire_len, size_t *wire_cap, 
 }
 
 static uint32_t makeHttp2PriorKnowledgeRequests(uint8_t **out_wire, const char *first_domain, bool first_uses_host,
-                                                const char *second_authority, uint32_t *first_request_len)
+                                                const char *fallback_host, const char *second_authority,
+                                                uint32_t *first_request_len)
 {
     nghttp2_session_callbacks *callbacks = NULL;
     nghttp2_session           *client    = NULL;
@@ -167,23 +170,31 @@ static uint32_t makeHttp2PriorKnowledgeRequests(uint8_t **out_wire, const char *
          first_uses_host ? 4U : 10U,
          stringLength(first_domain),
          NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) "host",
+         (uint8_t *) fallback_host,
+         4,
+         fallback_host != NULL ? stringLength(fallback_host) : 0,
+         NGHTTP2_NV_FLAG_NONE},
     };
 
     uint8_t *wire     = NULL;
     size_t   wire_len = 0;
     size_t   wire_cap = 0;
 
-    for (unsigned int request = 0; request < (second_authority != NULL ? 2U : 1U); ++request)
+    for (unsigned int request = 0; request < 2U; ++request)
     {
         if (request == 1U)
         {
+            if (second_authority == NULL)
+                break;
             headers[3] = (nghttp2_nv) {(uint8_t *) ":authority",
                                        (uint8_t *) second_authority,
                                        10,
                                        stringLength(second_authority),
                                        NGHTTP2_NV_FLAG_NONE};
         }
-        int32_t stream_id = nghttp2_submit_request(client, NULL, headers, ARRAY_SIZE(headers), NULL, NULL);
+        const size_t count     = request == 0 && fallback_host != NULL ? ARRAY_SIZE(headers) : ARRAY_SIZE(headers) - 1;
+        int32_t      stream_id = nghttp2_submit_request(client, NULL, headers, count, NULL, NULL);
         require(stream_id > 0, "HTTP/2 request submit failed");
 
         while (true)
@@ -215,7 +226,7 @@ static uint32_t makeHttp2PriorKnowledgeRequests(uint8_t **out_wire, const char *
 
 static uint32_t makeHttp2PriorKnowledgeRequest(uint8_t **out_wire, const char *authority)
 {
-    return makeHttp2PriorKnowledgeRequests(out_wire, authority, false, NULL, NULL);
+    return makeHttp2PriorKnowledgeRequests(out_wire, authority, false, NULL, NULL, NULL);
 }
 #endif
 
@@ -263,75 +274,14 @@ static bool sniffingConfigFails(const char *json_text)
     return ! ok;
 }
 
-static router_rule_t parseDestinationDomainRule(const char *json_text, tunnel_t *target)
+static router_rule_t parseRule(const char *json_text, tunnel_t *target)
 {
-    router_rule_t rule = {0};
-    cJSON        *json = parseJsonObject(json_text);
-    require(routerDestinationDomainParse(&rule, json, 0) == kRouterFieldPresent, "destination-domain parse failed");
-    rule.target_tunnel = target;
+    router_rule_t rule  = {.target_tunnel = target};
+    cJSON        *json  = parseJsonObject(json_text);
+    uint32_t      count = 0;
+    require(routerRuleParseConditions(&rule, json, 0, &count) && count != 0, "Router rule parse failed");
     cJSON_Delete(json);
     return rule;
-}
-
-static router_rule_t parseAttributesRule(const char *json_text, tunnel_t *target)
-{
-    router_rule_t rule = {0};
-    cJSON        *json = parseJsonObject(json_text);
-    require(routerAttributesParse(&rule, json, 0) == kRouterFieldPresent, "attributes parse failed");
-    rule.target_tunnel = target;
-    cJSON_Delete(json);
-    return rule;
-}
-
-static router_rule_t parseProtocolRule(const char *json_text, tunnel_t *target)
-{
-    router_rule_t rule = {0};
-    cJSON        *json = parseJsonObject(json_text);
-    require(routerProtocolParse(&rule, json, 0) == kRouterFieldPresent, "protocol parse failed");
-    rule.target_tunnel = target;
-    cJSON_Delete(json);
-    return rule;
-}
-
-static router_rule_t parseSourcePortRule(const char *json_text, tunnel_t *target)
-{
-    router_rule_t rule = {0};
-    cJSON        *json = parseJsonObject(json_text);
-    require(routerSourcePortParse(&rule, json, 0) == kRouterFieldPresent, "source-port parse failed");
-    rule.target_tunnel = target;
-    cJSON_Delete(json);
-    return rule;
-}
-
-static router_rule_t parseDestinationPortRule(const char *json_text, tunnel_t *target)
-{
-    router_rule_t rule = {0};
-    cJSON        *json = parseJsonObject(json_text);
-    require(routerDestinationPortParse(&rule, json, 0) == kRouterFieldPresent, "destination-port parse failed");
-    rule.target_tunnel = target;
-    cJSON_Delete(json);
-    return rule;
-}
-
-static router_rule_t parseAuthenticatedIdentityRule(const char *json_text)
-{
-    router_rule_t        rule            = {0};
-    cJSON               *json            = parseJsonObject(json_text);
-    router_field_parse_t username_result = routerUsernameParse(&rule, json, 0);
-    router_field_parse_t password_result = routerPasswordParse(&rule, json, 0);
-
-    require(username_result != kRouterFieldError, "username parse failed");
-    require(password_result != kRouterFieldError, "password parse failed");
-    require(username_result == kRouterFieldPresent || password_result == kRouterFieldPresent,
-            "authenticated identity rule had no username or password");
-    cJSON_Delete(json);
-    return rule;
-}
-
-static void destroyAuthenticatedIdentityRule(router_rule_t *rule)
-{
-    routerUsernameDestroy(rule);
-    routerPasswordDestroy(rule);
 }
 
 static bool attributesConfigFails(const char *json_text)
@@ -798,7 +748,7 @@ static void testQuicHttp3AliasRoutesVector(void)
             "failed to set UDP destination IP for HTTP/3 vector test");
     ip_addr_t original_ip = line->routing_context.dest_ctx.ip_address;
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"basic.example\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"basic.example\"}", target);
     router_tstate_t ts   = {0};
     cJSON          *json = parseJsonObject("{\"sniffing\":[\"http3\"]}");
     require(routerLoadSniffing(&ts, json), "HTTP/3 sniffing alias config failed");
@@ -821,7 +771,7 @@ static void testQuicHttp3AliasRoutesVector(void)
     require(dest->domain_resolved, "IP-backed HTTP/3 sniffed domain was not marked resolved");
 
     memoryFree(vector);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -833,7 +783,7 @@ static void testQuicSniffingSkippedOnTcpVector(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.27", 443, IP_PROTO_TCP),
             "failed to set TCP destination IP for QUIC vector test");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"basic.example\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"basic.example\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffQuic};
 
     uint32_t vector_len = 0;
@@ -845,7 +795,7 @@ static void testQuicSniffingSkippedOnTcpVector(void)
     require(line->routing_context.dest_ctx.domain == NULL, "TCP QUIC vector sniffing stored a domain");
 
     memoryFree(vector);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -857,7 +807,7 @@ static void testQuicBadVectorFallsThrough(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.28", 443, IP_PROTO_UDP),
             "failed to set UDP destination IP for bad QUIC vector test");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"basic.example\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"basic.example\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffQuic};
 
     uint32_t vector_len = 0;
@@ -869,7 +819,7 @@ static void testQuicBadVectorFallsThrough(void)
     require(line->routing_context.dest_ctx.domain == NULL, "bad QUIC vector stored a domain");
 
     memoryFree(vector);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 #endif
@@ -880,11 +830,10 @@ static void testProtocolConfig(void)
     require(protocolConfigFails("{\"protocol\":\"quic\"}"), "unsupported protocol value was accepted");
     require(protocolConfigFails("{\"protocol\":[1]}"), "non-string protocol value was accepted");
 
-    router_rule_t rule =
-        parseProtocolRule("{\"protocol\":[\"HTTP1\",\"tls\",\"BitTorrent\"]}", (tunnel_t *) (uintptr_t) 0x71);
+    router_rule_t rule = parseRule("{\"protocol\":[\"HTTP1\",\"tls\",\"BitTorrent\"]}", (tunnel_t *) (uintptr_t) 0x71);
     uint32_t expected = kAddressContextProtocolHttp1 | kAddressContextProtocolTls | kAddressContextProtocolBittorrent;
     require(rule.protocol.wanted_flags == expected, "protocol parser did not build the expected flag mask");
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
 }
 
 static void testProtocolDescriptorTable(void)
@@ -930,7 +879,7 @@ static void testPortMatchers(void)
     line_t   *line          = testLineCreate();
 
     router_rule_t source_rule =
-        parseSourcePortRule("{\"source-port\":[80,443],\"source-port-range\":[1000,1002]}", source_target);
+        parseRule("{\"source-port\":[80,443],\"source-port-range\":[1000,1002]}", source_target);
     router_tstate_t ts = {0};
 
     addresscontextSetPort(&line->routing_context.src_ctx, 80);
@@ -949,14 +898,14 @@ static void testPortMatchers(void)
     expectMatch(
         "source port nonmatch route", classifyOneRule(&ts, &source_rule, line, NULL, 0), kRouterClassifyDefault, NULL);
 
-    routerSourcePortDestroy(&source_rule);
+    routerRuleDestroyConditions(&source_rule);
     testLineDestroy(line);
 
     tunnel_t *destination_target = (tunnel_t *) (uintptr_t) 0x82;
     line                         = testLineCreate();
 
-    router_rule_t destination_rule = parseDestinationPortRule(
-        "{\"destination-port\":[53,443],\"destination-port-range\":[8000,8002]}", destination_target);
+    router_rule_t destination_rule =
+        parseRule("{\"destination-port\":[53,443],\"destination-port-range\":[8000,8002]}", destination_target);
 
     addresscontextSetPort(&line->routing_context.dest_ctx, 53);
     expectMatch("destination exact port route",
@@ -976,7 +925,7 @@ static void testPortMatchers(void)
                 kRouterClassifyDefault,
                 NULL);
 
-    routerDestinationPortDestroy(&destination_rule);
+    routerRuleDestroyConditions(&destination_rule);
     testLineDestroy(line);
 }
 
@@ -1229,6 +1178,27 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
          -1,
          false,
          false},
+        {"another listener port cannot delay a server-first route",
+         "[{\"source-port\":443,\"protocol\":\"tls\"},{\"network\":\"tcp\"}]",
+         1,
+         false,
+         false},
+        {"a destination outside the range cannot delay a server-first route",
+         "[{\"destination-port-range\":[80,443],\"protocol\":\"http1\"},{\"network\":\"tcp\"}]",
+         1,
+         false,
+         false},
+        {"an application line skips a DNS-only payload rule",
+         "[{\"resolver-dns\":true,\"protocol\":\"tls\"},{\"network\":\"tcp\"}]",
+         1,
+         false,
+         false},
+        {"matching metadata keeps the earlier protocol rule eligible",
+         "[{\"destination-port\":53,\"source-port-range\":[0,80],\"resolver-dns\":false,\"protocol\":\"tls\"},"
+         "{\"network\":\"tcp\"}]",
+         -1,
+         false,
+         false},
         {"DNS metadata precedes TLS", "[{\"resolver-dns\":true},{\"protocol\":\"tls\"}]", 0, true, false},
         {"unmatched metadata precedes DNS",
          "[{\"network\":\"udp\"},{\"resolver-dns\":true},{\"protocol\":\"tls\"}]",
@@ -1301,13 +1271,12 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
                 "ordered Router initialized a branch at the wrong phase");
         if (cases[ci].selected >= 0)
         {
-            require(ls->route == kRouterRouteTarget && ls->target == ts->rules[cases[ci].selected].target_tunnel,
+            require(ls->selected == ts->rules[cases[ci].selected].target_tunnel,
                     "ordered metadata evaluation selected the wrong branch");
         }
         else
         {
-            require(ls->route == kRouterRouteUndecided && ls->target == NULL,
-                    "ordered Router skipped an earlier payload dependency");
+            require(ls->selected == NULL, "ordered Router skipped an earlier payload dependency");
         }
 
         if (cases[ci].sniff_domain)
@@ -1357,8 +1326,8 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     require(dest->detected_protocols == 0, "Router Init retained previous protocol observations");
     require(addresscontextDestinationIsPinned(dest), "Router Init erased the destination pin");
     require(addresscontextIsResolverDns(dest), "Router Init erased resolver DNS origin");
-    require(ls->route == kRouterRouteUndecided, "Router upstream init did not initialize line state");
-    require(ls->pending == NULL, "Router upstream init left pending payload state");
+    require(ls->selected == NULL, "Router upstream init did not initialize line state");
+    require(ls->input.pending == NULL, "Router upstream init left pending payload state");
     require(gRouterFallbackInitCalls == 0, "payload-dependent Router rule selection initialized a branch too early");
 
     testLineDestroy(line);
@@ -1384,10 +1353,8 @@ static void testRouterInitCommitsStaticRoute(void)
     router_tstate_t *ts = tunnelGetState(router);
     ts->rules           = memoryAllocateZero(sizeof(*ts->rules));
     require(ts->rules != NULL, "failed to allocate static Router rule");
-    ts->rules_count              = 1;
-    ts->rules[0].network.present = true;
-    ts->rules[0].network.wanted  = kRouterNetworkTcp;
-    ts->rules[0].target_tunnel   = target;
+    ts->rules_count = 1;
+    ts->rules[0]    = parseRule("{\"network\":\"tcp\"}", target);
 
     gRouterTargetInitCalls   = 0;
     gRouterFallbackInitCalls = 0;
@@ -1396,11 +1363,10 @@ static void testRouterInitCommitsStaticRoute(void)
     router_lstate_t *ls = lineGetState(line, router);
     require(gRouterTargetInitCalls == 1, "static Router target was not initialized during Init");
     require(gRouterFallbackInitCalls == 0, "static Router target fell through to the default branch");
-    require(ls->route == kRouterRouteTarget && ls->target == target,
-            "static Router route was not committed before the first payload");
+    require(ls->selected == target, "static Router route was not committed before the first payload");
 
     testLineDestroy(line);
-    memoryFree(ts->rules);
+    routerRuleTableDestroy(ts);
     tunnelDestroy(fallback);
     tunnelDestroy(target);
     tunnelDestroy(router);
@@ -1415,7 +1381,7 @@ static void testHttpSniffingMatchesDestinationDomain(void)
             "failed to set destination IP");
     ip_addr_t original_ip = line->routing_context.dest_ctx.ip_address;
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"api.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"api.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp1};
 
     const uint8_t request[] = "GET / HTTP/1.1\r\nHost: Api.Example.Test.:443\r\n\r\n";
@@ -1432,7 +1398,7 @@ static void testHttpSniffingMatchesDestinationDomain(void)
     require(dest->proto_tcp, "sniffed domain cleared destination protocol");
     require(dest->domain_resolved, "IP-backed sniffed domain was not marked resolved");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1444,7 +1410,7 @@ static void testTlsSniffingMatchesDestinationDomain(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "198.51.100.20", 443, IP_PROTO_TCP),
             "failed to set destination IP");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"*.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"*.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffTls};
 
     uint8_t  hello[256];
@@ -1454,9 +1420,50 @@ static void testTlsSniffingMatchesDestinationDomain(void)
 
     requireDomain(&line->routing_context.dest_ctx, "www.example.test");
     require(line->routing_context.dest_ctx.domain_resolved, "IP-backed TLS sniffed domain was not marked resolved");
+    require(line->routing_context.dest_ctx.detected_protocols == 0, "SNI-only sniff set an unrequested TLS bit");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
+}
+
+static void testTlsProtocolWithoutUsableSni(void)
+{
+    tunnel_t       *target = (tunnel_t *) (uintptr_t) 0x20;
+    router_rule_t   rule   = parseRule("{\"protocol\":\"tls\"}", target);
+    router_tstate_t ts     = {.sniffing_modes = kRouterSniffTls, .needed_protocols = kAddressContextProtocolTls};
+
+    // Both an absent extension and a name that normalizes to empty still identify TLS.
+    const char *names[] = {NULL, "."};
+    for (size_t i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        uint8_t        hello[256];
+        const uint32_t len  = makeClientHello(hello, names[i]);
+        line_t        *line = testLineCreate();
+        expectMatch("TLS protocol without a usable SNI",
+                    classifyOneRule(&ts, &rule, line, hello, len),
+                    kRouterClassifyTarget,
+                    target);
+        require(line->routing_context.dest_ctx.domain == NULL, "empty TLS name became a destination domain");
+        testLineDestroy(line);
+
+        uint8_t        scratch[kGenericSnifferMaxWindowBytes];
+        const uint8_t *host     = NULL;
+        uint32_t       host_len = 0;
+        require(genericsnifferSniffTlsClientHelloSni(hello, len, scratch, &host, &host_len) == kGenericSnifferMissing,
+                "SNI-only probe matched a ClientHello without a usable name");
+    }
+
+    line_t *line = testLineCreate();
+    addresscontextDomainSetByString(&line->routing_context.dest_ctx, "supplied.example.test");
+    uint8_t        hello[256];
+    const uint32_t len = makeClientHello(hello, "other.example.test");
+    expectMatch("known domain keeps TLS protocol detection",
+                classifyOneRule(&ts, &rule, line, hello, len),
+                kRouterClassifyTarget,
+                target);
+    requireDomain(&line->routing_context.dest_ctx, "supplied.example.test");
+    testLineDestroy(line);
+    routerRuleDestroyConditions(&rule);
 }
 
 static void testTlsSniffingAcrossRecords(void)
@@ -1491,9 +1498,8 @@ static void testTlsSniffingAcrossRecords(void)
         require(
             addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "198.51.100.20", 443, IP_PROTO_TCP),
             "failed to set fragmented TLS destination IP");
-        router_rule_t rule = parseDestinationDomainRule("{\"destination-domain\":\"fragment.example.test\"}", target);
-        rule.protocol.present      = true;
-        rule.protocol.wanted_flags = kAddressContextProtocolTls;
+        router_rule_t rule =
+            parseRule("{\"destination-domain\":\"fragment.example.test\",\"protocol\":\"tls\"}", target);
         router_tstate_t ts = {.sniffing_modes = kRouterSniffTls, .needed_protocols = kAddressContextProtocolTls};
 
         for (uint32_t available = 0; available < fragmented_len; ++available)
@@ -1512,18 +1518,18 @@ static void testTlsSniffingAcrossRecords(void)
         requireDomain(&line->routing_context.dest_ctx, "fragment.example.test");
         require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolTls) != 0,
                 "fragmented TLS protocol was not detected");
-        routerDestinationDomainDestroy(&rule);
+        routerRuleDestroyConditions(&rule);
         testLineDestroy(line);
 
         // A complete coalesced delivery must make the same routing decision.
         line = testLineCreate();
-        rule = parseDestinationDomainRule("{\"destination-domain\":\"fragment.example.test\"}", target);
+        rule = parseRule("{\"destination-domain\":\"fragment.example.test\"}", target);
         expectMatch("coalesced fragmented TLS route",
                     classifyOneRule(&ts, &rule, line, fragmented, fragmented_len),
                     kRouterClassifyTarget,
                     target);
         requireDomain(&line->routing_context.dest_ctx, "fragment.example.test");
-        routerDestinationDomainDestroy(&rule);
+        routerRuleDestroyConditions(&rule);
         testLineDestroy(line);
 
         // An interposed record of another content type cannot continue a ClientHello.
@@ -1558,7 +1564,7 @@ static void testHttp2FirstRequestDomain(void)
         uint8_t *wire              = NULL;
         uint32_t first_request_len = 0;
         uint32_t wire_len          = makeHttp2PriorKnowledgeRequests(
-            &wire, "first.example.test", first_uses_host != 0, "second.example.test", &first_request_len);
+            &wire, "first.example.test", first_uses_host != 0, NULL, "second.example.test", &first_request_len);
         require(wire_len > first_request_len, "HTTP/2 fixture omitted the second request");
         const uint32_t lengths[] = {first_request_len, wire_len};
         for (size_t i = 0; i < ARRAY_SIZE(lengths); ++i)
@@ -1567,16 +1573,36 @@ static void testHttp2FirstRequestDomain(void)
             require(addresscontextSetIpAddressPortProtocol(
                         &line->routing_context.dest_ctx, "203.0.113.22", 80, IP_PROTO_TCP),
                     "failed to set HTTP/2 first-request destination IP");
-            router_rule_t rule = parseDestinationDomainRule("{\"destination-domain\":\"first.example.test\"}", target);
+            router_rule_t   rule = parseRule("{\"destination-domain\":\"first.example.test\"}", target);
             router_tstate_t ts = {.sniffing_modes = kRouterSniffHttp2};
             expectMatch("HTTP/2 first request domain",
                         classifyOneRule(&ts, &rule, line, wire, lengths[i]),
                         kRouterClassifyTarget,
                         target);
             requireDomain(&line->routing_context.dest_ctx, "first.example.test");
-            routerDestinationDomainDestroy(&rule);
+            routerRuleDestroyConditions(&rule);
             testLineDestroy(line);
         }
+        free(wire);
+    }
+}
+
+static void testHttp2AuthorityPrecedence(void)
+{
+    const char *const names[] = {"first.example.test", "."};
+    for (size_t i = 0; i < ARRAY_SIZE(names); ++i)
+    {
+        uint8_t       *wire   = NULL;
+        const uint32_t length = makeHttp2PriorKnowledgeRequests(&wire, names[i], false, "fallback.test", NULL, NULL);
+        uint8_t        host[UINT8_MAX + 1U];
+        uint32_t       host_len         = 0;
+        generic_sniffer_result_t result = routerHttp2SniffDomain(wire, length, host, sizeof(host), &host_len);
+        if (i == 0)
+            require(result == kGenericSnifferFound && stringCompare((const char *) host, names[i]) == 0,
+                    "HTTP/2 Host overrode the request authority");
+        else
+            require(result == kGenericSnifferMissing && host_len == 0 && host[0] == 0,
+                    "HTTP/2 Host replaced a present but unusable authority");
         free(wire);
     }
 }
@@ -1602,7 +1628,7 @@ static void testHttp2MalformedPayloadFallsThrough(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.21", 443, IP_PROTO_TCP),
             "failed to set malformed HTTP/2 destination IP");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"h2.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"h2.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp2};
 
     const uint8_t payload[] = "NOT HTTP/2\r\n\r\n";
@@ -1612,7 +1638,7 @@ static void testHttp2MalformedPayloadFallsThrough(void)
                 NULL);
     require(line->routing_context.dest_ctx.domain == NULL, "malformed HTTP/2 payload stored a domain");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1625,7 +1651,7 @@ static void testHttp2SniffingMatchesDestinationDomain(void)
             "failed to set HTTP/2 destination IP");
     ip_addr_t original_ip = line->routing_context.dest_ctx.ip_address;
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"h2.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"h2.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp2};
 
     uint8_t *request     = NULL;
@@ -1644,7 +1670,7 @@ static void testHttp2SniffingMatchesDestinationDomain(void)
     require(dest->domain_resolved, "IP-backed HTTP/2 sniffed domain was not marked resolved");
 
     free(request);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1656,7 +1682,7 @@ static void testHttp2SniffingSkippedOnUdpLines(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.23", 443, IP_PROTO_UDP),
             "failed to set UDP destination IP for HTTP/2 sniffing test");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"udp-h2.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"udp-h2.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp2};
 
     uint8_t *request     = NULL;
@@ -1668,7 +1694,7 @@ static void testHttp2SniffingSkippedOnUdpLines(void)
     require(line->routing_context.dest_ctx.domain == NULL, "UDP HTTP/2 sniffing stored a domain");
 
     free(request);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1683,7 +1709,7 @@ static void testHttpAliasRoutesHttp1AndHttp2(void)
     require(ts.sniffing_modes == (kRouterSniffHttp1 | kRouterSniffHttp2),
             "http sniffing alias included an unexpected sniffing mode");
 
-    router_rule_t rule = parseDestinationDomainRule("{\"destination-domain\":\"alias.example.test\"}", target);
+    router_rule_t rule = parseRule("{\"destination-domain\":\"alias.example.test\"}", target);
 
     line_t *line = testLineCreate();
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.24", 80, IP_PROTO_TCP),
@@ -1708,7 +1734,7 @@ static void testHttpAliasRoutesHttp1AndHttp2(void)
     requireDomain(&line->routing_context.dest_ctx, "alias.example.test");
 
     free(h2_request);
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 #endif
@@ -1718,7 +1744,7 @@ static void testProtocolHttp1MatchesOnlyHttp1(void)
     tunnel_t *target = (tunnel_t *) (uintptr_t) 0x72;
 
     line_t         *line = testLineCreate();
-    router_rule_t   rule = parseProtocolRule("{\"protocol\":\"http1\"}", target);
+    router_rule_t   rule = parseRule("{\"protocol\":\"http1\"}", target);
     router_tstate_t ts   = {.needed_protocols = rule.protocol.wanted_flags};
 
     const uint8_t request[] = "GET / HTTP/1.1\r\nHost: protocol.example.test\r\n\r\n";
@@ -1740,8 +1766,61 @@ static void testProtocolHttp1MatchesOnlyHttp1(void)
     require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolHttp1) == 0,
             "HTTP/2 preface set the HTTP/1 protocol bit");
 
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
+}
+
+static void testHttp1CombinedInspection(void)
+{
+    // Both headers are already present before the final CRLF. Only the method may settle early.
+    const uint8_t      request[] = "PROPFIND / HTTP/1.1\r\nUpGrAdE: websocket\r\nHost: route.test.:80\r\n\r\n";
+    line_t            *line      = testLineCreate();
+    address_context_t *dest      = lineGetDestinationAddressContext(line);
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+    router_lstate_t ls;
+    routerLinestateInitialize(&ls, dest);
+    router_tstate_t ts = {
+        .sniffing_modes               = kRouterSniffHttp1,
+        .needed_protocols             = kAddressContextProtocolHttp1,
+        .needs_http_upgrade_attribute = true,
+    };
+    router_match_ctx_t ctx = {.router_state = &ts, .line = line, .line_state = &ls, .payload = request};
+    for (uint32_t n = 0; n < sizeof(request) - 1U; ++n)
+    {
+        ctx.payload_len                             = n;
+        const router_sniff_result_t result          = routerSniffRun(&ts, &ctx);
+        const bool                  method_complete = n >= sizeof("PROPFIND ") - 1U;
+        require(result.pending_protocols == (method_complete ? 0U : kAddressContextProtocolHttp1) &&
+                    dest->detected_protocols == (method_complete ? kAddressContextProtocolHttp1 : 0U),
+                "HTTP method and header completion were conflated");
+        require(result.pending_domain && result.pending_upgrade && dest->domain == NULL && ls.sniffed_attributes == 0,
+                "HTTP facts escaped an incomplete header block");
+    }
+
+    ctx.payload_len                    = sizeof(request) - 1U;
+    const router_sniff_result_t result = routerSniffRun(&ts, &ctx);
+    require(! result.pending_domain && ! result.pending_upgrade && result.pending_protocols == 0 &&
+                ls.sniffed_attributes == kRouterAttributeHttpUpgradePresent,
+            "completed HTTP headers lost Upgrade");
+    requireDomain(dest, "route.test");
+    testLineDestroy(line);
+
+    const unsigned          headers   = kGenericSnifferHttp1Host | kGenericSnifferHttp1Upgrade;
+    const uint8_t           preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    generic_sniffer_http1_t http      = genericsnifferInspectHttp1(preface, 3, headers);
+    require(http.method == kGenericSnifferMissing && http.host_result == kGenericSnifferNeedMore &&
+                http.upgrade == kGenericSnifferNeedMore,
+            "partial PRI confused the HTTP protocol and header probes");
+    http = genericsnifferInspectHttp1(preface, sizeof(preface) - 1U, headers);
+    require(http.method == kGenericSnifferMissing && http.host_result == kGenericSnifferMissing &&
+                http.upgrade == kGenericSnifferMissing,
+            "HTTP/2 preface yielded HTTP/1 facts");
+
+    const uint8_t duplicate[] = "GET / HTTP/1.1\nHost: .\nHost: second.test\nUpgrade:\n\n";
+    http                      = genericsnifferInspectHttp1(duplicate, sizeof(duplicate) - 1U, headers);
+    require(http.host_result == kGenericSnifferMissing && http.host == NULL && http.host_len == 0 &&
+                http.upgrade == kGenericSnifferFound,
+            "an unusable first Host hid Upgrade or allowed a second Host");
 }
 
 static void testProtocolBittorrentMatches(void)
@@ -1749,7 +1828,7 @@ static void testProtocolBittorrentMatches(void)
     tunnel_t *target = (tunnel_t *) (uintptr_t) 0x73;
 
     line_t         *line = testLineCreate();
-    router_rule_t   rule = parseProtocolRule("{\"protocol\":\"bittorrent\"}", target);
+    router_rule_t   rule = parseRule("{\"protocol\":\"bittorrent\"}", target);
     router_tstate_t ts   = {.needed_protocols = rule.protocol.wanted_flags};
 
     const uint8_t payload[] = {
@@ -1763,7 +1842,7 @@ static void testProtocolBittorrentMatches(void)
     require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolBittorrent) != 0,
             "BitTorrent protocol bit was not set");
 
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1772,7 +1851,7 @@ static void testProtocolBittorrentNeedMore(void)
     tunnel_t *target = (tunnel_t *) (uintptr_t) 0x74;
 
     line_t         *line = testLineCreate();
-    router_rule_t   rule = parseProtocolRule("{\"protocol\":\"bittorrent\"}", target);
+    router_rule_t   rule = parseRule("{\"protocol\":\"bittorrent\"}", target);
     router_tstate_t ts   = {.needed_protocols = rule.protocol.wanted_flags};
 
     const uint8_t partial[] = {19, 'B', 'i', 't'};
@@ -1783,7 +1862,7 @@ static void testProtocolBittorrentNeedMore(void)
     require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolBittorrent) == 0,
             "partial BitTorrent prefix set the protocol bit too early");
 
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1792,7 +1871,7 @@ static void testProtocolNonMatchFallsThrough(void)
     tunnel_t *target = (tunnel_t *) (uintptr_t) 0x75;
 
     line_t         *line = testLineCreate();
-    router_rule_t   rule = parseProtocolRule("{\"protocol\":\"bittorrent\"}", target);
+    router_rule_t   rule = parseRule("{\"protocol\":\"bittorrent\"}", target);
     router_tstate_t ts   = {.needed_protocols = rule.protocol.wanted_flags};
 
     const uint8_t payload[] = "GET / HTTP/1.1\r\nHost: other.example.test\r\n\r\n";
@@ -1803,7 +1882,7 @@ static void testProtocolNonMatchFallsThrough(void)
     require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolBittorrent) == 0,
             "nonmatching payload set the BitTorrent protocol bit");
 
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1812,7 +1891,7 @@ static void testProtocolOrMatchesTls(void)
     tunnel_t *target = (tunnel_t *) (uintptr_t) 0x76;
 
     line_t         *line = testLineCreate();
-    router_rule_t   rule = parseProtocolRule("{\"protocol\":[\"bittorrent\",\"tls\"]}", target);
+    router_rule_t   rule = parseRule("{\"protocol\":[\"bittorrent\",\"tls\"]}", target);
     router_tstate_t ts   = {.needed_protocols = rule.protocol.wanted_flags};
 
     uint8_t  hello[256];
@@ -1822,7 +1901,7 @@ static void testProtocolOrMatchesTls(void)
     require((line->routing_context.dest_ctx.detected_protocols & kAddressContextProtocolTls) != 0,
             "TLS protocol bit was not set");
 
-    routerProtocolDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1834,7 +1913,7 @@ static void testNeedMoreAndWindowLimit(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.30", 80, IP_PROTO_TCP),
             "failed to set destination IP");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"api.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"api.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp1 | kRouterSniffTls};
 
     const uint8_t partial_http[] = "GET / HTTP/1.1\r\nHo";
@@ -1878,7 +1957,7 @@ static void testNeedMoreAndWindowLimit(void)
                 kRouterClassifyDefault,
                 NULL);
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1890,7 +1969,7 @@ static void testSniffingDisabledDoesNotMatchIpOnlyDestination(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.40", 80, IP_PROTO_TCP),
             "failed to set destination IP");
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"api.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"api.example.test\"}", target);
     router_tstate_t ts   = {0};
 
     const uint8_t request[] = "GET / HTTP/1.1\r\nHost: api.example.test\r\n\r\n";
@@ -1900,7 +1979,7 @@ static void testSniffingDisabledDoesNotMatchIpOnlyDestination(void)
                 NULL);
     require(line->routing_context.dest_ctx.domain == NULL, "disabled sniffing stored a domain");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1912,7 +1991,7 @@ static void testDomainOnlyDestinationIsNotSniffedByDefault(void)
     addresscontextDomainSetByString(&line->routing_context.dest_ctx, "old.example.test");
     addresscontextSetPort(&line->routing_context.dest_ctx, 443);
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"new.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"new.example.test\"}", target);
     router_tstate_t ts   = {.sniffing_modes = kRouterSniffHttp1};
 
     const uint8_t request[] = "GET / HTTP/1.1\r\nHost: new.example.test\r\n\r\n";
@@ -1927,7 +2006,7 @@ static void testDomainOnlyDestinationIsNotSniffedByDefault(void)
     require(! dest->domain_resolved, "domain-only destination was marked resolved without an IP");
     require(dest->port == 443, "domain-only destination changed port");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -1939,7 +2018,7 @@ static void testDomainOnlyDestinationCanOptIntoSniffing(void)
     addresscontextDomainSetByString(&line->routing_context.dest_ctx, "old.example.test");
     addresscontextSetPort(&line->routing_context.dest_ctx, 443);
 
-    router_rule_t   rule = parseDestinationDomainRule("{\"destination-domain\":\"new.example.test\"}", target);
+    router_rule_t   rule = parseRule("{\"destination-domain\":\"new.example.test\"}", target);
     router_tstate_t ts   = {
           .sniffing_modes                           = kRouterSniffHttp1,
           .sniff_even_if_domain_is_already_provided = true,
@@ -1957,7 +2036,7 @@ static void testDomainOnlyDestinationCanOptIntoSniffing(void)
     require(! dest->domain_resolved, "domain-only opt-in destination was marked resolved without an IP");
     require(dest->port == 443, "domain-only opt-in sniffed domain changed destination port");
 
-    routerDestinationDomainDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -2052,7 +2131,7 @@ static void testHttpUpgradeAttributeMatches(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.90", 80, IP_PROTO_TCP),
             "failed to set upgrade destination IP");
 
-    router_rule_t   rule = parseAttributesRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
+    router_rule_t   rule = parseRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
     router_tstate_t ts   = {
           .sniffing_modes               = kRouterSniffHttp1,
           .needs_http_upgrade_attribute = true,
@@ -2072,7 +2151,7 @@ static void testHttpUpgradeAttributeMatches(void)
     require((line_state.sniffed_attributes & kRouterAttributeHttpUpgradePresent) != 0,
             "HTTP Upgrade header did not set the line-state attribute bit");
 
-    routerAttributesDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -2084,7 +2163,7 @@ static void testHttpUpgradeAttributeMissingDoesNotMatch(void)
     require(addresscontextSetIpAddressPortProtocol(&line->routing_context.dest_ctx, "203.0.113.91", 80, IP_PROTO_TCP),
             "failed to set no-upgrade destination IP");
 
-    router_rule_t   rule = parseAttributesRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
+    router_rule_t   rule = parseRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
     router_tstate_t ts   = {
           .sniffing_modes               = kRouterSniffHttp1,
           .needs_http_upgrade_attribute = true,
@@ -2103,7 +2182,7 @@ static void testHttpUpgradeAttributeMissingDoesNotMatch(void)
     require((line_state.sniffed_attributes & kRouterAttributeHttpUpgradePresent) == 0,
             "HTTP Upgrade attribute bit was set without an Upgrade header");
 
-    routerAttributesDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -2115,7 +2194,7 @@ static void testHttpUpgradeAttributeSniffsWhenDestinationDomainExists(void)
     addresscontextDomainSetByString(&line->routing_context.dest_ctx, "old.example.test");
     addresscontextSetPort(&line->routing_context.dest_ctx, 80);
 
-    router_rule_t   rule = parseAttributesRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
+    router_rule_t   rule = parseRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
     router_tstate_t ts   = {
           .sniffing_modes               = kRouterSniffHttp1,
           .needs_http_upgrade_attribute = true,
@@ -2135,7 +2214,7 @@ static void testHttpUpgradeAttributeSniffsWhenDestinationDomainExists(void)
             "HTTP Upgrade attribute bit was not set when destination domain already existed");
     requireDomain(&line->routing_context.dest_ctx, "old.example.test");
 
-    routerAttributesDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
     testLineDestroy(line);
 }
 
@@ -2147,7 +2226,7 @@ static void testHttpUpgradeAttributeNeedMore(void)
     addresscontextDomainSetByString(&line->routing_context.dest_ctx, "old.example.test");
     addresscontextSetPort(&line->routing_context.dest_ctx, 80);
 
-    router_rule_t   rule = parseAttributesRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
+    router_rule_t   rule = parseRule("{\"attributes\":[\"http_upgrade_present\"]}", target);
     router_tstate_t ts   = {
           .sniffing_modes               = kRouterSniffHttp1,
           .needs_http_upgrade_attribute = true,
@@ -2163,22 +2242,74 @@ static void testHttpUpgradeAttributeNeedMore(void)
     require((line_state.sniffed_attributes & kRouterAttributeHttpUpgradePresent) == 0,
             "partial HTTP Upgrade header set the attribute bit too early");
 
-    routerAttributesDestroy(&rule);
+    routerRuleDestroyConditions(&rule);
+    testLineDestroy(line);
+}
+
+static void testPendingHttpUpgradeOnlyDelaysEligibleRules(void)
+{
+    tunnel_t     *target  = (tunnel_t *) (uintptr_t) 0x94;
+    router_rule_t rules[] = {
+        parseRule("{\"network\":\"udp\",\"attributes\":[\"http_upgrade_present\"]}", NULL),
+        parseRule("{\"protocol\":\"http1\"}", target),
+        parseRule("{\"network\":\"tcp\",\"attributes\":[\"http_upgrade_present\"]}", NULL),
+    };
+    router_tstate_t ts = {
+        .rules                        = rules,
+        .rules_count                  = ARRAY_SIZE(rules),
+        .sniffing_modes               = kRouterSniffHttp1,
+        .needed_protocols             = kAddressContextProtocolHttp1,
+        .needs_http_upgrade_attribute = true,
+    };
+
+    line_t            *line = testLineCreate();
+    address_context_t *dest = lineGetDestinationAddressContext(line);
+    addresscontextDomainSetByString(dest, "supplied.example.test");
+    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+    router_lstate_t ls;
+    routerLinestateInitialize(&ls, dest);
+    const uint8_t      partial[] = "GET / HTTP/1.1\r\nUpgr";
+    router_match_ctx_t mctx      = {
+             .router_state = &ts,
+             .line         = line,
+             .line_state   = &ls,
+             .payload      = partial,
+             .payload_len  = sizeof(partial) - 1U,
+    };
+
+    expectMatch("unrelated Upgrade probes do not delay an HTTP protocol match",
+                routerClassify(&ts, &mctx),
+                kRouterClassifyTarget,
+                target);
+    require(dest->detected_protocols == kAddressContextProtocolHttp1, "partial HTTP request lost its protocol flag");
+
+    ts.sniff_even_if_domain_is_already_provided = true;
+    expectMatch("explicit domain inspection still needs the headers",
+                routerClassify(&ts, &mctx),
+                kRouterClassifyNeedMore,
+                NULL);
+
+    for (size_t i = 0; i < ARRAY_SIZE(rules); ++i)
+        routerRuleDestroyConditions(&rules[i]);
     testLineDestroy(line);
 }
 
 static void testAuthenticatedIdentityMatchesCredentialMarkers(void)
 {
     line_t            *line = testLineCreate();
-    router_match_ctx_t mctx = {.line = line};
+    router_lstate_t    ls;
+    routerLinestateInitialize(&ls, lineGetDestinationAddressContext(line));
+    router_match_ctx_t mctx = {.line = line, .line_state = &ls};
     user_handle_t      vless_handle;
 
-    router_rule_t username_rule = parseAuthenticatedIdentityRule("{\"username\":\"vless-user\"}");
-    router_rule_t password_rule = parseAuthenticatedIdentityRule("{\"password\":\"trojan-password\"}");
-    router_rule_t pair_rule =
-        parseAuthenticatedIdentityRule("{\"username\":\"vless-user\",\"password\":\"vless-password\"}");
-    router_rule_t crossed_rule =
-        parseAuthenticatedIdentityRule("{\"username\":\"vless-user\",\"password\":\"trojan-password\"}");
+    router_rule_t username_rule = parseRule("{\"username\":\"vless-user\"}", NULL);
+    router_rule_t password_rule = parseRule("{\"password\":\"trojan-password\"}", NULL);
+    router_rule_t pair_rule     = parseRule("{\"username\":\"vless-user\",\"password\":\"vless-password\"}", NULL);
+    router_rule_t crossed_rule  = parseRule("{\"username\":\"vless-user\",\"password\":\"trojan-password\"}", NULL);
+    router_rule_t list_pair =
+        parseRule("{\"username\":[\"absent\",\"trojan-user\"],\"password\":[\"absent\",\"trojan-password\"]}", NULL);
+    router_rule_t list_crossed =
+        parseRule("{\"username\":[\"absent\",\"trojan-user\"],\"password\":[\"absent\",\"vless-password\"]}", NULL);
 
     userHandleSet(&vless_handle, 7, 42);
     lineAddUser(line, &vless_handle, "vless-user", "vless-password");
@@ -2190,11 +2321,15 @@ static void testAuthenticatedIdentityMatchesCredentialMarkers(void)
     require(routerPasswordMatch(&pair_rule, &mctx), "Router password pair check did not match one marker");
     require(! routerUsernameMatch(&crossed_rule, &mctx), "Router username match crossed stacked credential markers");
     require(! routerPasswordMatch(&crossed_rule, &mctx), "Router password match crossed stacked credential markers");
+    require(routerRuleMatches(&list_pair, &mctx), "Router ignored a matching pair after the first list entries");
+    require(! routerRuleMatches(&list_crossed, &mctx), "Router accepted a pair from different credential markers");
 
-    destroyAuthenticatedIdentityRule(&crossed_rule);
-    destroyAuthenticatedIdentityRule(&pair_rule);
-    destroyAuthenticatedIdentityRule(&password_rule);
-    destroyAuthenticatedIdentityRule(&username_rule);
+    routerRuleDestroyConditions(&list_crossed);
+    routerRuleDestroyConditions(&list_pair);
+    routerRuleDestroyConditions(&crossed_rule);
+    routerRuleDestroyConditions(&pair_rule);
+    routerRuleDestroyConditions(&password_rule);
+    routerRuleDestroyConditions(&username_rule);
     testLineDestroy(line);
 }
 
@@ -2222,9 +2357,11 @@ int main(void)
     testRouterInitCommitsStaticRoute();
     testHttpSniffingMatchesDestinationDomain();
     testTlsSniffingMatchesDestinationDomain();
+    testTlsProtocolWithoutUsableSni();
     testTlsSniffingAcrossRecords();
 #ifdef ROUTER_ENABLE_HTTP2_SNIFFING
     testHttp2FirstRequestDomain();
+    testHttp2AuthorityPrecedence();
     testHttp2PartialPrefaceNeedsMore();
     testHttp2MalformedPayloadFallsThrough();
     testHttp2SniffingMatchesDestinationDomain();
@@ -2232,6 +2369,7 @@ int main(void)
     testHttpAliasRoutesHttp1AndHttp2();
 #endif
     testProtocolHttp1MatchesOnlyHttp1();
+    testHttp1CombinedInspection();
     testProtocolBittorrentMatches();
     testProtocolBittorrentNeedMore();
     testProtocolNonMatchFallsThrough();
@@ -2247,6 +2385,7 @@ int main(void)
     testHttpUpgradeAttributeMissingDoesNotMatch();
     testHttpUpgradeAttributeSniffsWhenDestinationDomainExists();
     testHttpUpgradeAttributeNeedMore();
+    testPendingHttpUpgradeOnlyDelaysEligibleRules();
     testAuthenticatedIdentityMatchesCredentialMarkers();
     return 0;
 }

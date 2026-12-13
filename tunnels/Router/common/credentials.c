@@ -1,44 +1,31 @@
 #include "structure.h"
 
+static bool routerCredentialMatches(const router_string_list_t *values, const char *actual)
+{
+    if (actual == NULL)
+        return false;
+
+    for (uint32_t i = 0; i < values->count; ++i)
+    {
+        if (stringCompare(values->items[i], actual) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool routerAuthenticatedCredentialsMatch(const router_rule_t *rule, const line_t *line)
 {
-    bool need_username = rule->username.present;
-    bool need_password = rule->password.present;
-
-    if (need_username && need_password)
+    // Match all requested fields on one marker, starting with the most recent.
+    for (uint8_t i = lineGetUserAuthCount(line); i > 0; --i)
     {
-        for (uint32_t ui = 0; ui < rule->username.values.count; ++ui)
-        {
-            for (uint32_t pi = 0; pi < rule->password.values.count; ++pi)
-            {
-                if (lineHasAuthenticatedCredentials(line, rule->username.values.items[ui],
-                                                    rule->password.values.items[pi]))
-                {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    if (need_username)
-    {
-        for (uint32_t i = 0; i < rule->username.values.count; ++i)
-        {
-            if (lineHasAuthenticatedUsername(line, rule->username.values.items[i]))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    for (uint32_t i = 0; i < rule->password.values.count; ++i)
-    {
-        if (lineHasAuthenticatedPassword(line, rule->password.values.items[i]))
-        {
-            return true;
-        }
+        const line_user_auth_t *entry = lineGetUserAuthAt(line, i - 1U);
+        if (! entry->has_credentials)
+            continue;
+        if (rule->username.present && ! routerCredentialMatches(&rule->username.values, entry->credentials.username))
+            continue;
+        if (rule->password.present && ! routerCredentialMatches(&rule->password.values, entry->credentials.password))
+            continue;
+        return true;
     }
     return false;
 }

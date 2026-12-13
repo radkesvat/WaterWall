@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-static bool loadDomainString(sniffrouter_domain_t *pattern, const cJSON *item, const char *json_path)
+static bool loadDomainString(domain_pattern_t *pattern, const cJSON *item, const char *json_path)
 {
     const char *value = cJSON_GetStringValue(item);
     if (value == NULL || (item->type & cJSON_StringHasEmbeddedNul) != 0)
@@ -14,7 +14,7 @@ static bool loadDomainString(sniffrouter_domain_t *pattern, const cJSON *item, c
     // Only the literal "*" is a catch-all. Trimming "*.." first would widen an invalid route.
     if (stringCompare(value, "*") == 0)
     {
-        pattern->kind = kSniffDomainAny;
+        *pattern = domainPatternCompile(value, 1);
         return true;
     }
 
@@ -29,13 +29,7 @@ static bool loadDomainString(sniffrouter_domain_t *pattern, const cJSON *item, c
     }
 
     const bool wildcard = value[0] == '*';
-    if (wildcard)
-    {
-        // Keep the dot so that "*.example.com" cannot match "myexample.com".
-        ++value;
-        --length;
-    }
-    if ((wildcard && (length < 2 || value[0] != '.' || value[1] == '.')) || strchr(value, '*') != NULL)
+    if ((wildcard && (length < 3 || value[1] != '.' || value[2] == '.')) || strchr(value + wildcard, '*') != NULL)
     {
         LOGF("JSON Error: %s (string field) : wildcard domains must use \"*.example.com\" form", json_path);
         return false;
@@ -46,12 +40,7 @@ static bool loadDomainString(sniffrouter_domain_t *pattern, const cJSON *item, c
         return false;
     }
 
-    pattern->kind   = wildcard ? kSniffDomainSuffix : kSniffDomainExact;
-    pattern->length = (uint32_t) length;
-    pattern->value  = memoryAllocate(length + 1U);
-    for (size_t i = 0; i < length; ++i)
-        pattern->value[i] = (char) asciiLower((uint8_t) value[i]);
-    pattern->value[length] = '\0';
+    *pattern = domainPatternCompile(value, (uint32_t) length);
     return true;
 }
 

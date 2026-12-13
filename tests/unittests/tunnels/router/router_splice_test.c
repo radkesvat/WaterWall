@@ -1,6 +1,7 @@
 /*
  * Covers: router splice, startup reentry, SniffRouter deadlines and no-route Init.
- * Cases: testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
+ * Cases: testOrderedOffers, testIneligibleProtocolCannotDelayUdp, testDeferredOfferReplay,
+ * testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
  * testBorrowedFinish, testStartupOverflow, testExplicitNextTarget, testClose, testLargeCompleteHeader, testCapabilities
  * CTest: waterwall.router_splice_unit
  */
@@ -553,8 +554,8 @@ static void testRouting(bool sniffrouter, bool target, bool splice, bool tls)
     const uint32_t split = tls ? 7 : 12;
     tunnelUpStreamPayload(f.router, f.line, payload(request, split, splice, splice ? 3 : 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete request committed a route");
-    sbuf_t *pending = sniffrouter ? ((sniffrouter_lstate_t *) lineGetState(f.line, f.router))->pending
-                                  : ((router_lstate_t *) lineGetState(f.line, f.router))->pending;
+    sbuf_t *pending = sniffrouter ? ((sniffrouter_lstate_t *) lineGetState(f.line, f.router))->input.pending
+                                  : ((router_lstate_t *) lineGetState(f.line, f.router))->input.pending;
     require(pending && ! sbufIsSplice(pending), "pending sniff input must be ordinary");
     require(sbufGetLength(pending) == split && memcmp(sbufGetRawPtr(pending), request, split) == 0,
             "pending input differs from actual private-pipe bytes");
@@ -607,6 +608,7 @@ static void setTransportRules(router_fixture_t *f, const char *json_text, bool s
                 "failed to parse transport rule");
         rule->target_tunnel = i == 0 || same_target ? f->target : f->next;
         ts->needed_protocols |= rule->protocol.wanted_flags;
+        ts->needs_http_upgrade_attribute |= rule->attributes.present;
     }
     cJSON_Delete(rules);
 }
@@ -657,6 +659,13 @@ static void testOrderedOffers(void)
          kAddressContextTransportTcp,
          true,
          true,
+         false},
+        {"A failed UDP rule cannot narrow a later port-only rule",
+         "[{\"network\":\"udp\",\"destination-port\":53},{\"destination-port\":80}]",
+         kAddressContextTransportBoth,
+         kAddressContextTransportTcp,
+         false,
+         false,
          false},
         {"An incompatible UDP rule cannot defer a TCP input",
          "[{\"network\":\"udp\",\"protocol\":\"tls\"},{\"network\":\"tcp\"}]",
@@ -720,6 +729,50 @@ static void testOrderedOffers(void)
         require(addresscontextDestinationIsPinned(dest) == cases[i].pin &&
                     addresscontextIsResolverDns(dest) == cases[i].pin,
                 "Router changed destination metadata");
+        teardown(&f);
+    }
+}
+
+static void testIneligibleProtocolCannotDelayUdp(void)
+{
+    // P rules out BitTorrent but could begin an HTTP method. A TLS prefix
+    // rules out HTTP Upgrade even while TLS remains undecided.
+    static const struct
+    {
+        const char *rules;
+        const char *datagram;
+        bool        sniff_http;
+    } cases[] = {
+        {"[{\"network\":\"tcp\",\"protocol\":\"http1\"},{\"network\":\"udp\",\"protocol\":\"bittorrent\"}]",
+         "P",
+         false},
+        {"[{\"line-mark\":\"00000000000000000000000000000000\",\"protocol\":\"http1\"},{\"protocol\":\"bittorrent\"}]",
+         "P",
+         false},
+        {"[{\"source-port\":443,\"protocol\":\"http1\"},{\"protocol\":\"bittorrent\"}]", "P", false},
+        {"[{\"destination-port\":443,\"protocol\":\"http1\"},{\"protocol\":\"bittorrent\"}]", "P", false},
+        {"[{\"resolver-dns\":true,\"protocol\":\"http1\"},{\"protocol\":\"bittorrent\"}]", "P", false},
+        {"[{\"protocol\":[\"http1\",\"tls\"],\"attributes\":[\"http_upgrade_present\"]}]", "\x16", true},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet(cases[i].rules);
+        router_fixture_t f;
+        setupBeforeInit(&f, false, false, false, false);
+        setTransportRules(&f, cases[i].rules, true);
+        router_tstate_t *ts = tunnelGetState(f.router);
+        ts->sniffing_modes  = cases[i].sniff_http ? kRouterSniffHttp1 : 0;
+        addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportUdp);
+        f.expected_transport  = kAddressContextTransportUdp;
+        f.datagram_bytes[0]   = (const uint8_t *) cases[i].datagram;
+        f.datagram_lengths[0] = 1;
+        f.datagram_count      = 1;
+        tunnelUpStreamInit(f.router, f.line);
+        require(f.inits == 0, "eligible detector did not wait for payload");
+
+        tunnelUpStreamPayload(f.router, f.line, payload(cases[i].datagram, 1, false, 0));
+        require(f.inits == 1 && f.payloads == 1, "an impossible rule stalled a complete UDP request");
+        requireRouteState(&f, true);
         teardown(&f);
     }
 }
@@ -1077,7 +1130,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     tunnelUpStreamPayload(f.router, f.line, payload(request, split, false, 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete UDP sniff input committed early");
     const sniffrouter_lstate_t *ls = lineGetState(f.line, f.router);
-    require(ls->pending == NULL && bufferqueueGetEntryCount(&ls->datagrams) == 1,
+    require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
             "first UDP delivery should use the queue entry directly");
     tunnelUpStreamPayload(f.router, f.line, payload(request + split, sizeof(request) - 1U - split, false, 0));
     if (close_mode != 0)
@@ -1099,7 +1152,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
         require(f.payloads == f.datagram_count && f.inits == 1, "SniffRouter UDP replay lost a datagram");
         requireRouteState(&f, ! target);
         if (target)
-            require(ls->datagrams.q.cbuf == NULL, "selected target kept the startup FIFO allocation");
+            require(ls->input.datagrams.q.cbuf == NULL, "selected target kept the startup FIFO allocation");
     }
     require(sniff_view_destroys != 0, "SniffRouter did not destroy its detached inspection view");
     teardown(&f);
@@ -1315,6 +1368,9 @@ static void testUdpReplay(bool target, bool metadata, unsigned close_mode)
     {
         tunnelUpStreamPayload(f.router, f.line, payload(first, first_length, false, 0));
         require(f.inits == 0 && f.payloads == 0, "partial QUIC handshake committed early");
+        const router_lstate_t *ls = lineGetState(f.line, f.router);
+        require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
+                "Router copied the first datagram for inspection");
         tunnelUpStreamPayload(f.router, f.line, payload(second, second_length, false, 0));
     }
     if (close_mode != 0)
@@ -1325,6 +1381,8 @@ static void testUdpReplay(bool target, bool metadata, unsigned close_mode)
     else
     {
         require(f.payloads == f.datagram_count && f.inits == 1, "UDP replay lost a datagram");
+        const router_lstate_t *ls = lineGetState(f.line, f.router);
+        require(ls->input.datagrams.q.cbuf == NULL, "Router retained the empty datagram queue after replay");
         requireRouteState(&f, ! target);
     }
     require((sniff_view_destroys != 0) == ! metadata, "Router did not settle its detached inspection view");
@@ -1359,7 +1417,7 @@ static void testUdpRetentionLimits(void)
         }
         else
         {
-            // Close while only the first datagram and its partial sniff view are retained.
+            // Close before a second datagram needs an inspection copy.
             uint8_t        bytes[2048];
             const uint32_t length = readQuicDatagram("02_split_inside_host_part1.bin", bytes, sizeof(bytes));
             tunnelUpStreamPayload(f.router, f.line, payload(bytes, length, false, 0));
@@ -1373,7 +1431,7 @@ static void testUdpRetentionLimits(void)
         const uint8_t *state = lineGetState(line, f.router);
         for (uint32_t i = 0; i < f.router->lstate_size; ++i)
             require(state[i] == 0, "pending UDP retention left line state after Finish");
-        require(sniff_view_destroys == (mode == 1 ? 0U : 1U),
+        require(sniff_view_destroys == (mode == 0 ? 1U : 0U),
                 "Router UDP refusal or Finish did not destroy its inspection view exactly once");
         lineUnref(line);
         teardown(&f);
@@ -1434,6 +1492,7 @@ int main(void)
         }
     }
     testOrderedOffers();
+    testIneligibleProtocolCannotDelayUdp();
     testDeferredOfferReplay(false, kAddressContextTransportUdp);
     testCapabilities();
     for (unsigned target = 0; target < 2; ++target)

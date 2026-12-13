@@ -2,7 +2,7 @@
  * Covers: router geoip.
  * Cases: testRouterStateOpen, testSourceGeoipMatchAndMiss, testDestinationIpv6Geoip,
  * testMixedNumericAndGeoipOrSemantics, testDomainDestinationDoesNotMatchGeoip, testInvalidGeoipTokens,
- * testNegatedTokenForms, testNegatedGeoipOutcomes, testGeoipRequiresDbPath
+ * testNegatedTokenForms, testIpConditionOutcomes, testGeoipRequiresDbPath
  * CTest: waterwall.router_geoip_unit
  */
 #include "Router/structure.h"
@@ -12,7 +12,6 @@
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #include "modules/destination_ip/destination_ip.h"
 #include "modules/source_ips/source_ips.h"
-
 
 static line_t *testLineCreate(void)
 {
@@ -155,6 +154,7 @@ static void testMixedNumericAndGeoipOrSemantics(router_tstate_t *ts)
 
     require(addresscontextSetIpAddress(&line->routing_context.src_ctx, "2.125.160.216"),
             "failed to set numeric source IP");
+    mctx = (router_match_ctx_t) {.router_state = ts, .line = line};
 
     router_rule_t numeric_rule = parseSourceIpsRule("{\"source-ips\":[\"2.125.160.216/32\",\"geoip:fr\"]}");
     require(routerSourceIpsMatch(&numeric_rule, &mctx), "mixed source-ips did not match through numeric branch");
@@ -181,7 +181,7 @@ static void testDomainDestinationDoesNotMatchGeoip(router_tstate_t *ts)
     testLineDestroy(line);
 }
 
-static void testNegatedGeoipOutcomes(router_tstate_t *ts)
+static void testIpConditionOutcomes(router_tstate_t *ts)
 {
     // Confirm that the fixture's documentation address really has no database record.
     address_context_t absent = {0};
@@ -199,6 +199,16 @@ static void testNegatedGeoipOutcomes(router_tstate_t *ts)
         const char *ip;
         bool        matches;
     } cases[] = {
+        {"\"192.0.2.1\"", "::ffff:192.0.2.1", true},
+        {"\"192.0.2.0/24\"", "::ffff:192.0.2.1", true},
+        {"\"192.0.2.0/24\"", "::ffff:192.0.3.1", false},
+        {"\"192.0.2.0/24\"", "2001:db8::c000:201", false},
+        {"\"::ffff:192.0.2.1\"", "::ffff:192.0.2.1", true},
+        {"\"::ffff:0:0/96\"", "::ffff:192.0.2.1", true},
+        {"\"::ffff:0:0/96\"", "192.0.2.1", false},
+        {"\"2001:db8::/32\"", "2001:db8::1", true},
+        {"\"geoip:gb\"", "::ffff:2.125.160.216", true},
+        {"\"!geoip:gb\"", "::ffff:2.125.160.216", false},
         {"\"!GeoIP:iR\"", "2.125.160.216", true},
         {"[\"!geoip:gb\"]", "2.125.160.216", false},
         {"\"!geoip:us\"", "50.114.0.1", false},
@@ -234,15 +244,17 @@ static void testNegatedGeoipOutcomes(router_tstate_t *ts)
             address_context_t *ctx  = field == 0 ? &line->routing_context.src_ctx : &line->routing_context.dest_ctx;
             if (cases[i].ip != NULL)
                 require(addresscontextSetIpAddress(ctx, cases[i].ip), "failed to set outcome IP");
-            router_match_ctx_t mctx = {.router_state = ts, .line = line};
+            const ip_addr_t    original = ctx->ip_address;
+            router_match_ctx_t mctx     = {.router_state = ts, .line = line};
             bool matched = field == 0 ? routerSourceIpsMatch(&rule, &mctx) : routerDestinationIpMatch(&rule, &mctx);
+            require(ipAddrEqualsExact(&original, &ctx->ip_address), "IP matching rewrote the line address");
             if (matched != cases[i].matches || mctx.evaluation_failed)
                 fprintf(stderr,
                         "unexpected %s result for %s at %s\n",
                         key,
                         cases[i].patterns,
                         cases[i].ip != NULL ? cases[i].ip : "<no address>");
-            require(matched == cases[i].matches && ! mctx.evaluation_failed, "GeoIP outcome differs from contract");
+            require(matched == cases[i].matches && ! mctx.evaluation_failed, "IP outcome differs from contract");
 
             routerSourceIpsDestroy(&rule);
             routerDestinationIpDestroy(&rule);
@@ -324,7 +336,7 @@ int main(void)
     testDestinationIpv6Geoip(&ts);
     testMixedNumericAndGeoipOrSemantics(&ts);
     testDomainDestinationDoesNotMatchGeoip(&ts);
-    testNegatedGeoipOutcomes(&ts);
+    testIpConditionOutcomes(&ts);
     testInvalidGeoipTokens();
     testGeoipRequiresDbPath();
 

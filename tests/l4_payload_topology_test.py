@@ -224,8 +224,10 @@ def udp_destination_rule_case(binary):
     port = 29845
     listener = socket_node("ingress", "UdpListener", port, next_node="route")
     listener["settings"]["address"] = "::"
+    # A dual-stack socket delivers the IPv4 source as ::ffff:127.0.0.1.
     router = {"name": "route", "type": "Router", "next": "fallback",
-              "settings": {"rules": [{"destination-ip": "127.0.0.2/32", "target": "match"}]}}
+              "settings": {"rules": [{"source-ips": "127.0.0.1", "destination-ip": "127.0.0.2/32",
+                                      "target": "match"}]}}
     with socket.socket(type=socket.SOCK_DGRAM) as match, socket.socket(type=socket.SOCK_DGRAM) as fallback:
         match.bind(("127.0.0.1", 0))
         fallback.bind(("127.0.0.1", 0))
@@ -234,6 +236,7 @@ def udp_destination_rule_case(binary):
 
         def exchange(process, deadline):
             with socket.socket(type=socket.SOCK_DGRAM) as client:
+                client.bind(("127.0.0.1", 0))
                 client.settimeout(3)
                 for address, expected in (("127.0.0.2", match), ("127.0.0.3", fallback)):
                     destination = (address, port)
@@ -285,7 +288,9 @@ def socks_udp_ingress_cases(binary):
     with socket.socket(type=socket.SOCK_DGRAM) as backend:
         backend.bind(("127.0.0.1", 29846))
         backend.settimeout(4)
-        startup(binary, {"name": "udp-associate-rule-target", "nodes": nodes}, exercise=exchange)
+        # A one-shot UDP send can race socket creation after the worker startup message.
+        startup(binary, {"name": "udp-associate-rule-target", "nodes": nodes}, exercise=exchange,
+                ready_marker=":[29847] (UDP)")
 
 
 def routing_context_cases(binary):

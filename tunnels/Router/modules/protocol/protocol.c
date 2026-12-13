@@ -23,7 +23,7 @@ const router_protocol_descriptor_t *routerProtocolFindDescriptorByName(const cha
     const router_protocol_descriptor_t *descriptors = routerProtocolDescriptors(&count);
     for (uint32_t i = 0; i < count; ++i)
     {
-        if (routerStringEqualsIgnoreCase(name, descriptors[i].name))
+        if (stringAsciiCaseEquals(name, descriptors[i].name))
         {
             return &descriptors[i];
         }
@@ -31,60 +31,42 @@ const router_protocol_descriptor_t *routerProtocolFindDescriptorByName(const cha
     return NULL;
 }
 
-static router_field_parse_t routerProtocolValueToFlag(const char *value, uint32_t *out_flag)
+static bool routerProtocolMaskParse(const router_string_list_t *values, uint32_t *mask)
 {
-    if (routerStringEqualsIgnoreCase(value, "http"))
+    uint32_t flags = 0;
+    for (uint32_t i = 0; i < values->count; ++i)
     {
-        LOGF("JSON Error: Router->settings->rules[]->protocol : value \"http\" was removed and migrated to "
-             "\"http1\"");
-        return kRouterFieldError;
+        const char                         *name       = values->items[i];
+        const router_protocol_descriptor_t *descriptor = routerProtocolFindDescriptorByName(name);
+        if (descriptor == NULL)
+        {
+            LOGF("JSON Error: Router->settings->rules[]->protocol : unsupported value \"%s\" (expected \"http1\", "
+                 "\"tls\", or \"bittorrent\")",
+                 name);
+            return false;
+        }
+        flags |= descriptor->flag;
     }
-
-    const router_protocol_descriptor_t *descriptor = routerProtocolFindDescriptorByName(value);
-    if (descriptor != NULL)
-    {
-        *out_flag = descriptor->flag;
-        return kRouterFieldPresent;
-    }
-
-    LOGF("JSON Error: Router->settings->rules[]->protocol : unsupported value \"%s\" (expected \"http1\", "
-         "\"tls\", or \"bittorrent\")",
-         value);
-    return kRouterFieldError;
+    assert(flags != 0);
+    *mask = flags;
+    return true;
 }
 
 router_field_parse_t routerProtocolParse(router_rule_t *rule, const cJSON *rule_json, uint32_t rule_index)
 {
     const cJSON *value = cJSON_GetObjectItemCaseSensitive(rule_json, "protocol");
     if (value == NULL)
-    {
-        rule->protocol.present      = false;
-        rule->protocol.wanted_flags = 0;
         return kRouterFieldAbsent;
-    }
 
-    if (! routerStringListParse(&rule->protocol.values, value, "Router->settings->rules[]->protocol"))
+    router_string_list_t values;
+    const bool           valid = routerStringListParse(&values, value, "Router->settings->rules[]->protocol") &&
+                       routerProtocolMaskParse(&values, &rule->protocol.wanted_flags);
+    routerStringListDestroy(&values);
+    if (! valid)
     {
         LOGW("Router: rule %u has an invalid \"protocol\" condition", (unsigned int) rule_index);
-        routerStringListDestroy(&rule->protocol.values);
-        rule->protocol.wanted_flags = 0;
         return kRouterFieldError;
     }
-
-    rule->protocol.wanted_flags = 0;
-    for (uint32_t i = 0; i < rule->protocol.values.count; ++i)
-    {
-        uint32_t flag = 0;
-        if (routerProtocolValueToFlag(rule->protocol.values.items[i], &flag) != kRouterFieldPresent)
-        {
-            routerStringListDestroy(&rule->protocol.values);
-            rule->protocol.wanted_flags = 0;
-            return kRouterFieldError;
-        }
-        rule->protocol.wanted_flags |= flag;
-    }
-
-    assert(rule->protocol.wanted_flags != 0);
 
     rule->protocol.present = true;
     return kRouterFieldPresent;
@@ -103,7 +85,6 @@ bool routerProtocolMatch(const router_rule_t *rule, router_match_ctx_t *mctx)
 
 void routerProtocolDestroy(router_rule_t *rule)
 {
-    routerStringListDestroy(&rule->protocol.values);
     rule->protocol.present      = false;
     rule->protocol.wanted_flags = 0;
 }

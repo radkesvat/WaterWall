@@ -2,64 +2,62 @@
 
 #include "loggers/network_logger.h"
 
-static bool routerHostEndsWith(const uint8_t *host, uint32_t host_len, const char *suffix, uint32_t suffix_len)
+static bool compileDomainPatterns(router_match_destination_domain_t *condition, const cJSON *value)
 {
-    assert(host_len > suffix_len);
+    const bool array = cJSON_IsArray(value);
+    const int  count = array ? cJSON_GetArraySize(value) : 1;
+    if (count <= 0)
+        return false;
 
-    uint32_t offset = host_len - suffix_len;
-    for (uint32_t i = 0; i < suffix_len; ++i)
+    // Keep GeoSite names separate. Literal matches must short-circuit before
+    // any GeoSite work, regardless of the order of tokens in the setting.
+    const cJSON *first         = array ? value->child : value;
+    const cJSON *item          = first;
+    uint32_t     geosite_count = 0;
+    for (int i = 0; i < count; ++i, item = item->next)
     {
-        if (asciiLower(host[offset + i]) != (uint8_t) asciiLower((uint8_t) suffix[i]))
+        const char *text = cJSON_GetStringValue(item);
+        if (text == NULL)
+            return false;
+        if (stringStartsWithIgnoreCase(text, "!geosite:"))
         {
+            LOGF("Router: negated GeoSite lists are not supported");
             return false;
         }
+        if (stringStartsWithIgnoreCase(text, "geosite:"))
+            ++geosite_count;
     }
 
-    return true;
-}
-
-static bool routerHostEquals(const uint8_t *host, uint32_t host_len, const char *domain, uint32_t domain_len)
-{
-    if (host_len != domain_len)
+    const uint32_t patterns_count = (uint32_t) count - geosite_count;
+    if (patterns_count > 0)
     {
-        return false;
-    }
-
-    for (uint32_t i = 0; i < domain_len; ++i)
-    {
-        if (asciiLower(host[i]) != (uint8_t) asciiLower((uint8_t) domain[i]))
-        {
+        condition->patterns = memoryCalloc(patterns_count, sizeof(*condition->patterns));
+        if (condition->patterns == NULL)
             return false;
+    }
+    if (geosite_count > 0)
+    {
+        condition->geosite_names.items = memoryCalloc(geosite_count, sizeof(*condition->geosite_names.items));
+        if (condition->geosite_names.items == NULL)
+            return false;
+    }
+
+    item = first;
+    for (int i = 0; i < count; ++i, item = item->next)
+    {
+        const char *text = cJSON_GetStringValue(item);
+        if (stringStartsWithIgnoreCase(text, "geosite:"))
+        {
+            condition->geosite_names.items[condition->geosite_names.count++] =
+                stringDuplicate(text + sizeof("geosite:") - 1U);
+            continue;
         }
+        const size_t length = stringLength(text);
+        if (length > UINT32_MAX)
+            return false;
+        condition->patterns[condition->patterns_count++] = domainPatternCompile(text, (uint32_t) length);
     }
-
     return true;
-}
-
-static bool routerDomainMatches(const char *pattern, const uint8_t *host, uint32_t host_len)
-{
-    assert(host_len != 0);
-    if (stringStartsWithIgnoreCase(pattern, "geosite:"))
-    {
-        return false;
-    }
-
-    uint32_t pattern_len = (uint32_t) stringLength(pattern);
-
-    if (pattern_len == 1U && pattern[0] == '*')
-    {
-        return true;
-    }
-
-    if (pattern_len > 2U && pattern[0] == '*' && pattern[1] == '.')
-    {
-        const char *suffix     = pattern + 1;
-        uint32_t    suffix_len = pattern_len - 1U;
-
-        return host_len > suffix_len && routerHostEndsWith(host, host_len, suffix, suffix_len);
-    }
-
-    return routerHostEquals(host, host_len, pattern, pattern_len);
 }
 
 router_field_parse_t routerDestinationDomainParse(router_rule_t *rule, const cJSON *rule_json, uint32_t rule_index)
@@ -71,10 +69,10 @@ router_field_parse_t routerDestinationDomainParse(router_rule_t *rule, const cJS
         return kRouterFieldAbsent;
     }
 
-    if (! routerStringListParse(
-            &rule->destination_domain.patterns, value, "Router->settings->rules[]->destination-domain"))
+    if (! compileDomainPatterns(&rule->destination_domain, value))
     {
-        LOGW("Router: rule %u has an invalid \"destination-domain\" condition", (unsigned int) rule_index);
+        LOGF("Router: rule %u has an invalid \"destination-domain\" condition", (unsigned int) rule_index);
+        routerDestinationDomainDestroy(rule);
         return kRouterFieldError;
     }
 
@@ -100,9 +98,9 @@ bool routerDestinationDomainMatch(const router_rule_t *rule, router_match_ctx_t 
     const uint8_t *host     = (const uint8_t *) dest->domain;
     uint32_t       host_len = (uint32_t) dest->domain_len;
 
-    for (uint32_t i = 0; i < rule->destination_domain.patterns.count; ++i)
+    for (uint32_t i = 0; i < rule->destination_domain.patterns_count; ++i)
     {
-        if (routerDomainMatches(rule->destination_domain.patterns.items[i], host, host_len))
+        if (domainPatternMatches(&rule->destination_domain.patterns[i], host, host_len))
         {
             return true;
         }
@@ -113,18 +111,15 @@ bool routerDestinationDomainMatch(const router_rule_t *rule, router_match_ctx_t 
         return false;
     }
 
-    router_geosite_host_cache_t        local_geosite_host = {0};
-    const router_geosite_host_cache_t *geosite_host       = &mctx->geosite_host;
-    if (! geosite_host->ready)
+    if (! mctx->geosite_host.ready)
     {
-        routerGeositeHostCachePrepare(&local_geosite_host, host, host_len);
-        geosite_host = &local_geosite_host;
+        routerGeositeHostCachePrepare(&mctx->geosite_host, host, host_len);
     }
 
     for (uint32_t i = 0; i < rule->destination_domain.geosite_lists_count; ++i)
     {
         if (routerGeositeCompiledListMatchesPrepared(
-                rule->destination_domain.geosite_lists[i], geosite_host, &mctx->evaluation_failed))
+                rule->destination_domain.geosite_lists[i], &mctx->geosite_host, &mctx->evaluation_failed))
         {
             return true;
         }
@@ -142,12 +137,9 @@ bool routerDestinationDomainMatch(const router_rule_t *rule, router_match_ctx_t 
 
 void routerDestinationDomainDestroy(router_rule_t *rule)
 {
-    routerStringListDestroy(&rule->destination_domain.patterns);
-    if (rule->destination_domain.geosite_lists != NULL)
-    {
-        memoryFree(rule->destination_domain.geosite_lists);
-        rule->destination_domain.geosite_lists = NULL;
-    }
-    rule->destination_domain.geosite_lists_count = 0;
-    rule->destination_domain.present             = false;
+    router_match_destination_domain_t *condition = &rule->destination_domain;
+    domainPatternsDestroy(condition->patterns, condition->patterns_count);
+    routerStringListDestroy(&condition->geosite_names);
+    memoryFree(condition->geosite_lists);
+    *condition = (router_match_destination_domain_t) {0};
 }
