@@ -42,6 +42,7 @@ typedef struct pair_s
     bool               accept_publication;
     bool               hold_input[kPeers];
     bool               minimum_window;
+    bool               hold_server_output;
     bool               negotiation_edited;
 } pair_t;
 
@@ -156,6 +157,8 @@ static bool capture(size_t peer)
         output->end += n;
         progress = true;
     }
+    if (peer == kServer && pair.hold_server_output)
+        return progress;
     while ((n = rtmpSessionTakePlain(pair.peers[peer], plain, sizeof(plain))) != 0)
     {
         TEST_REQUIRE(TEST_FAILURE_EXIT,
@@ -344,6 +347,28 @@ static void testDuplexCredit(void)
     closePair();
 }
 
+static void testDecodedEntryLimit(void)
+{
+    uint8_t bytes[1024];
+    fillBytes(bytes, sizeof(bytes), 0x19350004U);
+    openPair("waterwall", "tunnel");
+    pair.accept_publication = true;
+    pump(65536);
+
+    /* The final raw entry must yield its slot to the decoded record. */
+    pair.hold_server_output = true;
+    expectOutput(kServer, bytes, sizeof(bytes));
+    for (size_t i = 0; i < sizeof(bytes); ++i)
+    {
+        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes + i, 1), "queue one byte");
+        pump(65536);
+    }
+    pair.hold_server_output = false;
+    pump(65536);
+    requireComplete();
+    closePair();
+}
+
 static void requireNegotiationRejected(const char *app, const char *stream, negotiation_case_t negotiation)
 {
     openPair(app, stream);
@@ -416,6 +441,7 @@ int main(void)
     TEST_RUN_CASE(testStartup);
     TEST_RUN_CASE(testEarlyBandwidth);
     TEST_RUN_CASE(testDuplexCredit);
+    TEST_RUN_CASE(testDecodedEntryLimit);
     TEST_RUN_CASE(testProfileMismatch);
     TEST_RUN_CASE(testSessionAdmission);
     return 0;

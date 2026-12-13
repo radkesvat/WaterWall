@@ -56,7 +56,7 @@ size_t rtmpU29Decode(const uint8_t *bytes, size_t length, uint32_t *value)
     return 0;
 }
 
-static size_t encodePrefix(size_t length, uint8_t out[RTMP_WIRE_PREFIX_MAX])
+size_t rtmpWireEncodePrefix(size_t length, uint8_t out[RTMP_WIRE_PREFIX_MAX])
 {
     if (length > RTMP_WIRE_DATA_MAX)
         return 0;
@@ -70,7 +70,7 @@ static size_t encodePrefix(size_t length, uint8_t out[RTMP_WIRE_PREFIX_MAX])
 size_t rtmpWireEncode(const uint8_t *data, size_t length, uint8_t *out, size_t capacity)
 {
     uint8_t      prefix[RTMP_WIRE_PREFIX_MAX];
-    const size_t prefix_size = encodePrefix(length, prefix);
+    const size_t prefix_size = rtmpWireEncodePrefix(length, prefix);
     if (prefix_size == 0 || capacity < prefix_size + length)
         return 0;
     memcpy(out, prefix, prefix_size);
