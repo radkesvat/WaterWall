@@ -158,7 +158,7 @@ bool realityV2OpenRecord(const reality_v2_record_context_t *context, reality_v2_
     /* A TLS 1.3 alert and a two-byte application payload share the same envelope.
      * Classification tries the alert first. An in-place failure can overwrite
      * ciphertext, so keep these few bytes for the possible second attempt. */
-    reality_v2_record_descriptor_t application;
+    reality_v2_record_descriptor_t application = {0};
     bool                           ambiguous =
         descriptor.tls_version == kRealityV2Tls13 && descriptor.record_kind == kRealityV2RecordKindAlert &&
         realityV2BuildRecordDescriptor(
