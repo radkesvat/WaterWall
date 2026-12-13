@@ -12,6 +12,7 @@
  * process. */
 
 #include "GnsClient/interface.h"
+#include "GnsCommon/engine.h"
 #include "GnsServer/interface.h"
 
 #include "gns_runtime.h"
@@ -1085,6 +1086,11 @@ static void caseCarrierFinishDuringDelivery(void)
         const size_t prefix       = fixture.received[direction];
         sendBytes(direction, 251);
         const packet_t first = takeDataPacket(direction, 251);
+        /* Fill one receive batch so the reentrant Finish also has a later batch to drain. */
+        for (int i = 1; i < kGnsEngineReceiveBatch; ++i)
+        {
+            sendBytes(direction, 1);
+        }
         sendBytes(direction, 577);
         const packet_t second = takeDataPacket(direction, 577);
 

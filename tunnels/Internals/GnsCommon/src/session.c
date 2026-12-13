@@ -33,12 +33,8 @@ typedef struct gns_work_s
 #define i_key  gns_work_t
 #include "stc/deque.h"
 
-typedef struct gns_staged_s
-{
-    sbuf_t *buffer;
-} gns_staged_t;
 #define i_type gns_staged_queue_t
-#define i_key  gns_staged_t
+#define i_key  sbuf_t *
 #include "stc/deque.h"
 
 struct gns_session_s
@@ -90,7 +86,7 @@ static void sessionDiscardInbound(gns_session_t *s)
 {
     while (! gns_staged_queue_t_is_empty(&s->inbound))
     {
-        bufferpoolReuseBuffer(s->config.pool, gns_staged_queue_t_pull_front(&s->inbound).buffer);
+        bufferpoolReuseBuffer(s->config.pool, gns_staged_queue_t_pull_front(&s->inbound));
     }
 }
 
@@ -352,7 +348,7 @@ static void sessionFlushInbound(gns_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! gns_staged_queue_t_is_empty(&s->inbound))
     {
-        sbuf_t *payload = gns_staged_queue_t_pull_front(&s->inbound).buffer;
+        sbuf_t *payload = gns_staged_queue_t_pull_front(&s->inbound);
         if (s->closing)
         {
             bufferpoolReuseBuffer(s->config.pool, payload);
@@ -364,12 +360,31 @@ static void sessionFlushInbound(gns_session_t *s)
     }
 }
 
-/* Takes complete messages from GNS and hands their bytes to the owner. The stream has no message boundaries, so a
- * large native message becomes several pool-sized buffers, each with the pool's left padding. */
-static void sessionReceive(gns_session_t *s)
+/* The application sees a stream. Use spare room only within this batch, without delaying delivery
+ * to wait for another message. Split larger messages at the worker pool's payload limit. */
+static void sessionStageMessage(gns_session_t *s, const uint8_t *data, size_t length)
 {
+    if (! gns_staged_queue_t_is_empty(&s->inbound) &&
+        sbufTryAppendBytesInPlace(*gns_staged_queue_t_back(&s->inbound), data, length))
+    {
+        return;
+    }
     const size_t   largest = bufferpoolGetLargeBufferSize(s->config.pool);
     const uint16_t padding = bufferpoolGetLargeBufferPadding(s->config.pool);
+    while (length > 0)
+    {
+        const size_t chunk  = min(length, largest);
+        sbuf_t      *buffer = bufferpoolGetBestFit(s->config.pool, chunk, padding);
+        sbufSetLength(buffer, chunk);
+        memoryCopyLarge(sbufGetMutablePtr(buffer), data, chunk);
+        gns_staged_queue_t_push_back(&s->inbound, buffer);
+        data += chunk;
+        length -= chunk;
+    }
+}
+
+static void sessionReceive(gns_session_t *s)
+{
     /* A carrier can close during delivery of a previous batch. Hand off that batch before taking more. */
     sessionFlushInbound(s);
     if (s->connection == 0 || s->close_sent || s->quiesced || s->dead)
@@ -382,18 +397,7 @@ static void sessionReceive(gns_session_t *s)
         const int            count = gnsEngineReceive(s->connection, messages, kGnsEngineReceiveBatch);
         for (int i = 0; i < count && ! s->closing && s->callbacks.payload != NULL; ++i)
         {
-            const uint8_t *data   = messages[i].data;
-            size_t         length = messages[i].size;
-            while (length > 0)
-            {
-                const size_t chunk  = min(length, largest);
-                sbuf_t      *buffer = bufferpoolGetBestFit(s->config.pool, chunk, padding);
-                sbufSetLength(buffer, chunk);
-                memoryCopyLarge(sbufGetMutablePtr(buffer), data, chunk);
-                gns_staged_queue_t_push_back(&s->inbound, (gns_staged_t) {.buffer = buffer});
-                data += chunk;
-                length -= chunk;
-            }
+            sessionStageMessage(s, messages[i].data, messages[i].size);
         }
         gnsEngineMessagesRelease(messages, count);
         sessionFlushInbound(s);

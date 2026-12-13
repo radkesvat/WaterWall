@@ -7,6 +7,7 @@
  * graceful close with data in flight from either side, the drain and connect deadlines, abort and quiesce.
  * The library runs in real time, and the cases wait with deadlines. */
 
+#include "GnsCommon/engine.h"
 #include "GnsCommon/port.h"
 #include "GnsCommon/session.h"
 
@@ -43,6 +44,7 @@ typedef struct end_s
     uint8_t              seed;
     int                  connected_calls;
     int                  pressure_calls;
+    size_t               payload_calls;
     bool                 pressured;
     bool                 terminal;
     gns_session_result_t result;
@@ -86,6 +88,7 @@ static void endPayload(void *user, sbuf_t *payload)
                    "received bytes differ from the bytes that were sent");
     }
     end->received += size;
+    ++end->payload_calls;
     if (end->send_from_payload != NULL)
     {
         sbuf_t *reply          = end->send_from_payload;
@@ -610,6 +613,8 @@ static void recoverTinyMessages(bool client_sends, const char *settings, size_t 
     gnsRequire(to->received == 0, "data arrived before the gap closed");
     gnsSessionInput(to->session, first);
     gnsRequire(to->received == from->sent, "filling the gap stranded complete messages behind the native queue limit");
+    const size_t batches = 1 + count / kGnsEngineReceiveBatch;
+    TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, to->payload_calls, batches, "small messages used separate stream buffers");
     from->hold = false;
     gnsSessionAppFinish(from->session);
     pairUntil(&pair, to->terminal, "the peer never saw close after filling the gap");
