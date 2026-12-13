@@ -78,3 +78,19 @@ WaterWall and the pinned references. Exact bytes, datagram boundaries, protected
 backend admission and orderly SIGTERM exit status 143 are asserted. CTest bounds
 are 75 seconds; logs/configurations remain on failure. These functional cases make
 no throughput or 100,000-user scaling claim.
+
+## Prepare the managed scale fixture
+
+After building WaterWall and provisioning V2Ray, generate the test inputs without
+starting the workload.
+
+```sh
+bash tests/run_in_network_namespace.sh python3 -B tests/vmess_scale.py \
+  build/linux/Release/Waterwall build/test-tools/v2ray-5.53.0/v2ray --prepare-only
+```
+
+The script prints the path to `results.json`. A successful preparation reports
+`prepared` with no samples. Each worker configuration has 100,000 generated users
+and a `reference.json` containing the corresponding V2Ray routes. Keep interop
+defaults in `vmess_interop.case_parser()` and use `vmess_reference.config_path()`
+for both preparation and launch.

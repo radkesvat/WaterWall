@@ -30,12 +30,12 @@ import subprocess
 import sys
 import threading
 import time
-import types
 import uuid
 
 sys.dont_write_bytecode = True
 import api_server_probe as api
 import vmess_interop as interop
+import vmess_reference
 from wwtest.config import core_config
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -114,8 +114,11 @@ def query(node, operation, body=None):
 
 
 def prepare(root, workers):
-    args = types.SimpleNamespace(auth="database", protocol="tcp", scenario="roundtrip",
-                                 transport="tcp", cipher="aes-128-gcm", workers=workers)
+    args = interop.case_parser().parse_args([
+        "--auth", "database", "--protocol", "tcp", "--scenario", "roundtrip",
+        "--transport", WORKLOAD["transport"], "--cipher", WORKLOAD["cipher"], "--reference-kind", "v2ray",
+    ])
+    args.workers = workers
     interop.inputs(root, args)
     with (root / "users.json").open("w") as output:
         output.write('{"users":[')
@@ -149,7 +152,8 @@ def prepare(root, workers):
     (root / "config.json").write_text(json.dumps(config))
     (root / "core.json").write_text(json.dumps(core_config(workers=workers, ram_profile="server",
                                                           loglevel="WARN", splice=True)))
-    reference = json.loads((root / "v2ray.json").read_text())
+    reference_path = vmess_reference.config_path(root)
+    reference = json.loads(reference_path.read_text())
     reference["log"]["loglevel"] = "warning"
     inbound = reference["inbounds"][0]
     outbound = reference["outbounds"][0]
@@ -166,7 +170,7 @@ def prepare(root, workers):
         reference["outbounds"].append(item)
         reference["routing"]["rules"].append({"type": "field", "inboundTag": [f"in-{index}"],
                                                  "outboundTag": f"out-{index}"})
-    (root / "v2ray.json").write_text(json.dumps(reference))
+    reference_path.write_text(json.dumps(reference))
 
 
 class EchoServer(socketserver.ThreadingTCPServer):
@@ -437,7 +441,7 @@ def run(args):
                             time.sleep(.1)
                         report.setdefault("startup", []).append({"workers": workers, "seconds": time.monotonic() - began,
                                                                  **process_usage(waterwall.child.pid)})
-                        with Process([str(args.reference), "run", "-c", str(case / "v2ray.json")],
+                        with Process(vmess_reference.command(args.reference, case),
                                      cwd=case, log_path=case / "v2ray.log") as reference:
                             ready = time.monotonic() + 10
                             while True:

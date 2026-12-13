@@ -491,11 +491,9 @@ def run(args):
     print(f"VMess {args.cipher}/{args.protocol}/{args.auth}/{args.transport}/{args.scenario} passed")
 
 
-if __name__ == "__main__":
-    install_termination_handler()
+def case_parser():
+    """Case options shared by the standalone interop and managed scale fixtures."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("waterwall", type=lambda value: Path(value).resolve())
-    parser.add_argument("reference", type=lambda value: Path(value).resolve())
     parser.add_argument("--cipher", choices=("aes-128-gcm", "chacha20-poly1305", "none", "zero"), default="aes-128-gcm")
     parser.add_argument("--protocol", choices=("tcp", "udp"), default="tcp")
     parser.add_argument("--udp-size-probe", choices=("supported", "limited"))
@@ -509,5 +507,13 @@ if __name__ == "__main__":
     parser.add_argument("--verify-tls", action="store_true")
     parser.add_argument("--short-id", action="store_true")
     parser.add_argument("--packet-encoding", choices=("none", "packetaddr"), default="none")
+    return parser
+
+
+if __name__ == "__main__":
+    install_termination_handler()
+    parser = case_parser()
+    parser.add_argument("waterwall", type=lambda value: Path(value).resolve())
+    parser.add_argument("reference", type=lambda value: Path(value).resolve())
     parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
     sys.exit(run(parser.parse_args()))

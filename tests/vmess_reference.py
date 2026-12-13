@@ -63,6 +63,10 @@ def validate_reference(executable, kind, *, provision_target="waterwall_vmess_re
     assert result.splitlines()[0].split()[:len(prefix.split()) + 1] == [*prefix.split(), VERSIONS[kind]], f"unexpected {kind} version: {result.splitlines()[0]}"
 
 
+def config_path(root):
+    return root / "reference.json"
+
+
 def write_reference(root, kind, config, *, server, packet_encoding="none", no_termination=False):
     if kind == "xray" and not server:
         for user in config["outbounds"][0]["settings"]["vnext"][0]["users"]:
@@ -104,11 +108,11 @@ def write_reference(root, kind, config, *, server, packet_encoding="none", no_te
                 if not tls["allowInsecure"]:
                     vmess["tls"]["certificate_path"] = tls["certificates"][0]["certificateFile"]
         config = {"log": {"level": "debug"}, **converted}
-    (root / "reference.json").write_text(json.dumps(config))
+    config_path(root).write_text(json.dumps(config))
 
 
 def command(executable, root):
-    return [str(executable), "run", "-c", str(root / "reference.json")]
+    return [str(executable), "run", "-c", str(config_path(root))]
 
 
 def environment(kind):
