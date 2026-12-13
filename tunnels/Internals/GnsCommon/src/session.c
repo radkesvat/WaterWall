@@ -155,6 +155,14 @@ static void sessionTeardown(gns_session_t *s)
         s->listen = 0;
     }
     gnsPortDetach(s->port);
+    const uint64_t refused = gnsPortRefusedDatagrams(s->port);
+    if (refused != 0)
+    {
+        LOGD("Gns%s: carrier queue filled (carrier-queue-limit=%u, refused_datagrams=%llu)",
+             sessionRole(s),
+             s->config.settings.carrier_queue_limit,
+             (unsigned long long) refused);
+    }
     if (s->endpoint != NULL)
     {
         gns_external_endpoint_release(s->endpoint);

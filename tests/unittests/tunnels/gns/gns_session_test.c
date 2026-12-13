@@ -720,6 +720,9 @@ static void caseCarrierQueueRefuses(void)
     wwSleepMS(200);
     pairUntil(&pair, pair.server.received == pair.client.sent, "data behind a full carrier queue did not arrive");
     gnsRequire(gnsSessionRefusedDatagrams(pair.client.session) > 0, "the carrier queue never refused a datagram");
+    pairUntil(&pair, gnsSessionOutstandingBytes(pair.client.session) == 0, "retried packets were not acknowledged");
+    pairUntil(
+        &pair, gnsSessionOutstandingMessages(pair.client.session) == 0, "refused packets leaked message references");
     pairStop(&pair);
 }
 

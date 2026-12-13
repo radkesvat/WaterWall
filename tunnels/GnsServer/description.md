@@ -204,9 +204,8 @@ removed without giving up native compatibility.
   peer can retry it. Once the gap closes, GNS delivers complete messages in
   order as receive slots become available, even if the peer sends nothing
   else. A message larger than half the receive limit ends the connection.
-- More than `carrier-queue-limit` datagrams waiting for the previous node are
-  refused. GNS keeps their data and offers it again a moment later. The
-  connection stays open.
+- When `carrier-queue-limit` datagrams are waiting for the worker, the
+  queue refuses additional datagrams. GNS can retry reliable data.
 
 ## Close and timeouts
 
@@ -241,6 +240,7 @@ removed without giving up native compatibility.
 | Raising `send-rate` does not make transfers faster | Either `send-buffer-limit` holds the sender back, or the rate is above what the path carries and GNS repeats the dropped packets. Raise the limits with the rate, and keep the rate at or below the path's capacity. |
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `228`. Set `send-mtu` in the node. |
 | Log line `the send limit refused a payload` | A write exceeded the remaining native send window, or the next node offered data after the refusal threshold was crossed. Check write sizes and whether the application producer honors Pause. |
+| Debug log shows `refused_datagrams` at session end | This count appears only if the carrier queue filled. Check worker load and burst size before raising `carrier-queue-limit`. A larger queue can use more memory per connection. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |
 | Debug log line `the peer acknowledged nothing for no-recv-timeout-ms` | The peer's packets arrive, but it confirms none of this side's. Check the direction from this node to the peer. |
 

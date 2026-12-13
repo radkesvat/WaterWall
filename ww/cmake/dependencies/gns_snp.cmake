@@ -82,6 +82,13 @@ if ( m_queueRecvMessages.m_nMessageCount >= m_connectionConfig.RecvBufferMessage
 			return false;
 		}]=])
 
+# A refused packet never enters the in-flight map. Give back its references
+# after scheduling retries, just as expiration of an in-flight packet does.
+set(retry "SNP_QueueReliableSegmentsForRetry( helper.m_insertInflightPkt.second, 0, \"Send fail\" );")
+waterwall_gns_replace(text "${retry}" "${retry}
+		for ( uint16 hSeg : helper.InFlightPkt().m_vecReliableSegments )
+			m_senderState.RemoveRefCountReliableSegment( hSeg );")
+
 # Snapshot the native message queues with the byte counters under the same
 # connection lock. Aggregate ACKed bytes cannot identify ACKed messages.
 set(snp_status "\t\tpStatus->m_cbSentUnackedReliable = m_senderState.m_cbSentUnackedReliable;")
