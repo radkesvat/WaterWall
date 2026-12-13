@@ -35,13 +35,16 @@ typedef struct rtmp_lstate_s
     rtmp_close_origin_t draining_from : 8;
     bool                pumping : 1;
     bool                next_admitted : 1;
-    bool                deferred_carrier_pause : 1;
-    bool                app_received_pause : 1;
-    bool                app_pause_sent : 1;
-    bool                app_consumer_paused : 1;
-    bool                receive_high : 1;
-    bool                carrier_pause_sent : 1;
-    bool                reading_for_credit : 1;
+
+    /* Pressure on application input, toward the carrier. */
+    bool deferred_carrier_pause : 1;
+    bool carrier_write_paused : 1;
+    bool application_read_paused : 1;
+
+    /* Pressure on carrier input, toward the application. */
+    bool application_write_paused : 1;
+    bool rx_high_water_reached : 1;
+    bool carrier_read_paused : 1;
 } rtmp_lstate_t;
 
 static void rtmpCancelDeadline(rtmp_lstate_t *ls)
@@ -134,17 +137,26 @@ static bool rtmpSetDeadline(rtmp_lstate_t *ls, rtmp_deadline_t deadline, uint32_
     return true;
 }
 
-static bool rtmpRefreshSendDeadline(rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
+/* The first credit stall opens carrier reads for ACKs through the blocked tail.
+ * Only application wire progress refreshes the deadline. Clear both obligations
+ * before a callback can synchronously refill an emptied queue. */
+static bool rtmpUpdateSendDeadline(rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool sent_data)
 {
     if (ls->deadline == kRtmpSendDeadline)
     {
-        if (rtmpSessionHasTxTail(ls->session))
+        if (! sent_data)
+            return true;
+        if (! rtmpSessionHasTxTail(ls->session))
         {
-            return rtmpSetDeadline(ls, kRtmpSendDeadline, ts->settings.send_timeout_ms);
+            rtmpCancelDeadline(ls);
+            return true;
         }
-        rtmpCancelDeadline(ls);
     }
-    return true;
+    else if (! rtmpSessionNeedsSendCredit(ls->session))
+    {
+        return true;
+    }
+    return rtmpSetDeadline(ls, kRtmpSendDeadline, ts->settings.send_timeout_ms);
 }
 
 /* Dispatch callers retain the exact line while checking this predicate. */
@@ -159,13 +171,13 @@ static bool rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, co
     {
         return true;
     }
-    const bool received = ls->app_received_pause && ! ls->deferred_carrier_pause;
+    const bool received = ls->carrier_write_paused && ! ls->deferred_carrier_pause;
     const bool paused   = received || rtmpSessionHasTxTail(ls->session);
-    if (ls->app_pause_sent == paused)
+    if (ls->application_read_paused == paused)
     {
         return true;
     }
-    ls->app_pause_sent = paused;
+    ls->application_read_paused = paused;
     ts->output->application_pressure(t, l, paused);
     return rtmpLineIsLive(ls, l);
 }
@@ -173,21 +185,17 @@ static bool rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, co
 static bool rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
 {
     const size_t pending = rtmpSessionPendingRx(ls->session);
-    ls->receive_high     = ls->receive_high ? pending > RTMP_SESSION_LOW_WATER : pending >= RTMP_SESSION_HIGH_WATER;
+    ls->rx_high_water_reached =
+        ls->rx_high_water_reached ? pending > RTMP_SESSION_LOW_WATER : pending >= RTMP_SESSION_HIGH_WATER;
 
-    /* Reopen a paused carrier only when an encoded chunk actually needs an
-     * ACK. Keep it readable through that tail, including between ACKs. */
-    if (rtmpSessionNeedsSendCredit(ls->session))
-        ls->reading_for_credit = true;
-    else if (! rtmpSessionHasTxTail(ls->session))
-        ls->reading_for_credit = false;
-    const bool paused =
-        (ls->receive_high || ls->app_consumer_paused) && rtmpSessionIsActive(ls->session) && ! ls->reading_for_credit;
-    if (ls->carrier_pause_sent == paused)
+    const bool reading_for_ack = ls->deadline == kRtmpSendDeadline;
+    const bool paused          = (ls->rx_high_water_reached || ls->application_write_paused) &&
+                        rtmpSessionIsActive(ls->session) && ! reading_for_ack;
+    if (ls->carrier_read_paused == paused)
     {
         return true;
     }
-    ls->carrier_pause_sent = paused;
+    ls->carrier_read_paused = paused;
     ts->output->carrier_pressure(t, l, paused);
     return rtmpLineIsLive(ls, l);
 }
@@ -220,10 +228,10 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
     }
     sbufSetLength(buf, taken);
 
-    if (sent_application_data && ! rtmpRefreshSendDeadline(ls, ts))
+    if (wire && ! rtmpUpdateSendDeadline(ls, ts, sent_application_data))
     {
         bufferpoolReuseBuffer(pool, buf);
-        rtmpFail(t, l, "could not refresh the application output deadline");
+        rtmpFail(t, l, "could not update the application output deadline");
         return false;
     }
     if (wire)
@@ -345,7 +353,7 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
 
         /* Continue parsing control traffic while retaining the consumer's
          * decoded bytes in the bounded receive queue until it resumes. */
-        const size_t plain = ls->app_consumer_paused ? 0 : rtmpSessionPeekPlain(ls->session);
+        const size_t plain = ls->application_write_paused ? 0 : rtmpSessionPeekPlain(ls->session);
         if (plain != 0)
         {
             if (! rtmpSend(t, l, ls, ts, false, plain))
@@ -361,30 +369,31 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
             rtmpFail(t, l, "RTMP protocol or session limit failure");
             goto done;
         }
+        /* Settle terminal input and credit stalls even on the last step of this turn. */
         if (rtmpSessionPeerClosed(ls->session))
         {
             rtmpFinishReceive(t, l, kRtmpCloseLocal);
             goto done;
         }
-        if (! progress)
+        if (! rtmpUpdateSendDeadline(ls, ts, false))
         {
-            if (ls->deadline == kRtmpNoDeadline && rtmpSessionIsActive(ls->session) &&
-                rtmpSessionHasTxTail(ls->session) &&
-                ! rtmpSetDeadline(ls, kRtmpSendDeadline, ts->settings.send_timeout_ms))
-            {
-                rtmpFail(t, l, "could not arm the application output deadline");
-                goto done;
-            }
-            break;
+            rtmpFail(t, l, "could not arm the application output deadline");
+            goto done;
         }
+        if (! progress)
+            break;
     }
-    ls->pumping = false;
     if (work == kRtmpPumpWorkLimit)
     {
+        /* The last step may have opened or closed the ACK read window. The
+         * loop polls before deferred callbacks run, so publish that change now. */
+        if (! rtmpPublishCarrierPressure(t, l, ls, ts))
+            goto done;
         /* Quiescence may cancel or refuse the continuation. Keep the borrowed
          * session and its accepted input for synchronous carrier Finish. */
         discard wloopDefer(ls->loop, &ls->pump_deferred, rtmpPumpDeferred, ls);
     }
+    ls->pumping = false;
 done:
     lineUnref(l);
 }
@@ -505,7 +514,7 @@ void rtmpSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
     rtmp_lstate_t *ls = lineGetState(l, t);
     if (! rtmpCanAcceptInput(ls))
         return;
-    ls->app_consumer_paused = paused;
+    ls->application_write_paused = paused;
     rtmpPump(t, l, ls);
 }
 
@@ -515,7 +524,7 @@ void rtmpSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
     rtmp_lstate_t       *ls = lineGetState(l, t);
     if (! rtmpCanAcceptInput(ls))
         return;
-    ls->app_received_pause     = paused;
+    ls->carrier_write_paused   = paused;
     ls->deferred_carrier_pause = ts->role == kRtmpServerRole && paused && ! ls->next_admitted;
     rtmpPump(t, l, ls);
 }

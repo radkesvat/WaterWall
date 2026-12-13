@@ -295,8 +295,10 @@ static void testClientBatchesDefaultBlock(void)
     destroyFixture(f, &metadata);
 }
 
-static unsigned replenish_remaining;
-static bool     replenish_requests_stop;
+static unsigned      replenish_remaining;
+static bool          replenish_requests_stop;
+static size_t        replenish_size;
+static const uint8_t replenish_block[8000] = {0x36};
 
 static void replenishOnResume(tunnel_t *t, line_t *l)
 {
@@ -309,8 +311,7 @@ static void replenishOnResume(tunnel_t *t, line_t *l)
         replenish_requests_stop = false;
         twfRequire(wloopRequestQuiesce(f->env.loop), "could not request stop from the synchronous producer");
     }
-    const uint8_t byte = 0x36;
-    tunnelUpStreamPayload(f->node, l, estBytes(l, &byte, 1));
+    tunnelUpStreamPayload(f->node, l, estBytes(l, replenish_block, replenish_size));
 }
 
 static void testReplenishingProducerYields(void)
@@ -328,6 +329,7 @@ static void testReplenishingProducerYields(void)
         startClient(&fixture, &metadata);
         est_fixture_t *f        = &fixture.flow;
         f->prev->fnResumeD      = replenishOnResume;
+        replenish_size          = 1;
         replenish_remaining     = 256;
         replenish_requests_stop = ending == kStopPending;
 
@@ -929,7 +931,34 @@ static void sendReverseBlock(est_fixture_t *f)
     twfRequire(lineIsAlive(f->line), "reverse credit prefill closed the line");
 }
 
-static void deliverPeerAck(rtmp_peer_fixture_t *fixture)
+static void testSendDeadlineDuringReceive(void)
+{
+    rtmp_peer_fixture_t fixture;
+    node_t              metadata;
+    startServer(&fixture, &metadata);
+    est_fixture_t *f = &fixture.flow;
+    uint8_t        expected[400], wire[12000];
+    const size_t   n = encodeReceiveRecords(fixture.peer, wire, sizeof(wire), expected, 0, sizeof(expected));
+    for (unsigned i = 0; i < 7; ++i)
+        sendReverseBlock(f);
+
+    /* Withhold ACKs. The eighth block exhausts credit while earlier input still needs several pump turns. */
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, wire, n));
+    sendReverseBlock(f);
+    for (unsigned i = 0; i < 5; ++i)
+        discard wloopProcessEvents(f->env.loop, 0);
+    twfRequire(lineIsAlive(f->line) && f->pause_count == resumes + 1 && f->up_len > 300 &&
+                   f->up_len < sizeof(expected) && ! list_empty(&f->env.loop->deferred),
+               "expected a blocked reverse send during receive work");
+    now_us += UINT64_C(30001000);
+    discard wloopProcessEvents(f->env.loop, 0);
+    twfRequire(! lineIsAlive(f->line) && f->up_finish_count == 1 && f->down_finish_count == 1,
+               "ongoing receive work postponed the send-stall deadline");
+    rtmpSessionDestroy(fixture.peer);
+    destroyFixture(f, &metadata);
+}
+
+static void deliverPeerAck(rtmp_peer_fixture_t *fixture, TunnelFlowRoutinePayload receive)
 {
     est_fixture_t *f = &fixture->flow;
     for (unsigned step = 0; step < 256; ++step)
@@ -942,11 +971,42 @@ static void deliverPeerAck(rtmp_peer_fixture_t *fixture)
         {
             /* The peer's first control chunk has a full header and RTMP message type 3 (Acknowledgement). */
             twfRequire(! data && length >= 8 && ack[7] == 3, "peer did not produce an ACK");
-            tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, ack, length));
+            receive(f->node, f->line, estBytes(f->line, ack, length));
             return;
         }
     }
     twfRequire(false, "peer did not acknowledge the reverse stream");
+}
+
+static void testCarrierPauseDuringRefill(void)
+{
+    rtmp_peer_fixture_t fixture;
+    node_t              metadata;
+    startClient(&fixture, &metadata);
+    est_fixture_t *f = &fixture.flow;
+    tunnelUpStreamPause(f->node, f->line);
+    /* Each block takes two steps (encode, send). On step 64 only the first
+     * chunk of the final block fits the remaining 256 KiB peer credit. */
+    f->prev->fnResumeD      = replenishOnResume;
+    replenish_size          = sizeof(replenish_block);
+    replenish_remaining     = 31;
+    replenish_requests_stop = false;
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, replenish_block, replenish_size));
+    twfRequire(lineIsAlive(f->line) && replenish_remaining == 0 && ! list_empty(&f->env.loop->deferred) &&
+                   wloopNTimers(f->env.loop) == 1 && f->pause_count == 1 && resumes == 1,
+               "carrier did not reopen for the missing ACK before yielding");
+
+    /* The ACK covers the old tail and every refill. The consumer still needs carrier reads paused. */
+    replenish_size      = 1;
+    replenish_remaining = 100;
+    deliverPeerAck(&fixture, tunnelDownStreamPayload);
+    discard wloopProcessEvents(f->env.loop, 0);
+    twfRequire(lineIsAlive(f->line) && replenish_remaining > 0 && replenish_remaining < 100,
+               "the application did not refill the recovering sender across pump turns");
+    twfRequire(f->pause_count == 2 && resumes == 1, "fresh writes inherited the old tail's ACK read permission");
+    ownerFinish(f, f->line);
+    rtmpSessionDestroy(fixture.peer);
+    destroyFixture(f, &metadata);
 }
 
 static void checkQuiescedSendDeadline(bool refresh, bool expire)
@@ -973,7 +1033,7 @@ static void checkQuiescedSendDeadline(bool refresh, bool expire)
     twfRequire(f->up_len > 0 && f->up_len < 100 && ! list_empty(&f->env.loop->deferred),
                "the receive batch did not yield with retained records");
     if (refresh)
-        deliverPeerAck(&fixture);
+        deliverPeerAck(&fixture, tunnelUpStreamPayload);
     tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, next, next_len));
     if (! refresh)
     {
@@ -1040,7 +1100,9 @@ int main(void)
     TEST_RUN_CASE(testServerRequestBeforeBackendEst);
     TEST_RUN_CASE(testServerFinishFromBackendInit);
     TEST_RUN_CASE(testServerSendDeadline);
+    TEST_RUN_CASE(testSendDeadlineDuringReceive);
     TEST_RUN_CASE(testCarrierPressureAcrossReverseWrites);
+    TEST_RUN_CASE(testCarrierPauseDuringRefill);
     TEST_RUN_CASE(testDecodedTailBeforeClose);
     TEST_RUN_CASE(testPeerCloseAtPumpLimit);
     TEST_RUN_CASE(testCarrierFinishBeforeDeferredPump);
