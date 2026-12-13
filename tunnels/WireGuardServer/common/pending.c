@@ -41,6 +41,14 @@ void wireguardserverDiscardPending(binding_t *binding)
         sbufDestroy(packet); /* The producer may own a different worker's pool. */
 }
 
+bool wireguardserverCanTransmit(void *context, wireguard_peer_t *peer)
+{
+    server_t  *state   = context;
+    binding_t *binding = peer->context;
+    return wireguardDispatchHasCapacity(&state->dispatch) && binding->ingress != NULL &&
+           wireguardserverIngressAvailable(binding->ingress, true);
+}
+
 /* Recheck eligibility on every locally generated initiation, including timeout retries. */
 bool wireguardserverCanInitiate(void *context, wireguard_peer_t *peer)
 {
@@ -85,28 +93,35 @@ void wireguardserverKeyUnavailable(void *context, sbuf_t *packet, wireguard_peer
         wireguardCommonRequestHandshake(&state->engine, peer);
 }
 
-/* The captured epoch is revalidated by the ordinary reverse packet path before encryption. */
-void wireguardserverServicePendingBinding(server_t *state, binding_t *binding)
+/* A fresh packet arriving behind an unexpired hold is dropped even if this call
+ * releases the original. The ordinary reverse path revalidates the captured epoch. */
+bool wireguardserverServicePendingBinding(server_t *state, binding_t *binding)
 {
     mutexLock(&state->bindings_lock);
-    sbuf_t *packet = binding->pending;
-    if (packet != NULL)
+    if (binding->pending == NULL)
     {
-        if (wireguardExpired(binding->pending_since, REKEY_ATTEMPT_TIME))
-            wireguardserverDiscardPending(binding);
-        else if (wireguardCommonPeerCanSend(binding->peer) && wireguardserverIngressAvailable(binding->ingress, true))
-        {
-            const uint64_t epoch = binding->epoch;
-            const uint32_t since = binding->pending_since;
-            packet               = takePending(binding);
-            mutexUnlock(&state->bindings_lock);
-            wireguardserverSendHeldInner(state, packet, epoch, since);
-            return;
-        }
-        else
-            state->has_pending = true;
+        mutexUnlock(&state->bindings_lock);
+        return false;
     }
+    if (wireguardExpired(binding->pending_since, REKEY_ATTEMPT_TIME))
+    {
+        wireguardserverDiscardPending(binding);
+        mutexUnlock(&state->bindings_lock);
+        return false;
+    }
+    if (! wireguardCommonPeerCanSend(binding->peer) || ! wireguardserverIngressAvailable(binding->ingress, true) ||
+        ! wireguardDispatchCanFitPacket(&state->dispatch, binding->pending))
+    {
+        state->has_pending = true;
+        mutexUnlock(&state->bindings_lock);
+        return true;
+    }
+    const uint64_t epoch  = binding->epoch;
+    const uint32_t since  = binding->pending_since;
+    sbuf_t        *packet = takePending(binding);
     mutexUnlock(&state->bindings_lock);
+    wireguardserverSendHeldInner(state, packet, epoch, since);
+    return true;
 }
 
 void wireguardserverServicePending(server_t *state)

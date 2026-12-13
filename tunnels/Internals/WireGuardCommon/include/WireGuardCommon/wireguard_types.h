@@ -238,6 +238,8 @@ typedef struct wireguard_callbacks_s
     void (*inner)(void *context, sbuf_t *packet, wireguard_peer_t *peer);
     wireguard_peer_t *(*candidate)(void *context, const uint8_t public_key[32]);
     bool (*authenticated)(void *context, wireguard_peer_t *peer);
+    /* Temporary pressure defers timer output without canceling the pending attempt. */
+    bool (*can_transmit)(void *context, wireguard_peer_t *peer);
     /* Optional: reject background/demand initiations without a live authorized carrier. */
     bool (*can_initiate)(void *context, wireguard_peer_t *peer);
     /* Optional: consumes a routed inner datagram when no transport key can send it. */

@@ -18,10 +18,9 @@ bool wireguardCommonPeerCanSend(wireguard_peer_t *peer)
     return true;
 }
 
-err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, const ip_addr_t *ipaddr, wireguard_peer_t *peer)
+err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, wireguard_peer_t *peer)
 {
     assert(q);
-    discard ipaddr;
 
     const uint32_t unpadded_len = sbufGetLength(q);
     if (! wireguardCommonPeerCanSend(peer))
@@ -55,12 +54,12 @@ err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, const ip_ad
     sbufSetLength(q, padded_len + WIREGUARD_AUTHTAG_LEN);
     if (padded_len > unpadded_len)
         memoryZero(sbufGetMutablePtr(q) + unpadded_len, padded_len - unpadded_len);
-    sbufShiftLeft(q, header_len);
-    sbufWriteZeros(q, header_len);
-
     wireguard_keypair_t      *keypair = &peer->curr_keypair;
-    message_transport_data_t *hdr     = (message_transport_data_t *) sbufGetMutablePtr(q);
+    message_transport_data_t *hdr     = (message_transport_data_t *) sbufShiftLeft(q, header_len);
     hdr->type                         = MESSAGE_TRANSPORT_DATA;
+    hdr->reserved[0]                  = 0;
+    hdr->reserved[1]                  = 0;
+    hdr->reserved[2]                  = 0;
     hdr->receiver                     = keypair->remote_index;
     U64TO8_LITTLE(hdr->counter, keypair->sending_counter);
     if (UNLIKELY(! wireguardEncryptPacket(
@@ -88,59 +87,54 @@ err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, const ip_ad
     return result;
 }
 
-void wireguardCommonSendInner(wireguard_device_t *dev, sbuf_t *buf)
+wireguard_peer_t *wireguardCommonRouteInner(wireguard_device_t *device, const sbuf_t *packet)
 {
+    const size_t length = sbufGetLength(packet);
+    if (UNLIKELY(length < sizeof(ip4_hdr_t)))
+        return NULL;
 
-    if (UNLIKELY(sbufGetRecalculateChecksum(buf) && ! packettunnelConsumeChecksumRequest(buf)))
-    {
-        reuseBuffer(buf);
-        return;
-    }
-    uint32_t buf_len = sbufGetLength(buf);
-    uint8_t  version;
-
-    if (UNLIKELY(buf_len < sizeof(ip4_hdr_t)))
-    {
-        reuseBuffer(buf);
-        return;
-    }
-    uint8_t *data = sbufGetMutablePtr(buf);
-    version       = IP_HDR_GET_VERSION(data);
-
-    if (UNLIKELY((version == 6) && (buf_len < sizeof(ip6_hdr_t))))
-    {
-        reuseBuffer(buf);
-        return;
-    }
-
-    wireguard_peer_t *peer = NULL;
-    ip_addr_t         dest;
-
+    const uint8_t *data    = sbufGetRawPtr(packet);
+    const uint8_t  version = IP_HDR_GET_VERSION(data);
+    ip_addr_t      destination;
     if (version == 4)
     {
-        ip4_hdr_t *header = (ip4_hdr_t *) data;
-        ipAddrCopyFromIp4(dest, header->dest);
-        peer = wireguardCommonPeerForIp(dev, &dest);
+        const ip4_hdr_t *header = (const ip4_hdr_t *) data;
+        ipAddrCopyFromIp4(destination, header->dest);
     }
-    else if (version == 6)
+    else if (version == 6 && length >= sizeof(ip6_hdr_t))
     {
-        ip6_hdr_t *header = (ip6_hdr_t *) data;
-        ip6_addr_t dest_ip6;
-        ip6AddrCopyFromPacket(dest_ip6, header->dest);
-        ipAddrCopyFromIp6(dest, dest_ip6);
-        peer = wireguardCommonPeerForIp(dev, &dest);
-    }
-
-    if (peer)
-    {
-        wireguardifOutputToPeer(dev, buf, &dest, peer);
+        const ip6_hdr_t *header = (const ip6_hdr_t *) data;
+        ip6_addr_t       address;
+        ip6AddrCopyFromPacket(address, header->dest);
+        ipAddrCopyFromIp6(destination, address);
     }
     else
-    {
-        LOGD("WireGuard: dropping packet: no allowed-IP peer route "
-             "(packet_bytes=%u, ip_version=%u)",
-             buf_len,
+        return NULL;
+
+    wireguard_peer_t *peer = wireguardCommonPeerForIp(device, &destination);
+    if (UNLIKELY(peer == NULL))
+        LOGD("WireGuard: dropping packet: no allowed-IP peer route (packet_bytes=%zu, ip_version=%u)",
+             length,
              (unsigned) version);
-        reuseBuffer(buf);
+    return peer;
+}
+
+void wireguardCommonSendRouted(wireguard_device_t *device, sbuf_t *packet, wireguard_peer_t *peer)
+{
+    assert(peer != NULL && peer->device == device);
+    if (UNLIKELY(sbufGetRecalculateChecksum(packet) && ! packettunnelConsumeChecksumRequest(packet)))
+    {
+        reuseBuffer(packet);
+        return;
     }
+    wireguardifOutputToPeer(device, packet, peer);
+}
+
+void wireguardCommonSendInner(wireguard_device_t *device, sbuf_t *packet)
+{
+    wireguard_peer_t *peer = wireguardCommonRouteInner(device, packet);
+    if (peer == NULL)
+        reuseBuffer(packet);
+    else
+        wireguardCommonSendRouted(device, packet, peer);
 }

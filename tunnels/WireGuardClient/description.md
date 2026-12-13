@@ -80,10 +80,10 @@ of 32 bytes, written as 44 characters ending in one `=`.
 | Peer field | Required | Description |
 | --- | --- | --- |
 | `publickey` | Yes | Server's WireGuard public key. |
-| `allowedips` | Yes | String with 1–16 comma-separated IPv4 or IPv6 CIDRs. These ranges select which inner destinations go to the peer and which inner source addresses are accepted from the peer. |
+| `allowedips` | Yes | String with 1–16 comma-separated IPv4 or IPv6 CIDRs. Whitespace is allowed only around each CIDR. These ranges select which inner destinations go to the peer and which inner sources the client accepts from it. |
 | `endpoint` | Yes | Initial transport destination in `host:port` or `[IPv6]:port` form, with a port from 1 to 65535. |
 | `presharedkey` | No | Optional preshared key. For a static packet-mode peer, use the same value at both ends. WaterWall server connection mode uses no preshared key. |
-| `persistentkeepalive` | No | Whole seconds from 0 to 65535. Defaults to `0`, which disables persistent keepalives. |
+| `persistentkeepalive` | No | Interval in seconds from 0 to 65535. Write a plain JSON integer such as `25`. Decimal and exponent forms are rejected. Default `0` disables persistent keepalives. |
 
 Before encryption, WireGuard rounds the inner IP packet length up to a multiple
 of 16 bytes, capping the padding at `mtu` bytes of total plaintext. At or above
@@ -111,15 +111,22 @@ include direct UDP, extra datagrams, and a TCP relay.
 
 ## Advanced behavior
 
-The client retries handshakes and can reopen the carrier after a DNS or I/O
-failure. Carrier creation attempts are spaced at least 400 ms apart. An
-unavailable or paused carrier causes encrypted output to be dropped.
+The first packet matching `allowedips` can start a handshake as soon as the
+carrier is writable. The client also checks for work every 400 ms and can
+reopen the carrier after a DNS or I/O failure. Carrier creation attempts are
+at least 400 ms apart. If the carrier fails to open or is already paused,
+the client defers initiation without starting the five-second retry timer.
 
-While waiting for a session key, the client queues up to 128 inner packets and
-1 MiB of allocation. It drops new packets when the queue is full and drains
-the queue in order once a key is ready. Shutdown releases any packets still
-queued. Cross-worker packet work is limited to 512 messages and 8 MiB of
-retained allocation per node.
+The client queues matching inner packets while it waits for a key or a
+writable carrier. It retains up to 128 packets and 1 MiB of allocated storage.
+It drops new packets that exceed either limit. Once ready, it sends the packets
+in order. If the carrier pauses during delivery, the remaining packets stay
+queued until it resumes or the queue expires.
 
-See the developer guide for [carrier ownership and handshake timing](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part4-packet-tunnels#wireguard-authenticated-packet-to-connection-ownership)
-and [worker shutdown](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part7-shutdown-and-signals#wireguard-worker-ownership-and-retirement).
+The entire queue expires 90 seconds after the last new packet admitted to
+it. Dropped packets do not extend that deadline. Shutdown releases all
+queued packets. Worker handoffs have a separate limit of 512 messages and
+8 MiB of retained allocation per node.
+
+See the developer guide for [carrier ownership and handshake timing](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#client-queue)
+and [worker shutdown](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#wireguard-worker-ownership-and-retirement).

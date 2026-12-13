@@ -86,10 +86,9 @@ static void refresh(wg_server_fixture_t *f, unsigned change)
     mutexUnlock(&f->as->control_mutex);
     usersDestroy(&next);
 }
-static sbuf_t *packet(wg_server_fixture_t *f, uint8_t protocol, bool unaffected, bool reverse, wid_t owner)
+static sbuf_t *packetFromBuffer(sbuf_t *buf, uint8_t protocol, bool unaffected, bool reverse, wid_t owner)
 {
     const unsigned length = protocol == 6 ? 40 : 29;
-    sbuf_t        *buf    = bufferpoolGetSmallBuffer(f->env.pools[0]);
     sbufSetLength(buf, length);
     sbufWriteZeros(buf, length);
     uint8_t *p = sbufGetMutablePtr(buf);
@@ -128,6 +127,10 @@ static sbuf_t *packet(wg_server_fixture_t *f, uint8_t protocol, bool unaffected,
     }
     twfRequire(false, "flow owner not found");
     return NULL;
+}
+static sbuf_t *packet(wg_server_fixture_t *f, uint8_t protocol, bool unaffected, bool reverse, wid_t owner)
+{
+    return packetFromBuffer(bufferpoolGetSmallBuffer(f->env.pools[0]), protocol, unaffected, reverse, owner);
 }
 static unsigned owned(wg_server_fixture_t *f, wid_t wid, const char *address)
 {
@@ -183,7 +186,46 @@ static void receiveRecoveredPacket(void *context, sbuf_t *buf, wireguard_peer_t 
     wgClientInner(context, buf, peer);
 }
 
-static void caseServerInitiatedRecovery(void)
+typedef enum recovery_pressure_case_e
+{
+    kRecoveryNormal = 0,
+    kRecoveryFreshDuringPause,
+    kRecoveryFullCount,
+    kRecoveryFullBytes,
+    kRecoveryShortOneByte,
+    kRecoveryExactBytes,
+    kRecoveryLastCount,
+    kRecoveryExpireWhileBlocked,
+    kRecoveryFreshSmallerThanHeld,
+} recovery_pressure_case_t;
+
+static void checkBlockedTick(wg_server_fixture_t *f, const sbuf_t *first, uint32_t original_since, size_t first_charge,
+                             uint64_t send_counter, unsigned expected_count, size_t expected_bytes)
+{
+    const binding_t        *binding = f->state->binding_head;
+    const wireguard_peer_t *peer    = f->state->engine.first_peer;
+    wireguardserverTick(f->state->timer);
+    twfRequire(binding->pending == first && binding->pending_since == original_since &&
+                   f->state->pending_rekey_bytes == first_charge && f->state->has_pending &&
+                   atomicLoad(&f->state->dispatch.count) == expected_count &&
+                   (size_t) atomicLoad(&f->state->dispatch.bytes) == expected_bytes &&
+                   peer->curr_keypair.sending_counter == send_counter && f->client_count == 0 && f->delivered == 0,
+               "blocked tick altered or discarded the held rekey reply");
+}
+
+static void checkRecoveredOnce(wg_server_fixture_t *f)
+{
+    twfRequire(f->delivered == 1 && f->state->binding_head->pending == NULL && f->state->pending_rekey_bytes == 0 &&
+                   atomicLoad(&f->state->dispatch.count) == 0 && (size_t) atomicLoad(&f->state->dispatch.bytes) == 0,
+               "server failed to deliver the held reply once with balanced accounting");
+    wireguardserverTick(f->state->timer);
+    wgServerFixtureExchange(f);
+    twfRequire(f->delivered == 1 && f->state->binding_head->pending == NULL && f->state->pending_rekey_bytes == 0 &&
+                   atomicLoad(&f->state->dispatch.count) == 0 && (size_t) atomicLoad(&f->state->dispatch.bytes) == 0,
+               "subsequent tick duplicated the delivered reply or leaked accounting");
+}
+
+static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
 {
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 2, "");
@@ -194,11 +236,18 @@ static void caseServerInitiatedRecovery(void)
     /* Expire the key between timer ticks. The UDP carrier and authorization stay live. */
     peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
     f.client.callbacks.inner          = receiveRecoveredPacket;
-    sbuf_t *first                     = packet(&f, 17, false, true, 0);
+    sbuf_t      *first_buf            = kind == kRecoveryFreshSmallerThanHeld ? bufferpoolGetLargeBuffer(f.env.pools[0])
+                                                                              : bufferpoolGetSmallBuffer(f.env.pools[0]);
+    sbuf_t      *first                = packetFromBuffer(first_buf, 17, false, true, 0);
+    const size_t first_charge         = sbufGetAllocationCharge(first);
     memcpy(expected_datagram, sbufGetRawPtr(first), sizeof(expected_datagram));
-    line_t *line = tunnelchainGetWorkerPacketLine(f.chain, 0);
+    line_t      *line         = tunnelchainGetWorkerPacketLine(f.chain, 0);
+    const size_t before_bytes = (size_t) atomicLoad(&f.state->dispatch.bytes);
     tunnelPrevDownStreamPayload(f.state->ptc, line, first);
-    sbuf_t *second = packet(&f, 17, false, true, 0);
+    const size_t after_bytes = (size_t) atomicLoad(&f.state->dispatch.bytes);
+    twfRequire(after_bytes > before_bytes, "initial submission did not charge dispatch bytes");
+    const size_t job_charge = after_bytes - before_bytes;
+    sbuf_t      *second     = packet(&f, 17, false, true, 0);
     sbufGetMutablePtr(second)[28] ^= 1;
     twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(second), sbufGetLength(second)), "checksum failed");
     tunnelPrevDownStreamPayload(f.state->ptc, line, second);
@@ -209,25 +258,158 @@ static void caseServerInitiatedRecovery(void)
                    wireguardGetMessageType(sbufGetRawPtr(f.to_client[0]), sbufGetLength(f.to_client[0])) ==
                        MESSAGE_HANDSHAKE_INITIATION,
                "server demand did not initiate exactly one handshake on the live carrier");
-    /* Exchange only answers the server. It never initiates on behalf of the client. */
-    wgServerFixtureExchange(&f);
-    wireguardserverTick(f.state->timer);
-    wgServerFixtureExchange(&f);
-    twfRequire(f.delivered == 1, "server failed to send the first datagram exactly once");
+    if (kind == kRecoveryNormal)
+        wgServerFixtureExchange(&f);
+    else
+    {
+        /* A new key may become usable during Pause. The next fresh datagram or
+         * timer tick after Resume must respect the occupied slot and dispatch capacity. */
+        discard tosSetCurrentWorker(1);
+        tunnelNextUpStreamPause(f.adapter, f.ingress[1]);
+        discard tosSetCurrentWorker(0);
+        wgServerFixtureExchange(&f);
+        twfRequire(wireguardCommonPeerCanSend(peer) && f.state->binding_head->pending == first &&
+                       f.state->pending_rekey_bytes == first_charge && f.delivered == 0,
+                   "response during Pause failed to install a key and retain the original packet");
+        discard tosSetCurrentWorker(1);
+        tunnelNextUpStreamResume(f.adapter, f.ingress[1]);
+        discard tosSetCurrentWorker(0);
+        twfRequire(f.state->binding_head->pending == first && f.state->pending_rekey_bytes == first_charge &&
+                       f.state->has_pending && f.delivered == 0 && f.client_count == 0 &&
+                       atomicLoad(&f.state->dispatch.count) == 0 && (size_t) atomicLoad(&f.state->dispatch.bytes) == 0,
+                   "Resume altered pending state or dispatch counters before worker 0 serviced it");
 
-    peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
-    keypairDestroy(&peer->prev_keypair);
-    sbuf_t *pending = packet(&f, 17, false, true, 0);
-    tunnelPrevDownStreamPayload(f.state->ptc, line, pending);
-    wgServerFixturePump(&f);
-    twfRequire(twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
-               "fresh demand did not retain its packet");
-    refresh(&f, 1);
-    wireguardserverReconcile(f.state, false);
-    twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
-               "credential retirement retained queued plaintext");
-    wgServerFixturePump(&f);
+        const uint32_t        original_since = f.state->binding_head->pending_since;
+        const uint64_t        send_counter   = peer->curr_keypair.sending_counter;
+        wireguard_dispatch_t *dispatch       = &f.state->dispatch;
+
+        if (kind == kRecoveryFreshDuringPause)
+        {
+            sbuf_t *fresh = packet(&f, 17, false, true, 0);
+            sbufGetMutablePtr(fresh)[28] ^= 2;
+            twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(fresh), sbufGetLength(fresh)), "checksum failed");
+            tunnelPrevDownStreamPayload(f.state->ptc, line, fresh);
+            wgServerFixtureExchange(&f);
+            twfRequire(f.delivered == 1 && f.state->binding_head->pending == NULL && f.state->pending_rekey_bytes == 0,
+                       "fresh packet did not service and release the occupied rekey slot");
+        }
+        else if (kind == kRecoveryFullCount || kind == kRecoveryFullBytes || kind == kRecoveryShortOneByte)
+        {
+            const unsigned sim_count = kind == kRecoveryFullCount ? kWireGuardDispatchMaxMessages : 0;
+            const size_t   sim_bytes =
+                kind == kRecoveryFullBytes
+                      ? kWireGuardDispatchMaxBytes
+                      : (kind == kRecoveryShortOneByte ? kWireGuardDispatchMaxBytes - (job_charge - 1U) : 0);
+            atomicStore(&dispatch->count, sim_count);
+            atomicStore(&dispatch->bytes, sim_bytes);
+            checkBlockedTick(&f, first, original_since, first_charge, send_counter, sim_count, sim_bytes);
+            checkBlockedTick(&f, first, original_since, first_charge, send_counter, sim_count, sim_bytes);
+            atomicSub(&dispatch->count, sim_count);
+            atomicSub(&dispatch->bytes, sim_bytes);
+            wireguardserverTick(f.state->timer);
+            wgServerFixtureExchange(&f);
+            checkRecoveredOnce(&f);
+        }
+        else if (kind == kRecoveryExactBytes)
+        {
+            const size_t sim_bytes = kWireGuardDispatchMaxBytes - job_charge;
+            atomicStore(&dispatch->bytes, sim_bytes);
+            wireguardserverTick(f.state->timer);
+            twfRequire(f.state->binding_head->pending == NULL && f.state->pending_rekey_bytes == 0 &&
+                           atomicLoad(&dispatch->count) == 1 &&
+                           (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes && f.client_count == 0,
+                       "exact byte budget did not queue the held reply immediately");
+            atomicSub(&dispatch->bytes, sim_bytes);
+            wgServerFixtureExchange(&f);
+            checkRecoveredOnce(&f);
+        }
+        else if (kind == kRecoveryLastCount)
+        {
+            const unsigned sim_count = kWireGuardDispatchMaxMessages - 1U;
+            atomicStore(&dispatch->count, sim_count);
+            wireguardserverTick(f.state->timer);
+            twfRequire(f.state->binding_head->pending == NULL && f.state->pending_rekey_bytes == 0 &&
+                           atomicLoad(&dispatch->count) == kWireGuardDispatchMaxMessages &&
+                           (size_t) atomicLoad(&dispatch->bytes) == job_charge && f.client_count == 0,
+                       "last dispatch slot did not queue the held reply immediately");
+            wgServerFixtureExchangePending(&f, sim_count);
+            twfRequire(f.delivered == 1 && atomicLoad(&dispatch->count) == sim_count &&
+                           (size_t) atomicLoad(&dispatch->bytes) == 0,
+                       "pumping with simulated slots corrupted real queue reservations");
+            atomicSub(&dispatch->count, sim_count);
+            checkRecoveredOnce(&f);
+        }
+        else if (kind == kRecoveryExpireWhileBlocked)
+        {
+            const unsigned sim_count = kWireGuardDispatchMaxMessages;
+            atomicStore(&dispatch->count, sim_count);
+            checkBlockedTick(&f, first, original_since, first_charge, send_counter, sim_count, 0);
+            f.state->binding_head->pending_since = getTickMS() - REKEY_ATTEMPT_TIME * 1000U;
+            wireguardserverTick(f.state->timer);
+            twfRequire(f.state->binding_head->pending == NULL && f.state->pending_rekey_bytes == 0 &&
+                           ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, first) &&
+                           atomicLoad(&dispatch->count) == sim_count && (size_t) atomicLoad(&dispatch->bytes) == 0 &&
+                           peer->curr_keypair.sending_counter == send_counter && f.client_count == 0 &&
+                           f.delivered == 0,
+                       "expired held reply survived or bypassed a full dispatch queue");
+            atomicSub(&dispatch->count, sim_count);
+            wireguardserverTick(f.state->timer);
+            wgServerFixtureExchange(&f);
+            twfRequire(f.delivered == 0, "expired held reply was delivered after capacity returned");
+        }
+        else if (kind == kRecoveryFreshSmallerThanHeld)
+        {
+            sbuf_t      *fresh_b      = packet(&f, 17, false, true, 0);
+            const size_t b_charge     = sbufGetAllocationCharge(fresh_b);
+            const size_t job_overhead = job_charge - first_charge;
+            const size_t b_job_charge = b_charge + job_overhead;
+            twfRequire(b_charge < first_charge && b_job_charge < job_charge,
+                       "expected fresh packet B to have a smaller allocation than held packet A");
+            const size_t sim_bytes = kWireGuardDispatchMaxBytes - b_job_charge;
+            atomicStore(&dispatch->bytes, sim_bytes);
+            tunnelPrevDownStreamPayload(f.state->ptc, line, fresh_b);
+            twfRequire(atomicLoad(&dispatch->count) == 1 &&
+                           (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes,
+                       "smaller fresh packet B was not admitted into remaining dispatch space");
+            tosPumpWorker(&f.env, 0);
+            twfRequire(
+                f.state->binding_head->pending == first && f.state->binding_head->pending_since == original_since &&
+                    f.state->pending_rekey_bytes == first_charge && f.state->has_pending &&
+                    ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, fresh_b) &&
+                    atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == sim_bytes &&
+                    peer->curr_keypair.sending_counter == send_counter && f.client_count == 0 && f.delivered == 0,
+                "smaller fresh packet B bypassed A or lost A under dispatch byte pressure");
+            atomicSub(&dispatch->bytes, sim_bytes);
+            wireguardserverTick(f.state->timer);
+            wgServerFixtureExchange(&f);
+            checkRecoveredOnce(&f);
+        }
+    }
+    if (kind == kRecoveryNormal || kind == kRecoveryFreshDuringPause)
+    {
+        wireguardserverTick(f.state->timer);
+        wgServerFixtureExchange(&f);
+        twfRequire(f.delivered == 1, "server failed to send the first datagram exactly once");
+
+        peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
+        keypairDestroy(&peer->prev_keypair);
+        sbuf_t *pending = packet(&f, 17, false, true, 0);
+        tunnelPrevDownStreamPayload(f.state->ptc, line, pending);
+        wgServerFixturePump(&f);
+        twfRequire(twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
+                   "fresh demand did not retain its packet");
+        refresh(&f, 1);
+        wireguardserverReconcile(f.state, false);
+        twfRequire(! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, pending),
+                   "credential retirement retained queued plaintext");
+        wgServerFixturePump(&f);
+    }
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
+}
+
+static void caseServerInitiatedRecovery(bool pause_during_rekey)
+{
+    caseServerInitiatedRecoveryVariant(pause_during_rekey ? kRecoveryFreshDuringPause : kRecoveryNormal);
 }
 
 static void caseIdleAccountRetirement(bool exhaust_quota)
@@ -458,7 +640,15 @@ static void scenario(wid_t workers)
 int main(void)
 {
     testCaseSet("wireguard_server_retirement_test");
-    caseServerInitiatedRecovery();
+    caseServerInitiatedRecovery(false);
+    caseServerInitiatedRecovery(true);
+    caseServerInitiatedRecoveryVariant(kRecoveryFullCount);
+    caseServerInitiatedRecoveryVariant(kRecoveryFullBytes);
+    caseServerInitiatedRecoveryVariant(kRecoveryShortOneByte);
+    caseServerInitiatedRecoveryVariant(kRecoveryExactBytes);
+    caseServerInitiatedRecoveryVariant(kRecoveryLastCount);
+    caseServerInitiatedRecoveryVariant(kRecoveryExpireWhileBlocked);
+    caseServerInitiatedRecoveryVariant(kRecoveryFreshSmallerThanHeld);
     caseIdleAccountRetirement(false);
     caseIdleAccountRetirement(true);
     casePendingByteBudget();

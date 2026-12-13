@@ -23,8 +23,13 @@ void wireguardCommonReceive(wireguard_device_t *device, sbuf_t *packet, const ip
  * change on replacement. Cookies bind to this identity; authenticated input does
  * not learn an IP/port. Output callbacks must route addressless cookie replies
  * (source NULL, port zero) through the same carrier. Input is always consumed. */
-void              wireguardCommonReceiveOnCarrier(wireguard_device_t *device, sbuf_t *packet, uint64_t carrier_id);
-void              wireguardCommonSendInner(wireguard_device_t *device, sbuf_t *packet);
+void wireguardCommonReceiveOnCarrier(wireguard_device_t *device, sbuf_t *packet, uint64_t carrier_id);
+void wireguardCommonSendInner(wireguard_device_t *device, sbuf_t *packet);
+/* Route before queue admission. Lookup borrows the packet and returns NULL for
+ * missing headers and unroutable destinations. SendRouted consumes the packet
+ * using that peer in the same owner turn, with no intervening callbacks. */
+wireguard_peer_t *wireguardCommonRouteInner(wireguard_device_t *device, const sbuf_t *packet);
+void              wireguardCommonSendRouted(wireguard_device_t *device, sbuf_t *packet, wireguard_peer_t *peer);
 bool              wireguardCommonPeerCanSend(wireguard_peer_t *peer);
 /* Explicit new outbound demand renews the retry window and observes the initiation rate limit. */
 void              wireguardCommonRequestHandshake(wireguard_device_t *device, wireguard_peer_t *peer);
@@ -38,7 +43,7 @@ bool wireguardCommonAddConfiguredPeer(wireguard_device_t *device, const cJSON *s
 
 /***************************************** WireGuard Interface ****************************************** */
 
-/* wireguard device cycle is the heart of the device that is by defalut runs every 400 ms*/
+/* Service peer deadlines and retry eligible output on the protocol worker. */
 void wireguardCommonLoop(wireguard_device_t *device);
 
 // Helper to initialise the peer struct with defaults
@@ -62,7 +67,7 @@ err_t wireguardifStartHandshake(wireguard_device_t *device, wireguard_peer_t *pe
 err_t wireguardifPeerOutput(wireguard_device_t *device, sbuf_t *q, wireguard_peer_t *peer, bool data);
 err_t wireguardifDeviceOutput(wireguard_device_t *device, sbuf_t *q, const ip_addr_t *ipaddr, uint16_t port);
 err_t wireguardifSendKeepalive(wireguard_device_t *device, wireguard_peer_t *peer);
-err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, const ip_addr_t *ipaddr, wireguard_peer_t *peer);
+err_t wireguardifOutputToPeer(wireguard_device_t *device, sbuf_t *q, wireguard_peer_t *peer);
 
 /***************************************** WireGuard Device ****************************************** */
 

@@ -6,4 +6,6 @@ void wireguardclientTunnelDownStreamResume(tunnel_t *t, line_t *l)
     assert(currentThreadOwnsWorker(0) && state->carrier == l);
     discard l;
     state->paused = false;
+    wireguardclientFlushPending(state);
+    wireguardclientStartPendingHandshake(state);
 }

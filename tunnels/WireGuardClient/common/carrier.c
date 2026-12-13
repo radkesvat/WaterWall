@@ -1,6 +1,14 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
+bool wireguardclientCarrierWritable(wireguardclient_tstate_t *state)
+{
+    if (state->carrier == NULL || state->paused || ! atomicLoad(&state->dispatch.open))
+        return false;
+    const wireguardclient_carrier_phase_t *phase = lineGetState(state->carrier, state->tunnel);
+    return *phase == kCarrierOpen;
+}
+
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
 {
     assert(currentThreadOwnsWorker(0));
@@ -11,7 +19,8 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
         return *phase == kCarrierOpen ? line : NULL;
     }
     const uint32_t now = getTickMS();
-    if (! atomicLoad(&state->dispatch.open) || (state->attempted && now - state->last_attempt < 400))
+    if (! atomicLoad(&state->dispatch.open) ||
+        (state->attempted && now - state->last_attempt < kCarrierRetryIntervalMs))
         return NULL;
     state->attempted    = true;
     state->last_attempt = now;
@@ -27,7 +36,6 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     *phase                                 = kCarrierStarting;
     state->paused                          = false;
     addresscontextCopy(lineGetDestinationAddressContext(line), &state->endpoint);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_UDP);
     if (! lineCallWithRef(line, tunnelNextUpStreamInit, state->tunnel))
         return NULL;
     *phase = kCarrierOpen;

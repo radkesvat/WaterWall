@@ -32,6 +32,10 @@ bool wireguardCommonPeerAllowsIp(const wireguard_peer_t *peer, const ip_addr_t *
 
     for (int x = 0; x < WIREGUARD_MAX_SRC_IPS; ++x)
     {
+        if (! peer->allowed_source_ips[x].valid)
+        {
+            break;
+        }
         if (wireguardCommonAllowedIpMatches(&peer->allowed_source_ips[x], ipaddr))
         {
             return true;
@@ -175,9 +179,8 @@ err_t wireguardifAddAllowedIp(wireguard_device_t *device, size_t peer_index, con
 
 err_t wireguardifSendKeepalive(wireguard_device_t *device, wireguard_peer_t *peer)
 {
-    // Send a NULL packet as a keep-alive
     sbuf_t *empty_buf = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
-    return wireguardifOutputToPeer(device, empty_buf, NULL, peer);
+    return wireguardifOutputToPeer(device, empty_buf, peer);
 }
 
 static err_t wireguardifLookupPeer(wireguard_device_t *device, size_t peer_index, wireguard_peer_t **out)

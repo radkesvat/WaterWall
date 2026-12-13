@@ -178,6 +178,47 @@ static void addStaticPeer(cJSON *peers, unsigned id, const char *ranges)
     cJSON_AddItemToArray(peers, peer);
 }
 
+static void testPeerSettings(void)
+{
+    wireguard_device_t device;
+    twfRequire(
+        wireguardCommonInit(&device, "EBJOHctLU2w8uteyTE+WU0hruB09Ub0vwVS+Gt9wAls=", NULL, (wireguard_callbacks_t) {0}),
+        "peer settings fixture failed");
+    cJSON *peers = cJSON_CreateArray();
+    addStaticPeer(peers, 1, " 10.77.0.0/24 \t,  2001:db8::/64 ");
+    cJSON *peer = cJSON_GetArrayItem(peers, 0);
+    size_t index;
+    twfRequire(wireguardCommonAddConfiguredPeer(&device, peer, &index) && device.first_peer->keepalive_interval == 0,
+               "default keepalive or whitespace around CIDRs failed");
+    twfRequire(wireguardifRemovePeer(&device, index) == ERR_OK, "could not clear test peer");
+
+    /* Parse the token itself so decimal and exponent spellings retain their original JSON type. */
+    const char *invalid[] = {"-1", "25.0", "25e0", "1e-400", "65536", "null", "\"25\""};
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        cJSON *number = cJSON_Parse(invalid[i]);
+        twfRequire(number != NULL, "invalid test JSON");
+        cJSON_AddItemToObject(peer, "persistentkeepalive", number);
+        twfRequire(! wireguardCommonAddConfiguredPeer(&device, peer, &index), "invalid keepalive was accepted");
+        cJSON_DeleteItemFromObjectCaseSensitive(peer, "persistentkeepalive");
+    }
+
+    cJSON_AddItemToObject(peer, "persistentkeepalive", cJSON_CreateInt64(UINT16_MAX));
+    const char *bad_ranges[] = {"10.77.0.0/2 4", "10.77.0.0 /24", "10.77.0.0/24, ", "10.77.0.0/24,10.77.1.0/2\t4"};
+    for (size_t i = 0; i < ARRAY_SIZE(bad_ranges); ++i)
+    {
+        cJSON_ReplaceItemInObjectCaseSensitive(peer, "allowedips", cJSON_CreateString(bad_ranges[i]));
+        twfRequire(! wireguardCommonAddConfiguredPeer(&device, peer, &index) && device.peer_count == 0,
+                   "malformed CIDR list left a configured peer");
+    }
+    cJSON_ReplaceItemInObjectCaseSensitive(peer, "allowedips", cJSON_CreateString("10.77.0.0/24"));
+    twfRequire(wireguardCommonAddConfiguredPeer(&device, peer, &index) &&
+                   device.first_peer->keepalive_interval == UINT16_MAX,
+               "maximum keepalive was rejected or narrowed");
+    cJSON_Delete(peers);
+    wireguardDeviceDestroy(&device);
+}
+
 static void testStaticPeerConfiguration(void)
 {
     cJSON *settings = cJSON_CreateObject();
@@ -250,13 +291,14 @@ static void testServerLimits(void)
 
 int main(void)
 {
-    testServerLimits();
     testCaseSet("wireguard_server_endpoint_test");
     twfRequire(userTestRuntimeInitialize(), "crypto setup failed");
     twfRequire(createNetworkLogger(NULL, false) != NULL, "logger setup failed");
     twf_worker_env_t environment;
     twfWorkerEnvSetup(&environment, 8192, 32);
     CORE_DEFAULT_MTU = 1500;
+    testServerLimits();
+    testPeerSettings();
     testStaticPeerConfiguration();
     tunnel_t *owner    = tunnelCreate(NULL, 0, 0);
     owner->fnEstD      = established;

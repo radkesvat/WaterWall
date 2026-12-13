@@ -33,6 +33,8 @@ bool wireguardserverCreatePipeline(server_t *state, node_t *node)
     if (state->ptc == NULL)
         return false;
     state->ptc_node.instance = state->ptc;
+    /* Padding stops at this MTU, but WireGuard cannot shrink an oversized reply from the netif. */
+    ptcSetChildMtu(state->ptc, state->engine.padding_mtu);
     ptcSetSourceEpochProvider(state->ptc, state, wireguardserverSourceEpoch);
     state->binder = tunnelCreate(&state->binding_node, sizeof(server_t *), 0);
     if (state->binder == NULL)

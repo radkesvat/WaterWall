@@ -29,6 +29,14 @@ static unsigned addressBit(const uint8_t *address, unsigned bit)
 
 static unsigned commonBits(const uint8_t *a, const uint8_t *b, unsigned start, unsigned limit)
 {
+    while (start < limit && (start & 7U) != 0U)
+    {
+        if (addressBit(a, start) != addressBit(b, start))
+            return start;
+        ++start;
+    }
+    while (start + 8U <= limit && a[start >> 3] == b[start >> 3])
+        start += 8U;
     while (start < limit && addressBit(a, start) == addressBit(b, start))
         ++start;
     return start;

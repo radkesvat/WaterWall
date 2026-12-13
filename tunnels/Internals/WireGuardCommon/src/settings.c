@@ -44,53 +44,73 @@ bool wireguardCommonConfigureMtu(wireguard_device_t *device, const cJSON *settin
     return true;
 }
 
+/* Split a private copy and allow whitespace only around complete CIDRs. */
+static bool addAllowedRanges(wireguard_device_t *device, size_t index, char *cursor)
+{
+    for (unsigned count = 0; cursor != NULL; ++count)
+    {
+        char *range     = cursor + strspn(cursor, " \t\r\n\v\f");
+        char *end       = range + strcspn(range, ", \t\r\n\v\f");
+        char *separator = end + strspn(end, " \t\r\n\v\f");
+        if (count == WIREGUARD_MAX_SRC_IPS || range == end || (*separator != ',' && *separator != '\0'))
+            return false;
+        cursor = *separator == ',' ? separator + 1 : NULL;
+        *end   = '\0';
+
+        ip_addr_t ip, mask;
+        if (parseIPWithSubnetMask(range, &ip, &mask) == ERR_ARG ||
+            wireguardifAddAllowedIp(device, index, &ip, &mask) != ERR_OK)
+            return false;
+    }
+    return true;
+}
+
 bool wireguardCommonAddConfiguredPeer(wireguard_device_t *device, const cJSON *settings, size_t *index)
 {
-    const cJSON *public_key = cJSON_GetObjectItemCaseSensitive(settings, "publickey");
-    const cJSON *psk        = cJSON_GetObjectItemCaseSensitive(settings, "presharedkey");
-    const cJSON *allowed    = cJSON_GetObjectItemCaseSensitive(settings, "allowedips");
-    const cJSON *keepalive  = cJSON_GetObjectItemCaseSensitive(settings, "persistentkeepalive");
-    uint8_t      key[32] = {0}, preshared[32] = {0};
-    bool         result = false;
-    if (! jsonObjectFieldStringsAreExact(settings, "publickey") ||
-        ! jsonObjectFieldStringsAreExact(settings, "presharedkey") ||
-        ! jsonObjectFieldStringsAreExact(settings, "allowedips") || ! decodeKey(public_key, key) ||
-        (psk != NULL && ! decodeKey(psk, preshared)) || ! cJSON_IsString(allowed) || allowed->valuestring == NULL ||
-        allowed->valuestring[0] == '\0' ||
-        (keepalive != NULL &&
-         (! cJSON_IsNumber(keepalive) || keepalive->valuedouble < 0 || keepalive->valuedouble > UINT16_MAX ||
-          keepalive->valuedouble != (double) keepalive->valueint)))
-        goto finish;
-
-    wireguard_peer_t *peer = wireguardPeerCreate(device, key, psk != NULL ? preshared : NULL);
-    if (peer == NULL)
-        goto finish;
-    *index                   = peer->id;
-    peer->keepalive_interval = keepalive != NULL ? (uint16_t) keepalive->valueint : 0;
-    char    *ranges          = stringNewWithoutSpace(allowed->valuestring);
-    char    *cursor          = ranges;
-    unsigned count           = 0;
-    while (cursor != NULL)
+    int64_t keepalive = 0;
+    if (jsonGetObjectIntegerInRange(settings, "persistentkeepalive", 0, UINT16_MAX, &keepalive) == kJsonValueInvalid)
     {
-        char *comma = strchr(cursor, ',');
-        if (comma != NULL)
-            *comma = '\0';
-        ip_addr_t ip, mask;
-        if (count == WIREGUARD_MAX_SRC_IPS || ! verifyIPCdir(cursor) ||
-            parseIPWithSubnetMask(cursor, &ip, &mask) == ERR_ARG ||
-            wireguardifAddAllowedIp(device, *index, &ip, &mask) != ERR_OK)
-            break;
-        ++count;
-        cursor = comma != NULL ? comma + 1 : NULL;
+        LOGF("WireGuard: persistentkeepalive must be an integer between 0 and 65535");
+        return false;
     }
-    result = cursor == NULL && count > 0;
-    memoryFree(ranges);
-    if (! result)
-        discard wireguardifRemovePeer(device, *index);
-finish:
+
+    const cJSON *allowed = cJSON_GetObjectItemCaseSensitive(settings, "allowedips");
+    if (! jsonObjectFieldStringsAreExact(settings, "allowedips") || ! cJSON_IsString(allowed) ||
+        allowed->valuestring == NULL || allowed->valuestring[0] == '\0')
+    {
+        LOGF("WireGuard: allowedips must be a nonempty string");
+        return false;
+    }
+
+    const cJSON      *public_key = cJSON_GetObjectItemCaseSensitive(settings, "publickey");
+    const cJSON      *psk        = cJSON_GetObjectItemCaseSensitive(settings, "presharedkey");
+    uint8_t           key[32] = {0}, preshared[32] = {0};
+    wireguard_peer_t *peer = NULL;
+    if (! jsonObjectFieldStringsAreExact(settings, "publickey") || ! decodeKey(public_key, key))
+        LOGF("WireGuard: invalid publickey");
+    else if (! jsonObjectFieldStringsAreExact(settings, "presharedkey") || (psk != NULL && ! decodeKey(psk, preshared)))
+        LOGF("WireGuard: invalid presharedkey");
+    else
+    {
+        peer = wireguardPeerCreate(device, key, psk != NULL ? preshared : NULL);
+        if (peer == NULL)
+            LOGF("WireGuard: invalid or duplicate peer publickey");
+    }
     wCryptoZero(key, sizeof(key));
     wCryptoZero(preshared, sizeof(preshared));
-    if (! result)
-        LOGE("WireGuard: invalid peer key, allowedips, keepalive or duplicate peer");
-    return result;
+    if (peer == NULL)
+        return false;
+
+    char      *ranges = stringDuplicate(allowed->valuestring);
+    const bool valid  = addAllowedRanges(device, peer->id, ranges);
+    memoryFree(ranges);
+    if (! valid)
+    {
+        discard wireguardifRemovePeer(device, peer->id);
+        LOGF("WireGuard: allowedips must contain 1 to %d comma-separated CIDRs", WIREGUARD_MAX_SRC_IPS);
+        return false;
+    }
+    peer->keepalive_interval = (uint16_t) keepalive;
+    *index                   = peer->id;
+    return true;
 }

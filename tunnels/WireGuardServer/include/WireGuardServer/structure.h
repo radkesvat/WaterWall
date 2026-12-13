@@ -114,11 +114,13 @@ bool              wireguardserverAuthenticated(void *context, wireguard_peer_t *
 bool wireguardserverOutput(void *context, sbuf_t *packet, wireguard_peer_t *selected_peer, const ip_addr_t *ip,
                            uint16_t port);
 void wireguardserverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer);
+bool wireguardserverCanTransmit(void *context, wireguard_peer_t *peer);
 bool wireguardserverCanInitiate(void *context, wireguard_peer_t *peer);
 void wireguardserverKeyUnavailable(void *context, sbuf_t *packet, wireguard_peer_t *peer);
 void wireguardserverDiscardPending(binding_t *binding);
 void wireguardserverSendHeldInner(server_t *state, sbuf_t *packet, uint64_t epoch, uint32_t since);
-void wireguardserverServicePendingBinding(server_t *state, binding_t *binding);
+/* True if an unexpired packet already occupied this binding's slot. */
+bool wireguardserverServicePendingBinding(server_t *state, binding_t *binding);
 void wireguardserverServicePending(server_t *state);
 
 /* Connection-mode child pipeline. */

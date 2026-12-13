@@ -17,6 +17,7 @@
       "name": "vpn",
       "type": "WireGuardClient",
       "settings": {
+        "mtu": 1380,
         "privatekey": "OifMN24K7a2acdnkULTG5pAypdiSdqmTAHlbjlRi+tk=",
         "peers": [
           {

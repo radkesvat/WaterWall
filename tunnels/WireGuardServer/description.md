@@ -114,13 +114,15 @@ For example, on a 1500-byte path, direct UDP over IPv6 with a 40-byte IP
 header leaves 1420 bytes for the inner packet. WireGuard uses the configured
 ceiling without probing the path.
 
-In connection mode, an explicit `mtu` also sets the MTU of the embedded
-`PacketsToConnection` IPv4 interface. When omitted, that interface uses core
-`misc.mtu` in full.
+In connection mode, the embedded `PacketsToConnection` IPv4 interface uses
+the server's resolved `mtu`. For example, with `misc.mtu` set to 1500 and
+no node override, both the interface MTU and the padding ceiling are 1420.
+In packet mode, set the inner packet source's MTU separately.
 
 Each static peer requires `publickey` and `allowedips`. The latter is a
-comma-separated string of up to 16 CIDRs. It authorizes source addresses on
-decrypted incoming packets and selects the peer for reply destinations. Keep
+comma-separated string of 1–16 CIDRs. Whitespace is allowed only around each
+CIDR. The list authorizes source addresses on decrypted incoming packets
+and selects the peer for reply destinations. Keep
 ranges for different peers disjoint. A peer can set `presharedkey` and
 `persistentkeepalive` as described for [WireGuardClient](https://radkesvat.github.io/WaterWall-Docs/docs/noderefs/WireGuardClient).
 Omit `endpoint` from server peers because authenticated incoming traffic
@@ -182,9 +184,16 @@ revocation still apply.
 
 In both modes, outbound traffic can restart an expired session while the
 authenticated peer's ingress line is live. The server can retain the first inner
-packet for up to 90 seconds with a 128 KiB allocation limit per peer. Further
-packets may be dropped while it waits. It sends the retained packet when it has
-a usable key and the binding and ingress line remain current.
+packet for up to 90 seconds with a 128 KiB allocation limit per peer. While
+that packet is pending, the server drops newer packets for the same peer.
+If the session key becomes ready while the transport is paused or the server's
+dispatch queue lacks room for the held packet, the server keeps that packet in
+its slot until it can start delivery on the same live, writable ingress line or
+its original 90-second deadline expires. Once the held packet leaves its slot for
+encryption and cross-worker output, concurrent traffic or buffer growth can
+still cause final dispatch admission to drop the reply under persistent
+overload. The server also discards any still-held packet if the line closes or
+the binding retires.
 
 A new UDP endpoint uses one unauthenticated ingress slot until it proves a peer.
 Several peers can share an authenticated endpoint. After its last peer retires
@@ -193,6 +202,6 @@ server can close one of these unused endpoints to admit a new arrival.
 Endpoints still serving a peer keep their association. Cross-worker packet work
 is bounded to 512 messages and 8 MiB of retained allocation per node, with
 excess input or output dropped. See
-[packet ownership](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part4-packet-tunnels#wireguard-authenticated-packet-to-connection-ownership)
-and [worker ownership and retirement](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part7-shutdown-and-signals#wireguard-worker-ownership-and-retirement)
+[packet ownership](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#server-ingress)
+and [worker ownership and retirement](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/wireguard#wireguard-worker-ownership-and-retirement)
 for implementation details.

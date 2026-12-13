@@ -33,4 +33,19 @@ if(TARGET ww AND UNIX)
     add_executable(streamtopackets_selection_benchmark EXCLUDE_FROM_ALL streamtopackets_selection_benchmark.c)
     target_link_libraries(streamtopackets_selection_benchmark PRIVATE StreamToPackets ww)
   endif()
+
+  if(TARGET WireGuardClient AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(wireguard_client_bench_pending OBJECT EXCLUDE_FROM_ALL
+      ${CMAKE_SOURCE_DIR}/tunnels/WireGuardClient/common/pending.c)
+    target_compile_definitions(wireguard_client_bench_pending PRIVATE WW_WG_QUEUE_BENCHMARK)
+    target_include_directories(wireguard_client_bench_pending PRIVATE
+      ${CMAKE_SOURCE_DIR}/tunnels/WireGuardClient/include
+      ${CMAKE_SOURCE_DIR}/tunnels/WireGuardClient/include/WireGuardClient)
+    target_link_libraries(wireguard_client_bench_pending PRIVATE WireGuardCommon ww)
+
+    add_executable(wireguard_queue_benchmark EXCLUDE_FROM_ALL
+      wireguard_queue_benchmark.c
+      $<TARGET_OBJECTS:wireguard_client_bench_pending>)
+    target_link_libraries(wireguard_queue_benchmark PRIVATE WireGuardClient WireGuardCommon ww)
+  endif()
 endif()

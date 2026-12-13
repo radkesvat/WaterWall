@@ -16,7 +16,7 @@ static uint64_t destinationBindingEpoch(server_t *state, const sbuf_t *packet)
 
 static void sendInner(tunnel_t *t, sbuf_t *packet, void *argument)
 {
-    const uint64_t epoch = *(const uint64_t *) argument;
+    const uint64_t epoch = argument != NULL ? *(const uint64_t *) argument : 0;
     server_t      *state = tunnelGetState(t);
     if (state->releasing_since == NULL)
         wireguardserverReconcile(state, false);
@@ -26,7 +26,15 @@ static void sendInner(tunnel_t *t, sbuf_t *packet, void *argument)
     /* Reconciliation and authorization can take time after a packet leaves its slot. */
     if (state->releasing_since != NULL && wireguardExpired(*state->releasing_since, REKEY_ATTEMPT_TIME))
         goto refuse;
-    wireguardCommonSendInner(&state->engine, packet);
+    wireguard_peer_t *peer = wireguardCommonRouteInner(&state->engine, packet);
+    if (UNLIKELY(peer == NULL))
+        goto refuse;
+    /* A response during Pause can make the key usable while the slot stays
+     * occupied. Service that peer first when fresh traffic beats the tick. */
+    if (state->releasing_since == NULL && state->has_pending &&
+        wireguardserverServicePendingBinding(state, peer->context))
+        goto refuse;
+    wireguardCommonSendRouted(&state->engine, packet, peer);
     return;
 refuse:
     sbufDestroy(packet);
@@ -52,7 +60,11 @@ void wireguardserverTunnelDownStreamPayload(tunnel_t *t, line_t *line, sbuf_t *p
     server_t *state = tunnelGetState(t);
     assert(tunnelchainIsWorkerPacketLine(t->chain, line));
     discard   line;
-    uint64_t *epoch = memoryAllocate(sizeof(*epoch));
-    *epoch          = state->connection ? destinationBindingEpoch(state, packet) : 0;
-    wireguardDispatch(&state->dispatch, 0, t, packet, epoch, sendInner, freeArgument);
+    uint64_t *epoch = NULL;
+    if (state->connection)
+    {
+        epoch  = memoryAllocate(sizeof(*epoch));
+        *epoch = destinationBindingEpoch(state, packet);
+    }
+    wireguardDispatch(&state->dispatch, 0, t, packet, epoch, sendInner, epoch != NULL ? freeArgument : NULL);
 }

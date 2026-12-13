@@ -3,6 +3,9 @@
 
 WW_EXPORT node_t nodePacketsToConnectionGet(void);
 
+/* During construction, before chaining, use the private pipeline owner's validated inner MTU. */
+WW_EXPORT void ptcSetChildMtu(tunnel_t *t, uint16_t mtu);
+
 /* Optional private-pipeline provenance guard. Bound before Start; constant work,
  * thread safe, no allocation or neighbouring callbacks. Its lock order must be
  * compatible with owner-worker protocol callbacks. Zero denies.

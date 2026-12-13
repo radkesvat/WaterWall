@@ -1,5 +1,11 @@
 #include "structure.h"
 
+static bool canTransmit(void *context, wireguard_peer_t *peer)
+{
+    discard peer;
+    return wireguardclientCarrierWritable(context);
+}
+
 static bool sendToCarrier(void *context, sbuf_t *packet, wireguard_peer_t *selected_peer, const ip_addr_t *ip,
                           uint16_t port)
 {
@@ -8,13 +14,12 @@ static bool sendToCarrier(void *context, sbuf_t *packet, wireguard_peer_t *selec
     discard port;
 
     wireguardclient_tstate_t *state = context;
-    line_t                   *line  = wireguardclientEnsureCarrier(state);
-    if (line == NULL || state->paused || ! atomicLoad(&state->dispatch.open))
+    if (! wireguardclientCarrierWritable(state))
     {
         reuseBuffer(packet);
         return false;
     }
-    discard lineCallWithRefWithBuf(line, tunnelNextUpStreamPayload, state->tunnel, packet);
+    discard lineCallWithRefWithBuf(state->carrier, tunnelNextUpStreamPayload, state->tunnel, packet);
     return true;
 }
 
@@ -49,6 +54,7 @@ sbuf_t *wireguardclientTrySendInner(wireguardclient_tstate_t *state, sbuf_t *pac
 
 const wireguard_callbacks_t wireguardclientEngineCallbacks = {
     .output          = sendToCarrier,
+    .can_transmit    = canTransmit,
     .inner           = deliverInner,
     .key_unavailable = keyUnavailable,
 };

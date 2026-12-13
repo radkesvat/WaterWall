@@ -18,12 +18,42 @@ void wireguardDispatchInit(wireguard_dispatch_t *dispatch)
     atomic_init(&dispatch->count, 0);
 }
 
-static void settle(wireguard_job_t *job)
+static bool computeDispatchCharge(const sbuf_t *packet, size_t *charge)
+{
+    const size_t allocation_charge = sbufGetAllocationCharge(packet);
+    if (UNLIKELY(allocation_charge > kWireGuardDispatchMaxBytes - sizeof(wireguard_job_t)))
+        return false;
+    *charge = allocation_charge + sizeof(wireguard_job_t);
+    return true;
+}
+
+bool wireguardDispatchHasCapacity(const wireguard_dispatch_t *dispatch)
+{
+    return atomicLoad(&dispatch->open) && atomicLoad(&dispatch->count) < kWireGuardDispatchMaxMessages &&
+           (size_t) atomicLoad(&dispatch->bytes) < kWireGuardDispatchMaxBytes;
+}
+
+bool wireguardDispatchCanFitPacket(const wireguard_dispatch_t *dispatch, const sbuf_t *packet)
+{
+    size_t charge;
+    if (UNLIKELY(! computeDispatchCharge(packet, &charge)))
+        return false;
+    return atomicLoad(&dispatch->open) && atomicLoad(&dispatch->count) < kWireGuardDispatchMaxMessages &&
+           (size_t) atomicLoad(&dispatch->bytes) <= kWireGuardDispatchMaxBytes - charge;
+}
+
+/* The queue owns the reservation until dequeue or cancellation. The running
+ * callback owns the packet and can hand it off again with its new allocation. */
+static void releaseQueueSlot(const wireguard_job_t *job)
+{
+    atomicSub(&job->dispatch->bytes, job->charge);
+    atomicSub(&job->dispatch->count, 1);
+}
+
+static void finishJob(wireguard_job_t *job)
 {
     if (job->release != NULL)
         job->release(job->argument);
-    atomicSub(&job->dispatch->bytes, job->charge);
-    atomicSub(&job->dispatch->count, 1);
     memoryFree(job);
 }
 
@@ -33,8 +63,9 @@ static void cancel(void *arg1, void *arg2, void *arg3, worker_message_cancel_rea
     discard          arg3;
     discard          reason;
     wireguard_job_t *job = arg1;
+    releaseQueueSlot(job);
     sbufDestroy(job->packet);
-    settle(job);
+    finishJob(job);
 }
 
 static void execute(void *worker, void *arg1, void *arg2, void *arg3)
@@ -43,28 +74,27 @@ static void execute(void *worker, void *arg1, void *arg2, void *arg3)
     discard          arg2;
     discard          arg3;
     wireguard_job_t *job = arg1;
+    releaseQueueSlot(job);
     if (LIKELY(atomicLoad(&job->dispatch->open)))
         job->run(job->t, job->packet, job->argument);
     else
         sbufDestroy(job->packet);
-    settle(job);
+    finishJob(job);
 }
 
 bool wireguardDispatch(wireguard_dispatch_t *dispatch, wid_t worker, tunnel_t *t, sbuf_t *packet, void *argument,
                        wireguard_dispatch_fn run, void (*release)(void *))
 {
-    const size_t charge = sbufGetAllocationCharge(packet) + sizeof(wireguard_job_t);
-    if (UNLIKELY(! atomicLoad(&dispatch->open)))
+    size_t charge;
+    if (UNLIKELY(! atomicLoad(&dispatch->open) || ! computeDispatchCharge(packet, &charge)))
         goto refuse;
-    if (UNLIKELY(atomicAdd(&dispatch->count, 1) >= 512))
+    if (UNLIKELY(atomicAdd(&dispatch->count, 1) >= kWireGuardDispatchMaxMessages))
     {
         atomicSub(&dispatch->count, 1);
         goto refuse;
     }
     const size_t previous_bytes = atomicAdd(&dispatch->bytes, charge);
-    const size_t byte_limit     = 8U * 1024U * 1024U;
-    if (UNLIKELY(previous_bytes > byte_limit || charge > byte_limit ||
-                 (size_t) atomicLoad(&dispatch->bytes) > byte_limit))
+    if (UNLIKELY(previous_bytes > kWireGuardDispatchMaxBytes - charge))
     {
         atomicSub(&dispatch->bytes, charge);
         atomicSub(&dispatch->count, 1);

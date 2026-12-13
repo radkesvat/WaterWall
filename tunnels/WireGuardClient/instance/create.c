@@ -69,31 +69,28 @@ static bool endpointParse(address_context_t *endpoint, const cJSON *value)
     return true;
 }
 
-tunnel_t *wireguardclientTunnelCreate(node_t *node)
+static bool configurePeer(wireguardclient_tstate_t *state, const cJSON *settings)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(wireguardclient_tstate_t), sizeof(wireguardclient_carrier_phase_t));
-    if (t == NULL)
-        return NULL;
-    wireguardclient_tstate_t *state = tunnelGetState(t);
-    state->tunnel                   = t;
-    wireguardDispatchInit(&state->dispatch);
-    const cJSON *settings = node->node_settings_json;
-    const cJSON *key      = cJSON_GetObjectItemCaseSensitive(settings, "privatekey");
-    const cJSON *peers    = cJSON_GetObjectItemCaseSensitive(settings, "peers");
-    size_t       index    = 0;
-    if (! jsonObjectFieldStringsAreExact(settings, "privatekey") || ! cJSON_IsString(key) || ! cJSON_IsArray(peers) ||
-        cJSON_GetArraySize(peers) != 1 ||
-        ! wireguardCommonInit(&state->engine, key->valuestring, state, wireguardclientEngineCallbacks) ||
-        ! wireguardCommonConfigureMtu(&state->engine, settings) ||
-        ! wireguardCommonAddConfiguredPeer(&state->engine, cJSON_GetArrayItem(peers, 0), &index) ||
-        ! jsonObjectFieldStringsAreExact(cJSON_GetArrayItem(peers, 0), "endpoint") ||
-        ! endpointParse(&state->endpoint, cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(peers, 0), "endpoint")))
+    const cJSON *peers = cJSON_GetObjectItemCaseSensitive(settings, "peers");
+    if (! cJSON_IsArray(peers) || cJSON_GetArraySize(peers) != 1)
     {
-        LOGF("WireGuardClient: requires privatekey and exactly one peer with publickey, allowedips and endpoint "
-             "host:port or [IPv6]:port; optional mtu must be an integer between 68 and 65535");
-        wireguardclientTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
+        LOGF("WireGuardClient: requires privatekey and exactly one entry in peers");
+        return false;
     }
+
+    const cJSON *peer = cJSON_GetArrayItem(peers, 0);
+    if (! jsonObjectFieldStringsAreExact(peer, "endpoint") ||
+        ! endpointParse(&state->endpoint, cJSON_GetObjectItemCaseSensitive(peer, "endpoint")))
+    {
+        LOGF("WireGuardClient: peer endpoint must be host:port or [IPv6]:port");
+        return false;
+    }
+    size_t index;
+    return wireguardCommonAddConfiguredPeer(&state->engine, peer, &index);
+}
+
+static void configureTunnelCallbacks(tunnel_t *t)
+{
     t->fnInitU          = absorb;
     t->fnEstU           = absorb;
     t->fnEstD           = absorb;
@@ -110,5 +107,30 @@ tunnel_t *wireguardclientTunnelCreate(node_t *node)
     t->onWorkerQuiesce  = wireguardclientTunnelOnWorkerQuiesce;
     t->onWorkerStop     = wireguardclientTunnelOnWorkerStop;
     t->onDestroy        = wireguardclientTunnelDestroy;
+}
+
+tunnel_t *wireguardclientTunnelCreate(node_t *node)
+{
+    tunnel_t *t = tunnelCreate(node, sizeof(wireguardclient_tstate_t), sizeof(wireguardclient_carrier_phase_t));
+    if (t == NULL)
+        return NULL;
+    wireguardclient_tstate_t *state = tunnelGetState(t);
+    state->tunnel                   = t;
+    wireguardDispatchInit(&state->dispatch);
+    const cJSON *settings = node->node_settings_json;
+    const cJSON *key      = cJSON_GetObjectItemCaseSensitive(settings, "privatekey");
+    if (! jsonObjectFieldStringsAreExact(settings, "privatekey") || ! cJSON_IsString(key) ||
+        ! wireguardCommonInit(&state->engine, key->valuestring, state, wireguardclientEngineCallbacks))
+    {
+        LOGF("WireGuardClient: requires privatekey for engine initialization");
+        goto fail;
+    }
+    if (! wireguardCommonConfigureMtu(&state->engine, settings) || ! configurePeer(state, settings))
+        goto fail;
+
+    configureTunnelCallbacks(t);
     return t;
+fail:
+    wireguardclientTunnelDestroy(t, wwLifecycleStartupRollback());
+    return NULL;
 }

@@ -53,6 +53,26 @@ static void caseMissingAuthority(void)
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
 
+static void caseConnectionMtu(uint16_t core_mtu, const char *settings, uint16_t expected)
+{
+    testCaseSet("WireGuardServer and its embedded packet interface share the resolved MTU");
+    wg_server_fixture_t f;
+    wgServerFixtureBase(&f, 1);
+    CORE_DEFAULT_MTU = core_mtu;
+    twfRequire(wgServerFixtureConstruct(&f, settings) != NULL, "connection-mode construction failed");
+    const ptc_tstate_t *ptc = tunnelGetState(f.state->ptc);
+    twfRequireEqualU32(f.state->engine.padding_mtu, expected, "connection-mode padding MTU");
+    twfRequireEqualU32(ptc->mtu, expected, "embedded PTC MTU");
+    twfRequireEqualU32(CORE_DEFAULT_MTU, core_mtu, "server changed the core MTU");
+    if (*settings == '\0')
+        twfRequire(! cJSON_HasObjectItem(f.server_node.node_settings_json, "mtu"), "server changed shared settings");
+
+    f.server->onDestroy(f.server, wwLifecycleStartupRollback());
+    f.server = f.server_node.instance = NULL;
+    f.state                           = NULL;
+    wgServerFixtureClose(&f, wwLifecycleStartupRollback());
+}
+
 static void casePartialConstruction(wid_t workers, const char *settings)
 {
     testCaseSet("WireGuardServer partial helper construction rollback");
@@ -113,12 +133,156 @@ static void *cancelDetached(void *argument)
     return NULL;
 }
 
+static sbuf_t *replyToClient(wg_server_fixture_t *f)
+{
+    sbuf_t  *reply = wgServerFixtureUdpPacket(f, 40002);
+    uint8_t *bytes = sbufGetMutablePtr(reply);
+    memoryCopy(bytes + 16, bytes + 12, 4);
+    twfRequire(calcFullPacketChecksum(bytes, sbufGetLength(reply)), "inner checksum failed");
+    return reply;
+}
+
+static sbuf_t *fullReplyToClient(wg_server_fixture_t *f)
+{
+    sbuf_t      *reply = bufferpoolGetSmallBuffer(f->env.pools[0]);
+    const size_t len   = sbufGetWritableCapacity(reply);
+    twfRequire(len >= 29 && len <= UINT16_MAX && sbufGetHeadroom(reply) >= sizeof(message_transport_data_t),
+               "test buffer geometry invalid for full-capacity reply");
+    sbufSetLength(reply, len);
+    sbufWriteZeros(reply, len);
+    uint8_t *bytes = sbufGetMutablePtr(reply);
+    bytes[0]       = 0x45;
+    PUT_BE16(bytes + 2, (uint16_t) len);
+    bytes[8]  = 64;
+    bytes[9]  = 17;
+    bytes[12] = 10;
+    bytes[13] = 50;
+    bytes[15] = 5;
+    memoryCopy(bytes + 16, bytes + 12, 4);
+    PUT_BE16(bytes + 20, 40002);
+    PUT_BE16(bytes + 22, 8000);
+    PUT_BE16(bytes + 24, (uint16_t) (len - 20U));
+    bytes[28] = 0x5a;
+    twfRequire(calcFullPacketChecksum(bytes, len), "full-capacity inner checksum failed");
+    return reply;
+}
+
+static void unexpectedDispatchRun(tunnel_t *t, sbuf_t *packet, void *argument)
+{
+    discard t;
+    discard packet;
+    discard argument;
+    twfRequire(false, "refused dispatch invoked its task callback");
+}
+
+static void countDispatchRelease(void *argument)
+{
+    ++*(unsigned *) argument;
+}
+
+static void caseLastDispatchSlot(void)
+{
+    testCaseSet("WireGuardServer reverse delivery through the last free queue slot");
+    wg_server_fixture_t f;
+    wgServerFixtureSetup(&f, 2, "");
+    twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "server startup failed");
+    wgServerFixtureProof(&f);
+
+    /* Model other queued work without depending on the worker drain batch size. */
+    wireguard_dispatch_t *dispatch = &f.state->dispatch;
+    atomicStore(&dispatch->count, kWireGuardDispatchMaxMessages - 1);
+    line_t *inner = tunnelchainGetWorkerPacketLine(f.chain, 0);
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    twfRequire(atomicLoad(&dispatch->count) == kWireGuardDispatchMaxMessages, "last queue slot was refused");
+    const size_t charged = (size_t) atomicLoad(&dispatch->bytes);
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    twfRequire(charged != 0 && (size_t) atomicLoad(&dispatch->bytes) == charged, "full queue admitted an extra packet");
+    tosPumpWorker(&f.env, 0);
+    tosPumpWorker(&f.env, 1);
+    twfRequire(f.client_count == 1 && atomicLoad(&dispatch->count) == kWireGuardDispatchMaxMessages - 1 &&
+                   atomicLoad(&dispatch->bytes) == 0,
+               "the in-place reply displaced its own carrier handoff or retained a charge");
+    atomicStore(&dispatch->count, 0);
+    wgServerFixtureExchange(&f);
+    twfRequire(f.delivered == 1, "reply failed to reach the client exactly once");
+
+    binding_t     *binding       = f.state->binding_head;
+    const unsigned baseline_refs = atomicLoad(&binding->ingress->references);
+    sbuf_t        *probe         = replyToClient(&f);
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, probe);
+    twfRequire(atomicLoad(&dispatch->count) == 1, "spare queue refused byte probe");
+    const size_t job_bytes = (size_t) atomicLoad(&dispatch->bytes);
+    twfRequire(job_bytes > sbufGetAllocationCharge(probe), "dispatch byte charge omitted private job storage");
+    wgServerFixtureExchange(&f);
+    twfRequire(f.delivered == 2 && atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == 0,
+               "probe reply did not settle dispatch counters");
+
+    const size_t short_base = kWireGuardDispatchMaxBytes - (job_bytes - 1U);
+    atomicStore(&dispatch->bytes, short_base);
+    unsigned released       = 0;
+    sbuf_t  *refused_direct = replyToClient(&f);
+    twfRequire(! wireguardDispatch(
+                   dispatch, 0, f.server, refused_direct, &released, unexpectedDispatchRun, countDispatchRelease),
+               "one-byte-short dispatch unexpectedly succeeded");
+    twfRequire(released == 1 && atomicLoad(&dispatch->count) == 0 &&
+                   (size_t) atomicLoad(&dispatch->bytes) == short_base &&
+                   ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, refused_direct),
+               "refused dispatch leaked counters, buffer ownership, or argument cleanup");
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    twfRequire(atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == short_base &&
+                   atomicLoad(&binding->ingress->references) == baseline_refs,
+               "one-byte-short reply modified dispatch counters or ingress references");
+
+    const size_t exact_base = kWireGuardDispatchMaxBytes - job_bytes;
+    atomicStore(&dispatch->bytes, exact_base);
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, replyToClient(&f));
+    twfRequire(atomicLoad(&dispatch->count) == 1 && (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes,
+               "exact byte fit was refused");
+    tosPumpWorker(&f.env, 0);
+    twfRequire(atomicLoad(&dispatch->count) == 1 && (size_t) atomicLoad(&dispatch->bytes) == kWireGuardDispatchMaxBytes,
+               "dequeue/reply handoff lost or double-charged exact-fit byte budget");
+    tosPumpWorker(&f.env, 1);
+    twfRequire(f.client_count == 1 && atomicLoad(&dispatch->count) == 0 &&
+                   (size_t) atomicLoad(&dispatch->bytes) == exact_base,
+               "worker 1 delivery leaked exact-fit byte charge");
+    atomicStore(&dispatch->bytes, 0);
+    wgServerFixtureExchange(&f);
+    twfRequire(f.delivered == 3 && atomicLoad(&binding->ingress->references) == baseline_refs,
+               "exact-fit reply failed to reach the client once");
+
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
+    const size_t first_job_bytes = (size_t) atomicLoad(&dispatch->bytes);
+    twfRequire(atomicLoad(&dispatch->count) == 1 && first_job_bytes > 0, "full-capacity reply initial queue failed");
+    tosPumpWorker(&f.env, 0);
+    const size_t grown_job_bytes = (size_t) atomicLoad(&dispatch->bytes);
+    twfRequire(atomicLoad(&dispatch->count) == 1 && grown_job_bytes > first_job_bytes,
+               "grown outgoing reply did not increase queued dispatch charge");
+    wgServerFixtureExchange(&f);
+    twfRequire(f.delivered == 4 && atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == 0 &&
+                   atomicLoad(&binding->ingress->references) == baseline_refs,
+               "grown outgoing reply did not deliver cleanly");
+
+    const size_t short_grown_base = kWireGuardDispatchMaxBytes - (grown_job_bytes - 1U);
+    atomicStore(&dispatch->bytes, short_grown_base);
+    tunnelPrevDownStreamPayload(f.state->ptc, inner, fullReplyToClient(&f));
+    twfRequire(atomicLoad(&dispatch->count) == 1 &&
+                   (size_t) atomicLoad(&dispatch->bytes) == short_grown_base + first_job_bytes,
+               "first handoff with room for initial buffer was refused");
+    tosPumpWorker(&f.env, 0);
+    tosPumpWorker(&f.env, 1);
+    twfRequire(f.client_count == 0 && f.delivered == 4 && atomicLoad(&dispatch->count) == 0 &&
+                   (size_t) atomicLoad(&dispatch->bytes) == short_grown_base &&
+                   atomicLoad(&binding->ingress->references) == baseline_refs,
+               "refused grown second handoff leaked delivery, counters, or ingress references");
+    atomicStore(&dispatch->bytes, 0);
+    wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
+}
+
 static void caseCarrierAdmissionAndDetach(void)
 {
     testCaseSet("WireGuardServer keepalive admission and remote-worker detach");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, 2, "");
-    twfRequireEqualU32(f.state->engine.padding_mtu, 1420, "connection-mode server default padding MTU");
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "server startup failed");
     wgServerFixtureProof(&f);
     wgServerFixtureOpenUdp(&f);
@@ -137,9 +301,11 @@ static void caseCarrierAdmissionAndDetach(void)
     tunnelNextUpStreamResume(f.adapter, carrier);
     discard tosSetCurrentWorker(0);
 
-    atomicStore(&f.state->dispatch.count, 512);
+    const uint64_t before = peer->curr_keypair.sending_counter;
+    atomicStore(&f.state->dispatch.count, kWireGuardDispatchMaxMessages);
     wireguardserverTick(f.state->timer);
-    twfRequire(peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == 512,
+    twfRequire(peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == kWireGuardDispatchMaxMessages &&
+                   peer->curr_keypair.sending_counter == before,
                "full WireGuard dispatch consumed the due reply");
     atomicStore(&f.state->dispatch.count, 0);
     workerMessagesCloseAdmission(&f.env.workers[1]);
@@ -161,11 +327,7 @@ static void caseCarrierAdmissionAndDetach(void)
 
     discard tosSetCurrentWorker(0);
     peer->curr_keypair.keypair_millis = getTickMS() - REJECT_AFTER_TIME * 1000U;
-    sbuf_t  *pending                  = wgServerFixtureUdpPacket(&f, 40002);
-    uint8_t *bytes                    = sbufGetMutablePtr(pending);
-    /* Address the proved client using the engine worker's buffer. */
-    memoryCopy(bytes + 16, bytes + 12, 4);
-    twfRequire(calcFullPacketChecksum(bytes, sbufGetLength(pending)), "inner checksum failed");
+    sbuf_t *pending                   = replyToClient(&f);
     tunnelPrevDownStreamPayload(f.state->ptc, tunnelchainGetWorkerPacketLine(f.chain, 0), pending);
     tosPumpWorker(&f.env, 0);
     twfRequire(f.state->binding_head->pending == pending, "keyless return packet did not occupy the binding slot");
@@ -289,6 +451,10 @@ static void caseRetirementShutdown(wid_t workers, bool completion_pending)
 int main(void)
 {
     caseMissingAuthority();
+    caseConnectionMtu(1500, "", 1420);
+    caseConnectionMtu(1280, "", 1280);
+    caseConnectionMtu(1280, ",\"mtu\":1440", 1440);
+    caseLastDispatchSlot();
     caseCarrierAdmissionAndDetach();
     for (wid_t workers = 1; workers <= 4; workers += 3)
     {

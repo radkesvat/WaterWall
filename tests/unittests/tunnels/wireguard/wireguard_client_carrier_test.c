@@ -9,7 +9,7 @@
 #include "loggers/network_logger.h"
 
 static unsigned carrier_inits, carrier_sends;
-static bool     refuse_init, pause_init, replace_on_send;
+static bool     refuse_init, pause_init, replace_on_send, pause_on_send;
 static unsigned carrier_receives;
 static uint64_t received_carrier_id;
 static uint32_t now_millis;
@@ -18,6 +18,7 @@ static uint32_t advance_clock_to;
 
 static buffer_pool_t *expected_recycle_pool;
 static uintptr_t      expected_refused_packet;
+static unsigned       expected_refused_recycles;
 
 static wireguard_device_t remote_engine;
 static ip_addr_t          carrier_source;
@@ -34,7 +35,9 @@ void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *packet)
         twfRequire(currentThreadOwnsWorker(0) && pool == expected_recycle_pool,
                    "client queue drop used a pool outside the receiving worker");
         if ((uintptr_t) packet == expected_refused_packet)
-            expected_refused_packet = 0;
+        {
+            ++expected_refused_recycles;
+        }
     }
     carrierLedgerRecycle(pool, packet);
 }
@@ -74,13 +77,17 @@ void __wrap_wireguardCommonReceiveOnCarrier(wireguard_device_t *device, sbuf_t *
     reuseBuffer(packet);
 }
 
-static sbuf_t *makeInnerPacket(buffer_pool_t *pool, char id)
+static sbuf_t *makeInnerPacketIn(sbuf_t *packet, char id)
 {
     const uint8_t bytes[] = {0x45, 0, 0, 21, 0, 0, 0, 0, 64, 253, 0, 0, 10, 1, 0, 1, 10, 1, 0, 2, (uint8_t) id};
-    sbuf_t       *packet  = bufferpoolGetSmallBuffer(pool);
     sbufWrite(packet, bytes, sizeof(bytes));
     sbufSetLength(packet, sizeof(bytes));
     return packet;
+}
+
+static sbuf_t *makeInnerPacket(buffer_pool_t *pool, char id)
+{
+    return makeInnerPacketIn(bufferpoolGetSmallBuffer(pool), id);
 }
 
 static size_t submitInnerPacket(tunnel_t *client, char id)
@@ -126,6 +133,11 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
     if (remote_engine.first_peer != NULL)
     {
         wireguardCommonReceive(&remote_engine, packet, &carrier_source, 51820);
+        if (pause_on_send)
+        {
+            pause_on_send = false;
+            tunnelPrevDownStreamPause(t, line);
+        }
         if (nested_packet_id != 0)
         {
             const char id    = nested_packet_id;
@@ -209,8 +221,10 @@ static void finishHandshake(wireguardclient_tstate_t *state)
 
 static void renewKey(wireguardclient_tstate_t *state)
 {
-    twfRequire(wireguardifStartHandshake(&state->engine, state->engine.first_peer, true) == ERR_OK,
-               "client could not send a new handshake");
+    /* A fresh packet can already have started the exchange. */
+    if (remote_response == NULL)
+        twfRequire(wireguardifStartHandshake(&state->engine, state->engine.first_peer, true) == ERR_OK,
+                   "client could not send a new handshake");
     finishHandshake(state);
 }
 
@@ -252,14 +266,15 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
 
     setTime(expiry - 1U);
     testWorkerBindWID(1);
-    sbuf_t *excess          = makeInnerPacket(lineGetBufferPool(input), 'r');
-    expected_refused_packet = (uintptr_t) excess;
+    sbuf_t *excess            = makeInnerPacket(lineGetBufferPool(input), 'r');
+    expected_refused_packet   = (uintptr_t) excess;
+    expected_refused_recycles = 0;
     tunnelUpStreamPayload(client, input, excess);
     testWorkerBindWID(0);
     expected_recycle_pool = environment->pools[0];
     tosPumpWorker(environment, 0);
     expectPending(state, limit, charge, "full queue admitted a fresh packet");
-    twfRequire(expected_refused_packet == 0, "full queue did not recycle the refused packet");
+    twfRequire(expected_refused_recycles == 1, "full queue did not recycle the refused packet once");
     twfRequire(atomicLoad(&state->dispatch.count) == 0 && atomicLoad(&state->dispatch.bytes) == 0,
                "owner dispatch retained accounting after full-queue refusal");
 
@@ -270,6 +285,101 @@ static void testCrossWorkerPendingDiscard(tos_worker_env_t *environment, wiregua
     expectPending(state, 0, 0, "expired worker-1 packets retained queue accounting");
     twfRequireEqualU32(twfRecycleCount() - recycles_before_expiry, limit, "expiry did not recycle every packet once");
     twfRequireNoLeakedBuffers();
+
+    twfRequire(kClientPendingMaxPackets == 128U && kClientPendingMaxBytes == 1024U * 1024U,
+               "unexpected client pending FIFO limits");
+    const uint32_t byte_expiry     = now_millis + REKEY_ATTEMPT_TIME * 1000U;
+    size_t         byte_charge     = 0;
+    unsigned       retained_large  = 0;
+    sbuf_t        *overflow        = NULL;
+    size_t         overflow_charge = 0;
+    testWorkerBindWID(1);
+    buffer_pool_t *worker1_pool = lineGetBufferPool(input);
+    const uint16_t pad_left     = bufferpoolGetLargeBufferPadding(worker1_pool);
+    while (retained_large < ARRAY_SIZE(state->pending))
+    {
+        sbuf_t      *packet        = makeInnerPacketIn(bufferpoolGetBestFit(worker1_pool, 256U * 1024U, pad_left),
+                                           (char) ('A' + retained_large));
+        const size_t packet_charge = sbufGetAllocationCharge(packet);
+        if (byte_charge + packet_charge > kClientPendingMaxBytes)
+        {
+            overflow        = packet;
+            overflow_charge = packet_charge;
+            break;
+        }
+        byte_charge += packet_charge;
+        ++retained_large;
+        tunnelUpStreamPayload(client, input, packet);
+    }
+    testWorkerBindWID(0);
+    twfRequire(overflow != NULL && retained_large >= 3U && retained_large < ARRAY_SIZE(state->pending) &&
+                   byte_charge <= kClientPendingMaxBytes && byte_charge + overflow_charge > kClientPendingMaxBytes &&
+                   atomicLoad(&state->dispatch.count) == retained_large &&
+                   (size_t) atomicLoad(&state->dispatch.bytes) < kWireGuardDispatchMaxBytes,
+               "large allocations failed to saturate client byte limit independently of packet limit");
+    tosPumpWorker(environment, 0);
+    expectPending(state,
+                  retained_large,
+                  byte_charge,
+                  "worker 0 did not retain the large-allocation packets up to the byte limit");
+    const unsigned saved_head   = state->pending_head;
+    const uint32_t saved_demand = state->pending_demand_millis;
+
+    setTime(byte_expiry - 1U);
+    testWorkerBindWID(1);
+    expected_refused_packet   = (uintptr_t) overflow;
+    expected_refused_recycles = 0;
+    tunnelUpStreamPayload(client, input, overflow);
+    testWorkerBindWID(0);
+    expected_recycle_pool = environment->pools[0];
+    tosPumpWorker(environment, 0);
+    twfRequire(expected_refused_recycles == 1 &&
+                   ! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, overflow),
+               "worker 0 did not recycle the byte-refused packet once");
+    expected_refused_packet = 0;
+    expectPending(state, retained_large, byte_charge, "byte-full queue modified retained count or charge");
+    twfRequire(state->pending_head == saved_head && state->pending_demand_millis == saved_demand,
+               "byte-full refusal shifted FIFO head or renewed demand deadline");
+    for (unsigned i = 0; i < retained_large; ++i)
+    {
+        const sbuf_t *retained = state->pending[(state->pending_head + i) % ARRAY_SIZE(state->pending)];
+        twfRequire(retained != NULL && sbufGetLength(retained) == 21 &&
+                       sbufGetRawPtr(retained)[20] == (uint8_t) ('A' + i),
+                   "byte-full queue altered retained FIFO order");
+    }
+    twfRequire(atomicLoad(&state->dispatch.count) == 0 && (size_t) atomicLoad(&state->dispatch.bytes) == 0,
+               "owner dispatch retained accounting after byte-limit refusal");
+
+    setTime(byte_expiry);
+    const uint32_t recycles_byte_expiry = twfRecycleCount();
+    wireguardclientFlushPending(state);
+    expected_recycle_pool = NULL;
+    expectPending(state, 0, 0, "expired byte-limited packets retained queue accounting");
+    twfRequireEqualU32(twfRecycleCount() - recycles_byte_expiry,
+                       retained_large,
+                       "byte-limit expiry did not recycle every packet once");
+    twfRequire(atomicLoad(&state->dispatch.count) == 0 && (size_t) atomicLoad(&state->dispatch.bytes) == 0,
+               "owner dispatch retained accounting after byte-limit expiry");
+    twfRequireNoLeakedBuffers();
+}
+
+static void testCarrierRetry(wireguardclient_tstate_t *state)
+{
+    tunnelPrevDownStreamFinish(state->tunnel->next, state->carrier);
+    setTime(now_millis + REJECT_AFTER_TIME * 1000U);
+    refuse_init = true;
+    state->timer->cb((wevent_t *) state->timer);
+    twfRequire(state->carrier == NULL && ! state->engine.first_peer->curr_keypair.valid,
+               "failed carrier creation suppressed key expiry");
+    const size_t charge = submitInnerPacket(state->tunnel, 'p');
+    expectPending(state, 1, charge, "waiting for a new carrier discarded queued plaintext");
+    refuse_init = false;
+    setTime(now_millis + 400U);
+    state->timer->cb((wevent_t *) state->timer);
+    twfRequire(state->carrier != NULL && remote_response != NULL,
+               "failed carrier creation consumed the next handshake interval");
+    finishHandshake(state);
+    expectDelivery(state, "p");
 }
 
 static void testPendingExpiry(wireguardclient_tstate_t *state)
@@ -277,10 +387,15 @@ static void testPendingExpiry(wireguardclient_tstate_t *state)
     const uint32_t    window = REKEY_ATTEMPT_TIME * 1000U;
     wireguard_peer_t *peer   = state->engine.first_peer;
 
+    /* The carrier-only checks above used a sink that never completed the handshake. */
+    twfRequire(wireguardifDisconnect(&state->engine, peer->id) == ERR_OK, "could not clear the prior attempt");
     setTime(0);
     state->tunnel->onStart(state->tunnel);
     twfRequire(state->timer != NULL, "client timer setup failed");
     const size_t idle_charge = submitInnerPacket(state->tunnel, 'a');
+    twfRequire(remote_response != NULL, "first routable packet waited for the timer before initiating");
+    reuseBuffer(remote_response); /* Lose this response so the timer can retry while the queue ages. */
+    remote_response = NULL;
     setTime(window - 1U);
     state->timer->cb((wevent_t *) state->timer);
     expectPending(state, 1, idle_charge, "timer expired the idle queue at 89,999 ms");
@@ -289,6 +404,7 @@ static void testPendingExpiry(wireguardclient_tstate_t *state)
     expectPending(state, 0, 0, "timer did not expire the idle queue at 90,000 ms");
     finishHandshake(state);
     expectDelivery(state, "");
+    testCarrierRetry(state);
 
     setTime(now_millis + 1000U);
     peer->curr_keypair.sending_valid = false;
@@ -315,6 +431,28 @@ static void testPendingExpiry(wireguardclient_tstate_t *state)
     setTime(now_millis + 1U);
     renewKey(state);
     expectDelivery(state, "ef");
+}
+
+static void testPausedDrain(wireguardclient_tstate_t *state)
+{
+    tunnel_t *client  = state->tunnel;
+    line_t   *carrier = state->carrier;
+    setTime(now_millis + REJECT_AFTER_TIME * 1000U);
+    const size_t first  = submitInnerPacket(client, 'm');
+    const size_t second = submitInnerPacket(client, 'n');
+    tunnelPrevDownStreamPause(client->next, carrier);
+    finishHandshake(state);
+    expectPending(state, 2, first + second, "response during Pause consumed retained plaintext");
+    const size_t third = submitInnerPacket(client, 'o');
+    expectPending(state, 3, first + second + third, "fresh packet bypassed the paused queue");
+    twfRequire(delivered_count == 0, "paused carrier transmitted a queued packet");
+
+    pause_on_send = true;
+    tunnelPrevDownStreamResume(client->next, carrier);
+    expectPending(state, 2, second + third, "reentrant Pause did not stop the queue drain after the first packet");
+    tunnelPrevDownStreamResume(client->next, carrier);
+    tunnelPrevDownStreamResume(client->next, carrier);
+    expectDelivery(state, "mno");
 }
 
 static void testKeyRefusal(wireguardclient_tstate_t *state)
@@ -451,7 +589,7 @@ int main(void)
     node_t node             = nodeWireGuardClientGet();
     node.node_settings_json = cJSON_Parse("{\"privatekey\":\"0MHoX6RogAEFxKF7c5E84tA1Qy3l9u8IzJfgcVt4B2Y=\","
                                           "\"peers\":[{\"publickey\":\"GnRcOavdc180YrXak138cZxWlMoEUZL0Mg/ZyWhLBgo=\","
-                                          "\"allowedips\":\"0.0.0.0/0\",\"endpoint\":\"127.0.0.1:51820\"}]}");
+                                          "\"allowedips\":\"10.1.0.0/24\",\"endpoint\":\"127.0.0.1:51820\"}]}");
     testClientMtu(&node);
     testClientEndpoint(&node);
     CORE_DEFAULT_MTU = 1500;
@@ -487,7 +625,14 @@ int main(void)
     twfRequire(first != NULL, "carrier did not recover after rejection");
     const uint64_t first_carrier_id = state->carrier_id;
     twfRequire(first_carrier_id != 0, "carrier cookie identity is absent");
-    wireguardclientSendInner(client, bufferpoolGetSmallBuffer(environment.pools[0]), NULL);
+    for (unsigned i = 0; i < ARRAY_SIZE(state->pending); ++i)
+    {
+        sbuf_t *unroutable                = makeInnerPacket(environment.pools[0], 'x');
+        sbufGetMutablePtr(unroutable)[16] = 192;
+        wireguardclientSendInner(client, unroutable, NULL);
+    }
+    expectPending(state, 0, 0, "packets outside allowedips occupied the startup queue");
+    discard submitInnerPacket(client, 'a');
     twfRequire(state->pending_count == 1 && carrier_sends == 0, "inner packets escaped before the WireGuard handshake");
 
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
@@ -533,6 +678,8 @@ int main(void)
     setUpRemotePeer();
     testPendingExpiry(state);
     testKeyRefusal(state);
+    testPausedDrain(state);
+    replacement = state->carrier;
     wireguardDeviceDestroy(&remote_engine);
     client->onQuiesceRequest(client, wwLifecycleProcessShutdown());
     client->onWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());

@@ -27,6 +27,12 @@ All clients use the same sample key, Base64(SHA256("wireguard-user-secret")),
 matching the connection server's users.json. The packet server authorizes the
 same public key statically.
 
+The examples use 1380 bytes for both the TUN `device-mtu` and each WireGuard
+node's `mtu`. In connection mode this also sets the server's embedded
+PacketsToConnection interface MTU. If you change the inner MTU, leave room
+on the outer path for WireGuard and the carrier headers. The WireGuard
+padding ceiling alone cannot shrink a larger packet from a TUN device.
+
 The client TUN address is 10.50.0.5; the packet server TUN address is 10.50.0.1.
 Configure routes for the intended inner destinations using the OS's ordinary
 network administration. Packet-server forwarding/NAT is also an OS decision.

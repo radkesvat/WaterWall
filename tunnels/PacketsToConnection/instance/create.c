@@ -3,6 +3,13 @@
 #include "loggers/network_logger.h"
 #include "lwip/bridge_limits.h"
 
+void ptcSetChildMtu(tunnel_t *t, uint16_t mtu)
+{
+    assert(tunnelGetChain(t) == NULL && mtu >= 68);
+    ptc_tstate_t *state = tunnelGetState(t);
+    state->mtu          = mtu;
+}
+
 static bool ptcLoadSettings(ptc_tstate_t *ts, const cJSON *settings)
 {
     int64_t                   mtu        = CORE_DEFAULT_MTU;

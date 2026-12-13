@@ -2,27 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-static sbuf_t *wireguardCommonCreateiateHandshake(wireguard_device_t *device, wireguard_peer_t *peer,
-                                                  message_handshake_initiation_t *msg, err_t *error)
+static bool canTransmit(wireguard_device_t *device, wireguard_peer_t *peer)
 {
-    sbuf_t *buf = NULL;
-    err_t   err = ERR_OK;
-    if (wireguardCreateHandshakeInitiation(device, peer, msg))
-    {
-        // Send this packet out!
-        buf = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
-        sbufWrite(buf, msg, sizeof(message_handshake_initiation_t));
-        sbufSetLength(buf, sizeof(message_handshake_initiation_t));
-    }
-    else
-    {
-        err = ERR_ARG;
-    }
-    if (error)
-    {
-        *error = err;
-    }
-    return buf;
+    return device->callbacks.can_transmit == NULL || device->callbacks.can_transmit(device->context, peer);
 }
 
 static void armInitiationRateLimit(wireguard_peer_t *peer, uint32_t now)
@@ -59,15 +41,9 @@ static err_t sendInitiation(wireguard_device_t *device, wireguard_peer_t *peer, 
 
 static err_t startHandshake(wireguard_device_t *device, wireguard_peer_t *peer, bool force)
 {
-    err_t                          result;
-    sbuf_t                        *buf;
-    message_handshake_initiation_t msg;
-
     const uint32_t now = getTickMS();
-    if ((! force) && (! wireguardifCanSendInitiation(peer, now)))
-    {
+    if (! force && ! wireguardifCanSendInitiation(peer, now))
         return ERR_WOULDBLOCK;
-    }
 
     if (device->callbacks.can_initiate != NULL &&
         (! device->callbacks.can_initiate(device->context, peer) || ! peer->valid))
@@ -78,6 +54,10 @@ static err_t startHandshake(wireguard_device_t *device, wireguard_peer_t *peer, 
         return ERR_CONN;
     }
 
+    /* A temporary refusal leaves the current attempt and its deadlines intact. */
+    if (! canTransmit(device, peer))
+        return ERR_CONN;
+
     if (! peer->retry_handshake || (force && handshakeAttemptExpired(peer, now)))
         peer->handshake_attempt_millis = now;
     peer->retry_handshake        = true;
@@ -85,15 +65,18 @@ static err_t startHandshake(wireguard_device_t *device, wireguard_peer_t *peer, 
     peer->unanswered_interval_ms = 0;
 
     LOGD("Preparing handshake initiation for peer %s", ipAddrNetworkToAddress(&peer->ip));
-    buf = wireguardCommonCreateiateHandshake(device, peer, &msg, &result);
-    if (buf)
+    message_handshake_initiation_t msg;
+    if (! wireguardCreateHandshakeInitiation(device, peer, &msg))
     {
-        wireguardStorePendingHandshake(peer, msg.type, msg.sender, msg.mac1);
-        return sendInitiation(device, peer, buf);
+        /* Throttle unsuccessful creation as well as normal transmissions. */
+        armInitiationRateLimit(peer, getTickMS());
+        return ERR_ARG;
     }
-    /* Throttle unsuccessful creation as well as normal transmissions. */
-    armInitiationRateLimit(peer, getTickMS());
-    return result;
+    sbuf_t *packet = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
+    sbufWrite(packet, &msg, sizeof(msg));
+    sbufSetLength(packet, sizeof(msg));
+    wireguardStorePendingHandshake(peer, msg.type, msg.sender, msg.mac1);
+    return sendInitiation(device, peer, packet);
 }
 
 err_t wireguardifStartHandshake(wireguard_device_t *device, wireguard_peer_t *peer, bool force)
@@ -127,12 +110,14 @@ static bool needsHandshakeInitiation(wireguard_peer_t *peer)
     return peer->retry_handshake || peer->send_handshake || unanswered || (! peer->curr_keypair.valid && peer->active);
 }
 
-static bool shouldSendKeepalive(wireguard_peer_t *peer)
+static err_t serviceKeepalive(wireguard_device_t *device, wireguard_peer_t *peer)
 {
     const uint32_t now = wireguardRecoveryNow();
     const bool passive = peer->passive_keepalive && now - peer->passive_keepalive_millis >= KEEPALIVE_TIMEOUT * 1000U;
     const bool persistent = peer->keepalive_interval > 0 && now - peer->last_tx >= peer->keepalive_interval * 1000U;
-    return (passive || persistent) && wireguardCommonPeerCanSend(peer);
+    if ((! passive && ! persistent) || ! wireguardCommonPeerCanSend(peer))
+        return ERR_WOULDBLOCK;
+    return canTransmit(device, peer) ? wireguardifSendKeepalive(device, peer) : ERR_CONN;
 }
 
 static bool shouldDestroyKeypair(const wireguard_keypair_t *keypair)
@@ -143,12 +128,7 @@ static bool shouldDestroyKeypair(const wireguard_keypair_t *keypair)
 
 static bool shouldResetPeer(wireguard_peer_t *peer)
 {
-    bool result = false;
-    if (peer->session_erase_armed && wireguardExpired(peer->session_erase_millis, REJECT_AFTER_TIME * 3))
-    {
-        result = true;
-    }
-    return result;
+    return peer->session_erase_armed && wireguardExpired(peer->session_erase_millis, REJECT_AFTER_TIME * 3);
 }
 
 static void expirePeerKeys(wireguard_peer_t *peer)
@@ -213,7 +193,7 @@ static void servicePeerRange(wireguard_device_t *device, wireguard_peer_t *peer,
         if (peer == stop)
             break;
         expirePeerKeys(peer);
-        const err_t keepalive = shouldSendKeepalive(peer) ? wireguardifSendKeepalive(device, peer) : ERR_WOULDBLOCK;
+        const err_t keepalive = serviceKeepalive(device, peer);
         const err_t handshake = peer->valid && needsHandshakeInitiation(peer)
                                     ? wireguardifStartHandshake(device, peer, false)
                                     : ERR_WOULDBLOCK;

@@ -4,6 +4,13 @@
 #include "WireGuardCommon/dispatch.h"
 #include "WireGuardCommon/engine.h"
 
+enum
+{
+    kCarrierRetryIntervalMs  = 400,
+    kClientPendingMaxPackets = 128,
+    kClientPendingMaxBytes   = 1024U * 1024U
+};
+
 typedef enum wireguardclient_carrier_phase_e
 {
     kCarrierUnused = 0,
@@ -23,7 +30,8 @@ typedef struct wireguardclient_tstate_s
     uint32_t             last_attempt;
     bool                 attempted;
     bool                 paused;
-    sbuf_t              *pending[128];
+    bool                 flushing;
+    sbuf_t              *pending[kClientPendingMaxPackets];
     unsigned             pending_head, pending_count;
     size_t               pending_charge;
     uint32_t             pending_demand_millis;
@@ -33,6 +41,8 @@ typedef struct wireguardclient_tstate_s
 extern const wireguard_callbacks_t wireguardclientEngineCallbacks;
 
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state);
+bool    wireguardclientCarrierWritable(wireguardclient_tstate_t *state);
+void    wireguardclientStartPendingHandshake(wireguardclient_tstate_t *state);
 void    wireguardclientFlushPending(wireguardclient_tstate_t *state);
 void    wireguardclientDiscardPending(wireguardclient_tstate_t *state);
 void    wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument);
