@@ -275,17 +275,12 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
     }
 
     lineRef(l);
-    ls->pumping = true;
+    ls->pumping   = true;
     unsigned work = 0;
     /* Output and Resume callbacks can synchronously refill the session. Bound
      * this turn even when its memory usage stays below the session limits. */
     for (; work < kRtmpPumpWorkLimit; ++work)
     {
-        if (rtmpSessionPeerClosed(ls->session))
-        {
-            rtmpFinishReceive(t, l, kRtmpCloseLocal);
-            goto done;
-        }
         const uint64_t now = getHRTimeUs();
         if (ls->deadline != kRtmpNoDeadline && now >= ls->deadline_us)
         {
@@ -360,6 +355,11 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
         if (! rtmpSessionStep(ls->session, (uint32_t) ((now - ls->started_us) / 1000U), &progress))
         {
             rtmpFail(t, l, "RTMP protocol or session limit failure");
+            goto done;
+        }
+        if (rtmpSessionPeerClosed(ls->session))
+        {
+            rtmpFinishReceive(t, l, kRtmpCloseLocal);
             goto done;
         }
         if (! progress)

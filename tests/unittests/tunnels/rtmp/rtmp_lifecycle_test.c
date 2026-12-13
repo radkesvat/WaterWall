@@ -594,6 +594,8 @@ typedef enum
 } receive_close_t;
 
 static const uint8_t decoded_tail[] = {0x80, 0x00, 0xff, 0x7f};
+/* StreamEOF on the published message stream 1. */
+static const uint8_t eof[] = {2, 0, 0, 0, 0, 0, 6, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1};
 
 static void finishAfterDecodedTail(tunnel_t *t, line_t *l)
 {
@@ -610,10 +612,8 @@ static void finishAfterDecodedTail(tunnel_t *t, line_t *l)
 
 static void checkReceiveClose(bool server, receive_close_t close, bool finish_during_delivery)
 {
-    /* StreamEOF on the published message stream 1. */
-    static const uint8_t eof[]  = {2, 0, 0, 0, 0, 0, 6, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1};
-    rtmp_peer_fixture_t  startup;
-    node_t               metadata;
+    rtmp_peer_fixture_t startup;
+    node_t              metadata;
     if (server)
         startServer(&startup, &metadata);
     else
@@ -634,8 +634,8 @@ static void checkReceiveClose(bool server, receive_close_t close, bool finish_du
         if (finish_during_delivery)
             f->on_down = ownerFinish;
     }
-    uint8_t        wire[256];
-    size_t         used = 0;
+    uint8_t wire[256];
+    size_t  used = 0;
     for (size_t i = 0; i < sizeof(decoded_tail); i += 2)
     {
         bool progress, data;
@@ -740,6 +740,58 @@ static size_t encodeReceiveRecords(rtmp_session_t *peer, uint8_t *wire, size_t c
         used += length;
     }
     return used;
+}
+
+static void queueFinalRecord(est_fixture_t *f, line_t *l)
+{
+    rtmp_peer_fixture_t     *fixture = (rtmp_peer_fixture_t *) f;
+    TunnelFlowRoutinePayload receive = f->on_up != NULL ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+    f->on_up = f->on_down = NULL;
+    uint8_t      last, wire[64];
+    const size_t n = encodeReceiveRecords(fixture->peer, wire, sizeof(wire) - sizeof(eof), &last, 0, 1);
+    memcpy(wire + n, eof, sizeof(eof));
+    receive(f->node, l, estBytes(l, wire, n + sizeof(eof)));
+}
+
+static void testPeerCloseAtPumpLimit(void)
+{
+    for (unsigned server = 0; server < 2; ++server)
+    {
+        rtmp_peer_fixture_t fixture;
+        node_t              metadata;
+        est_fixture_t      *f = &fixture.flow;
+        if (server)
+        {
+            startServer(&fixture, &metadata);
+            f->on_up = queueFinalRecord;
+        }
+        else
+        {
+            startClient(&fixture, &metadata);
+            f->on_down = queueFinalRecord;
+        }
+
+        /* One parse and 62 deliveries leave the last pump step for the nested record and StreamEOF. */
+        uint8_t      expected[63], wire[2048];
+        const size_t n                   = encodeReceiveRecords(fixture.peer, wire, sizeof(wire), expected, 0, 62);
+        expected[62]                     = expected[0];
+        TunnelFlowRoutinePayload receive = server ? tunnelUpStreamPayload : tunnelDownStreamPayload;
+        receive(f->node, f->line, estBytes(f->line, wire, n));
+        if (lineIsAlive(f->line))
+        {
+            /* A reverse write before a deferred close used to discard the final decoded record. */
+            TunnelFlowRoutinePayload reverse = server ? tunnelDownStreamPayload : tunnelUpStreamPayload;
+            reverse(f->node, f->line, estBytes(f->line, "x", 1));
+        }
+        twfRequire((server ? f->up_len : f->down_len) == sizeof(expected) &&
+                       memcmp(server ? f->up : f->down, expected, sizeof(expected)) == 0,
+                   "StreamEOF at the pump limit lost the final record");
+        twfRequire(! lineIsAlive(f->line) && f->up_finish_count == 1 && f->down_finish_count == 1 &&
+                       list_empty(&f->env.loop->deferred),
+                   "StreamEOF left a deferred close or misdirected Finish");
+        rtmpSessionDestroy(fixture.peer);
+        destroyFixture(f, &metadata);
+    }
 }
 
 static void checkCarrierFinishBeforeDeferredPump(bool server, bool finish_during_delivery, receive_loop_phase_t phase,
@@ -958,6 +1010,7 @@ int main(void)
     TEST_RUN_CASE(testServerSendDeadline);
     TEST_RUN_CASE(testCarrierPressureAcrossReverseWrites);
     TEST_RUN_CASE(testDecodedTailBeforeClose);
+    TEST_RUN_CASE(testPeerCloseAtPumpLimit);
     TEST_RUN_CASE(testCarrierFinishBeforeDeferredPump);
     TEST_RUN_CASE(testFinalCarrierPayloadsDuringQuiescence);
     TEST_RUN_CASE(testQuiescedSendDeadline);
