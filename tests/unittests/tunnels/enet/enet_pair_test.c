@@ -56,6 +56,15 @@ typedef struct fixture_s
 static fixture_t *active;
 static uint64_t   clock_us = 100000000ULL;
 static unsigned   timers_at_start;
+static unsigned   timer_resets;
+
+bool __real_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
+bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
+bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
+{
+    ++timer_resets;
+    return __real_wtimerReset(timer, timeout_ms);
+}
 
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
@@ -877,12 +886,14 @@ static void caseRecoveredBurst(void)
 {
     static fixture_t fixture;
     openPair(&fixture, "{}");
-    /* Delay the first datagram so all bytes become ready together. */
+    /* One worker turn, one service deadline. Delay the first datagram so all bytes become ready together. */
     fixture.hold_wire = true;
+    timer_resets      = 0;
     for (unsigned i = 0; i < 1000; ++i)
     {
         sendBytes(0, 1);
     }
+    const unsigned burst_resets = timer_resets;
     enetRequire(fixture.count_packets == 1000, "expected one datagram per write");
     packet_t first    = fixture.queue[0];
     fixture.queue[0]  = fixture.queue[--fixture.count_packets];
@@ -893,6 +904,7 @@ static void caseRecoveredBurst(void)
     flushWire();
     enetRequire(transferDone(), "gap recovery delayed or lost decoded bytes");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, fixture.payload_calls[0], 1, "tiny messages used separate payload buffers");
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, burst_resets, 1, "writes rescheduled the same service deadline");
     teardown();
 }
 
@@ -900,11 +912,14 @@ static void caseAdmissionDeadline(void)
 {
     static fixture_t fixture;
     setup(&fixture, kDefaultSettings);
+    /* A 2 s maintenance timer rounds down to the 100 ms boundary. It must rearm for the last 50 ms. */
+    advance(150U - (unsigned) (clock_us / 1000U % 100U));
     fixture.drop_wire = true;
     openApp();
-    advance(1990);
+    advance(1950);
     enetRequire(fixture.carrier_finishes == 0, "the server gave up before no-recv-timeout-ms");
-    enetRequire(pumpUntil(100, carrierFinished), "a carrier without a native connection was not finished");
+    advance(50);
+    enetRequire(carrierFinished(), "a carrier without a native connection was not finished");
     enetRequire(fixture.service_inits == 0, "a service line was created without a native connection");
     /* The client's connect request uses ENet's maximum timeout plus event-loop service delay. */
     enetRequire(pumpUntil(2500, appFinished), "the client's failed connect did not finish the application");

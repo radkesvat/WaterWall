@@ -33,6 +33,7 @@ struct enet_session_s
     size_t                   references;
     enet_driver_t           *driver;
     wtimer_t                *timer;
+    uint64_t                 timer_deadline;
     uint64_t                 connect_deadline;
     uint64_t                 close_deadline;
     uint64_t                 current_now;
@@ -354,16 +355,25 @@ static void sessionArmTimer(enet_session_t *s, uint64_t now)
     {
         return;
     }
-    uint64_t delay = enetDriverNextServiceDelayMs(s->driver, now);
+    uint64_t deadline = sessionDeadline(now, enetDriverNextServiceDelayMs(s->driver, now));
     if (s->closing)
     {
-        delay = min(delay, s->close_deadline > now ? s->close_deadline - now : 1U);
+        deadline = min(deadline, s->close_deadline);
     }
     if (! s->config.client && ! s->connected)
     {
-        delay = min(delay, s->connect_deadline > now ? s->connect_deadline - now : 1U);
+        deadline = min(deadline, s->connect_deadline);
     }
-    wtimerReset(s->timer, delay > UINT32_MAX ? UINT32_MAX : max((uint32_t) delay, 1U));
+    /* A burst often asks for the same absolute deadline on every datagram. */
+    if (deadline == s->timer_deadline)
+    {
+        return;
+    }
+    const uint32_t delay = deadline > now ? (uint32_t) (deadline - now) : 1U;
+    if (wtimerReset(s->timer, delay))
+    {
+        s->timer_deadline = deadline;
+    }
 }
 
 /* The serialized driver. One call at a time takes one piece of work, lets ENet run, and hands the results out.
@@ -538,6 +548,8 @@ static void sessionTimerCallback(wtimer_t *timer)
 {
     enet_session_t *s = weventGetUserdata(timer);
     assert(s != NULL && s->timer == timer);
+    /* A maintenance timer can fire early. The same deadline must be eligible for rearming. */
+    s->timer_deadline = 0;
     enetSessionTick(s, sessionNow(s));
 }
 

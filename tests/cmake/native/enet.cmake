@@ -53,7 +53,7 @@ if(TARGET EnetTunnelCommon)
     waterwall_add_native_executable(enet_pair_test SUPPORT
       SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/enet/enet_pair_test.c
       LIBRARIES EnetClient EnetServer EnetTunnelCommon ww)
-    target_link_options(enet_pair_test PRIVATE "-Wl,--wrap=getHRTimeUs")
+    target_link_options(enet_pair_test PRIVATE "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerReset")
     add_waterwall_unit_test(waterwall.enet_pair_unit enet_pair_test
       "unit;tunnels;enet;line;close;pressure;lifecycle" 120)
   endif()
