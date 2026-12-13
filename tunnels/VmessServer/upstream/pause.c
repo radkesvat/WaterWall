@@ -11,7 +11,10 @@ void vmessserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
 
     assert(ls->line_kind == kVmessServerLineKindClient);
 
-    ls->response_paused = true;
+    /* TCP and fallback relay immediately even inside Init, superseding any
+     * pending Pause. UDP retains pressure across backend replacement. */
+    const bool udp      = ls->phase == kVmessServerPhaseUdpConnecting || ls->phase == kVmessServerPhaseUdpEstablished;
+    ls->response_paused = ls->phase == kVmessServerPhaseWaitInitial || udp;
 
     if (UNLIKELY(ls->phase == kVmessServerPhaseFallback))
     {
@@ -28,7 +31,7 @@ void vmessserverTunnelUpStreamPause(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->phase == kVmessServerPhaseUdpConnecting || ls->phase == kVmessServerPhaseUdpEstablished)
+    if (udp)
     {
         vmessserverNotifyUdpPermission(t, l);
     }

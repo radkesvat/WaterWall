@@ -795,6 +795,25 @@ static void fallbackSourceFinish(void)
 
 static unsigned udp_deliveries;
 
+static void verifyUdpIngress(est_fixture_t *f, line_t *backend)
+{
+    const routing_context_t *route = lineGetRoutingContext(backend);
+    twfRequire(backend != f->line && route->local_listener_port == 8443 && route->peer_source_port == 53142 &&
+                   route->src_ctx.port == 8443 && route->dest_ctx.proto_udp,
+               "UDP backend Init lost the listener or peer port, or changed the selected transport");
+}
+
+static void setupUdpIngress(est_fixture_t *f)
+{
+    setup(f, 1000);
+    routing_context_t *route   = lineGetRoutingContext(f->line);
+    route->local_listener_port = 8443;
+    route->peer_source_port    = 53142;
+    twfRequire(addresscontextSetIpAddressPortProtocol(&route->src_ctx, "192.0.2.10", 8443, IP_PROTO_TCP),
+               "UDP ingress fixture setup failed");
+    f->on_init = verifyUdpIngress;
+}
+
 static void recordUdpDelivery(est_fixture_t *fixture, line_t *line)
 {
     discard fixture;
@@ -805,7 +824,7 @@ static void recordUdpDelivery(est_fixture_t *fixture, line_t *line)
 static void udpBackendRecreation(void)
 {
     est_fixture_t f;
-    setup(&f, 1000);
+    setupUdpIngress(&f);
     udp_deliveries = 0;
     f.on_up        = recordUdpDelivery;
     sendRequest(&f, true);
@@ -1246,7 +1265,7 @@ static void packetaddrBackends(void)
     for (unsigned ipv6 = 0; ipv6 < 2; ++ipv6)
     {
         est_fixture_t f;
-        setup(&f, 1000);
+        setupUdpIngress(&f);
         customRequest(&f, VMESS_SECURITY_AES128_GCM, 13, true, true);
         twfRequire(f.init_count == 0 && f.est_count == 1, "magic target leaked to backend");
         vmess_body_ctx_t tx = {0};
@@ -1392,6 +1411,48 @@ static void closeWireFromServiceEst(est_fixture_t *f, line_t *wire)
 static void establishServiceAtInit(est_fixture_t *f, line_t *service)
 {
     tunnelDownStreamEst(f->node, service);
+}
+
+static void pauseWireFromEst(est_fixture_t *f, line_t *wire)
+{
+    twfRequire(wire == f->line, "branch Est did not reach the wire");
+    tunnelUpStreamPause(f->node, wire);
+    twfRequire(f->pause_count == 1, "Pause during Init did not reach the selected branch immediately");
+}
+
+static void branchStartupPause(void)
+{
+    const vmessserver_phase_t branches[] = {
+        kVmessServerPhaseTcpEstablished, kVmessServerPhaseUdpEstablished, kVmessServerPhaseFallback};
+    for (size_t i = 0; i < ARRAY_SIZE(branches); ++i)
+    {
+        est_fixture_t f;
+        setup(&f, 1000);
+        f.on_init = establishServiceAtInit;
+        f.on_est  = pauseWireFromEst;
+        /* A fresh Pause during Init supersedes the one pending before branch selection. */
+        tunnelUpStreamPause(f.node, f.line);
+        twfRequire(f.pause_count == 0, "Pause reached an uninitialized branch");
+        if (branches[i] == kVmessServerPhaseFallback)
+        {
+            vmessserver_tstate_t *ts                   = tunnelGetState(f.node);
+            ts->fallback_tunnel                        = f.next;
+            ts->fallback_replay_config.max_batch_bytes = kVmessServerMaxPendingBytes;
+            const uint8_t input[]                      = "unknown-vmess-prefix";
+            sendBytes(&f, input, sizeof(input) - 1);
+            waitInitialized(&f);
+        }
+        else
+            sendRequest(&f, branches[i] == kVmessServerPhaseUdpEstablished);
+        const vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
+        twfRequire(ls->phase == branches[i] && f.est_count == 1, "incorrect branch reached Est during Init");
+        twfRequire(f.pause_count == 1, "Init replayed a Pause already forwarded during Est");
+        tunnelUpStreamPause(f.node, f.line);
+        twfRequire(f.pause_count == (branches[i] == kVmessServerPhaseUdpEstablished ? 1U : 2U),
+                   "repeated Pause lost stream transparency or duplicated a UDP hold");
+        tunnelUpStreamResume(f.node, f.line);
+        closeFixture(&f);
+    }
 }
 
 static void closeWireFromServicePermission(tunnel_t *t, line_t *service)
@@ -2039,6 +2100,7 @@ int main(void)
     TEST_RUN_CASE(closeDuringResponseDelivery);
     TEST_RUN_CASE(finishDrainsAcceptedReplies);
     TEST_RUN_CASE(tcpServiceContextAndSettlement);
+    TEST_RUN_CASE(branchStartupPause);
     TEST_RUN_CASE(tcpServiceStartupAndWireReentry);
     TEST_RUN_CASE(serviceFinishDuringPartialResponse);
     TEST_RUN_CASE(authenticationMessageRefusal);

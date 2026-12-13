@@ -139,9 +139,7 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     remote->udp_slot             = (uint16_t) slot;
     addresscontextCopy(&remote->udp_target, target);
     lineRef(client_l);
-    lineGetRoutingContext(remote_l)->local_listener_port = lineGetRoutingContext(client_l)->local_listener_port;
-    addresscontextCopy(lineGetSourceAddressContext(remote_l), lineGetSourceAddressContext(client_l));
-    lineCopyUsers(remote_l, client_l);
+    lineCopyIngressContext(remote_l, client_l);
     vmessserverApplyDestinationContext(remote_l, target, true);
     if (client->packetaddr)
     {
@@ -159,7 +157,7 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
         return NULL;
     if (! lineIsAlive(client_l) || client->tunnel != t || ! vmessserverUdpMember(t, client, remote_l))
         return NULL;
-    if (client->response_paused)
+    if (client->response_paused && ! remote->backend_pause_sent)
     {
         remote->backend_pause_sent = true;
         if (! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t) || ! lineIsAlive(client_l) || client->tunnel != t ||

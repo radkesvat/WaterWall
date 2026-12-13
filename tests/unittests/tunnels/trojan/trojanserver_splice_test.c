@@ -435,6 +435,10 @@ static void onInit(tunnel_t *t, line_t *l)
                        "backend Init preceded complete association publication");
             const address_context_t *source        = lineGetSourceAddressContext(l);
             const address_context_t *client_source = lineGetSourceAddressContext(f.line);
+            twfRequire(
+                lineGetRoutingContext(l)->local_listener_port == lineGetRoutingContext(f.line)->local_listener_port &&
+                    lineGetRoutingContext(l)->peer_source_port == lineGetRoutingContext(f.line)->peer_source_port,
+                "UDP backend Init lost the listener or peer port");
             if (addresscontextIsIp(client_source))
                 twfRequire(addresscontextIsIp(source) &&
                                ipAddrEqualsExact(&source->ip_address, &client_source->ip_address) &&
@@ -605,6 +609,8 @@ static void testUdpSourceIdentity(void)
     {
         twfSetCase("UDP backend preserves IPv4/IPv6 source before Init and recreation");
         begin(false, false, 128);
+        lineGetRoutingContext(f.line)->local_listener_port = 1234;
+        lineGetRoutingContext(f.line)->peer_source_port    = 53142;
         twfRequire(
             addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(f.line), sources[i], 1234, IP_PROTO_TCP),
             "invalid source fixture");

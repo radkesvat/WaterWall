@@ -111,6 +111,7 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
         ls->branch_initializing = false;
         if (ls->response_paused)
         {
+            ls->response_paused = false;
             tunnelNextUpStreamPause(t, service);
             active = lineIsAlive(line) && ls->tunnel == t && ls->tcp_service_line == service && lineIsAlive(service);
         }

@@ -67,6 +67,9 @@ static void initNext(tunnel_t *t, line_t *l)
     twfRequire(addresscontextIsIp(source) && ipAddrEqualsExact(&source->ip_address, &client_source->ip_address) &&
                    source->port == client_source->port && source->proto_udp && ! source->proto_tcp,
                "UDP backend source identity missing before Init");
+    twfRequire(lineGetRoutingContext(l)->local_listener_port == 1080 &&
+                   lineGetRoutingContext(l)->peer_source_port == 53142,
+               "UDP backend Init lost the relay or peer port");
     const address_context_t *destination = lineGetDestinationAddressContext(l);
     const void *destination_bytes        = original.kind == kSocksAddressDomain ? (const void *) destination->domain
                                            : original.kind == kSocksAddressIpv4
@@ -166,6 +169,7 @@ static void setup(void)
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_UDP);
     lineGetRoutingContext(client)->local_listener_port = 1080;
+    lineGetRoutingContext(client)->peer_source_port    = 53142;
     socks5server_tstate_t *ts                          = tunnelGetState(server);
     ts->workers_count                                  = 1;
     ts->worker_associations                            = memoryAllocateZero(sizeof(*ts->worker_associations));

@@ -57,8 +57,12 @@ bool vmessserverStartFallback(tunnel_t *t, line_t *l)
         return false;
     /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->response_paused && ! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
-        return false;
+    if (ls->response_paused)
+    {
+        ls->response_paused = false;
+        if (! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
+            return false;
+    }
     return vmessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vmessserverFallbackTask));
 failed:
     vmessserverCloseLineBidirectional(t, l);
