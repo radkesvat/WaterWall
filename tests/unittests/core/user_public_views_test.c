@@ -165,6 +165,42 @@ static void checkCachedStrings(const user_t *user)
     cJSON_Delete(row);
 }
 
+static void testCreationTimeRoundTrip(void)
+{
+    const char *records[] = {"{\"password\":\"fixture\",\"time\":{\"created-at-ms\":0}}",
+                             "{\"password\":\"fixture\",\"created_at_ms\":0,\"time\":{\"first-usage-at-ms\":42}}"};
+    for (size_t i = 0; i < ARRAY_SIZE(records); ++i)
+    {
+        user_t original, restored;
+        cJSON *input = cJSON_Parse(records[i]);
+        require(userCreateFromJson(&original, input) && original.timeinfo.created_at_ms == 0,
+                "explicit creation time zero was lost on import");
+        cJSON_Delete(input);
+
+        cJSON *row = userToJson(&original);
+        require(userCreateFromJson(&restored, row) && restored.timeinfo.created_at_ms == 0,
+                "database round trip replaced creation time zero");
+        char  *text = cJSON_PrintUnformatted(row);
+        cJSON *page_row;
+        size_t encoded;
+        require(userCopyFullJsonBounded(&original, strlen(text), &page_row, &encoded) == kUserPublicOk &&
+                    encoded == strlen(text) && cJSON_Compare(page_row, row, true),
+                "bounded producer row differs from the persisted record");
+        cJSON_Delete(page_row);
+        cJSON_free(text);
+        cJSON_Delete(row);
+        userDestroy(&restored);
+        userDestroy(&original);
+    }
+
+    user_t user;
+    cJSON *input = cJSON_Parse("{\"password\":\"fixture\"}");
+    require(userCreateFromJson(&user, input) && user.timeinfo.created_at_ms != 0,
+            "omitted creation time did not retain the constructor default");
+    cJSON_Delete(input);
+    userDestroy(&user);
+}
+
 static void testCachedExportMeasurements(void)
 {
     const char *texts[] = {"", "plain ASCII", "\xE2\x82\xAC \xF0\x9F\x8C\x8A", "quote\" slash\\", "\b\f\n\r\t\x01\x1F"};
@@ -458,6 +494,7 @@ int main(void)
     testBoundsAndEncoding();
     testPagesAndLocks();
     testConcurrentCoherence();
+    testCreationTimeRoundTrip();
     testCachedExportMeasurements();
     puts("user_public_views_test: all checks passed");
     userTestRuntimeCleanup();

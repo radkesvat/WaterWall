@@ -1087,12 +1087,9 @@ static void userJsonAddLimitIfNotZero(cJSON *root, const user_limit_t *limit)
 
 static void userJsonAddTimeInfo(cJSON *root, const user_time_info_t *timeinfo)
 {
-    if (timeinfo->created_at_ms == 0 && timeinfo->first_usage_at_ms == 0 && timeinfo->expire_at_ms == 0 &&
-        timeinfo->expire_after_first_usage_ms == 0)
-        return;
     cJSON *json = cJSON_CreateObject();
-    if (timeinfo->created_at_ms != 0)
-        discard jsonAddUint64ToObject(json, "created-at-ms", timeinfo->created_at_ms);
+    /* Omitting creation time would substitute the importing machine's wall clock even for explicit zero. */
+    discard jsonAddUint64ToObject(json, "created-at-ms", timeinfo->created_at_ms);
     if (timeinfo->first_usage_at_ms != 0)
         discard jsonAddUint64ToObject(json, "first-usage-at-ms", timeinfo->first_usage_at_ms);
     if (timeinfo->expire_at_ms != 0)
