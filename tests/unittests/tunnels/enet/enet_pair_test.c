@@ -46,6 +46,7 @@ typedef struct fixture_s
     bool            wire_read_paused[2];
     bool            finish_on_wire_write[2], finished_during_write[2];
     bool            carrier_est_during_service_init;
+    bool            fallback;
     bool            hold_wire; /* datagrams wait in the queue */
     bool            drop_wire; /* datagrams are lost */
 } fixture_t;
@@ -173,6 +174,11 @@ static void wireInit(tunnel_t *t, line_t *line)
                 "the application lost its endpoint-specific routing flags");
     enetRequire(! addresscontextDestinationIsPinned(carrier_dest) && ! addresscontextIsResolverDns(carrier_dest),
                 "the carrier inherited the application's endpoint-specific routing flags");
+    enetRequire(linePrefersOrdinaryReadUpstream(line) == linePrefersOrdinaryReadUpstream(active->app) &&
+                    linePrefersOrdinaryReadDownstream(line) == linePrefersOrdinaryReadDownstream(active->app) &&
+                    lineIsFallback(line) == lineIsFallback(active->app) &&
+                    lineHasPeerWriteShutdown(line) == lineHasPeerWriteShutdown(active->app),
+                "the carrier lost application read or fallback state");
     enetRequire(line->routing_context.local_listener_port == 34567 && line->routing_context.peer_source_port == 45678,
                 "the client's carrier lost the routing context");
     active->transport = line;
@@ -394,6 +400,12 @@ static void openApp(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(active->app), IP_PROTO_TCP);
     addresscontextSetDestinationPinned(lineGetDestinationAddressContext(active->app), true);
     addresscontextSetResolverDns(lineGetDestinationAddressContext(active->app), true);
+    if (active->fallback)
+    {
+        linePreferOrdinaryReadUpstream(active->app);
+        lineMarkFallback(active->app);
+        lineMarkPeerWriteShutdown(active->app);
+    }
     active->app->routing_context.local_listener_port = 34567;
     active->app->routing_context.peer_source_port    = 45678;
     tunnelNextUpStreamInit(active->source, active->app);
@@ -563,6 +575,7 @@ static void caseRepeatedEst(void)
 {
     static fixture_t fixture;
     setup(&fixture, kDefaultSettings);
+    fixture.fallback                        = true;
     fixture.carrier_est_during_service_init = true;
     openApp();
     enetRequire(pumpUntil(500, serviceOpened), "the service did not open");

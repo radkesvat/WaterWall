@@ -11,17 +11,27 @@ void enetclientTunnelUpStreamInit(tunnel_t *t, line_t *application)
     /* Borrow the application line and create the UDP carrier on the same worker. */
     line_t *carrier = lineCreateForTunnel(t, lineGetWID(application));
     lineCopyContext(carrier, application);
-    carrier->prefer_ordinary_read_u = application->prefer_ordinary_read_u;
-    carrier->prefer_ordinary_read_d = application->prefer_ordinary_read_d;
-    carrier->fallback_mode          = application->fallback_mode;
+    if (linePrefersOrdinaryReadUpstream(application))
+    {
+        linePreferOrdinaryReadUpstream(carrier);
+    }
+    if (linePrefersOrdinaryReadDownstream(application))
+    {
+        linePreferOrdinaryReadDownstream(carrier);
+    }
+    if (lineIsFallback(application))
+    {
+        lineMarkFallback(carrier);
+    }
     if (lineHasPeerWriteShutdown(application))
     {
         lineMarkPeerWriteShutdown(carrier);
     }
+
+    /* The UDP adapter selects the ENet peer independently of the application's destination. */
     address_context_t *destination = lineGetDestinationAddressContext(carrier);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(carrier), IP_PROTO_UDP);
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
-    /* The UDP adapter selects the ENet peer independently of the application's destination. */
     addresscontextSetDestinationPinned(destination, false);
     addresscontextSetResolverDns(destination, false);
 
