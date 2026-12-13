@@ -605,8 +605,7 @@ static void caseRecoveredBurst(void)
     recoverTinyMessages(false, "{\"receive-buffer-limit\":131072}", 1200);
 }
 
-/* GNS carries 16 bits of each packet number, so the session never lets more than 16,000 packets' worth of bytes
- * wait for acknowledgement. The absolute boundary includes the reliable message headers. */
+/* The framed-byte budget includes the reliable message headers. */
 static void caseWindowLimit(void)
 {
     static const char settings[] =
@@ -640,6 +639,25 @@ static void caseWindowLimit(void)
                    gnsSessionOutstandingBytes(pair.client.session) == window - full_chunk_framed &&
                    gnsSessionOutstandingMessages(pair.client.session) == 24,
                "byte-window refusal submitted a prefix of the write");
+    pairStop(&pair);
+}
+
+/* At the smallest MTU this write fits the byte budget but needs over 16,000 packets.
+ * With no ACKs, the sequence limit must also cover retries. */
+static void caseSequenceLimit(void)
+{
+    static const char settings[] =
+        "{\"send-mtu\":228,\"send-rate\":20000000,\"carrier-queue-limit\":16384,\"no-recv-timeout-ms\":600000}";
+    pair_t pair;
+    pairStart(&pair, settings, kPatient);
+    pairConnect(&pair);
+    pair.client.lose      = true;
+    const uint64_t before = pair.client.emitted;
+    endSendOne(&pair.client, 640 * 1024);
+    pairUntil(&pair, pair.client.terminal, "the native sequence window never stopped sending");
+    const uint64_t sent = pair.client.emitted - before;
+    gnsRequire(pair.client.result == kGnsSessionProtocolFailure && sent >= 12000 && sent <= 16000,
+               "the native sender exceeded the sequence limit or stopped too early");
     pairStop(&pair);
 }
 
@@ -815,6 +833,7 @@ static void runCases(void)
     TEST_RUN_CASE(caseReorderedAcknowledgements);
     TEST_RUN_CASE(caseRecoveredBurst);
     TEST_RUN_CASE(caseWindowLimit);
+    TEST_RUN_CASE(caseSequenceLimit);
     TEST_RUN_CASE(caseFirstWriteAfterIdle);
     TEST_RUN_CASE(caseQueuedDuringHandshake);
     TEST_RUN_CASE(caseUnacknowledged);

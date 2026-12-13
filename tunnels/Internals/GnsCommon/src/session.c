@@ -316,7 +316,7 @@ static bool sessionWrite(gns_session_t *s, const sbuf_t *payload)
     const size_t   chunks      = full_chunks + (tail != 0);
     const uint64_t framing     = (uint64_t) full_chunks * sessionFramingSize(kGnsMessageBytesMaximum) +
                              (tail != 0 ? sessionFramingSize(tail) : 0);
-    const uint64_t window = gnsSettingsNativeSendWindow(&s->config.settings);
+    const uint64_t window = gnsSettingsSendBudget(&s->config.settings);
     assert(s->config.settings.send_hard_limit <= window);
     assert(s->outstanding_messages <= kGnsMessagesHardLimit);
     if (length > window || s->outstanding > s->config.settings.send_hard_limit ||
@@ -418,8 +418,6 @@ static void sessionReceive(gns_session_t *s)
     }
 }
 
-/* Reads what GNS knows about the connection and acts on it: the end of the handshake, the end of the connection,
- * what is still unacknowledged, and the limits that keep the connection inside GNS's packet numbering. */
 static void sessionPoll(gns_session_t *s)
 {
     if (s->connection == 0 || s->close_sent)
@@ -484,18 +482,6 @@ static void sessionPoll(gns_session_t *s)
         return;
     }
 
-    /* GNS carries 16 bits of each packet number. A round trip that holds this many of the packets being sent is
-     * close to where acknowledgements stop making sense. */
-    if ((uint64_t) status.ping_ms * status.packets_per_second / 1000U > kGnsWindowPackets)
-    {
-        LOGW("Gns%s: closing session: the round trip (%u ms) holds more packets than GNS can number at this rate "
-             "(%u packets per second); lower send-rate for this path",
-             sessionRole(s),
-             status.ping_ms,
-             status.packets_per_second);
-        sessionFail(s, kGnsSessionProtocolFailure);
-        return;
-    }
     if (s->closing)
     {
         return;

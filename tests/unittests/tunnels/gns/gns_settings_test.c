@@ -146,8 +146,8 @@ static void testRanges(void)
                "the highest valid values were not stored");
 }
 
-/* GNS can keep 16,000 packets' worth of data apart. A larger send-buffer-limit is valid and uses that. */
-static void testPacketWindow(void)
+/* The framed-byte budget scales with packet size, separately from the native packet window. */
+static void testSendBudget(void)
 {
     gns_settings_t settings;
     gnsRequire(parse("{\"send-buffer-limit\":134217728}", &settings), "the largest send-buffer-limit was refused");
@@ -213,7 +213,7 @@ int main(void)
     TEST_RUN_CASE(testSendMtu);
     TEST_RUN_CASE(testInheritedMtu);
     TEST_RUN_CASE(testRanges);
-    TEST_RUN_CASE(testPacketWindow);
+    TEST_RUN_CASE(testSendBudget);
     TEST_RUN_CASE(testNativeDiagnostics);
     gnsTestRuntimeStop();
     return 0;

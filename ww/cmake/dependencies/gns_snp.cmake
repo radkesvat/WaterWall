@@ -13,7 +13,8 @@ set(receive_api "int APIReceiveMessages( SteamNetworkingMessage_t **ppOutMessage
 waterwall_gns_replace(text "${receive_api}" "${receive_api}
 	bool m_bReliableDeliveryPending = false;
 	bool SNP_DeliverBufferedMessages( int idxLane, int64 nPktNum, SteamNetworkingMicroseconds usecNow, int nNumReliableBytes );
-	void SNP_ResumeReliableDelivery();")
+	void SNP_ResumeReliableDelivery();
+	bool SNP_NewDataWindowFull() const;")
 waterwall_gns_write("${overlay}/steamnetworkingsockets_connections.h" "${text}")
 
 # A short read normally ends the worker's receive loop. If the last packet
@@ -101,6 +102,38 @@ set(retry "SNP_QueueReliableSegmentsForRetry( helper.m_insertInflightPkt.second,
 waterwall_gns_replace(text "${retry}" "${retry}
 		for ( uint16 hSeg : helper.InFlightPkt().m_vecReliableSegments )
 			m_senderState.RemoveRefCountReliableSegment( hSeg );")
+
+# Limit actual sequence distance and retained segment handles, independent of
+# MTU, message sizes and packet rate. Leave space for ACKs and retransmissions.
+waterwall_gns_replace(text "bool CSteamNetworkConnectionBase::SNP_SendPacket(" [=[
+bool CSteamNetworkConnectionBase::SNP_NewDataWindowFull() const
+{
+	return m_statsEndToEnd.m_nNextSendSequenceNumber - m_senderState.m_nMinPktWaitingOnAck >= 12000
+		|| m_senderState.m_listSentReliableSegments.Count() >= 32000;
+}
+
+bool CSteamNetworkConnectionBase::SNP_SendPacket(]=])
+# The peer rejects a forward jump above 0x4000. Even control traffic and
+# repeated send refusals consume sequence numbers. Stop before serialization
+# if the reserve has also run out with no acknowledgement in the meantime.
+waterwall_gns_replace(text "SNPPacketSerializeHelper helper;" [=[
+if ( m_statsEndToEnd.m_nNextSendSequenceNumber - m_senderState.m_nMinPktWaitingOnAck >= 16000 )
+	{
+		ConnectionState_ProblemDetectedLocally( k_ESteamNetConnectionEnd_Misc_Generic,
+			"Packet sequence window exhausted while waiting for acknowledgements" );
+		return false;
+	}
+
+	SNPPacketSerializeHelper helper;]=])
+waterwall_gns_replace(text "// OK, check the outgoing messages, and send as much stuff as we can cram in there" [=[
+if ( SNP_NewDataWindowFull() )
+		goto done_with_all_segments;]=])
+waterwall_gns_replace(text "// Anything queued?\n\tSteamNetworkingMicroseconds usecNextSend;" [=[
+if ( !m_senderState.m_messagesQueued.empty() && SNP_NewDataWindowFull() )
+		return std::min( m_receiverState.m_itPendingNack->second.m_usecWhenOKToNack,
+			SteamNetworkingSockets_GetLocalTimestamp() + 2000 );
+
+	SteamNetworkingMicroseconds usecNextSend;]=])
 
 # Snapshot the native message queues with the byte counters under the same
 # connection lock. Aggregate ACKed bytes cannot identify ACKed messages.

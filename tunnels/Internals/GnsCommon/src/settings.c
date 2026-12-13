@@ -77,12 +77,12 @@ bool gnsSettingsParse(gns_settings_t *settings, const cJSON *json, const char *n
         return false;
     }
 
-    /* Twice the hold, as for ENet, but never more data than GNS's packet numbering can keep apart. */
-    const uint64_t window     = gnsSettingsNativeSendWindow(settings);
+    /* Reserve room for writes already in flight when the producer sees Pause. */
+    const uint64_t window     = gnsSettingsSendBudget(settings);
     settings->send_hard_limit = (uint32_t) min((uint64_t) settings->send_buffer_limit * 2U, window);
     if (settings->send_buffer_limit > settings->send_hard_limit / 2U)
     {
-        LOGW("%s: send-buffer-limit %u is more than GNS can keep unacknowledged with send-mtu %u; using %u",
+        LOGW("%s: send-buffer-limit %u exceeds half the send budget with send-mtu %u; using %u",
              node_type,
              settings->send_buffer_limit,
              (unsigned) settings->send_mtu,

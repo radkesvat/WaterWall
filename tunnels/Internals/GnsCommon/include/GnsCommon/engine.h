@@ -50,8 +50,6 @@ extern "C"
         uint32_t           queued_bytes;         /* reliable bytes that have not been sent */
         uint32_t           unacked_bytes;        /* reliable bytes that were sent and are not acknowledged */
         uint32_t           outstanding_messages; /* messages that still have native sender state */
-        uint32_t           ping_ms;              /* the library's round-trip estimate */
-        uint32_t           packets_per_second;   /* outgoing packets, as the library measures them */
     } gns_engine_status_t;
 
     typedef enum gns_engine_send_e

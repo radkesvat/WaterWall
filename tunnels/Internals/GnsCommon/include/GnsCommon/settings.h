@@ -28,13 +28,12 @@ enum
     kGnsCloseDrainDefault     = 30000,
     kGnsMessageBytesMaximum   = 65536, /* the node never sends a larger native message */
 
-    /* GNS carries 16 bits of each packet number and tracks at most 65,535 unacknowledged segments per connection;
-     * passing the second limit ends the process. A packet with new data is either full or carries the end of a
-     * message, so these two bounds keep the segments of one connection below 24,192 whatever the peer does. */
-    kGnsWindowPackets     = 16000, /* queued plus unacknowledged data never exceeds this many packets' worth */
-    kGnsPacketOverhead    = 100,   /* GNS header, encryption tag and segment framing, rounded up */
-    kGnsMessagesHold      = 4096,  /* unacknowledged messages from which the producer is held */
-    kGnsMessagesHardLimit = 8192,  /* unacknowledged messages at which a payload is refused */
+    /* Scale the memory budget with MTU. This is not a packet count: GNS can split messages
+     * into smaller segments. The SNP overlay bounds actual sequence distance and segment use. */
+    kGnsSendBudgetUnits    = 16000,
+    kGnsSendBudgetDiscount = 100,
+    kGnsMessagesHold       = 4096, /* unacknowledged messages from which the producer is held */
+    kGnsMessagesHardLimit  = 8192, /* unacknowledged messages at which a payload is refused */
 };
 
 typedef struct gns_settings_s
@@ -45,16 +44,16 @@ typedef struct gns_settings_s
     uint32_t timeout_initial_ms;     /* GNS TimeoutInitial */
     uint32_t send_rate;              /* bytes per second; GNS SendRateMin and SendRateMax */
     uint32_t send_buffer_limit;      /* producer hold threshold for queued plus unacknowledged bytes */
-    uint32_t send_hard_limit;        /* pre-write refusal threshold: twice the hold, capped at the native window */
+    uint32_t send_hard_limit;        /* pre-write refusal threshold: twice the hold, capped at the send budget */
     uint32_t receive_buffer_limit;   /* GNS RecvBufferSize; the largest accepted message is half of it */
     uint32_t receive_messages_limit; /* GNS RecvBufferMessages, derived from the byte limit */
     uint32_t carrier_queue_limit;    /* outgoing datagrams that may wait for the carrier per session */
     uint32_t close_drain_timeout_ms; /* how long a graceful close may wait for the peer */
 } gns_settings_t;
 
-static inline uint32_t gnsSettingsNativeSendWindow(const gns_settings_t *settings)
+static inline uint32_t gnsSettingsSendBudget(const gns_settings_t *settings)
 {
-    return kGnsWindowPackets * (settings->packet_size - kGnsPacketOverhead);
+    return kGnsSendBudgetUnits * (settings->packet_size - kGnsSendBudgetDiscount);
 }
 
 /* Reads an optional settings object. An omitted object or key keeps its default. Invalid settings are logged
