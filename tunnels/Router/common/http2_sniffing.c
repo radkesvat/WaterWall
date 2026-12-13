@@ -2,26 +2,12 @@
 
 #include <nghttp2/nghttp2.h>
 
-enum
-{
-    kRouterHttp2PrefaceLen = 24U
-};
-
-static const uint8_t kRouterHttp2Preface[kRouterHttp2PrefaceLen] = {
-    'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2',
-    '.', '0', '\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n',
-};
-
 typedef struct router_http2_sniff_ctx_s
 {
     int32_t request_stream_id;
     bool    request_complete;
-    bool authority_seen;
-    bool authority_valid;
-    bool host_valid;
+    bool    authority_seen;
 
-    uint8_t  authority[UINT8_MAX + 1U];
-    uint32_t authority_len;
     uint8_t  host[UINT8_MAX + 1U];
     uint32_t host_len;
 } router_http2_sniff_ctx_t;
@@ -54,26 +40,19 @@ static bool routerHttp2HeaderNameEquals(const uint8_t *name, size_t namelen, con
     return namelen == expected_len && memoryCompare(name, expected, expected_len) == 0;
 }
 
-static bool routerHttp2NormalizeHost(const uint8_t *value, size_t value_len, uint8_t out[UINT8_MAX + 1U],
-                                     uint32_t *out_len)
+static uint32_t routerHttp2NormalizeHost(const uint8_t *value, size_t value_len, uint8_t out[UINT8_MAX + 1U])
 {
     if (value == NULL || value_len > UINT32_MAX)
-    {
-        return false;
-    }
+        return 0;
 
-    const uint8_t *host     = value;
-    uint32_t       host_len = (uint32_t) value_len;
-    genericsnifferStripHostPortAndDot(&host, &host_len);
-    if (host_len == 0 || host_len > UINT8_MAX)
-    {
-        return false;
-    }
+    uint32_t length = (uint32_t) value_len;
+    genericsnifferStripHostPortAndDot(&value, &length);
+    if (length == 0 || length > UINT8_MAX)
+        return 0;
 
-    memoryCopy(out, host, host_len);
-    out[host_len] = '\0';
-    *out_len      = host_len;
-    return true;
+    memoryCopy(out, value, length);
+    out[length] = '\0';
+    return length;
 }
 
 static int routerHttp2OnHeaderCallback(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name,
@@ -89,38 +68,26 @@ static int routerHttp2OnHeaderCallback(nghttp2_session *session, const nghttp2_f
     }
 
     router_http2_sniff_ctx_t *ctx = user_data;
-    if (frame->hd.stream_id != ctx->request_stream_id)
-    {
+    if (frame->hd.stream_id != ctx->request_stream_id || ctx->authority_seen)
         return 0;
-    }
 
+    // The first :authority takes precedence even when its value is unusable.
     if (routerHttp2HeaderNameEquals(name, namelen, ":authority"))
-    {
-        if (! ctx->authority_seen)
-        {
-            ctx->authority_valid =
-                routerHttp2NormalizeHost(value, valuelen, ctx->authority, &ctx->authority_len);
-        }
         ctx->authority_seen = true;
+    else if (ctx->host_len != 0 || ! routerHttp2HeaderNameEquals(name, namelen, "host"))
         return 0;
-    }
 
-    if (! ctx->authority_seen && ! ctx->host_valid && routerHttp2HeaderNameEquals(name, namelen, "host"))
-    {
-        ctx->host_valid = routerHttp2NormalizeHost(value, valuelen, ctx->host, &ctx->host_len);
-    }
-
+    ctx->host_len = routerHttp2NormalizeHost(value, valuelen, ctx->host);
     return 0;
 }
 
 static generic_sniffer_result_t routerHttp2NeedMoreOrMissing(uint32_t payload_len)
 {
-    return payload_len < (uint32_t) kGenericSnifferMaxWindowBytes ? kGenericSnifferNeedMore
-                                                                 : kGenericSnifferMissing;
+    return payload_len < (uint32_t) kGenericSnifferMaxWindowBytes ? kGenericSnifferNeedMore : kGenericSnifferMissing;
 }
 
 generic_sniffer_result_t routerHttp2SniffDomain(const uint8_t *payload, uint32_t payload_len, uint8_t *host,
-                                                    uint32_t host_cap, uint32_t *host_len)
+                                                uint32_t host_cap, uint32_t *host_len)
 {
     if ((payload == NULL && payload_len > 0) || host == NULL || host_cap == 0 || host_len == NULL)
     {
@@ -135,13 +102,13 @@ generic_sniffer_result_t routerHttp2SniffDomain(const uint8_t *payload, uint32_t
         return routerHttp2NeedMoreOrMissing(payload_len);
     }
 
-    uint32_t compare_len = payload_len < kRouterHttp2PrefaceLen ? payload_len : kRouterHttp2PrefaceLen;
-    if (memoryCompare(payload, kRouterHttp2Preface, compare_len) != 0)
+    const uint32_t compare_len = min(payload_len, NGHTTP2_CLIENT_MAGIC_LEN);
+    if (memoryCompare(payload, NGHTTP2_CLIENT_MAGIC, compare_len) != 0)
     {
         return kGenericSnifferMissing;
     }
 
-    if (payload_len < kRouterHttp2PrefaceLen)
+    if (payload_len < NGHTTP2_CLIENT_MAGIC_LEN)
     {
         return routerHttp2NeedMoreOrMissing(payload_len);
     }
@@ -177,34 +144,10 @@ generic_sniffer_result_t routerHttp2SniffDomain(const uint8_t *payload, uint32_t
         return routerHttp2NeedMoreOrMissing(payload_len);
     }
 
-    const uint8_t *found     = NULL;
-    uint32_t       found_len = 0;
-    if (ctx.authority_seen)
-    {
-        if (ctx.authority_valid)
-        {
-            found     = ctx.authority;
-            found_len = ctx.authority_len;
-        }
-    }
-    else if (ctx.host_valid)
-    {
-        found     = ctx.host;
-        found_len = ctx.host_len;
-    }
+    if (ctx.host_len == 0 || ctx.host_len >= host_cap)
+        return kGenericSnifferMissing;
 
-    if (found != NULL)
-    {
-        if (found_len >= host_cap)
-        {
-            return kGenericSnifferMissing;
-        }
-
-        memoryCopy(host, found, found_len);
-        host[found_len] = '\0';
-        *host_len       = found_len;
-        return kGenericSnifferFound;
-    }
-
-    return kGenericSnifferMissing;
+    memoryCopy(host, ctx.host, ctx.host_len + 1U);
+    *host_len = ctx.host_len;
+    return kGenericSnifferFound;
 }
