@@ -1,22 +1,28 @@
 #pragma once
 
+#include "HttpCommon/buffers.h"
 #include "HttpCommon/chunk_decoder.h"
+#include "HttpCommon/h2_config.h"
 #include "HttpCommon/h2_data.h"
+#include "HttpCommon/http1.h"
+#include "HttpCommon/http2_def.h"
+#include "HttpCommon/http_def.h"
 #include "HttpCommon/receive.h"
+#include "HttpCommon/settings.h"
 #include "HttpCommon/websocket_decoder.h"
 #include "wwapi.h"
 
-#include "http2_def.h"
-#include "http_def.h"
 #include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
-typedef enum httpclient_version_mode_e
+/* Resolved once. Only direct HTTP/2 and h2c need an independent carrier. */
+typedef enum httpclient_start_mode_e
 {
-    kHttpClientVersionModeHttp1 = 1,
-    kHttpClientVersionModeHttp2 = 2,
-    kHttpClientVersionModeBoth  = 3
-} httpclient_version_mode_t;
+    kHttpClientStartHttp1,
+    kHttpClientStartHttp2,
+    kHttpClientStartH2c,
+    kHttpClientStartRawUpgrade
+} httpclient_start_mode_t;
 
 typedef enum httpclient_runtime_proto_e
 {
@@ -36,12 +42,6 @@ typedef enum httpclient_h1_body_mode_e
     kHttpClientH1BodyUntilClose = 3
 } httpclient_h1_body_mode_t;
 
-typedef enum httpclient_h1_transport_mode_e
-{
-    kHttpClientH1TransportSingle = 0,
-    kHttpClientH1TransportSplit  = 1
-} httpclient_h1_transport_mode_t;
-
 typedef enum httpclient_split_role_e
 {
     kHttpClientSplitRoleNone     = 0,
@@ -49,14 +49,6 @@ typedef enum httpclient_split_role_e
     kHttpClientSplitRoleUpload   = 2,
     kHttpClientSplitRoleDownload = 3
 } httpclient_split_role_t;
-
-typedef enum httpclient_split_placement_e
-{
-    kHttpClientSplitPlacementQuery  = 0,
-    kHttpClientSplitPlacementHeader = 1,
-    kHttpClientSplitPlacementCookie = 2,
-    kHttpClientSplitPlacementPath   = 3
-} httpclient_split_placement_t;
 
 typedef enum httpclient_line_role_e
 {
@@ -79,13 +71,15 @@ typedef struct httpclient_tstate_s
 {
     httpclient_worker_state_t *workers;
     uint32_t                   close_drain_timeout_ms;
+    h2_limits_t                h2_limits;
     wid_t                      worker_count;
     nghttp2_session_callbacks *cbs;
+    h2_headers_t               h2_headers;
     nghttp2_option            *ngoptions;
 
     char *scheme;
     char *path;
-    char *host;
+    char  authority[512];
     char *method;
     char *user_agent;
     char *websocket_origin;
@@ -115,22 +109,21 @@ typedef struct httpclient_tstate_s
     enum http_method       split_download_method_enum;
     enum http_content_type content_type;
 
-    int host_port;
-
     uint8_t *upgrade_settings_payload;
     size_t   upgrade_settings_payload_len;
     char    *upgrade_settings_b64;
 
-    httpclient_version_mode_t      version_mode;
-    httpclient_h1_transport_mode_t h1_transport_mode;
-    httpclient_split_placement_t   split_id_placement;
-    httpclient_split_placement_t   split_direction_placement;
-    httpclient_split_placement_t   split_token_placement;
-    bool                           enable_upgrade;
-    bool                           stay_alive;
-    bool                           websocket_enabled;
-    bool                           split_cache_bypass;
-    bool                           verbose;
+    httpclient_start_mode_t  start_mode;
+    http_version_mode_t      version_mode;
+    http_h1_transport_mode_t h1_transport_mode;
+    http_split_placement_t   split_id_placement;
+    http_split_placement_t   split_direction_placement;
+    http_split_placement_t   split_token_placement;
+    bool                     enable_upgrade;
+    bool                     stay_alive;
+    bool                     websocket_enabled;
+    bool                     split_cache_bypass;
+    bool                     verbose;
 } httpclient_tstate_t;
 
 typedef struct httpclient_lstate_s
@@ -147,11 +140,11 @@ typedef struct httpclient_lstate_s
 
     nghttp2_session *session;
 
-    buffer_stream_t            in_stream;
-    buffer_queue_t             pending_up;
-    buffer_budget_t            pending_up_budget;
-    context_queue_t            events_down;
-    h2_data_queue_t            h2_data;
+    buffer_stream_t in_stream;
+    buffer_queue_t  pending_up;
+    buffer_budget_t pending_up_budget;
+    context_queue_t events_down;
+    h2_data_queue_t h2_data;
 
     httpclient_runtime_proto_t runtime_proto;
 
@@ -160,14 +153,13 @@ typedef struct httpclient_lstate_s
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
     http_receive_t           receive;
-    int64_t h1_body_remaining;
+    int64_t                  h1_body_remaining;
 
     httpclient_h1_body_mode_t h1_body_mode;
 
     int  websocket_h2_status_code;
     char websocket_key[32];
     char websocket_h2_protocol[128];
-    char websocket_h2_extensions[256];
 
     httpclient_split_role_t split_role;
     line_t                 *split_main_line;
@@ -196,10 +188,8 @@ typedef struct httpclient_lstate_s
     bool next_finished : 1;
     bool fin_sent : 1;
     bool websocket_active : 1;
-    bool websocket_waiting_handshake : 1;
     bool websocket_close_sent : 1;
     bool websocket_close_received : 1;
-    bool websocket_h2_waiting_connect : 1;
     bool websocket_h2_request_submitted : 1;
     bool websocket_h2_status_seen : 1;
     bool websocket_h2_protocol_seen : 1;
@@ -211,22 +201,15 @@ typedef struct httpclient_lstate_s
 
 enum
 {
-    kTunnelStateSize = sizeof(httpclient_tstate_t),
-    kLineStateSize   = sizeof(httpclient_lstate_t),
 
     kHttpClientRequiredPaddingLeft = 16,
 
-    kHttpClientBufferQueueCap   = 8,
-    kHttpClientPendingMaxBytes       = 2 * 1024 * 1024,
-    kHttpClientPendingMaxCharge      = 8 * 1024 * 1024,
-    kHttpClientDefaultCloseDrainTimeoutMs = 30000,
-    kHttpClientMaxCloseDrainTimeoutMs     = 86400000,
-    kHttpClientHttp2PauseDataBytes        = 1024 * 1024,
-    kHttpClientHttp2ResumeDataBytes       = 256 * 1024,
-    kHttpClientHttp2MaxDataBytes          = 16 * 1024 * 1024,
-    kHttpClientHttp2MaxDataCharge         = 16 * 1024 * 1024,
-    kHttpClientMaxHeaderBytes   = 64 * 1024,
-    kHttpClientHttp1ChunkBodyBytes   = 16 * 1024 - 12,
+    kHttpClientBufferQueueCap       = 8,
+    kHttpClientPendingMaxBytes      = 2 * 1024 * 1024,
+    kHttpClientPendingMaxCharge     = 8 * 1024 * 1024,
+    kHttpClientHttp2PauseDataBytes  = 1024 * 1024,
+    kHttpClientHttp2ResumeDataBytes = 256 * 1024,
+    kHttpClientHttp1ChunkBodyBytes  = 16 * 1024 - 12,
 
     kHttpClientHttp1NestedMaxBytes   = 1024 * 1024,
     kHttpClientHttp1NestedMaxCharge  = 2 * 1024 * 1024,
@@ -234,12 +217,14 @@ enum
     kHttpClientHttp2SettingsMaxCount = 5,
     kHttpClientHttp2StreamWindow     = 6 * 1024 * 1024,
     kHttpClientHttp2ConnectionWindow = 15 * 1024 * 1024,
-    kHttpClientDefaultHttp1Port = 80,
-    kHttpClientDefaultHttpsPort = 443,
+    kHttpClientDefaultHttp1Port      = 80,
+    kHttpClientDefaultHttpsPort      = 443,
 
     kHttpClientSplitIdHexChars = 32,
     kHttpClientSplitIdCapacity = 33
 };
+
+bool httpclientParseSettings(httpclient_tstate_t *ts, const cJSON *settings);
 
 WW_EXPORT void         httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *httpclientTunnelCreate(node_t *node);
@@ -274,19 +259,17 @@ bool httpclientRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpclient_lst
 /* Consumes buf on every result; false asks the caller to close its exact line/association. */
 bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 
-sbuf_t *allocBufferForLength(line_t *l, uint32_t len);
-size_t  httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
-                                     nghttp2_settings_entry     settings[kHttpClientHttp2SettingsMaxCount]);
+size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
+                                    nghttp2_settings_entry     settings[kHttpClientHttp2SettingsMaxCount]);
 
-bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l, bool upgrade_to_h2);
-bool httpclientTransportSendHttp1SplitRequestHeaders(tunnel_t *t, line_t *l);
+bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
-bool httpclientTransportSendWebSocketData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload,
-                                          uint8_t opcode);
+bool httpclientTransportSendWebSocketData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload);
 bool httpclientTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 
+bool httpclientBuildHttp2Headers(httpclient_tstate_t *ts);
 void httpclientTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks);
 bool httpclientTransportEnsureHttp2Session(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportHandleUpgradeAccepted(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);

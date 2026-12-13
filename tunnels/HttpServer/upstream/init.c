@@ -23,7 +23,7 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
     httpserver_lstate_t *ls = lineGetState(l, t);
 
     httpserverLinestateInitialize(ls, t, l);
-    if (ts->version_mode == kHttpServerVersionModeHttp1)
+    if (ts->version_mode == kHttpVersionModeHttp1)
     {
         ls->runtime_proto = kHttpServerRuntimeHttp1;
     }
@@ -36,35 +36,19 @@ void httpserverTunnelUpStreamInit(tunnel_t *t, line_t *l)
              boolToTrueFalse(ts->enable_upgrade));
     }
 
-    lineRef(l);
-
-    if (ts->version_mode != kHttpServerVersionModeHttp1)
+    if (ts->version_mode == kHttpVersionModeHttp1)
     {
-        /* Next Init precedes protocol detection. Select independent lifetimes
-         * now, including HTTP/1 accepted by a version=both configuration. */
-        ls->line_role = kHttpServerLineWire;
-        if (ts->version_mode == kHttpServerVersionModeHttp2 && ! httpserverTransportPrepareHttp2Session(t, l, ls))
-        {
-            httpserverWireClose(t, l, true);
-            lineUnref(l);
-            return;
-        }
-        discard httpserverServiceStart(t, l);
-        lineUnref(l);
+        tunnelNextUpStreamInit(t, l);
         return;
     }
 
-    if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
+    /* Next Init precedes protocol detection. Select independent lifetimes
+     * now, including HTTP/1 accepted by a version=both configuration. */
+    ls->line_role = kHttpServerLineWire;
+    if (ts->version_mode == kHttpVersionModeHttp2 && ! httpserverTransportPrepareHttp2Session(t, l, ls))
     {
-        lineUnref(l);
+        httpserverWireClose(t, l, true);
         return;
     }
-
-    if (ls->line == NULL)
-    {
-        lineUnref(l);
-        return;
-    }
-
-    lineUnref(l);
+    discard httpserverServiceStart(t, l);
 }

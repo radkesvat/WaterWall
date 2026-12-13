@@ -6,7 +6,7 @@
  * Cases: Reentrant final writes, deferred carrier close/reset, later DATA and queued DATA after service Finish;
  * graceful GOAWAY on the accepted stream, fixed drain deadlines, timer refusal and quiesced cleanup; service context
  * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement;
- * constructor callback registration and immutable callback tables during direct HTTP/2 and h2c session creation.
+ * constructor callback registration, immutable callback tables and HTTP/2 DATA admission during a credit stall.
  * Checks: Assertion labels include: HttpServer sent payload after the previous direction finished;
  * HttpServer emitted a callback after re-entrant Finish; HttpServer did not stop after the first
  * payload; HttpServer did not use the forced first chunk
@@ -109,6 +109,7 @@ void __wrap_nghttp2_session_callbacks_set_on_frame_send_callback(nghttp2_session
 static void fixtureInitializeHttp2Callbacks(httpserver_tstate_t *ts)
 {
     twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+    twfRequire(httpserverBuildHttp2Headers(ts), "HTTP/2 response header setup failed");
     httpserverTransportInitializeHttp2Callbacks(ts->cbs);
     published_http2_callbacks = ts->cbs;
 }
@@ -239,6 +240,9 @@ static void fixtureSetup(httpserver_fixture_t *fixture)
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
     httpserver_tstate_t *ts    = tunnelGetState(fixture->http);
     ts->close_drain_timeout_ms = 30000;
+    ts->h2_limits              = (h2_limits_t) {.data_limit        = kH2DataDefaultLimit,
+                                                .stream_window     = kHttpServerHttp2StreamWindow,
+                                                .connection_window = kHttpServerHttp2ConnectionWindow};
 
     fixture->prev->fnPayloadD = finishServerFromPrevOnFirstPayload;
     fixture->prev->fnFinD     = finishWireOwner;
@@ -275,12 +279,13 @@ static void fixtureTeardown(httpserver_fixture_t *fixture)
     {
         nghttp2_session_del(fixture->peer);
     }
-    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    httpserver_tstate_t *ts   = tunnelGetState(fixture->http);
     published_http2_callbacks = NULL;
     if (ts->cbs != NULL)
     {
         nghttp2_session_callbacks_del(ts->cbs);
     }
+    memoryFree(ts->h2_headers.fields);
     httpserverSplitDestroyWorkers(ts);
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
@@ -311,7 +316,7 @@ static void fixtureFinishService(httpserver_fixture_t *fixture)
     }
 }
 
-static void fixtureStartCapable(httpserver_fixture_t *fixture, httpserver_version_mode_t mode)
+static void fixtureStartCapable(httpserver_fixture_t *fixture, http_version_mode_t mode)
 {
     httpserverLinestateDestroy(lineGetState(fixture->line, fixture->http));
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
@@ -369,9 +374,9 @@ static void initializeServiceWithContext(tunnel_t *next, line_t *line)
                "service Init lost read policy or inherited the wire's peer write-shutdown marker");
 }
 
-static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_t mode)
+static void caseCapableInitPublishesOwnedServiceContext(http_version_mode_t mode)
 {
-    twfSetCase(mode == kHttpServerVersionModeHttp2
+    twfSetCase(mode == kHttpVersionModeHttp2
                    ? "HttpServer version 2 publishes service context before Init"
                    : "HttpServer version both selects stable service geometry before detection");
     httpserver_fixture_t fixture;
@@ -403,7 +408,7 @@ static void caseCapableInitPublishesOwnedServiceContext(httpserver_version_mode_
 
     twfRequireEqualU32(fixture.trace.next_init, 1, "capable Init did not create exactly one service");
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
-    twfRequire(mode != kHttpServerVersionModeBoth || ls->runtime_proto == kHttpServerRuntimeUnknown,
+    twfRequire(mode != kHttpVersionModeBoth || ls->runtime_proto == kHttpServerRuntimeUnknown,
                "version both detected the protocol before service geometry was established");
     httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
     twfRequireEqualText(fixture.trace.seq, "Ff", "worker Stop did not close the independent service and wire once");
@@ -420,7 +425,7 @@ static void caseCapableInitRefusesStoppedWorker(void)
     wloopCloseNormalAdmission(fixture.env.loop);
     wloopBeginQuiesce(fixture.env.loop);
     httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
-    fixtureStartCapable(&fixture, kHttpServerVersionModeHttp2);
+    fixtureStartCapable(&fixture, kHttpVersionModeHttp2);
     twfRequire(fixture.service == NULL && fixture.trace.next_init == 0, "closed admission published a new service");
     twfRequireEqualText(fixture.trace.seq, "f", "refused service Init did not synchronously close its wire");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "refused service Init retained protocol storage");
@@ -444,7 +449,7 @@ static void caseServiceFinishesDuringInit(void)
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
     fixture.next->fnInitU = finishServiceDuringInit;
-    fixtureStartCapable(&fixture, kHttpServerVersionModeHttp2);
+    fixtureStartCapable(&fixture, kHttpVersionModeHttp2);
     twfRequire(fixture.service != NULL && ! lineIsAlive(fixture.service) && lineIsAlive(fixture.line),
                "Init return did not preserve the independent wire close obligation");
     fixtureAdvanceTo(&fixture, now_us);
@@ -597,6 +602,158 @@ static sbuf_t *fixturePayload(httpserver_fixture_t *fixture, uint32_t length)
     return buf;
 }
 
+static void fixtureFeedWire(httpserver_fixture_t *fixture, const uint8_t *bytes, uint32_t length)
+{
+    sbuf_t *input = fixturePayload(fixture, length);
+    sbufWrite(input, bytes, length);
+    httpserverTunnelUpStreamPayload(fixture->http, fixture->line, input);
+}
+
+static void caseWebSocketPongClosesWire(void)
+{
+    twfSetCase("HttpServer releases the decoded Ping when Pong delivery closes the wire");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    ((httpserver_tstate_t *) tunnelGetState(fixture.http))->websocket_enabled            = true;
+    ((httpserver_lstate_t *) lineGetState(fixture.line, fixture.http))->websocket_active = true;
+    const uint8_t ping[] = {0x89, 0x81, 1, 2, 3, 4, 'x' ^ 1};
+    fixtureFeedWire(&fixture, ping, sizeof(ping));
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_payload_bytes == 3,
+               "the wire did not receive a complete Pong before closing");
+    twfRequireEqualText(fixture.trace.seq, "pF", "Pong close lost or reflected a Finish");
+    fixtureTeardown(&fixture);
+}
+
+static void nestedWebSocketControl(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+{
+    httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
+    twfPrevPayload(prev, wire, buf);
+    if (fixture->trace.prev_payload == 1)
+    {
+        const uint8_t ping[] = {0x89, 0x81, 1, 2, 3, 4, 'x' ^ 1};
+        fixtureFeedWire(fixture, ping, sizeof(ping));
+    }
+}
+
+static void caseWebSocketDataWithoutHeadroom(void)
+{
+    twfSetCase("HttpServer completes an unpadded WebSocket data frame before a nested Pong");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    ((httpserver_tstate_t *) tunnelGetState(fixture.http))->websocket_enabled = true;
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    ls->h1_headers_parsed   = true;
+    ls->websocket_active    = true;
+    uint8_t wire[32];
+    fixture.trace.capture          = wire;
+    fixture.trace.capture_capacity = sizeof(wire);
+    fixture.prev->fnPayloadD       = nestedWebSocketControl;
+    sbuf_t *body                   = fixturePayload(&fixture, 1);
+    twfRequire(sbufGetHeadroom(body) == 0, "WebSocket fixture unexpectedly has prepend space");
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.line, body);
+    const uint8_t expected[] = {0x82, 1, 0x5a, 0x8a, 1, 'x'};
+    twfRequire(fixture.trace.capture_len == sizeof(expected) && memcmp(wire, expected, sizeof(expected)) == 0,
+               "Pong bytes interrupted a binary frame without headroom");
+    httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
+    fixtureTeardown(&fixture);
+}
+
+static void fixtureDetectHttp2(httpserver_fixture_t *fixture, uint32_t split)
+{
+    fixtureSetup(fixture);
+    fixture->prev->fnPayloadD = discardSetupWire;
+    fixtureStartCapable(fixture, kHttpVersionModeBoth);
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    ts->expected_method     = (char *) "POST";
+    ts->expected_path       = (char *) "/";
+    httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
+
+    /* Empty SETTINGS and HEADERS with indexed POST, http and / plus a literal authority. */
+    static const uint8_t request[] = HTTP2_MAGIC "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+                                                 "\x00\x00\x0e\x01\x04\x00\x00\x00\x01"
+                                                 "\x83\x86\x84\x01\x09"
+                                                 "unit.test";
+    if (split != 0)
+    {
+        fixtureFeedWire(fixture, request, split);
+        twfRequire(lineIsAlive(fixture->line) && ls->runtime_proto == kHttpServerRuntimeUnknown &&
+                       bufferstreamGetLength(&ls->in_stream) == split,
+                   "server consumed a partial HTTP/2 preface as an HTTP/1 request");
+    }
+    fixtureFeedWire(fixture, request + split, sizeof(request) - 1 - split);
+    twfRequire(lineIsAlive(fixture->line) && ls->runtime_proto == kHttpServerRuntimeHttp2 && ls->h2_stream_id == 1 &&
+                   ! ls->h2_request_rejected,
+               "server did not preserve the complete HTTP/2 opening request");
+}
+
+static void caseFragmentedHttp2Preface(void)
+{
+    twfSetCase("HttpServer both mode waits through each possible HTTP/2 preface split");
+    for (uint32_t split = 1; split < HTTP2_MAGIC_LEN; ++split)
+    {
+        httpserver_fixture_t fixture;
+        fixtureDetectHttp2(&fixture, split);
+        httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+        lineDestroy(fixture.line);
+        fixtureTeardown(&fixture);
+    }
+}
+
+static void nestedHttp2Response(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+{
+    httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
+    twfPrevPayload(prev, wire, buf);
+    if (fixture->trace.prev_payload != 1)
+        return;
+
+    /* The outer HEADERS frame is only partly handed off. Both a new DATA
+     * provider and control output must wait until its remaining bytes pass. */
+    const uint8_t ping[] = {0, 0, 8, NGHTTP2_PING, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    fixtureFeedWire(fixture, ping, sizeof(ping));
+    sbuf_t *second = fixturePayload(fixture, 1);
+    sbufWrite(second, "B", 1);
+    httpserverTunnelDownStreamPayload(fixture->http, fixture->service, second);
+}
+
+static void caseNestedHttp2Response(void)
+{
+    twfSetCase("HttpServer completes HTTP/2 HEADERS before nested PING and queued DATA");
+    httpserver_fixture_t fixture;
+    fixtureDetectHttp2(&fixture, 0);
+    uint8_t wire[256];
+    fixture.trace.capture          = wire;
+    fixture.trace.capture_capacity = sizeof(wire);
+    fixture.prev->fnPayloadD       = nestedHttp2Response;
+    sbuf_t *first                  = fixturePayload(&fixture, 1);
+    sbufWrite(first, "A", 1);
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.service, first);
+    unsigned data_count = 0, ping_count = 0;
+    for (uint32_t pos = 0; pos < fixture.trace.capture_len;)
+    {
+        http2_frame_hd header;
+        twfRequire(fixture.trace.capture_len - pos >= HTTP2_FRAME_HDLEN, "nested output split an HTTP/2 header");
+        http2FrameHdUnpack(wire + pos, &header);
+        if (pos == 0)
+            twfRequire(header.type == kHttP2Headers, "nested output preceded response HEADERS");
+        pos += HTTP2_FRAME_HDLEN;
+        twfRequire(header.length <= fixture.trace.capture_len - pos, "nested output split an HTTP/2 frame");
+        if (header.type == kHttP2Data)
+        {
+            twfRequire(header.length == 1 && wire[pos] == (data_count == 0 ? 'A' : 'B'),
+                       "nested DATA overtook the original HTTP/2 response");
+            ++data_count;
+        }
+        if (header.type == kHttP2Ping && (header.flags & NGHTTP2_FLAG_ACK))
+            ++ping_count;
+        pos += header.length;
+    }
+    twfRequire(data_count == 2 && ping_count == 1, "nested HTTP/2 output was lost or repeated");
+    httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
+    lineDestroy(fixture.line);
+    fixtureTeardown(&fixture);
+}
+
 static void caseHttp2FinishDuringActiveProvider(bool finishing_response)
 {
     twfSetCase(finishing_response ? "HttpServer HTTP/2 partial provider close during final flush"
@@ -606,8 +763,10 @@ static void caseHttp2FinishDuringActiveProvider(bool finishing_response)
     fixturePrepareHttp2(&fixture, false);
 
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
-    h2DataAppend(&ls->h2_data, fixturePayload(&fixture, kHttp2BodySize), false);
-    h2DataAppend(&ls->h2_data, fixturePayload(&fixture, 7), false);
+    twfRequire(h2DataTryAppend(&ls->h2_data, fixturePayload(&fixture, kHttp2BodySize), false),
+               "response provider admission failed");
+    twfRequire(h2DataTryAppend(&ls->h2_data, fixturePayload(&fixture, 7), false),
+               "pending response provider admission failed");
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
     if (finishing_response)
     {
@@ -1068,7 +1227,8 @@ static void caseHttp2DrainExpiresDuringFinalOutput(void)
     fixtureSetup(&fixture);
     fixturePrepareHttp2(&fixture, false);
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
-    h2DataAppend(&ls->h2_data, fixturePayload(&fixture, kHttp2BodySize), false);
+    twfRequire(h2DataTryAppend(&ls->h2_data, fixturePayload(&fixture, kHttp2BodySize), false),
+               "final response provider admission failed");
     fixture.prev->fnPayloadD    = expireDrainDuringResponseOutput;
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
 
@@ -1155,6 +1315,16 @@ static void caseHttp2CallbacksInitializedAtConstruction(const char *version)
     twfWorkerEnvSetup(&env, kTestLargeBufferSize, 0);
     cJSON *settings = cJSON_CreateObject();
     cJSON_AddStringToObject(settings, "http-version", version);
+    cJSON *headers = cJSON_AddObjectToObject(settings, "headers");
+    for (unsigned i = 0; i < 30; ++i)
+    {
+        char name[16];
+        snprintf(name, sizeof(name), "x-test-%u", i);
+        cJSON_AddStringToObject(headers, name, "value");
+    }
+    const bool custom_limit = strcmp(version, "both") == 0;
+    if (custom_limit)
+        cJSON_AddItemToObject(settings, "http2-data-limit", cJSON_CreateInt64(2 * 1024 * 1024));
     node_t node = {.node_settings_json = settings};
 
     const unsigned before = http2_callback_setter_calls;
@@ -1162,6 +1332,12 @@ static void caseHttp2CallbacksInitializedAtConstruction(const char *version)
     twfRequire(http != NULL, "HTTP/2-capable server construction failed");
     httpserver_tstate_t *ts = tunnelGetState(http);
     twfRequire(ts->cbs != NULL, "server construction did not allocate its HTTP/2 callback table");
+    twfRequire(ts->h2_limits.stream_window == 6291456 && ts->h2_limits.connection_window == 6291456,
+               "server must grant 6 MiB of stream and connection credit by default");
+    twfRequire(ts->h2_headers.count == 31, "server lost a configured response header");
+    twfRequireEqualU32(ts->h2_limits.data_limit,
+                       (custom_limit ? 2U : 16U) * 1024 * 1024,
+                       "server construction chose the wrong HTTP/2 DATA limit");
     twfRequireEqualU32(http2_callback_setter_calls - before,
                        5,
                        "server construction did not register every HTTP/2 callback exactly once");
@@ -1177,11 +1353,12 @@ static void caseHttp2UpgradeKeepsCallbacksImmutable(void)
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
     fixture.prev->fnPayloadD = discardSetupWire;
-    fixtureStartCapable(&fixture, kHttpServerVersionModeBoth);
-    forced_send_chunk_size  = kTestLargeBufferSize;
-    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
-    ts->enable_upgrade      = true;
-    const unsigned before   = http2_callback_setter_calls;
+    fixtureStartCapable(&fixture, kHttpVersionModeBoth);
+    forced_send_chunk_size          = kTestLargeBufferSize;
+    httpserver_tstate_t *ts         = tunnelGetState(fixture.http);
+    ts->enable_upgrade              = true;
+    ts->h2_limits.connection_window = 2097152;
+    const unsigned before           = http2_callback_setter_calls;
 
     static const char request[] = "GET / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade, HTTP2-Settings\r\n"
                                   "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
@@ -1193,9 +1370,49 @@ static void caseHttp2UpgradeKeepsCallbacksImmutable(void)
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
     twfRequire(lineIsAlive(fixture.line) && ls->session != NULL && ls->runtime_proto == kHttpServerRuntimeHttp2,
                "h2c upgrade did not create its HTTP/2 session");
+    twfRequireEqualU32(nghttp2_session_get_local_window_size(ls->session), 2097152, "h2c lost connection credit");
     twfRequireEqualU32(http2_callback_setter_calls, before, "h2c upgrade changed the shared callback table");
     httpserverTunnelUpStreamFinish(fixture.http, fixture.line);
     lineDestroy(fixture.line);
+    fixtureTeardown(&fixture);
+}
+
+static void caseHttp2ResponseLimit(bool partial)
+{
+    twfSetCase(partial ? "HttpServer charges a partial and queued DATA provider until buffer release"
+                       : "HttpServer refuses an over-limit response without retaining it");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixtureQueueBlockedResponse(&fixture);
+
+    const uint32_t limit = 16 * 1024 * 1024;
+    if (partial)
+    {
+        httpserver_lstate_t *ls            = lineGetState(fixture.line, fixture.http);
+        const size_t         active_charge = h2DataRetainedCharge(&ls->h2_data);
+        fixtureIncreaseResponseWindow(&fixture, 7);
+        twfRequire(h2DataPendingBytes(&ls->h2_data) == kHttp2BodySize - 7 &&
+                       h2DataRetainedCharge(&ls->h2_data) == active_charge,
+                   "partial response consumption released retained storage");
+
+        const size_t capacity = limit - active_charge - sizeof(sbuf_t) - kSbufAllocationAlignment;
+        sbuf_t      *pending  = bufferpoolGetBestFit(fixture.env.pool, capacity, 0);
+        sbufSetLength(pending, 1);
+        sbufWrite(pending, "x", 1);
+        httpserverTunnelDownStreamPayload(fixture.http, fixture.service, pending);
+        twfRequire(lineIsAlive(fixture.line) && h2DataRetainedCharge(&ls->h2_data) == limit &&
+                       h2DataPendingBytes(&ls->h2_data) == kHttp2BodySize - 6,
+                   "response admission rejected the inclusive charge limit");
+    }
+
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.service, fixturePayload(&fixture, partial ? 1 : limit + 1));
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_finish == 1 && fixture.trace.next_finish == 0,
+               "response limit did not close the wire and defer its separate service");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "response limit retained HTTP/2 wire state");
+    twfRequireNoLeakedBuffers();
+    fixtureAdvanceTo(&fixture, now_us);
+    twfRequire(! lineIsAlive(fixture.service) && fixture.trace.next_finish == 1,
+               "response limit did not settle the service exactly once");
     fixtureTeardown(&fixture);
 }
 
@@ -1204,8 +1421,12 @@ int main(void)
     caseHttp2CallbacksInitializedAtConstruction("2");
     caseHttp2CallbacksInitializedAtConstruction("both");
     caseHttp2UpgradeKeepsCallbacksImmutable();
-    caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeHttp2);
-    caseCapableInitPublishesOwnedServiceContext(kHttpServerVersionModeBoth);
+    caseWebSocketPongClosesWire();
+    caseWebSocketDataWithoutHeadroom();
+    caseFragmentedHttp2Preface();
+    caseNestedHttp2Response();
+    caseCapableInitPublishesOwnedServiceContext(kHttpVersionModeHttp2);
+    caseCapableInitPublishesOwnedServiceContext(kHttpVersionModeBoth);
     caseCapableInitRefusesStoppedWorker();
     caseServiceFinishesDuringInit();
     caseWireFinishThenIndependentServiceFinish();
@@ -1231,5 +1452,7 @@ int main(void)
     caseHttp2DrainEarlyTimer(true);
     caseHttp2DrainTimerRefusal();
     caseHttp2QuiescedDrainCleanup();
+    caseHttp2ResponseLimit(false);
+    caseHttp2ResponseLimit(true);
     return 0;
 }

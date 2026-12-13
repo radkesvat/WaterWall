@@ -126,7 +126,7 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
     if (mode == 0)
         memoryCopy(sbufGetMutablePtr(input), header, header_length);
     else if (mode == 1)
-        memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttpClientMaxHeaderBytes, "\r\n\r\n", 4);
+        memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttp1MaxHeaderBytes, "\r\n\r\n", 4);
     bufferstreamPush(&ls->in_stream, input);
     bool accepted = httpclientTransportHandleHttp1ResponseHeaderPhase(fixture.http, fixture.line, ls);
     twfRequire(accepted == (mode == 0), "HTTP header admission used the complete delivery length");

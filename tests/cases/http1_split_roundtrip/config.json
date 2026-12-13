@@ -35,8 +35,8 @@
           "cache-bypass": true,
           "cache-bypass-name": "cb",
           "token": "edge-token-direct",
-          "token-placement": "header",
-          "token-name": "X-Waterwall-Token",
+          "token-placement": "query",
+          "token-name": "token",
           "upload-headers": {
             "X-Waterwall-Half": "upload"
           },
@@ -68,8 +68,8 @@
           "upload-value": "up",
           "download-value": "down",
           "token": "edge-token-direct",
-          "token-placement": "header",
-          "token-name": "X-Waterwall-Token"
+          "token-placement": "query",
+          "token-name": "token"
         }
       },
       "next": "tester-server"

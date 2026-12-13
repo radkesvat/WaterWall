@@ -16,6 +16,14 @@ if(LINUX AND TARGET RawSocket)
   )
 endif()
 
+if(TARGET HttpClient AND TARGET HttpServer)
+  waterwall_add_native_executable(http_settings_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http/http_settings_test.c
+    LIBRARIES HttpClient HttpServer ww)
+  add_waterwall_unit_test(waterwall.http_settings_unit http_settings_test
+    "unit;tunnels;httpclient;httpserver;configuration")
+endif()
+
 if(TARGET HttpClient)
   waterwall_add_native_executable(httpclient_wire_profile_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http/httpclient_wire_profile_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})
@@ -747,7 +755,7 @@ endif()
 
 
 if(TARGET HttpCommon)
-  foreach(component IN ITEMS chunk_decoder websocket_decoder receive)
+  foreach(component IN ITEMS def chunk_decoder websocket_decoder receive)
     waterwall_add_native_executable(http_${component}_test SUPPORT
       SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http/http_${component}_test.c)
     target_link_libraries(http_${component}_test PRIVATE HttpCommon ww)

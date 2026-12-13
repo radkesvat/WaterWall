@@ -126,6 +126,9 @@ If omitted, the current implementation defaults to:
   Expected request method.
   Default: `"POST"`
 
+  A `HEAD` response cannot carry tunnel data. Only the upload half of a split
+  connection can use `HEAD`.
+
   In `websocket` mode, HTTP method validation switches to the WebSocket rules:
   - HTTP/1.1 requires `GET`
   - HTTP/2 requires extended `CONNECT`
@@ -134,18 +137,19 @@ If omitted, the current implementation defaults to:
   Response status code to send back.
   Default: `200`
 
-  Allowed range in current implementation:
-  - `100` to `599`
+  Use an integer from `200` through `599`, excluding `204`, `205` and `304`.
+  WebSocket accepts `100` through `599` but generates its own handshake status.
 
 - `content-type` `(string)`
   Optional response content type emitted automatically.
 
-  It is matched against Waterwall's internal content-type table.
+  The built-in table matches the complete media type, so `font/woff2` remains distinct from `font/woff`.
 
 - `headers` `(object)`
   Extra response headers.
 
   Each key is the header name and each value must be a string.
+  HTTP/2 includes all eligible string headers. It skips pseudo-headers such as `:status` and connection-specific fields such as `Upgrade`.
 
 - `no-split-upload-buffering-limit` `(boolean)`
   When enabled, SplitHttp will not close connections if the upload side sends too much data before the corresponding download connection has joined.
@@ -228,7 +232,27 @@ If omitted, the current implementation defaults to:
   - `upload-value` / `download-value`: default `"upload"` / `"download"`
   - `token`, `token-placement`, `token-name`: optional required shared token metadata
 
-  Path templates may contain `{id}`, `{direction}`, `{cache}`, and `{token}`.
+  Path templates accept `{id}`, `{direction}`, `{cache}` and `{token}` in any order.
+  For each field placed in the path, include its placeholder before `?` in both
+  templates. For example, `/ww/{direction}/{id}.bin` puts the direction first
+  and keeps the literal `.bin` suffix. Values are inserted without URL encoding.
+
+  `HttpClient` emits 32 hexadecimal characters for `{id}` and 16 for `{cache}`.
+  Direction matching ignores case. The token must match exactly.
+  Cache-bypass options and per-half request headers belong to `HttpClient`.
+
+#### HTTP/2 flow control
+
+| Field | Default in bytes | Description |
+|---|---|---|
+| `http2-stream-window` | `6291456` | Initial receive window for request DATA on the stream. |
+| `http2-connection-window` | `6291456` | Receive window for request DATA across the connection. |
+| `http2-data-limit` | `16777216` | Limit applied separately to queued response DATA and its retained buffer charge. |
+
+Use integer byte counts from `65535` through `2147483647` for each window and
+`2097152` through `2147483647` for the queue limit. DATA needs credit in both
+windows. If either runs out, the sender waits for more credit. The queue limit
+applies to data held at one time, so transfers may exceed it in total.
 
 #### Closing and diagnostics
 
@@ -381,11 +405,11 @@ When `websocket` mode is enabled:
 - client masking is validated and removed internally
 - ping and pong are handled internally
 - close frames are converted into Waterwall `Finish`
-- HTTP/1.1 upgrade requests that carry a body are rejected conservatively
+- HTTP/1.1 requests carrying a body keep their original framing even if they request an upgrade
 
 ### HTTP/1.1 response handling
 
-For HTTP/1.1 responses, `HttpServer` always emits:
+For ordinary HTTP/1.1 responses, `HttpServer` emits the following fields.
 
 - a status line using the configured `status`
 - `Connection: close`
@@ -424,20 +448,20 @@ For direct HTTP/2, `HttpServer` creates an nghttp2 server session and accepts a 
 Current session settings include:
 
 - `MAX_CONCURRENT_STREAMS = 1`
-- `INITIAL_WINDOW_SIZE = 1 MiB`
+- the configured stream and connection receive windows for the incoming upload
 - `MAX_FRAME_SIZE = 32 KiB`
 
 Request DATA frames are forwarded upstream as plain payload while the next tunnel remains open.
 Request `END_STREAM` is recorded internally and does not become upstream `Finish`; ending the request body alone does not close the Waterwall line.
 
-Incoming HTTP/2 bytes are fed to nghttp2 in 16 KiB slices. This is intentionally smaller than 32 KiB so large Waterwall
-buffers cannot trigger old nghttp2 receive-side stalls observed with oversized `nghttp2_session_mem_recv2()` calls.
+Incoming HTTP/2 bytes are fed to nghttp2 in 16 KiB slices to prevent receive stalls on large buffers.
+The server sends the response on the same stream. It asks the backend to pause above **1 MiB** of pending response data and resume below
+**256 KiB** when the transport is ready. `http2-data-limit` caps pending bytes
+and retained buffer charge independently. A partial write reduces pending bytes,
+but the buffer remains charged until release. Exceeding either limit closes
+the connection. The separate startup queue allows **2 MiB** of payload and
+**8 MiB** of buffer charge.
 
-Response payload from the next tunnel is turned into HTTP/2 DATA frames on the same stream.
-Flow control can hold those frames back. The current implementation requests Pause from the next tunnel above
-1 MiB of queued response data and Resume below 256 KiB. These hardcoded thresholds are advisory pressure signals,
-not a hard memory cap: they count payload bytes still waiting to enter DATA frames, not retained buffer capacity.
-The separate startup queue has a hard limit of 2 MiB of payload and 8 MiB of buffer-capacity charge.
 `TcpListener` separately limits its retained write payload and capacity charge to 16 MiB each; exceeding either
 closes the connection. Its `large-send-buffer` / `large-recv-buffer` settings affect kernel socket buffers, not these queues.
 
@@ -461,8 +485,8 @@ partial response progress do not extend it. If response DATA and END_STREAM have
 by expiry, the node discards the remaining response, frees its HTTP state and finishes only the still-live carrier
 direction. It never sends another callback toward the finished backend. Completion, carrier closure and stream
 cancellation cancel the timer; process shutdown also aborts the wait instead of waiting for the deadline.
-The same rule applies to WebSocket over HTTP/2 and HTTP/2 selected by h2c upgrade. It does not introduce a hard
-response-queue memory cap. Transport idle limits remain independent and can close the connection sooner.
+The same rule applies to WebSocket over HTTP/2 and HTTP/2 selected by h2c upgrade.
+The `http2-data-limit` setting and transport idle timeout apply independently of the drain deadline.
 The deadline covers HTTP response work up to handoff or expiry. In either case `HttpServer` sends `Finish` to the
 live carrier. A TCP adapter applies its own close policy to writes it already accepted. Eligible ordinary sockets
 on Linux linger by default.
@@ -489,7 +513,9 @@ If present:
 - upgrades nghttp2 state
 - leaves stream `1` as the original upgraded request and waits for the client's single post-upgrade HTTP/2 tunnel stream
 
-If the original upgrade request already carries an HTTP/1.1 body, the upgrade is ignored conservatively and the line stays on ordinary HTTP/1.1 parsing.
+If the server declines a bodyless Upgrade request, it closes the connection.
+The client is waiting for `101` and the backend may be waiting for an upload.
+An Upgrade request that already carries a body stays on ordinary HTTP/1.1 framing.
 
 If `upgrade-protocol` is set to a non-`h2c` value instead:
 
@@ -528,7 +554,7 @@ The runtime protocol rules are:
 - HTTP/2 mode:
   initialize nghttp2 server state immediately
 - both mode:
-  wait for input and detect whether the stream begins with the HTTP/2 client preface or with an HTTP/1.1 request line
+  wait for a complete HTTP/2 preface while the bytes match its prefix. A mismatch selects HTTP/1.1.
 
 In `websocket` mode:
 

@@ -5,6 +5,12 @@
 
 typedef struct h2_data_item_s h2_data_item_t;
 
+enum
+{
+    kH2DataMinLimit     = 2 * 1024 * 1024,
+    kH2DataDefaultLimit = 16 * 1024 * 1024
+};
+
 /* One stream's ordinary-buffer providers, confined to the pool's owner worker.
  * Initialize before use and keep this queue at a stable address until destruction:
  * nghttp2 borrows the queue through its provider source. The pool outlives it.
@@ -13,8 +19,7 @@ typedef struct h2_data_queue_s
 {
     h2_data_item_t *head, *tail, *active;
     buffer_pool_t  *pool;
-    size_t          pending_bytes;
-    size_t          retained_charge;
+    buffer_budget_t budget;
     uint32_t        max_read;
 } h2_data_queue_t;
 
@@ -32,11 +37,12 @@ typedef struct h2_data_result_s
     int              nghttp2_error;
 } h2_data_result_t;
 
-void h2DataInit(h2_data_queue_t *queue, buffer_pool_t *pool, uint32_t max_read);
+/* The same byte limit applies separately to pending payload and retained charge. */
+void h2DataInit(h2_data_queue_t *queue, buffer_pool_t *pool, uint32_t max_read, uint32_t limit);
 
-/* Takes ownership, including empty buffers. NULL represents an empty provider.
- * Nodes retain their policy for dropping empty nonterminal application input. */
-void h2DataAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream);
+/* Success takes ownership, including empty buffers. Refusal leaves the queue
+ * unchanged and the caller owns the rejected payload. NULL is a zero-cost provider. */
+bool h2DataTryAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream);
 
 /* The caller establishes stream/HEADERS readiness. Does not pump the session.
  * IDLE: active provider or empty queue. BLOCKED: DATA_EXIST, front unchanged.
@@ -49,7 +55,7 @@ h2_data_result_t h2DataTrySubmit(h2_data_queue_t *queue, nghttp2_session *sessio
 bool h2DataOnFrameSent(h2_data_queue_t *queue, const nghttp2_frame *frame, int32_t stream_id);
 
 /* Payload bytes not yet copied into DATA frames; flow control can hold them
- * indefinitely. Pressure and hard admission limits belong to the caller. */
+ * indefinitely. The caller maps pressure to its producer. */
 size_t h2DataPendingBytes(const h2_data_queue_t *queue);
 /* Allocation charge remains until the provider releases its buffer, even when
  * a prefix has already been serialized. */

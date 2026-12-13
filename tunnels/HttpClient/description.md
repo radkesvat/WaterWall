@@ -64,8 +64,8 @@ for that version. For example, an ordinary Cloudflare-proxied HTTPS hostname wit
 offered, so `HttpClient` should use HTTP/2. If the target's choice is unknown or can vary, offer only the protocol that
 matches `HttpClient`.
 
-`http-version: "both"` and its aliases do not solve this problem. They implement an HTTP/1.1-to-`h2c` application-layer
-upgrade and do not follow the TLS ALPN result. Choose an explicit HTTP version when `TlsClient` is next in the chain.
+`http-version: "both"` and its aliases choose the opening protocol from the node settings.
+Choose an explicit version when `TlsClient` follows this node. Its negotiated ALPN cannot change that choice.
 
 **Cloudflare caution (as of July 2026):** The `h2` assumption above applies to ordinary HTTPS, not WebSocket.
 Cloudflare's currently documented proxied WebSocket behavior does not support HTTP/2 WebSocket extended `CONNECT`
@@ -114,7 +114,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 #### `settings`
 
 - `host` `(string)`
-  Required request host name.
+  Required nonempty request host name. The value including any port must fit in 511 bytes.
 
   This value is used for:
   - the HTTP `Host` header in HTTP/1.1
@@ -156,7 +156,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   this does not enable TLS by itself. It only affects HTTP metadata and the default port selection.
 
 - `port` `(integer)`
-  Request port.
+  Integer from `1` through `65535`. Only the scheme's default port is omitted. For example, HTTPS on port 80 sends `example.com:80`.
 
   Default:
   - `443` when `scheme` is `https`
@@ -170,9 +170,11 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   - `GET`
   - `POST`
   - `PUT`
-  - `HEAD`
   - `PATCH`
   - `DELETE`
+
+  A `HEAD` response cannot carry tunnel data. Only the upload half of a split
+  connection can use `HEAD`.
 
   In `websocket` mode this field is ignored:
   - HTTP/1.1 WebSocket uses `GET`
@@ -192,17 +194,20 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   - `application/octet-stream`
   - `multipart/form-data`
 
+  Content types match the complete media type, so `font/woff2` remains distinct from `font/woff`.
+
 - `headers` `(object)`
   Extra request headers.
 
   Each key is the header name and each value must be a string.
+  HTTP/2 includes all eligible string headers. It skips pseudo-headers such as `:status` and connection-specific fields such as `Upgrade`.
 
 #### Upgrade and WebSocket
 
 - `upgrade` `(boolean)`
   Only meaningful when `http-version` is `both`.
 
-  If enabled, the tunnel starts with an HTTP/1.1 upgrade request.
+  With `upgrade: true`, the tunnel starts with an HTTP/1.1 upgrade request. With `upgrade: false`, it uses direct HTTP/2, including for WebSocket.
 
   Default upgrade protocol:
   - `Connection: Upgrade, HTTP2-Settings`
@@ -281,7 +286,23 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   - `cache-bypass-name`: default `"wwcb"`
   - `token`, `token-placement`, `token-name`: optional shared token metadata
 
-  Path templates may contain `{id}`, `{direction}`, `{cache}`, and `{token}`.
+  Path templates accept `{id}`, `{direction}`, `{cache}` and `{token}` in any order.
+  For each field placed in the path, include its placeholder before `?` in both
+  templates. For example, `/ww/{direction}/{id}.bin` puts the direction first
+  and keeps the literal `.bin` suffix. Values are inserted without URL encoding.
+
+#### HTTP/2 flow control
+
+| Field | Default in bytes | Description |
+|---|---|---|
+| `http2-stream-window` | `6291456` | Initial receive window for response DATA on the stream. |
+| `http2-connection-window` | `15728640` | Receive window for response DATA across the connection. |
+| `http2-data-limit` | `16777216` | Limit applied separately to queued request DATA and its retained buffer charge. |
+
+Use integer byte counts from `65535` through `2147483647` for each window and
+`2097152` through `2147483647` for the queue limit. DATA needs credit in both
+windows. If either runs out, the sender waits for more credit. The queue limit
+applies to data held at one time, so transfers may exceed it in total.
 
 #### Closing and diagnostics
 
@@ -329,7 +350,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 - When paired with `TlsClient`, match `http-version` to the protocol the target is known to select from `alpns`. If that
   selection is unknown or variable, offer a single protocol; negotiated ALPN is not reported back to `HttpClient`.
 - Response headers and status are not exposed to the previous tunnel. Only body payload and finish events are forwarded.
-- Extra headers in `headers` are appended to HTTP/1.1 requests as-is.
+- HTTP/1.1 skips headers managed by the client, including `Host`, `Content-Length` and `Transfer-Encoding`.
 - In HTTP/2 mode, extra headers whose names start with `:` are ignored.
 - In WebSocket mode, handshake-critical headers are generated by the tunnel and conflicting duplicates from `headers` are ignored.
 - Automatic `Content-Type` emission only works for content types recognized by Waterwall's internal table. For custom values, add the header manually in `headers`.
@@ -388,9 +409,7 @@ For path-based IDs:
 
 ### HTTP/1.1 request body behavior
 
-For HTTP/1.1, request bodies are always sent as chunked transfer encoding.
-
-That means:
+Upgrade requests carry no body. Ordinary HTTP/1.1 requests with a body use chunked transfer encoding.
 
 - request headers include `Transfer-Encoding: chunked`
 - each upstream payload buffer becomes one or more complete chunks, each with at most 16,372 body bytes
@@ -402,7 +421,7 @@ Completing a framed response body is recorded internally. The Waterwall line rem
 
 If the remote HTTP peer keeps the transport open after completing the response, for example with HTTP keep-alive, the Waterwall line also remains open until the peer closes it or the downstream transport's configured idle timeout expires. The matching Waterwall `HttpServer` normally closes after its single tunneled response.
 
-For `http-version = both` plus `upgrade = true`:
+With `http-version: "both"` and `upgrade: true`, an accepted upgrade determines how the client sends queued data.
 
 - if the server accepts `h2c`, Waterwall cancels the original upgraded stream `1`, opens one fresh HTTP/2 tunnel stream, and flushes any payload buffered while waiting for `101` on that tunnel stream
 - if a custom `upgrade-protocol` is accepted with `101`, the tunnel switches to raw bidirectional byte forwarding after the HTTP headers
@@ -422,24 +441,27 @@ When `websocket` mode is enabled:
 - incoming text, binary, and continuation frames are forwarded as plain payload bytes
 - ping and pong are handled internally
 - close frames are consumed internally and converted to Waterwall `Finish`
-- negotiated WebSocket extensions are not supported; if the peer selects any extension, the handshake is rejected
+
+Both HTTP versions reject negotiated WebSocket extensions. If the HTTP/2 handshake
+response arrives together with Close, the client replies with Close and discards
+queued application bytes. It sends no data frames after Close.
 
 ### HTTP/2 behavior
 
 For HTTP/2, `HttpClient` uses nghttp2 and opens a single request stream per Waterwall line.
 
-The ordinary HTTP/2 framing profile follows the pinned Chrome 154 desktop reference:
+The default HTTP/2 framing profile follows the pinned Chrome 154 desktop reference.
 
 - `HEADER_TABLE_SIZE = 65,536`
 - `ENABLE_PUSH = 0`
 - `INITIAL_WINDOW_SIZE = 6 MiB`
 - `MAX_HEADER_LIST_SIZE = 262,144`
 - the default 16 KiB receive-frame limit remains in effect
-- the connection receive window is increased to 15 MiB
+- the connection receive window defaults to 15 MiB
 
 WebSocket mode additionally advertises `ENABLE_CONNECT_PROTOCOL = 1`. The same SETTINGS values are used for `h2c` upgrade. The one-request-stream design remains enforced by the node; it does not depend on advertising a concurrent-stream limit.
 
-For direct HTTP/2, the connection preface, initial SETTINGS and connection WINDOW_UPDATE are handed upstream together before separate request HEADERS. This is a bounded startup write, without a timer or waiting for application payload.
+For direct HTTP/2, the preface, SETTINGS and any initial connection WINDOW_UPDATE are handed upstream together before separate request HEADERS. Startup does not wait for a timer or application payload.
 
 Outgoing DATA carries at most 16,375 body bytes, so its nine-byte HTTP/2 header and payload fit within a 16 KiB TLS plaintext record when `TlsClient` follows directly. Peer flow-control credit and available payload can produce smaller frames. Receive-frame limits describe what the peer may send; they are not an outgoing DATA target.
 
@@ -458,7 +480,12 @@ During shutdown, the owner loop determines when new HTTP/2 carriers and split
 transports stop opening. Worker Stop settles any split closes still queued after
 the originating Finish returns.
 
-HTTP/2 upload pressure pauses the application above **1 MiB** of pending body bytes and resumes below **256 KiB**, provided the next transport is also ready. The provider queue additionally has hard limits of **16 MiB pending payload** and **16 MiB retained allocation charge**; exceeding either closes that connection. Allocation charge remains counted until its buffer is released, even if part of that buffer has already been sent. These are queue limits, not total upload-size limits. The separate pre-handshake queue retains its **2 MiB payload / 8 MiB allocation-charge** limits.
+HTTP/2 pauses the application above **1 MiB** of pending upload data and resumes
+below **256 KiB** when the next transport is ready. `http2-data-limit` caps
+pending bytes and retained buffer charge independently. A partial write reduces
+pending bytes, but the buffer remains charged until release. Exceeding either
+limit closes the connection. The separate handshake queue allows **2 MiB** of
+payload and **8 MiB** of buffer charge.
 
 By default, handing the final HTTP/2 frames to the next node finishes the carrier. A TCP adapter then follows its
 own close policy, which defaults to bounded linger for eligible ordinary sockets on Linux.
@@ -474,13 +501,13 @@ A backend that reads until EOF can therefore wait until timeout. A backend that 
 
 ### Upgrade behavior
 
-When `http-version` is `both` and `upgrade` is enabled:
+With `http-version: "both"` and `upgrade: true`, the following rules apply outside WebSocket mode.
 
 - the tunnel begins with HTTP/1.1
 - the request advertises either `Upgrade: h2c` or the configured `upgrade-protocol`
 - upstream request payload is buffered until the protocol choice is known
 
-If the response is:
+For a successful upgrade, the `Upgrade` token determines the next step.
 
 - `101 Switching Protocols` with `Upgrade: h2c`
   the tunnel creates an nghttp2 session, applies the advertised `HTTP2-Settings`, cancels stream `1` because it represents the original HTTP/1.1 upgrade request, submits one fresh HTTP/2 tunnel request, and continues as HTTP/2 on that stream
@@ -488,8 +515,10 @@ If the response is:
 - `101 Switching Protocols` with a configured non-`h2c` `upgrade-protocol`
   the tunnel stops doing HTTP body framing and continues as raw bidirectional byte forwarding
 
-- a normal non-`101` response
-  the tunnel stays in HTTP/1.1 mode and flushes buffered request payload as chunked body data
+If the server declines an `h2c` or custom upgrade with a final response other than
+`101`, `HttpClient` closes the connection and releases queued bytes. The opening
+request has no body. The client never retries it automatically. For a peer that
+only accepts ordinary HTTP/1.1, set `http-version` to `1`.
 
 Unexpected `101` replies are treated as errors.
 
@@ -512,7 +541,7 @@ Special cases handled in the code:
 
 - `1xx` informational responses are skipped
 - `204` and `304` are treated as bodyless
-- `HEAD` requests are treated as bodyless on response
+- a split upload with `HEAD` has a bodyless response
 
 For HTTP/2 responses:
 
@@ -538,8 +567,8 @@ The exact startup behavior is:
   send request headers right away
 - HTTP/2 mode:
   create an nghttp2 client session, submit SETTINGS and request headers, then send the resulting frames upstream
-- both plus upgrade:
-  send an HTTP/1.1 upgrade request first and wait to see whether the server replies with `101 Switching Protocols`
+- `both` with `upgrade: false` uses direct HTTP/2
+- `both` with `upgrade: true` starts with HTTP/1.1 Upgrade and waits for `101 Switching Protocols`
 
 In `websocket` mode:
 

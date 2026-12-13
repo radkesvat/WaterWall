@@ -1,5 +1,7 @@
 #include "HttpCommon/h2_data.h"
 
+#include "loggers/network_logger.h"
+
 struct h2_data_item_s
 {
     sbuf_t         *payload;
@@ -18,34 +20,32 @@ static void h2DataItemDestroy(h2_data_queue_t *queue, h2_data_item_t *item)
     }
     if (item->payload != NULL)
     {
-        queue->pending_bytes -= sbufGetLength(item->payload) - item->offset;
+        const size_t remaining = sbufGetLength(item->payload) - item->offset;
+        bufferbudgetRelease(&queue->budget, (buffer_budget_cost_t) {.bytes = remaining, .charge = item->charge});
         bufferpoolReuseBuffer(queue->pool, item->payload);
     }
-    assert(queue->retained_charge >= item->charge);
-    queue->retained_charge -= item->charge;
     memoryFree(item);
 }
 
-void h2DataInit(h2_data_queue_t *queue, buffer_pool_t *pool, uint32_t max_read)
+void h2DataInit(h2_data_queue_t *queue, buffer_pool_t *pool, uint32_t max_read, uint32_t limit)
 {
     assert(queue != NULL && pool != NULL && max_read > 0);
     *queue = (h2_data_queue_t) {.pool = pool, .max_read = max_read};
+    bufferbudgetInit(&queue->budget, (buffer_budget_cost_t) {.bytes = limit, .charge = limit});
 }
 
-void h2DataAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream)
+bool h2DataTryAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream)
 {
     assert(queue != NULL && queue->pool != NULL);
     assert(payload == NULL || ! sbufIsSplice(payload));
 
-    h2_data_item_t *item = memoryAllocate(sizeof(*item));
-    *item                = (h2_data_item_t) {.payload = payload, .end_stream = end_stream};
-    if (payload != NULL)
+    buffer_budget_cost_t cost = {0};
+    if (payload != NULL && (! bufferbudgetTryGetCost(payload, &cost) || ! bufferbudgetTryAcquire(&queue->budget, cost)))
     {
-        item->charge = sbufGetQueueCharge(payload);
-        assert(queue->retained_charge <= SIZE_MAX - item->charge);
-        queue->retained_charge += item->charge;
+        return false;
     }
-    queue->pending_bytes += payload == NULL ? 0 : sbufGetLength(payload);
+    h2_data_item_t *item = memoryAllocate(sizeof(*item));
+    *item                = (h2_data_item_t) {.payload = payload, .end_stream = end_stream, .charge = cost.charge};
     if (queue->tail == NULL)
     {
         queue->head = item;
@@ -55,6 +55,7 @@ void h2DataAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream)
         queue->tail->next = item;
     }
     queue->tail = item;
+    return true;
 }
 
 static ssize_t h2DataReadCallback(nghttp2_session *session, int32_t stream_id, uint8_t *buf, size_t length,
@@ -78,7 +79,8 @@ static ssize_t h2DataReadCallback(nghttp2_session *session, int32_t stream_id, u
     {
         memoryCopy(buf, sbufGetRawPtr(item->payload) + item->offset, to_copy);
         item->offset += to_copy;
-        queue->pending_bytes -= to_copy;
+        /* The buffer stays charged until its last DATA frame is sent or the session closes. */
+        bufferbudgetRelease(&queue->budget, (buffer_budget_cost_t) {.bytes = to_copy});
     }
     if (item->offset == payload_len)
     {
@@ -144,13 +146,13 @@ bool h2DataOnFrameSent(h2_data_queue_t *queue, const nghttp2_frame *frame, int32
 size_t h2DataPendingBytes(const h2_data_queue_t *queue)
 {
     assert(queue != NULL);
-    return queue->pending_bytes;
+    return bufferbudgetGetUsage(&queue->budget).bytes;
 }
 
 size_t h2DataRetainedCharge(const h2_data_queue_t *queue)
 {
     assert(queue != NULL);
-    return queue->retained_charge;
+    return bufferbudgetGetUsage(&queue->budget).charge;
 }
 
 void h2DataDestroyAfterSession(h2_data_queue_t *queue)
@@ -164,5 +166,6 @@ void h2DataDestroyAfterSession(h2_data_queue_t *queue)
         h2DataItemDestroy(queue, item);
         item = next;
     }
+    bufferbudgetAssertEmpty(&queue->budget);
     *queue = (h2_data_queue_t) {0};
 }

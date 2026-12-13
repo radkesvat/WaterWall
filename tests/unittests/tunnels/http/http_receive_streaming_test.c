@@ -197,7 +197,8 @@ static void setup(bool websocket)
     f.next->fnPayloadU = receiveBody;
     f.prev->fnPayloadD = discardWire;
 #endif
-    f.line = twfLineCreate(f.http->lstate_size);
+    f.line                                                = twfLineCreate(f.http->lstate_size);
+    ((http_tstate_t *) tunnelGetState(f.http))->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
     httpInitialize(state(), f.http, f.line);
     state()->runtime_proto                                        = kRuntimeHttp1;
     state()->h1_headers_parsed                                    = true;
@@ -217,6 +218,7 @@ static void teardown(void)
     http_tstate_t *ts = tunnelGetState(f.http);
     if (ts->cbs != NULL)
         nghttp2_session_callbacks_del(ts->cbs);
+    memoryFree(ts->h2_headers.fields);
     twfLineDestroy(f.line);
     tunnelDestroy(f.prev);
     tunnelDestroy(f.http);
@@ -397,7 +399,8 @@ static void prepareHttp2(void)
     ts->method = (char *) "POST";
     ts->path   = (char *) "/";
     ts->scheme = (char *) "http";
-    ts->host   = (char *) "unit.test";
+    stringCopy(ts->authority, "unit.test");
+    twfRequire(httpclientBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
     twfRequire(httpclientTransportEnsureHttp2Session(f.http, f.line, state()), "HTTP/2 client preparation failed");
     /* Empty SETTINGS, then HPACK's indexed :status 200 on the open stream. */
     const uint8_t response[] = {0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88};
@@ -406,6 +409,7 @@ static void prepareHttp2(void)
 #else
     httpserverTransportInitializeHttp2Callbacks(ts->cbs);
     ts->status_code = 200;
+    twfRequire(httpserverBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
     twfRequire(httpserverTransportPrepareHttp2Session(f.http, f.line, state()), "HTTP/2 server preparation failed");
     state()->runtime_proto               = kHttpServerRuntimeHttp2;
     nghttp2_session_callbacks *callbacks = NULL;

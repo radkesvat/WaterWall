@@ -9,6 +9,7 @@ void httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
     httpserver_tstate_t *ts = tunnelGetState(t);
 
+    memoryFree(ts->h2_headers.fields);
     if (ts->cbs != NULL)
     {
         nghttp2_session_callbacks_del(ts->cbs);
@@ -35,7 +36,6 @@ void httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     memoryFree(ts->split_direction_name);
     memoryFree(ts->split_upload_value);
     memoryFree(ts->split_download_value);
-    memoryFree(ts->split_cache_bypass_name);
     memoryFree(ts->split_token);
     memoryFree(ts->split_token_name);
 

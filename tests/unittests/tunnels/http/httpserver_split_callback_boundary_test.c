@@ -6,7 +6,7 @@
  * Cases: caseUnpairedDownloadAbsorbsAllCallbacks, casePairedDownloadMapsBackpressureToMain,
  * caseTransportRoleAbsorbsAllCallbacks, caseInitializedRoleForwardsSameLine,
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
- * caseMigrationReplay
+ * caseMigrationReplay, caseSplitPathTemplates
  * Checks: Assertion labels include: next callback capture overflow; the main line did not initialize next
  * exactly once; the main line initialized next with the wrong line pointer; HttpServer line state was
  * not destroyed during test teardown
@@ -438,7 +438,7 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
     httpserver_split_callback_fixture_t fixture;
     fixtureSetup(&fixture);
     httpserver_tstate_t *ts             = tunnelGetState(fixture.http);
-    ts->h1_transport_mode               = kHttpServerH1TransportSplit;
+    ts->h1_transport_mode               = kHttpH1TransportSplit;
     ts->split_upload_method             = (char *) "POST";
     ts->split_download_method           = (char *) "GET";
     ts->split_upload_path               = (char *) "/upload";
@@ -537,7 +537,7 @@ static void fixtureSetupSplitPairing(httpserver_split_callback_fixture_t *fixtur
 {
     fixtureSetup(fixture);
     httpserver_tstate_t *ts   = tunnelGetState(fixture->http);
-    ts->h1_transport_mode     = kHttpServerH1TransportSplit;
+    ts->h1_transport_mode     = kHttpH1TransportSplit;
     ts->split_upload_method   = (char *) "POST";
     ts->split_download_method = (char *) "GET";
     ts->split_upload_path     = (char *) "/upload";
@@ -600,6 +600,56 @@ static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
     sbufWrite(buf, request, strlen(request));
     sbufSetLength(buf, strlen(request));
     httpserverTunnelUpStreamPayload(t, l, buf);
+}
+
+static void caseSplitPathTemplates(bool download_first)
+{
+    twfSetCase("HttpServer pairs substituted split paths and consumes the complete literal suffix");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD          = recordOwnedTransportFinish;
+    fixture.next->fnPayloadU      = captureSplitBody;
+    httpserver_tstate_t *ts       = tunnelGetState(fixture.http);
+    ts->split_download_method     = ts->split_upload_method;
+    ts->split_upload_path         = (char *) "/ww/{direction}/{token}/{cache}/{id}.bin";
+    ts->split_download_path       = (char *) "/ww/{id}/{direction}/{cache}/{token}.bin";
+    ts->split_id_placement        = kHttpSplitPlacementPath;
+    ts->split_direction_placement = kHttpSplitPlacementPath;
+    ts->split_token_placement     = kHttpSplitPlacementPath;
+    ts->split_token               = (char *) "key";
+
+    const char *invalid[] = {"POST /ww/upload/key/123/pair.txt HTTP/1.1\r\n\r\n",
+                             "POST /ww/upload/key/123/pair.bin.extra HTTP/1.1\r\n\r\n",
+                             "POST /ww/upload/key/123/.bin HTTP/1.1\r\n\r\n",
+                             "POST /ww/upload/wrong/123/pair.bin HTTP/1.1\r\n\r\n",
+                             "POST /ww/wrong/key/123/pair.bin HTTP/1.1\r\n\r\n"};
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        line_t *line = createObservedTransport(&fixture);
+        httpserverSplitUpStreamInit(fixture.http, line);
+        submitSplitRequest(fixture.http, line, invalid[i]);
+        releaseClosedTransport(line);
+    }
+
+    line_t *upload   = createObservedTransport(&fixture);
+    line_t *download = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, upload);
+    httpserverSplitUpStreamInit(fixture.http, download);
+    const char *up =
+        "POST /ww/upload/key/123/pair.bin?cb=u HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nq";
+    const char *down = "POST /ww/pair/download/456/key.bin?cb=d HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    submitSplitRequest(fixture.http, download_first ? download : upload, download_first ? down : up);
+    requireNoNextCallbacks(&fixture.next_capture, "split published a single half");
+    submitSplitRequest(fixture.http, download_first ? upload : download, download_first ? up : down);
+    twfRequireEqualText(fixture.next_capture.events, "IB", "split templates lost the paired body");
+    httpserver_lstate_t *ls = lineGetState(upload, fixture.http);
+    twfRequire(ls->split_hash == calcHashBytes("pair", 4), "split ID included a delimiter, suffix or query");
+
+    finishServiceFromNext(fixture.next, ls->split_main_line);
+    dispatchSplitClose(&fixture);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
+    fixtureTeardownSplitPairing(&fixture);
 }
 
 typedef struct split_close_capture_s
@@ -673,6 +723,45 @@ static void teardownSplitClose(httpserver_split_callback_fixture_t *fixture, lin
     lineUnref(split_close_capture->download);
     split_close_capture = NULL;
     fixtureTeardownSplitPairing(fixture);
+}
+
+static void nestedSplitResponse(tunnel_t *prev, line_t *download, sbuf_t *buf)
+{
+    twfPrevPayload(prev, download, buf);
+    if (twfTrace(prev)->prev_payload != 1)
+        return;
+
+    httpserver_lstate_t *ls     = lineGetState(download, prev->next);
+    line_t              *main   = ls->split_main_line;
+    sbuf_t              *nested = bufferpoolGetSmallBuffer(lineGetBufferPool(main));
+    sbufSetLength(nested, 1);
+    sbufWrite(nested, "B", 1);
+    tunnelDownStreamPayload(prev->next, main, nested);
+    tunnelDownStreamFin(prev->next, main);
+    twfRequire(! lineIsAlive(main), "nested Finish kept the split service alive");
+}
+
+static void caseNestedSplitResponse(void)
+{
+    twfSetCase("HttpServer split orders direct and nested replies before the terminal chunk");
+    httpserver_split_callback_fixture_t fixture;
+    split_close_capture_t               capture   = {0};
+    line_t                             *main      = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
+    uint8_t                             wire[256] = {0};
+    fixture.prev_trace.capture                    = wire;
+    fixture.prev_trace.capture_capacity           = sizeof(wire) - 1;
+    fixture.prev->fnPayloadD                      = nestedSplitResponse;
+    sbuf_t *body                                  = bufferpoolGetSmallBuffer(fixture.env.pool);
+    sbufSetLength(body, 1);
+    sbufWrite(body, "A", 1);
+    tunnelPrevDownStreamPayload(fixture.next, main, body);
+    dispatchSplitClose(&fixture);
+    const char *separator = strstr((const char *) wire, "\r\n\r\n");
+    twfRequire(separator != NULL, "split response omitted headers");
+    twfRequireEqualText(separator + 4,
+                        "1\r\nA\r\n1\r\nB\r\n0\r\n\r\n",
+                        "nested split response changed header, body or final chunk ordering");
+    teardownSplitClose(&fixture, main);
 }
 
 static void caseServiceFinishesSplit(bool close_on_output, bool download_closes_first)
@@ -995,7 +1084,7 @@ static void caseMigrationReplay(bool nested_input, bool paused, migration_result
     httpserver_split_callback_fixture_t fixture;
     fixtureSetup(&fixture);
     httpserver_tstate_t *ts   = tunnelGetState(fixture.http);
-    ts->h1_transport_mode     = kHttpServerH1TransportSplit;
+    ts->h1_transport_mode     = kHttpH1TransportSplit;
     ts->split_upload_method   = (char *) "POST";
     ts->split_download_method = (char *) "GET";
     ts->split_upload_path     = (char *) "/upload";
@@ -1096,6 +1185,8 @@ static void caseMigrationReplay(bool nested_input, bool paused, migration_result
 
 int main(void)
 {
+    caseSplitPathTemplates(false);
+    caseSplitPathTemplates(true);
     caseServiceFinishesSplit(false, false);
     caseServiceFinishesSplit(true, false);
     caseServiceFinishesSplit(false, true);
@@ -1142,5 +1233,6 @@ int main(void)
                                          "HttpServer split upload transport callback boundary");
     caseInitializedRoleForwardsSameLine(kHttpServerSplitRoleNone, "HttpServer single-mode callback forwarding");
     caseFinishedNextSuppressesBackpressure();
+    caseNestedSplitResponse();
     return 0;
 }

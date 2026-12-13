@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HttpServer close-drain timeout constructor coverage through the real runtime.
+"""HttpServer close-drain timeout and HTTP/2 DATA limit constructor coverage.
 
 Accept omission and boundary integers; reject malformed values and embedded-NUL
 key aliases, including aliases beside a valid duplicate. Namespace loopback only.
@@ -24,7 +24,7 @@ from wwtest.run_directory import RunDirectory
 SETTING = "close-drain-timeout-ms"
 
 
-def run_case(binary, name, extra, valid):
+def run_case(binary, name, extra, valid, setting=SETTING):
     config = {"name": "httpserver-close-drain-config", "nodes": [
         {"name": "listener", "type": "TcpListener", "next": "http",
          "settings": {"address": "127.0.0.1", "port": 29903}},
@@ -50,7 +50,7 @@ def run_case(binary, name, extra, valid):
             assert not valid, f"{name}: valid configuration failed startup\n{output}"
             assert process.poll() is not None, f"{name}: invalid configuration did not exit"
             assert process.returncode > 0, f"{name}: invalid configuration succeeded or crashed\n{output}"
-            assert "HttpServer" in output and SETTING in output, \
+            assert "HttpServer" in output and setting in output, \
                 f"{name}: missing setting-specific diagnostic\n{output}"
 
 
@@ -66,7 +66,19 @@ def main():
     run_case(binary, "nul-alias", {alias: 1000}, False)
     run_case(binary, "nul-alias-after-valid", {SETTING: 1000, alias: 1000}, False)
     run_case(binary, "nul-alias-before-valid", {alias: 1000, SETTING: 1000}, False)
-    print("HttpServer close-drain timeout constructor: 18 cases passed")
+    limit = "http2-data-limit"
+    for value in (2**21, 2**31 - 1):
+        run_case(binary, f"limit-{value}", {limit: value}, True)
+    for index, value in enumerate((None, True, "16777216", 2**21 - 1, 2097152.5, 2**31)):
+        run_case(binary, f"limit-invalid-{index}", {limit: value}, False, limit)
+    run_case(binary, "limit-nul-alias", {limit: 2**24, limit + "\0suffix": 2**24}, False, limit)
+    for key in ("http2-stream-window", "http2-connection-window"):
+        for value in (65535, 2**31 - 1):
+            run_case(binary, f"{key}-{value}", {key: value}, True)
+        for index, value in enumerate((65534, 65535.5, 2**31, "65535", None, True)):
+            run_case(binary, f"{key}-invalid-{index}", {key: value}, False, key)
+        run_case(binary, f"{key}-alias", {key + "\0extra": 65535}, False, key)
+    print("HttpServer constructor cases passed")
 
 
 if __name__ == "__main__":

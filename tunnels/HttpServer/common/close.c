@@ -10,7 +10,7 @@ void httpserverStartCloseDrain(httpserver_lstate_t *ls)
         return;
     }
     const httpserver_tstate_t *ts = tunnelGetState(ls->tunnel);
-    assert(ts->close_drain_timeout_ms > 0 && ts->close_drain_timeout_ms <= kHttpServerMaxCloseDrainTimeoutMs);
+    assert(ts->close_drain_timeout_ms > 0 && ts->close_drain_timeout_ms <= kHttpMaxCloseDrainTimeoutMs);
     ls->close_drain_deadline_ms = getHRTimeUs() / 1000 + ts->close_drain_timeout_ms;
 }
 

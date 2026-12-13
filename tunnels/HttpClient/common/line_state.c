@@ -4,49 +4,30 @@
 
 void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t *l)
 {
-    *ls = (httpclient_lstate_t) {.tunnel                         = t,
-                                 .line                           = l,
-                                 .session                        = NULL,
-                                 .in_stream                      = bufferstreamCreate(lineGetBufferPool(l), 0),
-                                 .pending_up                     = bufferqueueCreate(kHttpClientBufferQueueCap),
-                                 .events_down                    = contextqueueCreate(),
-                                 .runtime_proto                  = kHttpClientRuntimeUnknown,
-                                 .h2_stream_id                   = 0,
-                                 .h1_body_remaining              = 0,
-                                 .h1_headers_parsed              = false,
-                                 .h1_trailing_bytes_logged       = false,
-                                 .h1_body_mode                   = kHttpClientH1BodyNone,
-                                 .h2_headers_received            = false,
-                                 .response_complete              = false,
-                                 .prev_finished                  = false,
-                                 .next_finished                  = false,
-                                 .fin_sent                       = false,
-                                 .websocket_active               = false,
-                                 .websocket_waiting_handshake    = false,
-                                 .websocket_close_sent           = false,
-                                 .websocket_close_received       = false,
-                                 .websocket_h2_waiting_connect   = false,
-                                 .websocket_h2_request_submitted = false,
-                                 .websocket_h2_status_seen       = false,
-                                 .websocket_h2_protocol_seen     = false,
-                                 .websocket_h2_extensions_seen   = false,
-                                 .websocket_h2_status_code       = 0,
-                                 .split_role                     = kHttpClientSplitRoleNone,
-                                 .split_main_line                = NULL,
-                                 .split_upload_line              = NULL,
-                                 .split_download_line            = NULL,
-                                 .h1_write_in_progress           = false,
-                                 .h2_request_headers_sent        = false};
+    *ls = (httpclient_lstate_t) {.tunnel        = t,
+                                 .line          = l,
+                                 .in_stream     = bufferstreamCreate(lineGetBufferPool(l), 0),
+                                 .pending_up    = bufferqueueCreate(kHttpClientBufferQueueCap),
+                                 .events_down   = contextqueueCreate(),
+                                 .runtime_proto = kHttpClientRuntimeUnknown,
+                                 .h1_body_mode  = kHttpClientH1BodyNone,
+                                 .split_role    = kHttpClientSplitRoleNone};
     bufferbudgetInit(&ls->pending_up_budget,
                      (buffer_budget_cost_t) {kHttpClientPendingMaxBytes, kHttpClientPendingMaxCharge});
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
     httpReceiveInit(&ls->receive);
-    h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes);
+    const httpclient_tstate_t *ts = tunnelGetState(t);
+    h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes, ts->h2_limits.data_limit);
     list_init(&ls->split_close_node);
 }
 
 void httpclientLinestateDestroy(httpclient_lstate_t *ls)
 {
+    if (ls->line_role == kHttpClientLineApplication)
+    {
+        lineZeroState(ls, sizeof(*ls));
+        return;
+    }
     httpclientCancelCloseDrain(ls);
     httpclientOwnedLineUnlink(ls);
     list_del_init(&ls->split_close_node);

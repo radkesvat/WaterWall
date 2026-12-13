@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HttpClient close-drain timeout and stay-alive constructor coverage through the real runtime.
+"""HttpClient close-drain timeout, stay-alive and HTTP/2 DATA limit constructor coverage.
 
 Accept omission and boundary integers; reject malformed values and embedded-NUL
 key aliases, including aliases beside a valid duplicate. Namespace loopback only.
@@ -72,7 +72,19 @@ def main():
     for index, value in enumerate((None, "true", 1, [], {})):
         run_case(binary, f"stay-alive-invalid-{index}", {flag: value}, False, flag)
     run_case(binary, "stay-alive-nul-alias", {flag: False, flag + "\0suffix": True}, False, flag)
-    print("HttpClient close-drain timeout and stay-alive constructor cases passed")
+    limit = "http2-data-limit"
+    for value in (2**21, 2**31 - 1):
+        run_case(binary, f"limit-{value}", {limit: value}, True)
+    for index, value in enumerate((None, True, "16777216", 2**21 - 1, 2097152.5, 2**31)):
+        run_case(binary, f"limit-invalid-{index}", {limit: value}, False, limit)
+    run_case(binary, "limit-nul-alias", {limit: 2**24, limit + "\0suffix": 2**24}, False, limit)
+    for key in ("http2-stream-window", "http2-connection-window"):
+        for value in (65535, 2**31 - 1):
+            run_case(binary, f"{key}-{value}", {key: value}, True)
+        for index, value in enumerate((65534, 65535.5, 2**31, "65535", None, True)):
+            run_case(binary, f"{key}-invalid-{index}", {key: value}, False, key)
+        run_case(binary, f"{key}-alias", {key + "\0extra": 65535}, False, key)
+    print("HttpClient constructor cases passed")
 
 
 if __name__ == "__main__":

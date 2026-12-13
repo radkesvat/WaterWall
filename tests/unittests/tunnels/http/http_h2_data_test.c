@@ -132,7 +132,7 @@ static void setup(fixture_t *f, uint32_t max_read, uint32_t stream_window, uint3
 {
     memoryZero(f, sizeof(*f));
     twfWorkerEnvSetup(&f->env, 131072, 0);
-    h2DataInit(&f->queue, f->env.pool, max_read);
+    h2DataInit(&f->queue, f->env.pool, max_read, kH2DataDefaultLimit);
     nghttp2_session_callbacks *callbacks = NULL;
     twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "callback allocation failed");
     nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, frameSent);
@@ -184,7 +184,7 @@ static void append(fixture_t *f, uint32_t length, bool allocated, bool end_strea
     }
     f->has_buffer[f->appended++] = allocated;
     f->expected_bytes += length;
-    h2DataAppend(&f->queue, payload, end_stream);
+    twfRequire(h2DataTryAppend(&f->queue, payload, end_stream), "fixture DATA provider exceeded the budget");
 }
 
 static void start(fixture_t *f)

@@ -2,14 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void closeOrDestroyLine(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
-{
-    if (lineIsAlive(l))
-    {
-        httpclientTransportCloseBothDirections(t, l, ls);
-    }
-}
-
 void httpclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
@@ -44,79 +36,31 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
 
     if (ts->verbose)
     {
-        LOGD("HttpClient: line init version-mode=%d websocket=%s upgrade=%s host_bytes=%zu path_bytes=%zu",
-             ts->version_mode,
+        LOGD("HttpClient: starting mode=%d websocket=%s authority_bytes=%zu path_bytes=%zu",
+             ts->start_mode,
              boolToTrueFalse(ts->websocket_enabled),
-             boolToTrueFalse(ts->enable_upgrade),
-             httpclientLogTextBytes(ts->host),
+             httpclientLogTextBytes(ts->authority),
              httpclientLogTextBytes(ts->path));
     }
 
-    lineRef(l);
-
+    /* Until next Init returns, input must wait behind the opening headers. */
     if (! lineCallWithRef(l, tunnelNextUpStreamInit, t))
-    {
-        lineUnref(l);
         return;
-    }
 
-    if (ts->websocket_enabled && ts->version_mode == kHttpClientVersionModeBoth && ts->enable_upgrade)
+    lineRef(l);
+    bool ok;
+    if (ts->start_mode == kHttpClientStartHttp2)
     {
-        ls->runtime_proto               = kHttpClientRuntimeHttp1;
-        ls->websocket_waiting_handshake = true;
-        if (ts->verbose)
-        {
-            LOGD("HttpClient: websocket mode keeps both+upgrade on HTTP/1.1 for the opening handshake");
-        }
-        if (! httpclientTransportSendHttp1RequestHeaders(t, l, false))
-        {
-            closeOrDestroyLine(t, l, ls);
-        }
-        lineUnref(l);
-        return;
+        ls->runtime_proto = kHttpClientRuntimeHttp2;
+        ok                = httpclientTransportEnsureHttp2Session(t, l, ls);
     }
-
-    if (ts->version_mode == kHttpClientVersionModeHttp1)
+    else
     {
-        ls->runtime_proto               = kHttpClientRuntimeHttp1;
-        ls->websocket_waiting_handshake = ts->websocket_enabled;
-        if (! httpclientTransportSendHttp1RequestHeaders(t, l, false))
-        {
-            closeOrDestroyLine(t, l, ls);
-        }
-        lineUnref(l);
-        return;
+        const bool upgrade = ts->start_mode != kHttpClientStartHttp1;
+        ls->runtime_proto  = upgrade ? kHttpClientRuntimeWaitUpgrade : kHttpClientRuntimeHttp1;
+        ok                 = httpclientTransportSendHttp1RequestHeaders(t, l);
     }
-
-    if (ts->version_mode == kHttpClientVersionModeHttp2)
-    {
-        ls->runtime_proto               = kHttpClientRuntimeHttp2;
-        ls->websocket_waiting_handshake = ts->websocket_enabled;
-        if (! httpclientTransportEnsureHttp2Session(t, l, ls))
-        {
-            closeOrDestroyLine(t, l, ls);
-        }
-        lineUnref(l);
-        return;
-    }
-
-    if (ts->enable_upgrade)
-    {
-        ls->runtime_proto = kHttpClientRuntimeWaitUpgrade;
-        if (! httpclientTransportSendHttp1RequestHeaders(t, l, true))
-        {
-            closeOrDestroyLine(t, l, ls);
-        }
-        lineUnref(l);
-        return;
-    }
-
-    ls->runtime_proto               = kHttpClientRuntimeHttp2;
-    ls->websocket_waiting_handshake = ts->websocket_enabled;
-    if (! httpclientTransportEnsureHttp2Session(t, l, ls))
-    {
-        closeOrDestroyLine(t, l, ls);
-    }
-
+    if (! ok && lineIsAlive(l) && ls->tunnel != NULL)
+        httpclientTransportCloseBothDirections(t, l, ls);
     lineUnref(l);
 }

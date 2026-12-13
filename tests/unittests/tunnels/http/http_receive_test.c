@@ -6,6 +6,7 @@
  * Limits: HTTP parser and callback-lifetime behavior belong to the node fixtures.
  * CTest: waterwall.http_receive_unit.
  */
+#include "HttpCommon/buffers.h"
 #include "HttpCommon/receive.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "test_assert.h"
@@ -249,6 +250,35 @@ static void caseSettle(buffer_pool_t *pool)
     bufferstreamDestroy(&stream);
 }
 
+static void caseFrameBuffer(int profile)
+{
+    master_pool_t *large  = masterpoolCreateWithCapacity(8);
+    master_pool_t *medium = masterpoolCreateWithCapacity(8);
+    master_pool_t *small  = masterpoolCreateWithCapacity(8);
+    buffer_pool_t *pool   = bufferpoolCreate(large,
+                                           medium,
+                                           small,
+                                           4,
+                                           PROPER_LARGE_BUFFER_SIZE(profile),
+                                           PROPER_MEDIUM_BUFFER_SIZE(profile),
+                                           SMALL_BUFFER_SIZE,
+                                           SPLICE_PAYLOAD_LIMIT,
+                                           PROPER_WAITING_BUDGET_BASIS(profile));
+    require(pool != NULL, "failed to create profile pool");
+    bufferpoolUpdateAllocationPaddings(pool, 96, 96, 96, 96);
+    sbuf_t *frame = httpFrameBuffer(pool, 16384);
+    require(sbufGetHeadroom(frame) >= 96 && sbufGetWritableCapacity(frame) == PROPER_MEDIUM_BUFFER_SIZE(profile),
+            "HTTP frame skipped the medium tier or lost chain padding");
+    bufferpoolReuseBuffer(pool, frame);
+    bufferpoolDestroy(pool);
+    masterpoolMakeEmpty(large);
+    masterpoolMakeEmpty(medium);
+    masterpoolMakeEmpty(small);
+    masterpoolDestroy(large);
+    masterpoolDestroy(medium);
+    masterpoolDestroy(small);
+}
+
 int main(void)
 {
     master_pool_t *large  = masterpoolCreateWithCapacity(8);
@@ -263,6 +293,8 @@ int main(void)
     testWorkerRegistryInstall(&registry);
     registry.slots[0].buffer_pool = pool;
     testWorkerBindWID(0);
+    caseFrameBuffer(kRamProfileS1Memory);
+    caseFrameBuffer(kRamProfileM1Memory);
     caseFifoAndEmpty(pool);
     caseByteLimitAndPoppedReservation(pool);
     caseChargeLimit(pool);

@@ -37,6 +37,14 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    /* A Close reply can reenter before Finish propagates. Do not admit or
+     * encode new application bytes once the peer has closed the WebSocket. */
+    if (ls->websocket_close_received)
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
+
     lineRef(l);
 
     /* Older readiness input stays ahead of input nested in its replay. HTTP/1
@@ -60,7 +68,7 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
-        if (! httpclientTransportSendWebSocketData(t, l, ls, buf, 0x2))
+        if (! httpclientTransportSendWebSocketData(t, l, ls, buf))
         {
             failAndCloseU(t, l, ls);
             lineUnref(l);

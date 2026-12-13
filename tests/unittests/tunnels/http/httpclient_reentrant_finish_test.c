@@ -65,17 +65,17 @@ typedef struct httpclient_split_observer_s
 
 typedef struct httpclient_split_fixture_s
 {
-    twf_worker_env_t env;
-    twf_line_pool_t  transport_lines;
-    twf_trace_t      trace;
-    tunnel_t        *prev;
-    tunnel_t        *http;
-    tunnel_t        *next;
-    line_t          *main_line;
-    line_t          *upload_line;
-    line_t          *download_line;
+    twf_worker_env_t          env;
+    twf_line_pool_t           transport_lines;
+    twf_trace_t               trace;
+    tunnel_t                 *prev;
+    tunnel_t                 *http;
+    tunnel_t                 *next;
+    line_t                   *main_line;
+    line_t                   *upload_line;
+    line_t                   *download_line;
     httpclient_worker_state_t worker;
-    uint8_t          final_chunk[kHttp1FinalChunkSize + 1];
+    uint8_t                   final_chunk[kHttp1FinalChunkSize + 1];
 } httpclient_split_fixture_t;
 
 static void finishClientFromNextOnFirstPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
@@ -240,7 +240,7 @@ static void splitFixtureInitializeGroup(tunnel_t *http, line_t *main, line_t *up
 static void splitFixtureInitializeWorker(httpclient_split_fixture_t *fixture)
 {
     httpclient_tstate_t *ts = tunnelGetState(fixture->http);
-    ts->h1_transport_mode   = kHttpClientH1TransportSplit;
+    ts->h1_transport_mode   = kHttpH1TransportSplit;
     ts->worker_count        = 1;
     ts->workers             = &fixture->worker;
     list_init(&fixture->worker.split_closes);
@@ -476,7 +476,7 @@ static void caseSplitUploadFinishKeepsTheResponse(void)
 
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
-    httpclient_split_observer_t *observer          = tunnelGetState(fixture.next);
+    httpclient_split_observer_t *observer = tunnelGetState(fixture.next);
 
     httpclientTunnelDownStreamFinish(fixture.http, fixture.upload_line);
     twfRequire(! lineIsAlive(fixture.upload_line), "split upload Finish left its transport alive");

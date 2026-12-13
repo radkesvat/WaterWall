@@ -1,14 +1,17 @@
 #pragma once
 
+#include "HttpCommon/buffers.h"
 #include "HttpCommon/chunk_decoder.h"
+#include "HttpCommon/h2_config.h"
+#include "HttpCommon/h2_data.h"
+#include "HttpCommon/http1.h"
+#include "HttpCommon/http2_def.h"
+#include "HttpCommon/http_def.h"
 #include "HttpCommon/receive.h"
+#include "HttpCommon/settings.h"
 #include "HttpCommon/websocket_decoder.h"
 #include "wwapi.h"
 
-#include <HttpCommon/h2_data.h>
-
-#include "http2_def.h"
-#include "http_def.h"
 #include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
@@ -16,13 +19,6 @@
 #define i_key  hash_t                       // NOLINT
 #define i_val  struct httpserver_lstate_s * // NOLINT
 #include "stc/hmap.h"
-
-typedef enum httpserver_version_mode_e
-{
-    kHttpServerVersionModeHttp1 = 1,
-    kHttpServerVersionModeHttp2 = 2,
-    kHttpServerVersionModeBoth  = 3
-} httpserver_version_mode_t;
 
 typedef enum httpserver_runtime_proto_e
 {
@@ -38,12 +34,6 @@ typedef enum httpserver_h1_body_mode_e
     kHttpServerH1BodyChunked    = 1,
     kHttpServerH1BodyContentLen = 2
 } httpserver_h1_body_mode_t;
-
-typedef enum httpserver_h1_transport_mode_e
-{
-    kHttpServerH1TransportSingle = 0,
-    kHttpServerH1TransportSplit  = 1
-} httpserver_h1_transport_mode_t;
 
 /* A capable server selects its lifetime geometry before next Init. Protocol
  * storage stays on the borrowed wire; its owned service is only an association. */
@@ -62,14 +52,6 @@ typedef enum httpserver_split_role_e
     kHttpServerSplitRoleDownload = 3,
     kHttpServerSplitRoleMain     = 4
 } httpserver_split_role_t;
-
-typedef enum httpserver_split_placement_e
-{
-    kHttpServerSplitPlacementQuery  = 0,
-    kHttpServerSplitPlacementHeader = 1,
-    kHttpServerSplitPlacementCookie = 2,
-    kHttpServerSplitPlacementPath   = 3
-} httpserver_split_placement_t;
 
 typedef enum httpserver_split_close_e
 {
@@ -99,11 +81,11 @@ typedef struct httpserver_lstate_s
     wtimer_t        *close_drain_timer;
     uint64_t         close_drain_deadline_ms;
 
-    buffer_stream_t            in_stream;
-    buffer_queue_t             pending_down;
-    buffer_budget_t            pending_down_budget;
-    context_queue_t            events_up;
-    h2_data_queue_t            h2_data;
+    buffer_stream_t in_stream;
+    buffer_queue_t  pending_down;
+    buffer_budget_t pending_down_budget;
+    context_queue_t events_up;
+    h2_data_queue_t h2_data;
 
     httpserver_runtime_proto_t runtime_proto;
 
@@ -112,7 +94,7 @@ typedef struct httpserver_lstate_s
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
     http_receive_t           receive;
-    int64_t h1_body_remaining;
+    int64_t                  h1_body_remaining;
 
     httpserver_h1_body_mode_t h1_body_mode;
 
@@ -124,12 +106,12 @@ typedef struct httpserver_lstate_s
     char websocket_h2_subprotocol[256];
     char websocket_h2_origin[512];
 
-    httpserver_split_role_t split_role;
-    line_t                 *split_main_line;
-    line_t                 *split_upload_line;
-    line_t                 *split_download_line;
-    buffer_queue_t          split_pending_up;
-    hash_t                  split_hash;
+    httpserver_split_role_t  split_role;
+    line_t                  *split_main_line;
+    line_t                  *split_upload_line;
+    line_t                  *split_download_line;
+    buffer_queue_t           split_pending_up;
+    hash_t                   split_hash;
     struct list_head         split_entry;
     httpserver_split_close_t split_close;
 
@@ -138,14 +120,15 @@ typedef struct httpserver_lstate_s
     bool h1_trailing_bytes_logged : 1;
     bool h1_response_headers_sent : 1;
     bool pending_down_draining : 1;
+    bool h2_sending : 1;
     bool h2_response_headers_sent : 1;
     bool h2_request_finished : 1;
     bool h2_request_rejected : 1;
     bool h2_stream_closed : 1;
     bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
-    bool h2_source_paused : 1; // our DATA backlog paused next
-    bool prev_paused : 1;      // prev paused next through us
+    bool h2_source_paused : 1;    // our DATA backlog paused next
+    bool prev_paused : 1;         // prev paused next through us
     bool service_read_paused : 1; // next paused carrier reads through us
     bool prev_finished : 1;
     bool next_finished : 1;
@@ -165,6 +148,8 @@ typedef struct httpserver_lstate_s
 typedef struct httpserver_tstate_s
 {
     nghttp2_session_callbacks *cbs;
+    h2_headers_t               h2_headers;
+    char                       h2_status[4];
     nghttp2_option            *ngoptions;
 
     char *expected_host;
@@ -181,15 +166,12 @@ typedef struct httpserver_tstate_s
     char *split_direction_name;
     char *split_upload_value;
     char *split_download_value;
-    char *split_cache_bypass_name;
     char *split_token;
     char *split_token_name;
 
     const cJSON *headers;
     const cJSON *upgrade_request_headers;
     const cJSON *upgrade_response_headers;
-    const cJSON *split_upload_headers;
-    const cJSON *split_download_headers;
 
     enum http_method       expected_method_enum;
     enum http_method       split_upload_method_enum;
@@ -197,48 +179,45 @@ typedef struct httpserver_tstate_s
     enum http_content_type content_type;
     int                    status_code;
     uint32_t               close_drain_timeout_ms;
+    h2_limits_t            h2_limits;
 
-    wmutex_t                split_upload_map_mutex;
-    wmutex_t                split_download_map_mutex;
-    hmap_httpserver_split_t split_upload_map;
-    hmap_httpserver_split_t split_download_map;
+    wmutex_t                   split_upload_map_mutex;
+    wmutex_t                   split_download_map_mutex;
+    hmap_httpserver_split_t    split_upload_map;
+    hmap_httpserver_split_t    split_download_map;
     httpserver_split_worker_t *split_workers;
     wid_t                      split_worker_count;
 
-    httpserver_version_mode_t      version_mode;
-    httpserver_h1_transport_mode_t h1_transport_mode;
-    httpserver_split_placement_t   split_id_placement;
-    httpserver_split_placement_t   split_direction_placement;
-    httpserver_split_placement_t   split_token_placement;
-    bool                           enable_upgrade;
-    bool                           websocket_enabled;
-    bool                           split_cache_bypass;
-    bool                           split_maps_initialized;
-    bool                           no_split_upload_buffering_limit;
-    bool                           verbose;
+    http_version_mode_t      version_mode;
+    http_h1_transport_mode_t h1_transport_mode;
+    http_split_placement_t   split_id_placement;
+    http_split_placement_t   split_direction_placement;
+    http_split_placement_t   split_token_placement;
+    bool                     enable_upgrade;
+    bool                     websocket_enabled;
+    bool                     split_maps_initialized;
+    bool                     no_split_upload_buffering_limit;
+    bool                     verbose;
 } httpserver_tstate_t;
 
 enum
 {
-    kTunnelStateSize = sizeof(httpserver_tstate_t),
-    kLineStateSize   = sizeof(httpserver_lstate_t),
 
     kHttpServerRequiredPaddingLeft = 16,
 
-    kHttpServerBufferQueueCap    = 8,
+    kHttpServerBufferQueueCap          = 8,
     kHttpServerPendingBytes            = 2 * 1024 * 1024,
     kHttpServerPendingCharge           = 8 * 1024 * 1024,
-    kHttpServerMaxHeaderBytes    = 64 * 1024,
-    kHttpServerHttp2FrameBytes   = 32 * 1024,
+    kHttpServerHttp2StreamWindow       = 6 * 1024 * 1024,
+    kHttpServerHttp2ConnectionWindow   = 6 * 1024 * 1024,
+    kHttpServerHttp2FrameBytes         = 32 * 1024,
     kHttpServerHttp2PauseDataBytes     = 1024 * 1024,
     kHttpServerHttp2ResumeDataBytes    = 256 * 1024,
-    kHttpServerDefaultCloseDrainTimeoutMs = 30000,
-    kHttpServerMaxCloseDrainTimeoutMs     = 86400000,
     kHttpServerUpgradeQueueChargeLimit = 2 * 1024 * 1024,
-    kHttpServerSplitMaxBuffering = 65535 * 2,
-    kHttpServerDefaultHttp1Port  = 80,
-    kHttpServerDefaultHttpsPort  = 443
+    kHttpServerSplitMaxBuffering       = 65535 * 2,
 };
+
+bool httpserverParseSettings(httpserver_tstate_t *ts, const cJSON *settings);
 
 WW_EXPORT void         httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *httpserverTunnelCreate(node_t *node);
@@ -260,18 +239,17 @@ void httpserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void httpserverLinestateDestroy(httpserver_lstate_t *ls);
 
-sbuf_t *httpserverAllocBufferForLength(line_t *l, uint32_t len);
-bool    httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
+bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
 
 bool httpserverTransportSendHttp1ResponseHeaders(tunnel_t *t, line_t *l);
 bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
 bool httpserverTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
-bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload,
-                                          uint8_t opcode);
+bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
 /* Configure once during construction, before workers can create sessions from this shared table. */
+bool httpserverBuildHttp2Headers(httpserver_tstate_t *ts);
 void httpserverTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks);
 bool httpserverTransportPrepareHttp2Session(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportEnsureHttp2Session(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
@@ -281,6 +259,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 
 /* Takes ownership on both success and refusal; the caller closes on refusal. */
 bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
+bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportQueueUpgradePayload(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);

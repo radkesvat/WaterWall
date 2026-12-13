@@ -2,17 +2,7 @@
 
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts)
 {
-    if (ts->version_mode == kHttpClientVersionModeHttp1)
-        return false;
-    if (ts->version_mode == kHttpClientVersionModeBoth && ts->enable_upgrade)
-    {
-        if (ts->websocket_enabled)
-            return false;
-        if (ts->upgrade_protocol != NULL && ts->upgrade_protocol[0] != '\0' &&
-            ! stringAsciiCaseEquals(ts->upgrade_protocol, "h2c"))
-            return false;
-    }
-    return true;
+    return ts->start_mode == kHttpClientStartHttp2 || ts->start_mode == kHttpClientStartH2c;
 }
 
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls)
@@ -85,11 +75,9 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls = lineGetState(application, t);
     const wid_t          wid    = lineGetWID(application);
-    httpclientLinestateInitialize(app_ls, t, application);
-    httpclient_tstate_t *ts = tunnelGetState(t);
+    httpclient_tstate_t *ts     = tunnelGetState(t);
     if (ts->workers[wid].split_stopping)
     {
-        httpclientLinestateDestroy(app_ls);
         tunnelPrevDownStreamFinish(t, application);
         return;
     }
@@ -97,8 +85,9 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     line_t              *carrier = lineCreateForTunnel(t, wid);
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
     httpclientLinestateInitialize(ls, t, carrier);
-    app_ls->line_role       = kHttpClientLineApplication;
-    app_ls->carrier_line    = carrier;
+    /* The carrier alone owns the parser, queues and nghttp2 session. */
+    *app_ls = (httpclient_lstate_t) {
+        .tunnel = t, .line = application, .line_role = kHttpClientLineApplication, .carrier_line = carrier};
     ls->line_role           = kHttpClientLineCarrier;
     ls->application_line    = application;
     ls->startup_in_progress = true;

@@ -1,3 +1,4 @@
+#include "HttpCommon/http1.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -15,7 +16,7 @@ typedef struct httpserver_split_request_s
 bool httpserverSplitIsEnabled(tunnel_t *t)
 {
     httpserver_tstate_t *ts = tunnelGetState(t);
-    return ts->h1_transport_mode == kHttpServerH1TransportSplit;
+    return ts->h1_transport_mode == kHttpH1TransportSplit;
 }
 
 void httpserverSplitInitWorkers(httpserver_tstate_t *ts)
@@ -44,100 +45,10 @@ void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts)
     memoryFree(ts->split_workers);
 }
 
-static bool splitHeaderNameEquals(const char *a, const char *b)
-{
-    return stringAsciiCaseEquals(a, b);
-}
-
-static bool splitParseContentLength(const char *value, int64_t *out)
-{
-    assert(value != NULL && out != NULL);
-    while (*value == ' ' || *value == '\t')
-    {
-        ++value;
-    }
-    if (*value == '\0')
-    {
-        return false;
-    }
-
-    char              *endp   = NULL;
-    unsigned long long parsed = strtoull(value, &endp, 10);
-    if (endp == value)
-    {
-        return false;
-    }
-    while (*endp == ' ' || *endp == '\t')
-    {
-        ++endp;
-    }
-    if (*endp != '\0' || parsed > (unsigned long long) INT64_MAX)
-    {
-        return false;
-    }
-    *out = (int64_t) parsed;
-    return true;
-}
-
-static bool splitFindHeaderValue(const char *headers, const char *name, char *out, size_t out_cap)
-{
-    if (headers == NULL || name == NULL || out == NULL || out_cap == 0)
-    {
-        return false;
-    }
-
-    out[0]           = '\0';
-    const char *line = strstr(headers, "\r\n");
-    if (line == NULL)
-    {
-        return false;
-    }
-    line += 2;
-
-    while (*line != '\0')
-    {
-        const char *next = strstr(line, "\r\n");
-        if (next == NULL || next == line)
-        {
-            return false;
-        }
-
-        const char *colon = memchr(line, ':', (size_t) (next - line));
-        if (colon != NULL)
-        {
-            size_t key_len = (size_t) (colon - line);
-            char   key[128];
-            if (key_len < sizeof(key))
-            {
-                memoryCopy(key, line, key_len);
-                key[key_len] = '\0';
-
-                if (splitHeaderNameEquals(key, name))
-                {
-                    const char *value = colon + 1;
-                    while (value < next && (*value == ' ' || *value == '\t'))
-                    {
-                        ++value;
-                    }
-                    size_t value_len = (size_t) (next - value);
-                    value_len        = min(value_len, out_cap - 1U);
-                    memoryCopy(out, value, value_len);
-                    out[value_len] = '\0';
-                    return true;
-                }
-            }
-        }
-
-        line = next + 2;
-    }
-
-    return false;
-}
-
 static bool splitFindCookieValue(const char *headers, const char *name, char *out, size_t out_cap)
 {
     char cookie[1024];
-    if (! splitFindHeaderValue(headers, "Cookie", cookie, sizeof(cookie)))
+    if (! httpFindHeaderValue(headers, "Cookie", cookie, sizeof(cookie)))
     {
         return false;
     }
@@ -169,81 +80,93 @@ static bool splitFindCookieValue(const char *headers, const char *name, char *ou
     return false;
 }
 
-static size_t splitPathPartLen(const char *path)
+/* Stop at the next literal without consuming it. Trailing literals are
+ * anchored to the end of the path. For adjacent placeholders or a delimiter
+ * that also occurs in the field, prefer HttpClient's generated width. */
+static size_t splitPathFieldLength(const char *path, size_t remaining, const char *suffix, size_t width)
 {
-    const char *q = strchr(path, '?');
-    return q == NULL ? strlen(path) : (size_t) (q - path);
+    const size_t literal = strcspn(suffix, "{?");
+    if (literal > remaining)
+        return 0;
+    if (suffix[literal] != '{')
+        return remaining - literal;
+
+    if (literal == 0)
+        return width <= remaining ? width : 0;
+    if (width <= remaining - literal && memcmp(path + width, suffix, literal) == 0)
+        return width;
+    for (size_t len = 1; len <= remaining - literal; ++len)
+    {
+        if (memcmp(path + len, suffix, literal) == 0)
+            return len;
+    }
+    return 0;
 }
 
-static bool splitPathTemplateMatches(const char *templ, const char *path)
+/* Match one candidate and capture the ID in the same pass. Comparing the
+ * raw template prefix again would treat earlier substitutions as literals. */
+static bool splitMatchPath(const httpserver_tstate_t *ts, const char *templ, const char *path, const char *direction,
+                           hash_t *hash_out)
 {
-    size_t ti   = 0;
-    size_t pi   = 0;
-    size_t tlen = splitPathPartLen(templ);
-    size_t plen = splitPathPartLen(path);
+    const char *end       = path + strcspn(path, "?");
+    const char *id        = NULL;
+    size_t      id_len    = 0;
+    bool        saw_token = false;
 
-    while (ti < tlen)
+    while (*templ != '\0' && *templ != '?')
     {
-        if (ti + 4 <= tlen && strncmp(templ + ti, "{id}", 4) == 0)
+        const bool is_id = stringStartsWith(templ, "{id}");
+        if (stringStartsWith(templ, "{direction}"))
         {
-            ti += 4;
+            const size_t len = strlen(direction);
+            if (len > (size_t) (end - path) || ! stringStartsWithIgnoreCase(path, direction))
+                return false;
+            path += len;
+            templ += sizeof("{direction}") - 1;
         }
-        else if (ti + 11 <= tlen && strncmp(templ + ti, "{direction}", 11) == 0)
+        else if (stringStartsWith(templ, "{token}"))
         {
-            ti += 11;
+            const char  *token = ts->split_token == NULL ? "" : ts->split_token;
+            const size_t len   = strlen(token);
+            if (len > (size_t) (end - path) || ! stringStartsWith(path, token))
+                return false;
+            path += len;
+            templ += sizeof("{token}") - 1;
+            saw_token = true;
         }
-        else if (ti + 7 <= tlen && strncmp(templ + ti, "{cache}", 7) == 0)
+        else if (is_id || stringStartsWith(templ, "{cache}"))
         {
-            ti += 7;
-        }
-        else if (ti + 7 <= tlen && strncmp(templ + ti, "{token}", 7) == 0)
-        {
-            ti += 7;
+            templ += is_id ? sizeof("{id}") - 1 : sizeof("{cache}") - 1;
+            const size_t len = splitPathFieldLength(path, (size_t) (end - path), templ, is_id ? 32 : 16);
+            if (len == 0)
+                return false;
+            if (is_id)
+            {
+                if (id != NULL && (id_len != len || memcmp(id, path, len) != 0))
+                    return false;
+                id     = path;
+                id_len = len;
+            }
+            path += len;
         }
         else
         {
-            if (pi >= plen || templ[ti] != path[pi])
-            {
+            if (path == end || *templ != *path)
                 return false;
-            }
-            ++ti;
-            ++pi;
-            continue;
-        }
-
-        size_t literal_start = ti;
-        while (ti < tlen && strncmp(templ + ti, "{id}", 4) != 0 && strncmp(templ + ti, "{direction}", 11) != 0 &&
-               strncmp(templ + ti, "{cache}", 7) != 0 && strncmp(templ + ti, "{token}", 7) != 0)
-        {
-            ++ti;
-        }
-        size_t literal_len = ti - literal_start;
-        if (literal_len == 0)
-        {
-            if (ti >= tlen)
-            {
-                pi = plen;
-            }
-            continue;
-        }
-
-        bool found = false;
-        while (pi + literal_len <= plen)
-        {
-            if (strncmp(path + pi, templ + literal_start, literal_len) == 0)
-            {
-                found = true;
-                break;
-            }
-            ++pi;
-        }
-        if (! found)
-        {
-            return false;
+            ++templ;
+            ++path;
         }
     }
 
-    return pi == plen;
+    if (path != end || (ts->split_token != NULL && ts->split_token_placement == kHttpSplitPlacementPath && ! saw_token))
+        return false;
+    if (ts->split_id_placement == kHttpSplitPlacementPath)
+    {
+        if (id == NULL)
+            return false;
+        *hash_out = calcHashBytes(id, id_len);
+    }
+    return true;
 }
 
 static bool splitQueryValue(const char *path, const char *name, char *out, size_t out_cap)
@@ -277,60 +200,6 @@ static bool splitQueryValue(const char *path, const char *name, char *out, size_
     return false;
 }
 
-static bool splitExtractPathVar(const char *templ, const char *path, const char *token, char *out, size_t out_cap)
-{
-    const char *pos = strstr(templ, token);
-    if (pos == NULL)
-    {
-        return false;
-    }
-
-    size_t prefix_len = (size_t) (pos - templ);
-    if (strncmp(templ, path, prefix_len) != 0)
-    {
-        return false;
-    }
-
-    const char *value_start      = path + prefix_len;
-    const char *suffix           = pos + strlen(token);
-    size_t      suffix_len       = splitPathPartLen(suffix);
-    const char *next_placeholder = strstr(suffix, "{");
-    if (next_placeholder != NULL && (size_t) (next_placeholder - suffix) < suffix_len)
-    {
-        suffix_len = (size_t) (next_placeholder - suffix);
-    }
-
-    const char *path_end  = path + splitPathPartLen(path);
-    const char *value_end = path_end;
-    if (suffix_len > 0)
-    {
-        const char *found = NULL;
-        for (const char *p = value_start; p + suffix_len <= path_end; ++p)
-        {
-            if (strncmp(p, suffix, suffix_len) == 0)
-            {
-                found = p;
-                break;
-            }
-        }
-        if (found == NULL)
-        {
-            return false;
-        }
-        value_end = found;
-    }
-
-    size_t value_len = (size_t) (value_end - value_start);
-    if (value_len == 0)
-    {
-        return false;
-    }
-    value_len = min(value_len, out_cap - 1U);
-    memoryCopy(out, value_start, value_len);
-    out[value_len] = '\0';
-    return true;
-}
-
 static bool splitParseRequest(const char *headers, httpserver_split_request_t *info)
 {
     *info = (httpserver_split_request_t) {0};
@@ -351,18 +220,18 @@ static bool splitParseRequest(const char *headers, httpserver_split_request_t *i
     }
     memoryFree(tmp);
 
-    splitFindHeaderValue(headers, "Host", info->host, sizeof(info->host));
+    httpFindHeaderValue(headers, "Host", info->host, sizeof(info->host));
 
     char value[256];
-    if (splitFindHeaderValue(headers, "Transfer-Encoding", value, sizeof(value)) &&
+    if (httpFindHeaderValue(headers, "Transfer-Encoding", value, sizeof(value)) &&
         stringAsciiCaseContainsToken(value, "chunked"))
     {
         info->transfer_chunked = true;
     }
 
-    if (splitFindHeaderValue(headers, "Content-Length", value, sizeof(value)))
+    if (httpFindHeaderValue(headers, "Content-Length", value, sizeof(value)))
     {
-        if (! splitParseContentLength(value, &info->content_length))
+        if (! httpParseContentLength(value, &info->content_length))
         {
             return false;
         }
@@ -372,90 +241,27 @@ static bool splitParseRequest(const char *headers, httpserver_split_request_t *i
     return ! (info->transfer_chunked && info->has_content_length);
 }
 
-static bool splitExtractPlacedValue(httpserver_split_placement_t placement, const char *name, const char *path,
-                                    const char *headers, const char *path_template, const char *path_token, char *out,
-                                    size_t out_cap)
+static bool splitFindField(http_split_placement_t placement, const char *name, const char *path, const char *headers,
+                           char *out, size_t out_cap)
 {
     switch (placement)
     {
-    case kHttpServerSplitPlacementQuery:
+    case kHttpSplitPlacementQuery:
         return splitQueryValue(path, name, out, out_cap);
-    case kHttpServerSplitPlacementHeader:
-        return splitFindHeaderValue(headers, name, out, out_cap);
-    case kHttpServerSplitPlacementCookie:
+    case kHttpSplitPlacementHeader:
+        return httpFindHeaderValue(headers, name, out, out_cap);
+    case kHttpSplitPlacementCookie:
         return splitFindCookieValue(headers, name, out, out_cap);
-    case kHttpServerSplitPlacementPath:
-        return splitExtractPathVar(path_template, path, path_token, out, out_cap);
+    case kHttpSplitPlacementPath:
+        // Path substitutions are checked by splitMatchPath for each eligible half.
+        return false;
     }
     return false;
 }
 
-static httpserver_split_role_t splitDetermineRole(httpserver_tstate_t *ts, const httpserver_split_request_t *info,
-                                                  const char *headers)
+static bool splitMatchRequest(const httpserver_tstate_t *ts, const httpserver_split_request_t *info,
+                              const char *headers, httpserver_split_role_t *role, hash_t *hash_out)
 {
-    char direction[128];
-    if (ts->split_direction_placement == kHttpServerSplitPlacementPath)
-    {
-        if (splitExtractPathVar(ts->split_upload_path, info->path, "{direction}", direction, sizeof(direction)) &&
-            stringAsciiCaseEquals(direction, ts->split_upload_value))
-        {
-            return kHttpServerSplitRoleUpload;
-        }
-        if (splitExtractPathVar(ts->split_download_path, info->path, "{direction}", direction, sizeof(direction)) &&
-            stringAsciiCaseEquals(direction, ts->split_download_value))
-        {
-            return kHttpServerSplitRoleDownload;
-        }
-    }
-    else if (splitExtractPlacedValue(ts->split_direction_placement,
-                                     ts->split_direction_name,
-                                     info->path,
-                                     headers,
-                                     ts->split_upload_path,
-                                     "{direction}",
-                                     direction,
-                                     sizeof(direction)))
-    {
-        if (stringAsciiCaseEquals(direction, ts->split_upload_value))
-        {
-            return kHttpServerSplitRoleUpload;
-        }
-        if (stringAsciiCaseEquals(direction, ts->split_download_value))
-        {
-            return kHttpServerSplitRoleDownload;
-        }
-    }
-
-    bool upload_match = stringAsciiCaseEquals(info->method, ts->split_upload_method) &&
-                        splitPathTemplateMatches(ts->split_upload_path, info->path);
-    bool download_match = stringAsciiCaseEquals(info->method, ts->split_download_method) &&
-                          splitPathTemplateMatches(ts->split_download_path, info->path);
-    if (upload_match && ! download_match)
-    {
-        return kHttpServerSplitRoleUpload;
-    }
-    if (download_match && ! upload_match)
-    {
-        return kHttpServerSplitRoleDownload;
-    }
-    return kHttpServerSplitRoleUnknown;
-}
-
-static bool splitValidateRequest(tunnel_t *t, line_t *l, const httpserver_split_request_t *info, const char *headers,
-                                 httpserver_split_role_t role, hash_t *hash_out)
-{
-    httpserver_tstate_t *ts = tunnelGetState(t);
-    const char *method = role == kHttpServerSplitRoleDownload ? ts->split_download_method : ts->split_upload_method;
-    const char *path_template = role == kHttpServerSplitRoleDownload ? ts->split_download_path : ts->split_upload_path;
-
-    if (! stringAsciiCaseEquals(info->method, method) || ! splitPathTemplateMatches(path_template, info->path))
-    {
-        LOGW("HttpServer: split HTTP/1.1 request mismatch method_bytes=%zu path_bytes=%zu",
-             httpserverLogTextBytes(info->method),
-             httpserverLogTextBytes(info->path));
-        return false;
-    }
-
     if (! httpserverAuthorityMatchesExpectedHost(ts->expected_host, info->host))
     {
         LOGW("HttpServer: split HTTP/1.1 host mismatch expected_bytes=%zu got_bytes=%zu",
@@ -464,17 +270,11 @@ static bool splitValidateRequest(tunnel_t *t, line_t *l, const httpserver_split_
         return false;
     }
 
-    if (ts->split_token != NULL)
+    if (ts->split_token != NULL && ts->split_token_placement != kHttpSplitPlacementPath)
     {
         char token[256];
-        if (! splitExtractPlacedValue(ts->split_token_placement,
-                                      ts->split_token_name,
-                                      info->path,
-                                      headers,
-                                      path_template,
-                                      "{token}",
-                                      token,
-                                      sizeof(token)) ||
+        if (! splitFindField(
+                ts->split_token_placement, ts->split_token_name, info->path, headers, token, sizeof(token)) ||
             stringCompare(token, ts->split_token) != 0)
         {
             LOGW("HttpServer: split HTTP/1.1 token mismatch");
@@ -482,16 +282,37 @@ static bool splitValidateRequest(tunnel_t *t, line_t *l, const httpserver_split_
         }
     }
 
-    char id[256];
-    if (! splitExtractPlacedValue(
-            ts->split_id_placement, ts->split_id_name, info->path, headers, path_template, "{id}", id, sizeof(id)))
+    if (ts->split_id_placement != kHttpSplitPlacementPath)
     {
-        LOGW("HttpServer: split HTTP/1.1 request has no pairing identifier");
+        char id[256];
+        if (! splitFindField(ts->split_id_placement, ts->split_id_name, info->path, headers, id, sizeof(id)) ||
+            id[0] == '\0')
+        {
+            LOGW("HttpServer: split HTTP/1.1 request has no pairing identifier");
+            return false;
+        }
+        *hash_out = calcHashBytes(id, strlen(id));
+    }
+
+    // Without a separate direction field, the method and path must identify exactly one half.
+    char       direction[128];
+    const bool has_direction = splitFindField(
+        ts->split_direction_placement, ts->split_direction_name, info->path, headers, direction, sizeof(direction));
+    const bool upload = stringAsciiCaseEquals(info->method, ts->split_upload_method) &&
+                        (! has_direction || stringAsciiCaseEquals(direction, ts->split_upload_value)) &&
+                        splitMatchPath(ts, ts->split_upload_path, info->path, ts->split_upload_value, hash_out);
+    const bool download = stringAsciiCaseEquals(info->method, ts->split_download_method) &&
+                          (! has_direction || stringAsciiCaseEquals(direction, ts->split_download_value)) &&
+                          splitMatchPath(ts, ts->split_download_path, info->path, ts->split_download_value, hash_out);
+    if (upload == download)
+    {
+        LOGW("HttpServer: split HTTP/1.1 request did not match exactly one half method_bytes=%zu path_bytes=%zu",
+             httpserverLogTextBytes(info->method),
+             httpserverLogTextBytes(info->path));
         return false;
     }
 
-    *hash_out = calcHashBytes(id, strlen(id));
-    discard l;
+    *role = upload ? kHttpServerSplitRoleUpload : kHttpServerSplitRoleDownload;
     return true;
 }
 
@@ -873,8 +694,8 @@ static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t he
         ls->split_upload_line = l;
         if (info->transfer_chunked)
         {
-            ls->h1_body_mode      = kHttpServerH1BodyChunked;
-            ls->chunk_decoder     = (http_chunk_decoder_t) {0};
+            ls->h1_body_mode  = kHttpServerH1BodyChunked;
+            ls->chunk_decoder = (http_chunk_decoder_t) {0};
         }
         else if (info->has_content_length)
         {
@@ -997,15 +818,9 @@ insert_download:
         LOGW("HttpServer: duplicate split download request closed");
         return false;
     }
-    if (! ls->h1_response_headers_sent)
-    {
-        if (! httpserverTransportSendHttp1ResponseHeaders(t, l))
-        {
-            return false;
-        }
-        ls->h1_response_headers_sent = true;
-    }
-    return true;
+    /* Pairing can happen inside the download header callback. Serialize
+     * early service output behind the complete opening header. */
+    return httpserverTransportFlushPendingDown(t, l, ls);
 }
 
 static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -1017,7 +832,7 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 
     size_t     header_end = 0;
     const bool complete   = bufferstreamFindDoubleCRLF(&ls->in_stream, &header_end);
-    if ((complete ? header_end : bufferstreamGetLength(&ls->in_stream)) > kHttpServerMaxHeaderBytes)
+    if ((complete ? header_end : bufferstreamGetLength(&ls->in_stream)) > kHttp1MaxHeaderBytes)
     {
         LOGE("HttpServer: split HTTP/1.1 request header exceeded maximum size");
         return false;
@@ -1039,16 +854,9 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         return false;
     }
 
-    httpserver_split_role_t role = splitDetermineRole(tunnelGetState(t), &info, header_text);
-    if (role != kHttpServerSplitRoleUpload && role != kHttpServerSplitRoleDownload)
-    {
-        LOGW("HttpServer: split HTTP/1.1 request direction is unknown");
-        memoryFree(header_text);
-        return false;
-    }
-
-    hash_t hash = 0;
-    if (! splitValidateRequest(t, l, &info, header_text, role, &hash))
+    httpserver_split_role_t role;
+    hash_t                  hash;
+    if (! splitMatchRequest(tunnelGetState(t), &info, header_text, &role, &hash))
     {
         memoryFree(header_text);
         return false;
@@ -1169,37 +977,14 @@ void httpserverSplitDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
+    /* A nested Finish can destroy the main line. Only the borrowed
+     * download owns response state and the remaining handoff. */
     lineRef(download_line);
     httpserver_lstate_t *dls = lineGetState(download_line, t);
-    if (! dls->h1_response_headers_sent)
-    {
-        if (! httpserverTransportSendHttp1ResponseHeaders(t, download_line))
-        {
-            lineReuseBuffer(l, buf);
-            if (lineIsAlive(download_line))
-            {
-                splitCloseFromTransport(t, download_line, true);
-            }
-            lineUnref(download_line);
-            lineUnref(l);
-            return;
-        }
-        dls->h1_response_headers_sent = true;
-    }
-
-    if (! httpserverTransportSendHttp1ChunkedPayload(t, download_line, buf))
-    {
-        if (lineIsAlive(download_line))
-        {
-            splitCloseFromTransport(t, download_line, true);
-        }
-        lineUnref(download_line);
-        lineUnref(l);
-        return;
-    }
+    if (! httpserverTransportWriteResponse(t, download_line, dls, buf) && lineIsAlive(download_line) &&
+        dls->line == download_line)
+        splitCloseFromTransport(t, download_line, true);
     lineUnref(download_line);
-    lineUnref(l);
 }
 
 static void splitFinishService(tunnel_t *t, line_t *l, bool notify_service)

@@ -65,7 +65,7 @@ static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
     fixture->http = tunnelCreate(NULL, sizeof(httpserver_tstate_t), sizeof(httpserver_lstate_t));
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->http != NULL, "failed to create the HttpServer tunnel");
-    ((httpserver_tstate_t *) tunnelGetState(fixture->http))->version_mode = kHttpServerVersionModeHttp1;
+    ((httpserver_tstate_t *) tunnelGetState(fixture->http))->version_mode = kHttpVersionModeHttp1;
 
     fixture->prev->chain_index = 0;
     fixture->http->chain_index = 1;
@@ -83,7 +83,7 @@ static void fixtureSetup(httpserver_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
-    fixture->line           = twfLineCreate(fixture->http->lstate_size);
+    fixture->line = twfLineCreate(fixture->http->lstate_size);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     httpserverLinestateInitialize(ls, fixture->http, fixture->line);
@@ -168,6 +168,22 @@ static void caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes(void)
     fixtureTeardown(&fixture);
 }
 
+static void caseDeclinedBodylessUpgrade(void)
+{
+    twfSetCase("HttpServer closes a declined upgrade before waiting for a body");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetup(&fixture);
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    ls->h1_headers_parsed   = false;
+    fixtureFeed(&fixture,
+                "POST / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+                "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
+    twfRequire(fixture.trace.prev_finish == 1 && fixture.trace.next_finish == 1 && fixture.trace.next_payload == 0,
+               "declined bodyless upgrade left the peer or backend waiting");
+    fixture.retired = true;
+    fixtureTeardown(&fixture);
+}
+
 static void caseBodylessRequestStaysOpenForResponse(void)
 {
     twfSetCase("HttpServer bodyless request remains open for response");
@@ -216,7 +232,7 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
     if (mode == 0)
         memoryCopy(sbufGetMutablePtr(input), header, header_length);
     else if (mode == 1)
-        memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttpServerMaxHeaderBytes, "\r\n\r\n", 4);
+        memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttp1MaxHeaderBytes, "\r\n\r\n", 4);
     bufferstreamPush(&ls->in_stream, input);
     bool accepted = httpserverTransportHandleHttp1RequestHeaderPhase(fixture.http, fixture.line, ls);
     twfRequire(accepted == (mode == 0), "HTTP header admission used the complete delivery length");
@@ -247,6 +263,7 @@ static void caseMethodMismatchDiagnostics(bool http2, const char *method, const 
     if (http2)
     {
         twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
+        ts->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
         httpserverTransportInitializeHttp2Callbacks(ts->cbs);
         twfRequire(httpserverTransportPrepareHttp2Session(fixture.http, fixture.line, ls),
                    "HTTP/2 session preparation failed");
@@ -425,8 +442,8 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
     fixture.http->chain          = fixture.chain;
     httpserverSplitInitWorkers(tunnelGetState(fixture.http));
     fixture.prev->fnFinD = upgradeWireFinish;
-    fixture.retired = true;
-    upgrade_fixture = &fixture;
+    fixture.retired      = true;
+    upgrade_fixture      = &fixture;
     upgrade_up_len = upgrade_down_len = 0;
     memoryZero(upgrade_up, sizeof(upgrade_up));
     memoryZero(upgrade_down, sizeof(upgrade_down));
@@ -436,7 +453,7 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
     fixture.next->fnPayloadU = upgradeRequestSink;
     fixture.next->fnInitU    = upgradeDuringNextInit;
     httpserver_tstate_t *ts  = tunnelGetState(fixture.http);
-    ts->version_mode         = kHttpServerVersionModeBoth;
+    ts->version_mode         = kHttpVersionModeBoth;
     ts->enable_upgrade       = true;
     char upgrade_protocol[]  = "raw-test";
     ts->upgrade_protocol     = upgrade_protocol;
@@ -642,6 +659,40 @@ static void caseWaitingResponseLimit(unsigned mode, bool charge_limit)
     fixtureTeardown(&fixture);
 }
 
+static void nestedResponseDuringDirectWrite(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    twfPrevPayload(prev, line, buf);
+    const unsigned callback = twfTrace(prev)->prev_payload;
+    if (callback <= 2)
+    {
+        /* First the response headers, then the separate prefix of chunk A. */
+        tunnelDownStreamPayload(prev->next, line, pendingBuffer(line, 1, 1, callback == 1 ? 'B' : 'C'));
+    }
+}
+
+static void caseDirectResponseReentry(void)
+{
+    twfSetCase("HttpServer serializes nested replies behind ready response headers and a split chunk");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetup(&fixture);
+    uint8_t wire[256]                                                   = {0};
+    fixture.trace.capture                                               = wire;
+    fixture.trace.capture_capacity                                      = sizeof(wire) - 1;
+    fixture.prev->fnPayloadD                                            = nestedResponseDuringDirectWrite;
+    ((httpserver_tstate_t *) tunnelGetState(fixture.http))->status_code = 200;
+    sbuf_t *body                                                        = pendingBuffer(fixture.line, 1, 1, 'A');
+    twfRequire(sbufGetHeadroom(body) == 0, "direct fixture requires a separate chunk prefix");
+    tunnelDownStreamPayload(fixture.http, fixture.line, body);
+    const char *separator = strstr((const char *) wire, "\r\n\r\n");
+    twfRequire(separator != NULL, "direct response omitted headers");
+    twfRequireEqualText(separator + 4,
+                        "1\r\nA\r\n1\r\nB\r\n1\r\nC\r\n",
+                        "nested response repeated headers or split a ready HTTP/1 chunk");
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    bufferbudgetAssertEmpty(&ls->pending_down_budget);
+    fixtureTeardown(&fixture);
+}
+
 static unsigned pending_drain_mode;
 static bool     pending_header_seen, pending_body_seen;
 
@@ -742,6 +793,7 @@ int main(void)
     caseChunkedSuffixTailroom(0, false, true, false);
     caseChunkedSuffixTailroom(1, true, false, true);
     caseChunkedSuffixTailroom(0, false, true, true);
+    caseDirectResponseReentry();
     for (unsigned mode = 0; mode < 4; ++mode)
         casePendingDrainReentry(mode);
     for (unsigned mode = 0; mode < 5; ++mode)
@@ -754,6 +806,7 @@ int main(void)
     for (unsigned mode = 0; mode < 3; ++mode)
         caseHeaderLimitExcludesDeliveredBody(mode);
     caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes();
+    caseDeclinedBodylessUpgrade();
     caseBodylessRequestStaysOpenForResponse();
     networkloggerDestroy();
     return 0;

@@ -10,6 +10,30 @@ static void failAndCloseU(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     }
 }
 
+/* The caller holds the wire through the receive and any response callbacks.
+ * A protocol transition can leave an empty tail after consuming the header. */
+static void processHttp2(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
+{
+    if ((buf != NULL && ! httpserverTransportFeedHttp2Input(t, l, ls, buf)) ||
+        ! httpserverTransportFlushPendingDown(t, l, ls))
+    {
+        failAndCloseU(t, l, ls);
+        return;
+    }
+
+    if (ls->next_finished)
+    {
+        if (ls->h2_end_stream_emitted)
+            httpserverFinishResponse(t, l);
+        return;
+    }
+
+    if (ls->websocket_active && (ls->websocket_close_received || ls->h2_request_finished))
+        httpserverTransportCloseBothDirections(t, l, ls);
+}
+
+/* Each receive drain holds one line reference across all of its slices,
+ * including split pairing and replay after a deferred service close. */
 static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
@@ -22,8 +46,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    lineRef(l);
-
     if (ts->verbose)
     {
         LOGD("HttpServer: upstream payload runtime=%d len=%zu", ls->runtime_proto, sbufGetLength(buf));
@@ -34,43 +56,12 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         httpserverTransportQueueUpgradePayload(t, l, buf, true);
         if (lineIsAlive(l) && ls->line != NULL && ! httpserverTransportFinishCustomUpgrade(t, l, ls))
             failAndCloseU(t, l, ls);
-        lineUnref(l);
         return;
     }
 
     if (ls->runtime_proto == kHttpServerRuntimeHttp2)
     {
-        if (! httpserverTransportFeedHttp2Input(t, l, ls, buf))
-        {
-            failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        else if (! httpserverTransportFlushPendingDown(t, l, ls))
-        {
-            failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-
-        if (ls->next_finished)
-        {
-            if (ls->h2_end_stream_emitted)
-            {
-                httpserverFinishResponse(t, l);
-            }
-            lineUnref(l);
-            return;
-        }
-
-        if (ts->websocket_enabled && ls->websocket_active &&
-            (ls->websocket_close_received || ls->h2_request_finished))
-        {
-            httpserverTransportCloseBothDirections(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        lineUnref(l);
+        processHttp2(t, l, ls, buf);
         return;
     }
 
@@ -80,25 +71,17 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (! httpserverTransportDrainWebSocketUp(t, l, ls))
         {
             failAndCloseU(t, l, ls);
-            lineUnref(l);
             return;
         }
 
         if (ls->websocket_close_received)
         {
             httpserverTransportCloseBothDirections(t, l, ls);
-            lineUnref(l);
             return;
         }
 
         if (! httpserverTransportFlushPendingDown(t, l, ls))
-        {
             failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-
-        lineUnref(l);
         return;
     }
 
@@ -110,7 +93,6 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             ls->h1_trailing_bytes_logged = true;
         }
         lineReuseBuffer(l, buf);
-        lineUnref(l);
         return;
     }
 
@@ -119,112 +101,47 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (! httpserverTransportDetectRuntimeProtocol(t, l, ls))
     {
         failAndCloseU(t, l, ls);
-        lineUnref(l);
         return;
+    }
+
+    /* The HTTP/2 preface contains CRLF CRLF at byte 18. Do not let the
+     * HTTP/1 parser consume it while we are waiting for all 24 bytes. */
+    if (ls->runtime_proto == kHttpServerRuntimeUnknown)
+    {
+        return;
+    }
+
+    if (ls->runtime_proto == kHttpServerRuntimeHttp1)
+    {
+        if (! httpserverTransportHandleHttp1RequestHeaderPhase(t, l, ls))
+        {
+            failAndCloseU(t, l, ls);
+            return;
+        }
+
+        if (! tunnelIsActiveForLine(t, l))
+        {
+            return;
+        }
     }
 
     if (ls->runtime_proto == kHttpServerRuntimeHttp2)
     {
-        if (! bufferstreamIsEmpty(&ls->in_stream))
-        {
-            sbuf_t *frame = bufferstreamFullRead(&ls->in_stream);
-            if (! httpserverTransportFeedHttp2Input(t, l, ls, frame))
-            {
-                failAndCloseU(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-        }
-
-        if (! httpserverTransportFlushPendingDown(t, l, ls))
-        {
-            failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        if (ls->next_finished)
-        {
-            if (ls->h2_end_stream_emitted)
-            {
-                httpserverFinishResponse(t, l);
-            }
-            lineUnref(l);
-            return;
-        }
-        lineUnref(l);
+        sbuf_t *input = bufferstreamIsEmpty(&ls->in_stream) ? NULL : bufferstreamFullRead(&ls->in_stream);
+        processHttp2(t, l, ls, input);
         return;
     }
 
-    if (! httpserverTransportHandleHttp1RequestHeaderPhase(t, l, ls))
+    if ((ls->runtime_proto == kHttpServerRuntimeHttp1 && ls->h1_headers_parsed &&
+         ! httpserverTransportDrainHttp1RequestBody(t, l, ls)) ||
+        ! httpserverTransportFlushPendingDown(t, l, ls))
     {
         failAndCloseU(t, l, ls);
-        lineUnref(l);
         return;
     }
 
-    if (! tunnelIsActiveForLine(t, l))
-    {
-        lineUnref(l);
-        return;
-    }
-
-    if (ls->runtime_proto == kHttpServerRuntimeHttp2)
-    {
-        if (! bufferstreamIsEmpty(&ls->in_stream))
-        {
-            sbuf_t *frame = bufferstreamFullRead(&ls->in_stream);
-            if (! httpserverTransportFeedHttp2Input(t, l, ls, frame))
-            {
-                failAndCloseU(t, l, ls);
-                lineUnref(l);
-                return;
-            }
-        }
-
-        if (! httpserverTransportFlushPendingDown(t, l, ls))
-        {
-            failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-        if (ls->next_finished)
-        {
-            if (ls->h2_end_stream_emitted)
-            {
-                httpserverFinishResponse(t, l);
-            }
-            lineUnref(l);
-            return;
-        }
-        lineUnref(l);
-        return;
-    }
-
-    if (ls->runtime_proto == kHttpServerRuntimeHttp1 && ls->h1_headers_parsed)
-    {
-        if (! httpserverTransportDrainHttp1RequestBody(t, l, ls))
-        {
-            failAndCloseU(t, l, ls);
-            lineUnref(l);
-            return;
-        }
-    }
-
-    if (! httpserverTransportFlushPendingDown(t, l, ls))
-    {
-        failAndCloseU(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    if (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received)
-    {
+    if (ls->websocket_active && ls->websocket_close_received)
         httpserverTransportCloseBothDirections(t, l, ls);
-        lineUnref(l);
-        return;
-    }
-
-    lineUnref(l);
 }
 
 static void rejectInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)

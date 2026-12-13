@@ -1,0 +1,220 @@
+#include "HttpCommon/http1.h"
+
+static const char *kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+http1_header_t http1HeaderCreate(void)
+{
+    enum
+    {
+        kInitialCapacity = 1024
+    };
+    return (http1_header_t) {.data = memoryAllocate(kInitialCapacity), .capacity = kInitialCapacity};
+}
+
+bool http1Append(http1_header_t *header, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    bool ok = stringAppendFormatV(header->data, header->capacity, &header->length, format, args);
+    if (! ok && header->capacity < kHttp1MaxHeaderBytes)
+    {
+        /* stringAppendFormatV copies args and commits the offset only on success.
+         * Retry this field once, keeping the complete prefix and the same cap. */
+        header->capacity = kHttp1MaxHeaderBytes;
+        header->data     = memoryReAllocate(header->data, header->capacity);
+        ok               = stringAppendFormatV(header->data, header->capacity, &header->length, format, args);
+    }
+    va_end(args);
+    return ok;
+}
+
+bool httpParseContentLength(const char *value, int64_t *out)
+{
+    assert(value != NULL && out != NULL);
+
+    while (*value == ' ' || *value == '\t')
+    {
+        ++value;
+    }
+
+    if (*value == '\0')
+    {
+        return false;
+    }
+
+    char              *endp = NULL;
+    unsigned long long v    = strtoull(value, &endp, 10);
+    if (endp == value)
+    {
+        return false;
+    }
+
+    while (*endp == ' ' || *endp == '\t')
+    {
+        ++endp;
+    }
+
+    if (*endp != '\0')
+    {
+        return false;
+    }
+
+    if (v > (unsigned long long) INT64_MAX)
+    {
+        return false;
+    }
+
+    *out = (int64_t) v;
+    return true;
+}
+
+bool httpShouldSkipUpgradeExtraHeader(const char *name)
+{
+    return stringAsciiCaseEquals(name, "connection") || stringAsciiCaseEquals(name, "upgrade") ||
+           stringAsciiCaseEquals(name, "http2-settings");
+}
+
+bool httpFindHeaderValue(const char *headers, const char *name, char *out, size_t out_cap)
+{
+    if (headers == NULL || name == NULL || out == NULL || out_cap == 0)
+    {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    const char *line = strstr(headers, "\r\n");
+    if (line == NULL)
+    {
+        return false;
+    }
+    line += 2;
+
+    while (*line != '\0')
+    {
+        const char *next = strstr(line, "\r\n");
+        if (next == NULL)
+        {
+            break;
+        }
+
+        if (next == line)
+        {
+            break;
+        }
+
+        const char *colon = strchr(line, ':');
+        if (colon != NULL && colon < next)
+        {
+            size_t key_len = (size_t) (colon - line);
+            if (strlen(name) == key_len)
+            {
+                bool match = true;
+                for (size_t i = 0; i < key_len; ++i)
+                {
+                    if (! asciiCaseEqual((uint8_t) line[i], (uint8_t) name[i]))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+
+                if (match)
+                {
+                    const char *value_begin = colon + 1;
+                    while (value_begin < next && (*value_begin == ' ' || *value_begin == '\t'))
+                    {
+                        ++value_begin;
+                    }
+
+                    const char *value_end = next;
+                    while (value_end > value_begin && (value_end[-1] == ' ' || value_end[-1] == '\t'))
+                    {
+                        --value_end;
+                    }
+
+                    size_t value_len = (size_t) (value_end - value_begin);
+                    if (value_len >= out_cap)
+                    {
+                        value_len = out_cap - 1U;
+                    }
+
+                    memoryCopy(out, value_begin, value_len);
+                    out[value_len] = '\0';
+                    return true;
+                }
+            }
+        }
+
+        line = next + 2;
+    }
+
+    return false;
+}
+
+bool httpValidateRequiredHeaders(const char *headers, const cJSON *required)
+{
+    if (! cJSON_IsObject(required))
+    {
+        return true;
+    }
+
+    char found_value[1024];
+
+    cJSON *header = NULL;
+    cJSON_ArrayForEach(header, required)
+    {
+        if (! cJSON_IsString(header) || header->valuestring == NULL || header->string == NULL)
+        {
+            continue;
+        }
+
+        if (httpShouldSkipUpgradeExtraHeader(header->string))
+        {
+            continue;
+        }
+
+        if (! httpFindHeaderValue(headers, header->string, found_value, sizeof(found_value)))
+        {
+            return false;
+        }
+
+        if (! stringAsciiCaseEquals(found_value, header->valuestring))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void httpBuildWebSocketAccept(const char *key, char *out, size_t out_cap)
+{
+    char digest_input[160];
+    int  input_len = snprintf(digest_input, sizeof(digest_input), "%s%s", key, kWebSocketGuid);
+    if (input_len <= 0 || (size_t) input_len >= sizeof(digest_input) || out_cap == 0)
+    {
+        if (out_cap > 0)
+        {
+            out[0] = '\0';
+        }
+        return;
+    }
+
+    unsigned char digest[20];
+    wwSHA1((unsigned char *) digest_input, (uint32_t) input_len, digest);
+
+    if (out_cap <= BASE64_ENCODE_OUT_SIZE(sizeof(digest)))
+    {
+        out[0] = '\0';
+        return;
+    }
+
+    int encoded = wwBase64Encode(digest, sizeof(digest), out);
+    if (encoded < 0 || (size_t) encoded >= out_cap)
+    {
+        out[0] = '\0';
+        return;
+    }
+    out[encoded] = '\0';
+}

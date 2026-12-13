@@ -16,6 +16,7 @@ void httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     }
     memoryFree(ts->workers);
 
+    memoryFree(ts->h2_headers.fields);
     if (ts->cbs != NULL)
     {
         nghttp2_session_callbacks_del(ts->cbs);
@@ -30,7 +31,6 @@ void httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 
     memoryFree(ts->scheme);
     memoryFree(ts->path);
-    memoryFree(ts->host);
     memoryFree(ts->method);
     memoryFree(ts->user_agent);
     memoryFree(ts->websocket_origin);

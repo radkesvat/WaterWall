@@ -60,3 +60,26 @@ cleanup. Socket operations are bounded by 10 seconds and log barriers by 5
 seconds. The case runner's overall deadline is 60 seconds.
 
 CTest: `waterwall.http2_upload_close_probe`.
+
+## Server receive window comparison
+
+Using the `pair-*` chain above, a Linux Release build, one worker, the client RAM
+profile and a private loopback namespace, compare fresh cleartext TCP connections.
+Warm each with a verified 1 MiB upload, time through receipt of the complete
+body, then verify every byte, a reply, the final byte, EOF and clean shutdown.
+Apply 10 ms of netem delay in each direction only to port 26804 for the
+8 MiB uploads. Remove delay for the 64 MiB uploads. Run three rounds in table
+order, rotating the first row to the end after each round, delayed phase first.
+
+| Server stream / connection bytes | Median Mbit/s at 20 ms RTT | Median Mbit/s on loopback |
+| --- | ---: | ---: |
+| 1048576 / 65535 | 16.18 | 5814 |
+| 1048576 / 1048576 | 213.84 | 6278 |
+| 4194304 / 4194304 | 846.70 | 6466 |
+| 6291456 / 6291456 | 1229.33 | 6533 |
+
+**Keep 6 MiB for both windows.** All 24 transfers passed. Require at least
+20% higher delayed median and at least 85% of the first row's local median.
+Choose the smallest eligible window within 5% of the best delayed median.
+The comparison varies only the two JSON window settings on the same binary.
+Results are host-specific and cover a single uploading stream without TLS.
