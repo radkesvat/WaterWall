@@ -82,6 +82,19 @@ if ( m_queueRecvMessages.m_nMessageCount >= m_connectionConfig.RecvBufferMessage
 			return false;
 		}]=])
 
+# A burst of timeouts normally arrives in stream order. In that case the
+# insertion point is the tail. Scanning the entire retry list for every
+# segment otherwise takes quadratic time under the global service lock.
+waterwall_gns_replace(text "uint16 hLinkBefore = m_senderState.m_listReadyRetryReliableRange.Head();" [=[
+const auto &retries = m_senderState.m_listReadyRetryReliableRange;
+		uint16 hLinkBefore = retries.Head();
+		if ( !retries.IsEmpty() )
+		{
+			const auto &last = m_senderState.m_listSentReliableSegments[ retries[retries.Tail()] ];
+			if ( last.m_pMsg->m_idxLane == relSeg.m_pMsg->m_idxLane && last.begin() < relSeg.begin() )
+				hLinkBefore = retries.InvalidIndex();
+		}]=])
+
 # A refused packet never enters the in-flight map. Give back its references
 # after scheduling retries, just as expiration of an in-flight packet does.
 set(retry "SNP_QueueReliableSegmentsForRetry( helper.m_insertInflightPkt.second, 0, \"Send fail\" );")
