@@ -34,7 +34,6 @@ typedef struct rtmp_lstate_s
     rtmp_deadline_t     deadline : 8;
     rtmp_close_origin_t draining_from : 8;
     bool                pumping : 1;
-    bool                client_started : 1;
     bool                next_admitted : 1;
     bool                deferred_carrier_pause : 1;
     bool                app_received_pause : 1;
@@ -47,15 +46,16 @@ typedef struct rtmp_lstate_s
 
 static void rtmpCancelDeadline(rtmp_lstate_t *ls)
 {
-    wtimer_t *timer = ls->timer;
-    ls->timer       = NULL;
+    wtimerDeleteAndClear(&ls->timer);
     ls->deadline    = kRtmpNoDeadline;
     ls->deadline_us = 0;
-    if (timer != NULL)
-    {
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
-    }
+}
+
+static void rtmpCancelWakeups(rtmp_lstate_t *ls)
+{
+    if (wloopDeferPending(&ls->pump_deferred))
+        discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
+    rtmpCancelDeadline(ls);
 }
 
 static void rtmpClose(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
@@ -67,14 +67,12 @@ static void rtmpClose(tunnel_t *t, line_t *l, rtmp_close_origin_t origin)
 
     lineRef(l);
     /* The borrowed line keeps this embedded record alive until Finish. */
-    if (wloopDeferPending(&ls->pump_deferred))
-        discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
-    rtmpCancelDeadline(ls);
+    rtmpCancelWakeups(ls);
     if (ls->session != NULL)
     {
         rtmpSessionDestroy(ls->session);
     }
-    memoryZero(ls, sizeof(*ls));
+    lineZeroState(ls, sizeof(*ls));
 
     if (finish_next)
     {
@@ -93,6 +91,13 @@ static void rtmpFail(tunnel_t *t, line_t *l, const char *reason)
     rtmpClose(t, l, kRtmpCloseLocal);
 }
 
+static void rtmpTimeout(rtmp_lstate_t *ls)
+{
+    rtmpFail(ls->tunnel,
+             ls->line,
+             ls->deadline == kRtmpSetupDeadline ? "session setup timed out" : "application output stalled");
+}
+
 static void rtmpDeadlineExpired(wtimer_t *timer)
 {
     rtmp_lstate_t *ls = weventGetUserdata(timer);
@@ -100,9 +105,7 @@ static void rtmpDeadlineExpired(wtimer_t *timer)
 
     /* The event loop releases the executing one-shot. */
     ls->timer = NULL;
-    rtmpFail(ls->tunnel,
-             ls->line,
-             ls->deadline == kRtmpSetupDeadline ? "session setup timed out" : "application output stalled");
+    rtmpTimeout(ls);
 }
 
 static bool rtmpSetDeadline(rtmp_lstate_t *ls, rtmp_deadline_t deadline, uint32_t delay_ms)
@@ -230,9 +233,7 @@ static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin
     const rtmp_tstate_t *ts = tunnelGetState(t);
     lineRef(l);
     ls->draining_from = origin;
-    if (wloopDeferPending(&ls->pump_deferred))
-        discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
-    rtmpCancelDeadline(ls);
+    rtmpCancelWakeups(ls);
     for (;;)
     {
         const size_t length = rtmpSessionPeekPlain(ls->session);
@@ -251,6 +252,26 @@ static void rtmpFinishReceive(tunnel_t *t, line_t *l, rtmp_close_origin_t origin
     }
     rtmpClose(t, l, origin);
     lineUnref(l);
+}
+
+static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
+{
+    ls->next_admitted = true;
+    tunnelNextUpStreamInit(t, l);
+    if (! rtmpLineIsLive(ls, l))
+        return false;
+
+    ls->deferred_carrier_pause = false;
+    if (! rtmpPublishAppPressure(t, l, ls, ts))
+        return false;
+
+    /* The backend may need application bytes to establish its transport. */
+    if (! rtmpSessionAccept(ls->session))
+    {
+        rtmpFail(t, l, "could not queue publication acceptance");
+        return false;
+    }
+    return true;
 }
 
 static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls);
@@ -284,8 +305,7 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
         const uint64_t now = getHRTimeUs();
         if (ls->deadline != kRtmpNoDeadline && now >= ls->deadline_us)
         {
-            rtmpFail(
-                t, l, ls->deadline == kRtmpSetupDeadline ? "session setup timed out" : "application output stalled");
+            rtmpTimeout(ls);
             goto done;
         }
         if (ls->deadline == kRtmpSetupDeadline && rtmpSessionIsActive(ls->session))
@@ -297,35 +317,10 @@ static void rtmpPump(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
             goto done;
         }
 
-        if (ts->role == kRtmpClientRole && ! ls->client_started)
-        {
-            ls->client_started = true;
-            if (! rtmpSessionStart(ls->session))
-            {
-                rtmpFail(t, l, "could not start the RTMP handshake");
-                goto done;
-            }
-            continue;
-        }
         if (rtmpSessionPublishPending(ls->session))
         {
-            if (! ls->next_admitted)
-            {
-                ls->next_admitted = true;
-                tunnelNextUpStreamInit(t, l);
-                if (! rtmpLineIsLive(ls, l))
-                {
-                    goto done;
-                }
-                ls->deferred_carrier_pause = false;
-                continue;
-            }
-            /* Init admits payload. The next node may need those bytes to establish its own transport. */
-            if (! rtmpSessionAccept(ls->session))
-            {
-                rtmpFail(t, l, "could not queue publication acceptance");
+            if (! rtmpAcceptPublication(t, l, ls, ts))
                 goto done;
-            }
             continue;
         }
 
@@ -423,7 +418,10 @@ void rtmpStartCarrier(tunnel_t *t, line_t *l)
     if (rtmpLineIsLive(ls, l))
     {
         ls->pumping = false;
-        rtmpPump(t, l, ls);
+        if (rtmpSessionStart(ls->session))
+            rtmpPump(t, l, ls);
+        else
+            rtmpFail(t, l, "could not start the RTMP handshake");
     }
     lineUnref(l);
 }
