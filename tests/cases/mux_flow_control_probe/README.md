@@ -1,7 +1,7 @@
 # Reactive Mux and Credit Mux selection
 
 Build the production executable and run
-`ctest --preset linux --output-on-failure -R '^waterwall\.mux_flow_control_probe$'`.
+`ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.mux_flow_control_probe$'`.
 The probe runner supplies one worker, a private Linux network namespace,
 loopback and a 20-second deadline.
 

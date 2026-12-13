@@ -1,9 +1,6 @@
 # Tls fallback plaintext probe tcp loopback
 
-
-Exercises the tls fallback plaintext probe tcp loopback scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `tester-client`: `TesterClient` → `tcp-connector`
 - `tcp-connector`: `TcpConnector` (terminal or independently bound endpoint)
@@ -12,17 +9,9 @@ Configured nodes and onward edges (`next`; listeners/connectors form the OS tran
 - `protected-invalid`: `TcpConnector` (terminal or independently bound endpoint)
 - `fallback-server`: `TesterServer` (terminal or independently bound endpoint)
 
-CTest selections and overrides:
+## [Tester roundtrip](../../README.md#runner-verdicts)
 
-- `waterwall.tls_fallback_plaintext_probe_tcp_loopback` — default runner settings.
+- `waterwall.tls_fallback_plaintext_probe_tcp_loopback`
 
-Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
-
-Success: TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
-
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.tls_fallback_plaintext_probe_tcp_loopback$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
-
-Contract exercised: Verifies that plaintext first bytes reaching `TlsServer` over a real TCP loopback hop are forwarded to the configured
+This case verifies that plaintext first bytes reaching `TlsServer` over a real TCP loopback hop are forwarded to the configured
   fallback branch with the original bytes preserved, while the protected TLS branch points at an invalid connector.

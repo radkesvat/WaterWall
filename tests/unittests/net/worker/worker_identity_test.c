@@ -1,15 +1,8 @@
 /*
- * Covers: worker identity; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: worker identity.
  * Cases: testShutdownContext, testUnregisteredDefaults, testWorkerWIDForLog,
  * testPlainAndNativeThreadsUnregistered, testWorkerBindingAndPredicates, testRebindingRejection,
  * testInvalidAccessorAssertion
- * Checks: Assertion labels include: plain threadCreate thread did not observe kInvalidWID; plain
- * threadCreate thread reported registered WID;
- * native pthread did not observe kInvalidWID
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.worker_identity_unit
  */
 #include "global_state.h"

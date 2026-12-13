@@ -21,6 +21,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -120,9 +121,9 @@ def run(binary, mode):
                                 else:
                                     raise AssertionError("delayed initial fragment escaped")
                                 process.send_signal(signal.SIGTERM)
-                                assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                                require(process.wait(timeout=10) == 128 + signal.SIGTERM)
                                 peer.settimeout(3)
-                                assert peer.recv(1) == b"", "pending TLS/helper line survived shutdown"
+                                require(peer.recv(1) == b"", "pending TLS/helper line survived shutdown")
                             return
 
                         def echo():
@@ -133,16 +134,16 @@ def run(binary, mode):
                                     assert len(hello) > 300
                                 with context.wrap_socket(raw, server_side=True) as peer:
                                     assert peer.selected_alpn_protocol() == "http/1.1"
-                                    assert exact(peer, len(data)) == data
+                                    require(exact(peer, len(data)) == data)
                                     peer.sendall(data[::-1])
 
                         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                             future = executor.submit(echo)
                             client.sendall(data)
-                            assert exact(client, len(data)) == data[::-1]
+                            require(exact(client, len(data)) == data[::-1])
                             future.result(timeout=20)
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM)
                 except BaseException:
                     if future is not None and future.done() and not future.cancelled():
                         peer_error = future.exception()

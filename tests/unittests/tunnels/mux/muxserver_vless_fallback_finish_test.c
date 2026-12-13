@@ -1,13 +1,7 @@
 /*
  * Covers: muxserver vless fallback finish; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseCloseChildKeepsParent, caseParentLossSweepsChild
- * Checks: Assertion labels include: VlessServer state survived MuxServer child close; first; -second;
- * VlessServer did not retain its delayed fallback task
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxserver_vless_fallback_finish_unit
  */
 #define kTunnelStateSize kMuxServerTestTunnelStateSize

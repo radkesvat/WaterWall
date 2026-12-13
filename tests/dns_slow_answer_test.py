@@ -16,6 +16,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -72,15 +73,15 @@ def roundtrip(process, name):
                             failure=lambda: AssertionError("WaterWall exited")) as client:
         client.settimeout(15)
         client.sendall(b"\x05\x01\x00")
-        assert exact(client, 2) == b"\x05\x00", "SOCKS5 greeting failed"
+        require(exact(client, 2) == b"\x05\x00", "SOCKS5 greeting failed")
         host = name.encode()
         client.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack(">H", SERVICE_PORT))
         try:
-            assert exact(client, 10)[:2] == b"\x05\x00", f"SOCKS5 CONNECT to {name} refused"
+            require(exact(client, 10)[:2] == b"\x05\x00", f"SOCKS5 CONNECT to {name} refused")
         except AssertionError as error:
             raise AssertionError(f"{name} closed after {time.monotonic() - start:.2f} s: {error}") from error
         client.sendall(b"x")
-        assert exact(client, 1) == b"x", "echo mismatch"
+        require(exact(client, 1) == b"x", "echo mismatch")
     return time.monotonic() - start
 
 

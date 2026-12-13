@@ -1,13 +1,6 @@
 /*
- * Covers: restricted config; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: restricted config.
  * Cases: testReads
- * Checks: Assertion labels include: read limit boundary; read length; overflow rejected before copy;
- * overflow preserves caller state
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.restricted_config_unit
  */
 #include "node_builder/config_policy.h"

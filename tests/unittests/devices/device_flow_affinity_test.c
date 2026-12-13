@@ -1,16 +1,9 @@
 /*
- * Covers: device flow affinity; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: device flow affinity.
  * Cases: testIpv4SymmetryAndFragments, testIpv6Symmetry, testMalformedPacketsAndSingleWorker,
  * testDeclaredLengthIsEnforced, testPortlessProtocolsAreStableAndSymmetric,
  * testWidIsHashModuloWorkerCount, testBalancedDistribution, testBucketedDispatch; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: tracked-resource array overflow; a mixed-worker refusal buffer was
- * returned more than once; captured-post array overflow; captured buffer bucket is too large
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.device_flow_affinity_unit
  * Organization: Flow hashing and bucketed dispatch use one packet builder and tracked-publication
  * oracle. Dispatch cases exercise receive distribution separately from consumer flow hashes.

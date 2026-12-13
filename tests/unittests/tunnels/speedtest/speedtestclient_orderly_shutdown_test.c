@@ -1,19 +1,11 @@
 /*
  * Covers: speedtestclient orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseWorkerStopDrainsOnlyItsPublishedSlots, caseRequiredStartupFailuresPropagateStartupStatus,
  * caseAcceptedQueuedTimerAdmissionClosureUsesCleanup, caseEstStopsAfterSendAdmissionClosesLine,
  * caseRepeatedEstPreservesUdpRetrySchedule,
  * caseReportRejectionClosesOwnedLine, caseAcceptedReportCancellationLeavesOwnerDrainSafe,
  * caseFragmentedReceiverFrames, caseDatagramReceiverVerification, caseMalformedReceiverLengthClosesLine
- * Checks: Assertion labels include: SpeedTestClient teardown found a live owner slot; worker 0 did not
- * clear its slot before close; worker 0 drained another worker's slot; a line that never published Init
- * emitted Finish; fragmented ordinary/private-pipe frames preserve boundaries and statistics; payload
- * checking is optional while malformed protocol lengths still close the owned line
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.speedtestclient_orderly_shutdown_test_unit
  */
 #include "SpeedTestClient/structure.h"

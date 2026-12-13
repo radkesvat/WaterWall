@@ -8,4 +8,4 @@ TesterServer when it receives the first datagram.
 The case uses no sockets and runs inside the functional lane's network namespace.
 The ten-second runner deadline precedes the 60-second idle header timer. Success
 requires the tester's response verification marker and a successful runner verdict.
-Run `ctest --preset linux --output-on-failure -R '^waterwall\.tester_client_trojan_udp_direct$'`.
+Run `ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.tester_client_trojan_udp_direct$'`.

@@ -1,18 +1,11 @@
 /*
  * Covers: ipmanipulator smugglesni capture; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testFirstSniNonTlsBurstFallsThroughImmediately, testFirstSniFragmentedClientHelloCapture,
  * testFirstSniRejectsIpv4Fragments, testFirstSniCompleteTranscriptOrdering,
  * testNonTlsCaptureFallsThrough, testSingleSegmentExactLengthSuccess,
  * testTwoSegmentChromeSizedClientHello, testCrossWorkerCaptureFailsOpenOnOwnerWorkers; the driver lists
  * the remaining cases
- * Checks: Assertion labels include: the operating system random source is unavailable; fast random
- * initialization failed; trailing-bytes generator record is not shorter than its buffer; normal packet
- * was emitted on a non-owner worker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_smugglesni_capture_unit
  * Organization: Capture continuity, timeout/eviction and fail-open replay use one flow fixture and
  * complete packet transcript oracle; the packet sequence and retained ownership are the behavior being

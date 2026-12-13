@@ -1,19 +1,11 @@
 /*
- * Covers: connectionfisherclient reentrant selection; the explicit inputs, callbacks and expected
- * results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: connectionfisherclient reentrant selection.
  * Cases: caseReentrantSiblingFinishKeepsSnapshotValid,
  * caseReentrantSiblingFinishKeepsMainCloseSnapshotValid, caseFatalReplyRetiresSiblingsBeforeFinish,
  * caseSelectedChildFinishClosesDetachedLosers,
  * caseTimeoutAdmissionClosureClosesEveryRoleOnce, caseSynchronousTransportAndAlreadyEstablishedChild,
  * caseEarlyEstAndPauseAwareSelectionBacklog, caseCoalescedReplyPrecedesNewResponse,
  * casePendingBudgetBeforeSelection; the driver lists the remaining cases
- * Checks: Assertion labels include: selection failed after the next tunnel closed another losing child;
- * closing the first loser did not exercise cross-line re-entry; the losing-child snapshot did not retain
- * the re-entrantly closed line; cross-line loser closure destroyed the selected child
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.connectionfisherclient_reentrant_selection_unit
  */
 /*

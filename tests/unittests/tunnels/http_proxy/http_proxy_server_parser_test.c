@@ -1,13 +1,7 @@
 /*
  * Covers: http proxy server parser; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: basicCredentialLimits, parse, framing
- * Checks: Assertion labels include: valid fragmented chunk rejected; lost framing tail; streamed bytes
- * changed; Basic credential length boundary changed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.http_proxy_server_parser_unit
  */
 #include "HttpProxyServer/parser.h"

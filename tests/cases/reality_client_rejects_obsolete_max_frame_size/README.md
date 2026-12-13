@@ -1,26 +1,19 @@
 # Reality client rejects obsolete max frame size
 
-
-Exercises the reality client rejects obsolete max frame size scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `tester-client`: `TesterClient` → `reality-client`
 - `reality-client`: `RealityClient` → `black-hole`
 - `black-hole`: `BlackHole` (terminal or independently bound endpoint)
 
-Scenario choices: `reality-client.sni="tls.integration.test"`, `black-hole.mode="passive"`. These values define the workload/edge case and are not tuning advice.
+## Settings
 
-CTest selections and overrides:
+`reality-client.sni="tls.integration.test"`, `black-hole.mode="passive"`.
 
-- `waterwall.reality_client_rejects_obsolete_max_frame_size` — default runner settings.
+## [Expected failure](../../README.md#runner-verdicts)
 
-Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
+- `waterwall.reality_client_rejects_obsolete_max_frame_size`
 
-Success: The runtime must exit with status `1` and include the diagnostic `RealityClient: 'max-frame-size' is obsolete`. Signals, hard aborts, and missing or different diagnostics fail; the accepted expected failure counts as a successful enclosing test.
-
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.reality_client_rejects_obsolete_max_frame_size$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
+The runtime must exit with status `1` and include the diagnostic `RealityClient: 'max-frame-size' is obsolete`.
 
 Contract exercised: Negative startup cases proving Reality v2 rejects the obsolete `max-frame-size` key instead of silently ignoring it.

@@ -1,23 +1,13 @@
 /*
- * Covers: shutdown signal; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testMailboxTakeDefersConcurrentSignal, testAbortDoesNotBlockOnFullStdout
- * Checks: Assertion labels include: received a truncated signal report record; received a corrupted signal
- * report record; startup-failure arbitration was unavailable; startup-failure arbitration changed the
- * signal mask
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * POSIX signal-driven shutdown and startup rollback.
  * CTest: waterwall.shutdown_signal_unit
- */
-/*
- * POSIX signal-driven shutdown.
  *
  * Each case runs a forked child that builds a real global state, registers a
  * shutdown callback, and then receives an OS signal. The properties under test:
  *   - a stop signal routes through the same once-only main-thread executor as a
  *     programmatic request, so registered cleanup still runs;
  *   - the callback never executes from the async signal handler's context;
+ *   - startup rollback runs the observer and application finalizer once, in that order;
  *   - SIGINT and SIGTERM produce the documented 128 + signum exit status;
  *   - a signal arriving while another worker is busy is still handled;
  *   - a signal that follows a programmatic success request does not overwrite
@@ -517,16 +507,20 @@ static int startup_boundary_report_fd = -1;
 
 static void reportStartupBoundaryCleanup(void *userdata, int signum)
 {
-    discard             userdata;
-    discard             signum;
-    const unsigned char marker  = 1;
-    const ssize_t       written = write(startup_boundary_report_fd, &marker, sizeof(marker));
-    discard             written;
+    discard userdata;
+    discard signum;
+    require(write(startup_boundary_report_fd, "O", 1) == 1, "failed to report the rollback observer");
+}
+
+static void reportStartupBoundaryFinalizer(void)
+{
+    require(write(startup_boundary_report_fd, "F", 1) == 1, "failed to report the application finalizer");
 }
 
 static void setupStartupBoundaryFixture(void)
 {
     ww_construction_data_t init_data         = {0};
+    init_data.application_finalizer          = reportStartupBoundaryFinalizer;
     init_data.workers_count                  = 1;
     init_data.ram_profile                    = kRamProfileS1Memory;
     init_data.mtu_size                       = 1500;
@@ -602,21 +596,20 @@ static void runStartupFailureBoundaryCase(bool signal_before_boundary)
         _Exit(90);
     }
 
-    discard       close(report_pipe[1]);
-    unsigned int  cleanup_count = 0;
-    unsigned char marker;
-    while (read(report_pipe[0], &marker, sizeof(marker)) == (ssize_t) sizeof(marker))
-    {
-        cleanup_count += marker == 1;
-    }
-    discard close(report_pipe[0]);
+    discard close(report_pipe[1]);
+    // An immediate exit can have the same status as rollback. Observe both late callbacks before EOF.
+    char       marker;
+    const bool observer  = read(report_pipe[0], &marker, 1) == 1 && marker == 'O';
+    const bool finalizer = read(report_pipe[0], &marker, 1) == 1 && marker == 'F';
+    const bool end       = read(report_pipe[0], &marker, 1) == 0;
+    discard    close(report_pipe[0]);
 
     int status = 0;
     require(waitpid(child, &status, 0) == child, "failed to wait for the startup-boundary child");
     const int expected_status = signal_before_boundary ? 128 + SIGTERM : 47;
     require(WIFEXITED(status) && WEXITSTATUS(status) == expected_status,
             "startup-boundary child returned the wrong status");
-    require(cleanup_count == 1, "startup-boundary cleanup was not coordinated exactly once");
+    require(observer && finalizer && end, "rollback must run the exit observer then the application finalizer once");
 }
 
 static void testMailboxTakeDefersConcurrentSignal(void)

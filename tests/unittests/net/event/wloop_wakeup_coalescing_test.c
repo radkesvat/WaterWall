@@ -1,17 +1,10 @@
 /*
- * Covers: wloop wakeup coalescing; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wloop wakeup coalescing.
  * Cases: testDescriptorConfigurationAndCoalescing, testWakeWriteErrors,
  * testDescriptorConfigurationFailure, testDescriptorRegistrationRejection,
  * testStopPublicationAfterWakeFailure, owner preparation and startup failure, testManyPostsBeforeRun,
  * testChunkedControlBeforeNormalFIFO,
  * testChunkedNormalTurnCompletes; the driver lists the remaining cases
- * Checks: Assertion labels include: custom event post was rejected; test did not select the pipe wake
- * backend; test did not select the socketpair wake backend; wake descriptors were not created
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wloop_wakeup_pipe; waterwall.wloop_wakeup_socketpair
  */
 #include "wevent.h"

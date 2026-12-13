@@ -29,6 +29,7 @@ sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
 from vmess_reference import command as reference_command, environment as reference_environment, validate_reference, write_reference, packetaddr_payload_size
 from vmess_reference import check_udp_size_probe, receive_udp_size_probe
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -131,7 +132,7 @@ def socks_request(process, udp=False):
                               failure=lambda: AssertionError("V2Ray exited before SOCKS readiness"), timeout=10)
     try:
         sock.sendall(b"\x05\x01\x00")
-        assert exact(sock, 2) == b"\x05\x00", "SOCKS authentication failed"
+        require(exact(sock, 2) == b"\x05\x00", "SOCKS authentication failed")
         address = socket.inet_aton("0.0.0.0" if udp else HOST)
         port = 0 if udp else TARGET_PORT
         sock.sendall(bytes([5, 3 if udp else 1, 0, 1]) + address + port.to_bytes(2, "big"))
@@ -243,7 +244,7 @@ class SplittingRelay:
 
 def stop_waterwall(process):
     process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall shutdown failed"
+    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall shutdown failed")
 
 
 def tcp_case(root, args, reference, waterwall, backend):
@@ -252,7 +253,7 @@ def tcp_case(root, args, reference, waterwall, backend):
         if args.scenario in ("wrong_uuid", "tamper", "denied_security"):
             client.sendall(b"must-not-reach-the-target")
             try:
-                assert client.recv(1) == b"", "rejected VMess request received application data"
+                require(client.recv(1) == b"", "rejected VMess request received application data")
             except ConnectionResetError:
                 pass
             backend.settimeout(0.3)
@@ -275,28 +276,28 @@ def tcp_case(root, args, reference, waterwall, backend):
             with backend.accept()[0] as peer:
                 peer.settimeout(15)
                 peer.sendall(greeting)
-                assert exact(peer, len(payload)) == payload, "VMess changed upstream application bytes"
+                require(exact(peer, len(payload)) == payload, "VMess changed upstream application bytes")
                 peer.sendall(payload[::-1])
-                assert peer.recv(1) == b"", "backend survived carrier shutdown"
+                require(peer.recv(1) == b"", "backend survived carrier shutdown")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
             target_result = executor.submit(target)
-            assert exact(client, len(greeting)) == greeting, "server-first reply changed"
+            require(exact(client, len(greeting)) == greeting, "server-first reply changed")
             if args.scenario == "connection_limit":
                 rejected, _ = socks_request(reference)
                 with rejected:
                     rejected.sendall(b"second-connection")
                     try:
-                        assert rejected.recv(1) == b"", "second managed connection was admitted"
+                        require(rejected.recv(1) == b"", "second managed connection was admitted")
                     except ConnectionResetError:
                         pass
                 wait_log(waterwall, root / "waterwall.log", "connection limit reached")
             for offset in range(0, len(payload), 7919):
                 client.sendall(payload[offset:offset + 7919])
-            assert exact(client, len(payload)) == payload[::-1], "VMess changed downstream application bytes"
+            require(exact(client, len(payload)) == payload[::-1], "VMess changed downstream application bytes")
             # Leave the authenticated connection live for the source owner's drain.
             stop_waterwall(waterwall)
-            assert client.recv(1) == b"", "VMess client did not observe shutdown"
+            require(client.recv(1) == b"", "VMess client did not observe shutdown")
             target_result.result(timeout=10)
 
 
@@ -315,7 +316,7 @@ def long_case(args, client, waterwall, backend):
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             for ordinal in range(count):
                 payload = ordinal.to_bytes(4, "big")
-                assert exact(peer, 4) == payload, f"long input changed at record {ordinal}"
+                require(exact(peer, 4) == payload, f"long input changed at record {ordinal}")
                 peer.sendall(payload)
             # A strict receiver may admit its last nonce while its transmitter
             # reserves that nonce for EOF. No reply for that probe is permitted.
@@ -327,7 +328,7 @@ def long_case(args, client, waterwall, backend):
         for ordinal in range(count):
             payload = ordinal.to_bytes(4, "big")
             client.sendall(payload)
-            assert exact(client, 4) == payload, f"long reply changed at record {ordinal}"
+            require(exact(client, 4) == payload, f"long reply changed at record {ordinal}")
             now = time.monotonic()
             assert now < deadline, ("long session exceeded its fixed 65-second workload deadline "
                                     f"after {ordinal + 1}/{count} completed exchanges in {now - started:.3f}s")
@@ -335,7 +336,7 @@ def long_case(args, client, waterwall, backend):
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 client.sendall(b"last")
             try:
-                assert client.recv(1) == b"", "strict endpoint reused its encrypted counter"
+                require(client.recv(1) == b"", "strict endpoint reused its encrypted counter")
             except ConnectionResetError:
                 pass
         stop_waterwall(waterwall)
@@ -441,7 +442,7 @@ def fallback_case(waterwall, backend):
         def target():
             with backend.accept()[0] as peer:
                 peer.settimeout(10)
-                assert exact(peer, len(probe)) == probe, "fallback changed inspected prefix or retained suffix"
+                require(exact(peer, len(probe)) == probe, "fallback changed inspected prefix or retained suffix")
                 peer.sendall(probe[::-1])
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
@@ -450,7 +451,7 @@ def fallback_case(waterwall, backend):
                 client.sendall(probe[offset:offset + 1])
                 time.sleep(0.001)
             client.sendall(probe[16:])
-            assert exact(client, len(probe)) == probe[::-1], "fallback changed downstream bytes"
+            require(exact(client, len(probe)) == probe[::-1], "fallback changed downstream bytes")
             result.result(timeout=10)
     stop_waterwall(waterwall)
 

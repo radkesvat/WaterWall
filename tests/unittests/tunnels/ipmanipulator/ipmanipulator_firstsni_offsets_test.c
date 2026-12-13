@@ -1,14 +1,7 @@
 /*
  * Covers: ipmanipulator firstsni offsets; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testSniFirstGoldenOffset, testSniAfterOtherExtensions, testRewriteRoundTrip
- * Checks: Assertion labels include: first-extension SNI changed the golden extensions-length offset; later
- * SNI did not point at the ClientHello extensions-length field; test packet did not exercise the old bad
- * offset; old bad offset is not inside the preceding key_share extension data
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_firstsni_offsets_unit
  */
 #include "IpManipulator/structure.h"

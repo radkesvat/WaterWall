@@ -1,7 +1,5 @@
 /*
- * Covers: bufio contract; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: bufio contract.
  * Cases: testFlagsInitializationAndReuse, testDuplicateToCopiesCompleteSource,
  * testDuplicateToRejectsCursorPastCapacity, testDuplicateToRejectsIncompletePayload,
  * testDuplicateToAcceptsEmptyExactEndCursor, testDuplicatePreservesCompleteSource,
@@ -9,11 +7,6 @@
  * testPooledDuplicateHandlesConsumedPadding, checksum request copy/growth/range semantics,
  * testViewByteAcrossQueuedBuffers; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: test cursor offset exceeds pooled buffer capacity; test payload exceeds
- * cursor-relative buffer capacity; large-buffer cursor offset is out of range; grown large buffer cannot
- * hold the requested test payload
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.bufio_contract_no_splice_unit; waterwall.bufio_contract_unit
  * Organization: Buffer flags, exact reads, views and materialization use the same deterministic pool
  * fixture and ownership observations. Splice-stream geometry has its own suite.

@@ -1,14 +1,7 @@
 /*
- * Covers: os helpers bbr; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: os helpers bbr.
  * Cases: testUnregisteredBbrIsAttempted, testAlreadyEnabledBbrStillConfiguresFq,
  * testQdiscFailureDoesNotBlockBbrAttempt, testBbrFailureDoesNotChangeQdisc
- * Checks: Assertion labels include: fake sysctl command log was not created; -w
- * net.ipv4.tcp_congestion_control=bbr\n; tcp_available_congestion_control; -w
- * net.core.default_qdisc=fq\n
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.os_helpers_bbr_unit
  */
 #include "os_helpers.h"

@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
 
-# Covers: SpeedTestClient completion through exit0, distinct from roundtrip markers. Setup:
-# private config/logs and canonical shared credentials, four default workers. Limits:
-# workloads/metrics/serial scheduling remain in each speed case; timeout/failed exit is not
-# throughput evidence. CTest: waterwall.speedtest_*.
-
-
-# Low-level Waterwall speed-test runner.
-#
-# Unlike run_waterwall_case.sh, this runner does not wait for TesterClient's
-# success marker. SpeedTestClient terminates Waterwall itself; exit status 0 is
-# considered success.
+# CTest speed workloads and short functional smokes require exit 0 and a
+# complete client JSON summary. Only the UDP socket workload allows loss.
 
 set -euo pipefail
 shopt -s nullglob
@@ -18,14 +9,16 @@ shopt -s nullglob
 readonly DEFAULT_TEST_WORKERS=4
 readonly TEST_RAM_PROFILE='client'
 
-if [[ $# -lt 3 ]]; then
-  echo "usage: $0 <waterwall-binary> <speedtest-dir> <timeout-seconds>" >&2
+if [[ $# -lt 3 || $# -gt 5 || ($# -eq 5 && $5 != --allow-packet-loss) ]]; then
+  echo "usage: $0 <waterwall-binary> <speedtest-dir> <timeout-seconds> [python3 [--allow-packet-loss]]" >&2
   exit 2
 fi
 
 binary_path=$(realpath "$1")
 speedtest_dir=$(realpath "$2")
 timeout_seconds=$3
+python_path=${4:-python3}
+summary_check="$(dirname "$(realpath "$0")")/support/python/wwtest/speedtest.py"
 
 source "$(dirname "$(realpath "$0")")/case_run_dir.lib.sh"
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
@@ -121,6 +114,10 @@ while true; do
     pid=""
 
     if [[ $status -eq 0 ]]; then
+      if ! "$python_path" "$summary_check" "$run_dir" "${@:5}"; then
+        dump_logs
+        exit 1
+      fi
       finish_success
     fi
 

@@ -1,15 +1,8 @@
 /*
- * Covers: device frag affinity; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: device frag affinity.
  * Cases: testCompletion, testTrustedHeaderChecksum, testRejectionAndRetirement, testBounds, testRaw,
  * testIsolationAndGrowthPeak, testSharedReadersAndGlobalBudget,
  * testSharedRawResultsSurviveOtherReaders
- * Checks: Assertion labels include: premature/missing completion; length/padding lost; header not from
- * fragment zero; bad reconstructed checksum
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.device_frag_affinity_unit
  */
 #include "devices/device_flow_affinity.h"

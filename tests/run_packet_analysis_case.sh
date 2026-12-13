@@ -9,14 +9,15 @@
 set -euo pipefail
 shopt -s nullglob
 
-if [[ $# -lt 3 ]]; then
-  echo "usage: $0 <waterwall-binary> <case-dir> <timeout-seconds>" >&2
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+  echo "usage: $0 <waterwall-binary> <case-dir> <timeout-seconds> [python3]" >&2
   exit 2
 fi
 
 binary_path=$(realpath "$1")
 case_dir=$(realpath "$2")
 timeout_seconds=$3
+python_path=${4:-python3}
 
 source "$(dirname "$(realpath "$0")")/case_run_dir.lib.sh"
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
@@ -114,14 +115,33 @@ if [[ ! -f "$run_dir/expected-report.txt" ]]; then
   exit 2
 fi
 
-while IFS= read -r expected_line || [[ -n "$expected_line" ]]; do
-  [[ -n "$expected_line" ]] || continue
-  if ! grep -qF "$expected_line" "$report_file"; then
-    echo "Report did not contain expected line: $expected_line" >&2
-    cat "$report_file" >&2
-    exit 1
-  fi
-done < "$run_dir/expected-report.txt"
+if ! "$python_path" - "$run_dir/expected-report.txt" "$report_file" <<'PY'
+from pathlib import Path
+import sys
+
+expected, report = (Path(path).read_text().splitlines() for path in sys.argv[1:])
+if not any(expected):
+    raise SystemExit("Empty packet report expectations")
+for line in filter(None, expected):
+    if line.startswith("| "):
+        # A histogram expectation selects only the last column.
+        matches = any(row.endswith(" " + line) for row in report)
+    elif " | " in line:
+        # Rows may omit the percentage and histogram, never part of a count.
+        columns = line.split(" | ")
+        matches = any(row.split(" | ")[:len(columns)] == columns for row in report)
+    else:
+        # The report repeats some totals in the final summary. Check both.
+        key = line.partition(":")[0] + ":"
+        values = [row for row in report if row.startswith(key)]
+        matches = values and all(value == line for value in values)
+    if not matches:
+        raise SystemExit(f"Packet report did not match {line!r}")
+PY
+then
+  cat "$report_file" >&2
+  exit 1
+fi
 
 if grep -qF "PacketCounter report" "$run_dir/stdout.log"; then
   echo "PacketCounter report leaked to stdout" >&2

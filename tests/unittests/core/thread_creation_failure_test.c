@@ -1,15 +1,7 @@
 /*
- * Covers: thread creation failure; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: thread creation failure.
  * Cases: testThreadCreateFailureLeavesOutputUntouched, testThreadCreateSuccessStillJoins,
  * testWorkerSpawnFailureLeavesThreadInvalid, testWorkerJoinClearsValidThread
- * Checks: Assertion labels include: plain threadCreate thread did not observe kInvalidWID; plain
- * threadCreate thread reported registered WID; threadCreate did not return the pthread_create error;
- * threadCreate modified output after failure
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.thread_creation_failure_unit
  */
 #include "wwapi.h"

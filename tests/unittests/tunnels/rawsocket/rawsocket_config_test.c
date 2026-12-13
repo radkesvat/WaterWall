@@ -1,15 +1,8 @@
 /*
- * Covers: rawsocket config; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: rawsocket config.
  * Cases: testAliasesAcceptSingleAndArray, testMissingOrEmptyCaptureListEnablesWriteOnlyMode,
  * testSkipSysctlSetting, testInvalidCaptureElementIsRejected, testOutputMark,
  * testProtocolExclusions, testMultiQueueSetting
- * Checks: Assertion labels include: RawSocket did not default fragment-policy to reassemble; RawSocket
- * rejected a supported capture-ip/capture-ips shape; RawSocket loaded the wrong number of capture
- * ranges; RawSocket loaded a single IPv4 range incorrectly
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.rawsocket_config_unit
  */
 #include "RawSocket/structure.h"

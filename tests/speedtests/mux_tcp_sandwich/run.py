@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[1] / "support" / "python"))
 from wwtest.config import core_config
+from wwtest.linux_commands import require_private_network
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
 
@@ -54,9 +55,10 @@ def options():
         parser.error("--adaptive-window requires Credit Mux")
     if args.topology == "direct" and (args.rtt_ms or args.parent_rx == "autotune"):
         parser.error("carrier delay and socket options require --topology tcp")
-    parent = os.getenv("WATERWALL_TEST_PARENT_NETNS")
-    if not parent or os.readlink("/proc/self/ns/net") == parent:
-        parser.error("run through tests/run_in_network_namespace.sh")
+    try:
+        require_private_network()
+    except RuntimeError as error:
+        parser.error(str(error))
     return args
 
 

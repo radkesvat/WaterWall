@@ -1,15 +1,9 @@
 /*
- * Covers: bound udp socket; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: bound udp socket.
  * Cases: testBoundUdpSocketIpv4Ephemeral, testBoundUdpSocketWildcard,
  * testBoundUdpSocketExclusiveBindCannotBeShared, testBoundUdpSocketIpv6Ephemeral,
  * testBoundUdpSocketNullInputs, testBoundUdpSocketRejectsUnrepresentableBufferRequest,
  * testBoundUdpSocketBufferOptionSemantics, testBoundUdpSocketBufferOptionFailureClosesUnpublishedFd
- * Checks: Assertion labels include: boundUdpSocketCreate failed for 127.0.0.1:0; wio fd must be valid;
- * bound port must be > 0; local_ip must be IPv4
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.bound_udp_socket_unit
  */
 #include "bound_udp_socket.h"

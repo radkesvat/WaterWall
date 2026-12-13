@@ -1,13 +1,6 @@
 /*
- * Covers: tcplistener mux buffers; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tcplistener mux buffers.
  * Cases: testBuffers
- * Checks: Assertion labels include: incorrect listener send-buffer size; incorrect listener receive-buffer
- * size; incorrect socket-filter update count; socket-filter update targeted the wrong listener
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tcplistener_mux_buffers_unit
  */
 #include "TcpListener/structure.h"

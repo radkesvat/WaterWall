@@ -1,15 +1,10 @@
 /*
  * Covers: httpserver split callback boundary; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseUnpairedDownloadAbsorbsAllCallbacks, casePairedDownloadMapsBackpressureToMain,
  * caseTransportRoleAbsorbsAllCallbacks, caseInitializedRoleForwardsSameLine,
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
  * caseMigrationReplay, caseSplitPathTemplates
- * Checks: Assertion labels include: next callback capture overflow; the main line did not initialize next
- * exactly once; the main line initialized next with the wrong line pointer; HttpServer line state was
- * not destroyed during test teardown
  * Limits: Migration substitutes pipeTo and pipeReplayUpStreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit

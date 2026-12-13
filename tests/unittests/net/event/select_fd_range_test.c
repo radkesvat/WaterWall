@@ -1,14 +1,7 @@
 /*
  * Covers: Verifies the POSIX select backend rejects descriptors outside `fd_set` bounds while accepting
  * the highest valid descriptor.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testSelectFdRange
- * Checks: Assertion labels include: select backend accepted a negative descriptor; invalid descriptor
- * initialized the select backend; select backend accepted FD_SETSIZE; out-of-range descriptor
- * initialized the select backend
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.select_fd_range_unit
  */
 #include "wevent.h"

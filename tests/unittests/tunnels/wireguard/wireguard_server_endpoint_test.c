@@ -1,4 +1,4 @@
-/* Real server ingress capture and authenticated endpoint publication. The normal
+/* Server constructor controls, ingress capture and authenticated endpoint publication. The normal
  * lines belong to the fixture adapter; receive consumes every input buffer.
  * CTest: waterwall.wireguard_server_endpoint_unit */
 #include "WireGuardServer/structure.h"
@@ -208,11 +208,18 @@ static void testStaticPeerConfiguration(void)
                    "static route did not select its high-index owner");
     }
     wireguardserverTunnelDestroy(server, wwLifecycleStartupRollback());
+    /* Vary one field of the accepted input. A generic startup error cannot identify which setting failed. */
+    cJSON_DeleteItemFromObjectCaseSensitive(settings, "mode");
+    twfRequire(wireguardserverTunnelCreate(&node) == NULL, "server accepted a missing mode");
+    cJSON_AddStringToObject(settings, "mode", "unknown");
+    twfRequire(wireguardserverTunnelCreate(&node) == NULL, "server accepted an unknown mode");
+    cJSON_ReplaceItemInObjectCaseSensitive(settings, "mode", cJSON_CreateString("packet"));
     cJSON_ReplaceItemInObjectCaseSensitive(settings, "mtu", cJSON_CreateNull());
     twfRequire(wireguardserverTunnelCreate(&node) == NULL, "packet-mode server accepted a null MTU");
-    cJSON_DeleteItemFromObjectCaseSensitive(settings, "mtu");
+    cJSON_ReplaceItemInObjectCaseSensitive(settings, "mtu", cJSON_CreateInt64(9000));
     /* The last range overlaps an existing owner after the first range was inserted. */
-    addStaticPeer(peers, 257, "203.0.113.128/25,10.70.1.0/24");
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        cJSON_GetArrayItem(peers, 256), "allowedips", cJSON_CreateString("203.0.113.128/25,10.70.0.0/24"));
     twfRequire(wireguardserverTunnelCreate(&node) == NULL, "overlapping static peers survived constructor rollback");
     cJSON_Delete(settings);
 }

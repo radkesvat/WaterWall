@@ -1,16 +1,9 @@
 /*
- * Covers: ipmanipulator protoswap; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: ipmanipulator protoswap.
  * Cases: testTunnelState, testProtocolSwapTcpToCustomAndBack, testProtocolSwapUdpToCustomAndBack,
  * testProtocolSwapWithIpOptions, testProtocolSwapFragmentedPacket, testProtocolSwapMalformedHeader,
  * testProtocolSwapTcpToUdpDirect, testProtocolSwapPreExistingFlagPreserved; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: packet too short for IP+TCP headers; packet too short for IP+UDP
- * headers; oracle normalization failed; oracle IP calc failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_protoswap_unit
  */
 #include "IpManipulator/structure.h"

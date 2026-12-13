@@ -1,17 +1,10 @@
 /*
  * Covers: ipmanipulator config validation; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testStatefulSniRejectsUpstreamActions, testStatefulSniAcceptsDownstreamOnlyActions,
  * testStatefulSniAcceptsPreservationWithoutActions, testSniBlenderPreservationRules,
  * testSniBlenderRejectsPortGhost, testTcpBitOnlyConfigurationsRemainValid,
  * testStatefulSniCompositionMatrix, testEchHostnameLengthBoundary; the driver lists the remaining cases
- * Checks: Assertion labels include: sni-blender with preservation and downstream-only actions was rejected;
- * an upstream TCP-bit-only configuration was rejected; a preserved upstream TCP-bit-only configuration
- * was rejected; a preserved TCP-bit configuration with protoswap was rejected
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_config_validation_unit
  */
 /*

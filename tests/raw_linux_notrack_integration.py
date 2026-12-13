@@ -16,10 +16,11 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.run_directory import RunDirectory
 from wwtest.process import Process, install_termination_handler
 
-from wwtest.linux_commands import command, iptables
+from wwtest.linux_commands import command, iptables, require_private_network
 
 
 def packets(port, payload, ident, fragmented=False):
@@ -127,34 +128,35 @@ def run(binary, directory):
                 marks = [int(re.search(r"--mark (0x[0-9a-f]+)", line)[1], 16) for line in owned]
                 assert len(marks) == len(set(marks)) == 3 and 0x13572468 in marks, rules
                 assert all(mark >= 0x10000 and mark & 0x80ff0000 == 0 for mark in marks if mark != 0x13572468), marks
-                assert "WWCAP" not in iptables("-S", "INPUT")
+                require("WWCAP" not in iptables("-S", "INPUT"))
                 streams = [stack.enter_context(connect_listener(process, p, deadline))
                            for p in listeners]
                 for index, stream in enumerate(streams):
                     payload = names[index].encode()
                     stream.sendall(b"".join(packets(port, payload, index + 1)))
-                    assert receiver.recv(65535) == payload
+                    require(receiver.recv(65535) == payload)
                 expect_counts((3, 0, 1))
 
                 # The normal OUTPUT defrag hook still reassembles fragments,
                 # and the reassembled datagram retains the NOTRACK mark.
                 payload = bytes(1400)
                 streams[0].sendall(b"".join(packets(port, payload, 4, fragmented=True)))
-                assert receiver.recv(65535) == payload
+                require(receiver.recv(65535) == payload)
                 expect_counts((4, 0, 1))
                 unrelated = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                 unrelated.sendto(b"unrelated", receiver.getsockname())
-                assert receiver.recv(65535) == b"unrelated"
+                require(receiver.recv(65535) == b"unrelated")
                 expect_counts((4, 1, 1))
 
                 process.terminate()
-                assert process.wait(timeout=15) in (0, 143)
+                require(process.wait(timeout=15) in (0, 143))
                 remaining = iptables("-t", "raw", "-S", "OUTPUT")
                 assert "WWRAW_NOTRACK_" not in remaining and "foreign-notrack" in remaining, remaining
-                assert "WWCAP" not in iptables("-t", "raw", "-S")
+                require("WWCAP" not in iptables("-t", "raw", "-S"))
 
 
 def main():
+    require_private_network()
     binary = str(Path(sys.argv[1]).resolve())
     with RunDirectory(prefix="waterwall-raw-notrack-") as temporary:
         directory = Path(temporary)

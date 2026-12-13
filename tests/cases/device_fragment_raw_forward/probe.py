@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 """Compare TUN ingress fragments with real raw-socket loopback output bytes."""
+import os
+from pathlib import Path
 import select
 import socket
 import json
 import subprocess
+import sys
 import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
+                                str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
+from wwtest.linux_commands import require_private_network
 
 
 def main():
+    require_private_network()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         result = subprocess.run(["ip", "-j", "addr", "show", "dev", "wwfragraw0"], capture_output=True, text=True)
@@ -39,7 +49,7 @@ def main():
             ready, _, _ = select.select([before, after, receiver], [], [], 0.1)
             for sock in ready:
                 if sock is receiver:
-                    assert sock.recv(65535) == payload, "raw forwarding changed the UDP datagram"
+                    require(sock.recv(65535) == payload, "raw forwarding changed the UDP datagram")
                     delivered = True
                     continue
                 packet, address = sock.recvfrom(65535)

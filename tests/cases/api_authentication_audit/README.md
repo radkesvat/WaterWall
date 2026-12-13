@@ -11,7 +11,7 @@ omission of passwords, tokens and field values. No mutation is retried.
 Run after the production build:
 
 ```bash
-ctest --test-dir build/linux -C Release --output-on-failure -R '^waterwall\.api_authentication_audit$'
+ctest --test-dir build/linux -C Release --output-on-failure --no-tests=error -R '^waterwall\.api_authentication_audit$'
 ```
 
 The fixture is copied into a private directory; its audit files and database are

@@ -1,14 +1,8 @@
 /*
- * Covers: reality v2; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: reality v2.
  * Cases: testDeterministicDerivation, testDeterministicAlertAeadVectors, testNonceAndAadEncoding,
  * testReplayOrderingAndBinding, testEveryProfileAuthenticatesPublicShape, testAlertRecords,
  * testPatchedTls12CipherListCoverage, testRecordProfilesAndLayouts; the driver lists the remaining cases
- * Checks: Assertion labels include: data descriptor construction failed; record inner plaintext
- * construction failed; record AAD construction failed; record encryption failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reality_v2_unit
  * Organization: Derivation, authenticated record profiles and handoff controls share deterministic
  * keys/nonces and record-layout oracles. Runtime client/server lifecycle is covered by separate source

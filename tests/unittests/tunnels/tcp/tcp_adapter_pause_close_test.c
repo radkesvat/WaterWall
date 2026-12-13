@@ -1,16 +1,9 @@
 /*
- * Covers: tcp adapter pause close; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tcp adapter pause close.
  * Cases: runCapacityCase, runWriteCompletionCase, runActiveWriteChargeCase, runQueuedWriteFailureCase,
  * runCloseDiscardBudgetCase, runCloseDiscardFlushCase, runCloseLingerUncappedCase, runLateInitCase,
  * runResolverPreEstCase, runAcceptedInitPauseCase, runReadPreferenceCase; remaining
  * scenario calls are explicit in main
- * Checks: Assertion labels include: unexpected extra adapter drain send; connector destroyed its borrowed
- * line; Pause used the wrong neighbor or line; Pause preceded incoming FIFO admission
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tcpconnector_pause_close_unit; waterwall.tcplistener_pause_close_unit
  * Organization: One source is compiled separately for TcpListener and TcpConnector. The shared
  * socketpair/send oracle compares the two ownership roles with the same Pause, write-completion and

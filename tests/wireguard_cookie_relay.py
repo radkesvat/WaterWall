@@ -20,6 +20,9 @@ import socket
 import sys
 from pathlib import Path
 
+if not __debug__:
+    raise RuntimeError("Run the cookie relay with Python assertions enabled")
+
 
 ZERO_MAC = "00" * 16
 

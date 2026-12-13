@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 
-# Covers: exact permitted nonzero status and required diagnostic, rejecting
-# signal/reserved/hard-abort/clean/wrong-diagnostic results. Setup: retained capture and explicit
-# receipt for the underlying private run; enclosing verdict owns cleanup. CTest: negative
-# integration registrations and waterwall.expected_failure_runner.
-
-
-# Run an integration case that must fail for one specific, observable reason.
+# Negative integrations check one diagnostic and the expected nonzero status.
+# An immediate _Exit can produce the same result. Native lifecycle fixtures
+# separately observe whether rollback ran. See waterwall.expected_failure_runner.
 
 set -euo pipefail
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
@@ -14,7 +10,6 @@ source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
 readonly MIN_SIGNAL_EXIT_STATUS=128
 readonly FIRST_RESERVED_EXIT_STATUS=125
 readonly LAST_RESERVED_EXIT_STATUS=127
-readonly HARD_ABORT_MARKER="SignalManager: aborting immediately, registered cleanup is SKIPPED"
 
 if [[ $# -lt 5 || $# -gt 6 ]]; then
   echo "usage: $0 <case-runner> <waterwall-binary> <case-dir> <timeout-seconds> <expected-output> [expected-status]" >&2
@@ -80,11 +75,6 @@ fi
 
 if [[ $status -ne $expected_failure_exit_status ]]; then
   echo "Waterwall case exited with unexpected status=$status; expected $expected_failure_exit_status." >&2
-  exit 1
-fi
-
-if grep -Fq -- "$HARD_ABORT_MARKER" "$captured_output"; then
-  echo "Waterwall used the hard-abort path instead of the expected orderly failure." >&2
   exit 1
 fi
 

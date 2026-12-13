@@ -16,6 +16,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -78,12 +79,12 @@ def run(binary, workers, splice):
                                                     failure=lambda: AssertionError("WaterWall exited before accepting user")) as user:
                                 user.settimeout(10)
                                 # No user send occurs before this receive.
-                                assert exact(user, len(BANNER)) == BANNER, "activation leaked or greeting stalled"
+                                require(exact(user, len(BANNER)) == BANNER, "activation leaked or greeting stalled")
                                 data = bytes(range(256)) * 4096
                                 user.sendall(data)
-                                assert exact(user, len(data)) == data, "application stream changed after activation"
+                                require(exact(user, len(data)) == data, "application stream changed after activation")
                         process.send_signal(signal.SIGTERM)
-                        assert process.wait(timeout=10) == 128 + signal.SIGTERM, "reverse shutdown failed"
+                        require(process.wait(timeout=10) == 128 + signal.SIGTERM, "reverse shutdown failed")
         finally:
             backend.shutdown()
             thread.join(timeout=5)

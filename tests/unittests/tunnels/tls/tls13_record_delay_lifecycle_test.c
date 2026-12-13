@@ -1,16 +1,10 @@
 /*
  * Covers: tls13 record delay lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testClientImmediateRetirementAndDirectOutput, testClientDrainBarrierHoldsUntilRetirement,
  * testClientRetiresBeforeReentrantProducerResume, testClientRetirementSurvivesReentrantFinalPause,
  * testClientFinalDrainSuppressesReentrantCallbacks, testClientCombinesWireAndShapingPressure,
  * testClientDrainStopsAfterReentrantLineDeath, testClientReadyDrainContinuesThroughReentrantPause
- * Checks: Assertion labels include: client lifecycle buffer is too small; client lifecycle state was not
- * zeroed; client lifecycle line reference leaked; invalid client lifecycle record length
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tls13_record_delay_lifecycle_unit
  */
 #include "TlsClient/structure.h"

@@ -1,18 +1,10 @@
 /*
- * Covers: wloop stop request; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: wloop stop request.
  * Cases: testDirectWriteCallbackAdmission, testCrossLoopCallbackCannotBorrowAdmission,
  * testAcceptedCrossLoopWriteBindsTargetAuthority, testCustomEventAuthorityUsesDestinationLoop,
  * testWakeControlCallbackClearsNormalAuthority, testClosedAdmissionRejectsExistingQueueWrite,
  * admitted writes, timers, idles, watchers and connect settlement after a racing stop request,
  * shared queue closure ordering and wake preparation; the driver lists the remaining cases
- * Checks: Assertion labels include: unsupported buffer-cache warm count; write callback lacks target-loop
- * authority; direct write missed the callback admission boundary; callback admission changed
- * completed-send ownership or closed the socket
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wloop_stop_request_unit
  * Organization: Turn admission, callback authority and checkpoint quiescence share the same loop
  * runners and wake/control observations. The driver keeps their setup and joins explicit.

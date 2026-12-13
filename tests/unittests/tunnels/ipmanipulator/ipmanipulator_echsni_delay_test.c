@@ -1,17 +1,11 @@
 /*
  * Covers: ipmanipulator echsni delay; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testInstanceMtuAdmission, testSegmentationMatrix, testBoundarySplits,
  * testExactRetransmissionDuringIncompleteCapture, testAckOnlyPacketsDoNotDisableCapture,
  * testSeventeenthSegmentFailsOpen, testSequenceGapFailsOpen,
  * testCaptureOutOfOrderAndPartialOverlapFailOpen, testReaderSkewPreservesClientHello;
  * the driver lists the remaining cases
- * Checks: Assertion labels include: timed-message capture overflow; forwarded-packet capture overflow;
- * packet emitted on a non-owner worker; the operating system random source is unavailable
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_echsni_delay_unit
  * Organization: Capture and the two release phases share flow generations, timer/message seams and a
  * packet transcript oracle. Close, tuple reuse and canceled schedules are transitions of that same

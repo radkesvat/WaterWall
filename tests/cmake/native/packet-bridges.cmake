@@ -1,9 +1,10 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
+# Focused packet-bridge coverage for user-visible classification, checksum,
+# lifetime, and adapter-boundary contracts.
+
 if(LINUX AND TARGET ww)
   waterwall_add_native_executable(lwip_packet_info_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/lwip_packet_info_test.c)
-  target_link_libraries(lwip_packet_info_test PRIVATE ww_test_support ww)
-  add_dependencies(waterwall_unit_tests lwip_packet_info_test)
+  target_link_libraries(lwip_packet_info_test PRIVATE ww)
   add_waterwall_unit_test(waterwall.lwip_packet_info_unit lwip_packet_info_test
     "unit;net;lwip;logging;bounds")
 endif()
@@ -11,7 +12,6 @@ endif()
 if(TARGET ConnectionToPackets AND TARGET TcpUdpConnector)
   waterwall_add_native_executable(transport_classifier_matrix_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/transport_classifier_matrix_test.c)
   target_link_libraries(transport_classifier_matrix_test PRIVATE ConnectionToPackets TcpUdpConnector ww)
-  add_dependencies(waterwall_unit_tests transport_classifier_matrix_test)
   add_waterwall_unit_test(
     waterwall.transport_classifier_matrix_unit
     transport_classifier_matrix_test
@@ -24,12 +24,10 @@ if(LINUX AND TARGET ConnectionToPackets AND TARGET PacketsToConnection)
     string(TOLOWER "${consumer}" consumer_lower)
     set(fragment_target "${consumer_lower}_fragment_input_test")
     waterwall_add_native_executable(${fragment_target} SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/local_stack_fragment_input_test.c)
-  target_link_libraries(${fragment_target} PRIVATE ww_test_support)
     target_compile_definitions(${fragment_target} PRIVATE
       TEST_PACKETS_TO_CONNECTION=$<STREQUAL:${consumer},PacketsToConnection>)
     target_link_libraries(${fragment_target} PRIVATE ${consumer} ww)
     target_link_options(${fragment_target} PRIVATE "-Wl,--wrap=bufferpoolReuseBuffer")
-    add_dependencies(waterwall_unit_tests ${fragment_target})
     add_waterwall_unit_test(
       waterwall.${consumer_lower}_fragment_input_unit
       ${fragment_target}
@@ -41,7 +39,6 @@ endif()
 if(TARGET ConnectionToPackets)
   waterwall_add_native_executable(connectiontopackets_netif_contract_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/connectiontopackets_netif_contract_test.c)
   target_link_libraries(connectiontopackets_netif_contract_test PRIVATE ConnectionToPackets ww)
-  add_dependencies(waterwall_unit_tests connectiontopackets_netif_contract_test)
   add_waterwall_unit_test(
     waterwall.connectiontopackets_netif_contract_unit
     connectiontopackets_netif_contract_test
@@ -56,7 +53,6 @@ if(TARGET PacketsToConnection)
     ${CMAKE_SOURCE_DIR}/tunnels/PacketsToConnection
     ${CMAKE_SOURCE_DIR}/tunnels/PacketsToConnection/include/PacketsToConnection)
   target_link_libraries(packetstoconnection_fake_dns_test PRIVATE PacketsToConnection ww)
-  add_dependencies(waterwall_unit_tests packetstoconnection_fake_dns_test)
   add_waterwall_unit_test(waterwall.packetstoconnection_fake_dns_unit packetstoconnection_fake_dns_test
     "unit;tunnels;packetstoconnection;dns")
   if(TARGET ww_lwip_engine_test)
@@ -68,38 +64,32 @@ if(TARGET PacketsToConnection)
     target_link_libraries(ptc_engine_test PUBLIC ww_lwip_engine_test ww)
     target_compile_options(ptc_engine_test PRIVATE -Wno-address-of-packed-member)
     waterwall_add_native_executable(lwip_ptc_engine_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/lwip_ptc_engine_test.c ${CMAKE_SOURCE_DIR}/ww/lwip/engine_runtime.c)
-  target_link_libraries(lwip_ptc_engine_test PRIVATE ww_test_support)
     target_link_libraries(lwip_ptc_engine_test PRIVATE ptc_engine_test IpOverrider)
     target_link_options(lwip_ptc_engine_test PRIVATE
 
       "-Wl,--wrap=nodemanagerQuiesceWorker" "-Wl,--wrap=nodemanagerStopWorkerResources"
       "-Wl,--wrap=workerMessagesDestroyDetached")
-    add_dependencies(waterwall_unit_tests lwip_ptc_engine_test)
-    add_waterwall_unit_test(waterwall.lwip_ptc_engine_unit lwip_ptc_engine_test "unit;net;lwip;thread;packetstoconnection")
+    add_waterwall_unit_test(waterwall.lwip_ptc_engine_unit lwip_ptc_engine_test "unit;net;lwip;thread;packetstoconnection;tsan")
     waterwall_add_native_executable(lwip_ptc_trusted_engine_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/lwip_ptc_engine_test.c ${CMAKE_SOURCE_DIR}/ww/lwip/engine_runtime.c)
-  target_link_libraries(lwip_ptc_trusted_engine_test PRIVATE ww_test_support)
     target_link_libraries(lwip_ptc_trusted_engine_test PRIVATE ptc_engine_test IpOverrider)
     target_link_options(lwip_ptc_trusted_engine_test PRIVATE
 
       "-Wl,--wrap=nodemanagerQuiesceWorker" "-Wl,--wrap=nodemanagerStopWorkerResources"
       "-Wl,--wrap=workerMessagesDestroyDetached")
-    add_dependencies(waterwall_unit_tests lwip_ptc_trusted_engine_test)
-    add_waterwall_unit_test(waterwall.lwip_ptc_trusted_engine_unit lwip_ptc_trusted_engine_test "unit;net;lwip;thread;packetstoconnection")
+    add_waterwall_unit_test(waterwall.lwip_ptc_trusted_engine_unit lwip_ptc_trusted_engine_test "unit;net;lwip;thread;packetstoconnection;tsan")
     target_compile_definitions(lwip_ptc_trusted_engine_test PRIVATE PTC_TRUSTED_FIXTURE=1)
     waterwall_add_native_executable(lwip_ptc_source_scope_test SUPPORT SOURCES
       ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/lwip_ptc_engine_test.c ${CMAKE_SOURCE_DIR}/ww/lwip/engine_runtime.c)
-    target_link_libraries(lwip_ptc_source_scope_test PRIVATE ww_test_support ptc_engine_test IpOverrider)
+    target_link_libraries(lwip_ptc_source_scope_test PRIVATE ptc_engine_test IpOverrider)
     target_compile_definitions(lwip_ptc_source_scope_test PRIVATE PTC_SOURCE_SCOPE_FIXTURE=1)
     target_link_options(lwip_ptc_source_scope_test PRIVATE
       "-Wl,--wrap=nodemanagerQuiesceWorker" "-Wl,--wrap=nodemanagerStopWorkerResources"
       "-Wl,--wrap=workerMessagesDestroyDetached" "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup")
-    add_dependencies(waterwall_unit_tests lwip_ptc_source_scope_test)
     add_waterwall_unit_test(waterwall.lwip_ptc_source_scope_unit lwip_ptc_source_scope_test
       "unit;net;lwip;thread;packetstoconnection;wireguard;retirement")
   endif()
   waterwall_add_native_executable(packetstoconnection_netif_contract_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/packetstoconnection_netif_contract_test.c)
   target_link_libraries(packetstoconnection_netif_contract_test PRIVATE PacketsToConnection ww)
-  add_dependencies(waterwall_unit_tests packetstoconnection_netif_contract_test)
   add_waterwall_unit_test(
     waterwall.packetstoconnection_netif_contract_unit
     packetstoconnection_netif_contract_test
@@ -125,7 +115,6 @@ if(TARGET PacketsToConnection)
       "-Wl,--wrap=wwLwipEngineInput"
     )
     target_link_libraries(packetstoconnection_fragment_admission_test PRIVATE PacketsToConnection ww)
-    add_dependencies(waterwall_unit_tests packetstoconnection_fragment_admission_test)
     add_waterwall_unit_test(
       waterwall.packetstoconnection_fragment_admission_unit
       packetstoconnection_fragment_admission_test
@@ -144,14 +133,12 @@ if(TARGET ww_lwip_engine_test AND TARGET ConnectionToPackets)
   target_compile_options(ctp_engine_test PRIVATE -Wno-address-of-packed-member)
   waterwall_add_native_executable(lwip_ctp_roundtrip_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/lwip/lwip_ctp_roundtrip_test.c
     ${CMAKE_SOURCE_DIR}/ww/lwip/engine_runtime.c)
-  target_link_libraries(lwip_ctp_roundtrip_test PRIVATE ww_test_support)
   target_link_libraries(lwip_ctp_roundtrip_test PRIVATE ctp_engine_test ptc_engine_test)
   target_link_options(lwip_ctp_roundtrip_test PRIVATE
 
     "-Wl,--wrap=nodemanagerQuiesceWorker" "-Wl,--wrap=nodemanagerStopWorkerResources"
     "-Wl,--wrap=workerMessagesDestroyDetached")
-  add_dependencies(waterwall_unit_tests lwip_ctp_roundtrip_test)
-  add_waterwall_unit_test(waterwall.lwip_ctp_roundtrip_unit lwip_ctp_roundtrip_test "unit;net;lwip;thread;connectiontopackets")
+  add_waterwall_unit_test(waterwall.lwip_ctp_roundtrip_unit lwip_ctp_roundtrip_test "unit;net;lwip;thread;connectiontopackets;tsan")
 
 endif()
 
@@ -166,7 +153,6 @@ if(LINUX AND TARGET ConnectionToPackets)
   target_link_options(connectiontopackets_handoff_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=memoryFree")
   target_link_libraries(connectiontopackets_handoff_test PRIVATE ConnectionToPackets ww)
-  add_dependencies(waterwall_unit_tests connectiontopackets_handoff_test)
   add_waterwall_unit_test(waterwall.connectiontopackets_handoff_unit connectiontopackets_handoff_test
     "unit;tunnels;connectiontopackets;buffers;ownership")
   waterwall_add_native_executable(connectiontopackets_schedule_rejection_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/connectiontopackets_schedule_rejection_test.c
@@ -182,15 +168,13 @@ if(LINUX AND TARGET ConnectionToPackets)
     "-Wl,--wrap=lineScheduleTask"
     "-Wl,--wrap=lineScheduleTaskWithBuf"
 
-
   )
   # Large copied writes need the production payload-pool geometry.
-  target_link_libraries(connectiontopackets_schedule_rejection_test PRIVATE ConnectionToPackets ww)
-  add_dependencies(waterwall_unit_tests connectiontopackets_schedule_rejection_test)
+  target_link_libraries(connectiontopackets_schedule_rejection_test PRIVATE ConnectionToPackets ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.connectiontopackets_schedule_rejection_unit
     connectiontopackets_schedule_rejection_test
-    "unit;tunnels;connectiontopackets;lwip;scheduling;rejection;buffers;ownership"
+    "unit;tunnels;connectiontopackets;lwip;scheduling;rejection;buffers;ownership;tsan"
   )
 endif()
 
@@ -209,16 +193,14 @@ if(LINUX AND TARGET PacketsToConnection)
     "-Wl,--wrap=lineScheduleTask"
     "-Wl,--wrap=lineScheduleTaskWithBuf"
 
-
   )
   # Scaled TCP admission needs the production payload pools; the miniature
   # engine fixture cannot hold even one 64 KiB tcp_write(COPY).
-  target_link_libraries(packetstoconnection_schedule_rejection_test PRIVATE PacketsToConnection ww)
-  add_dependencies(waterwall_unit_tests packetstoconnection_schedule_rejection_test)
+  target_link_libraries(packetstoconnection_schedule_rejection_test PRIVATE PacketsToConnection ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.packetstoconnection_schedule_rejection_unit
     packetstoconnection_schedule_rejection_test
-    "unit;tunnels;packetstoconnection;lwip;scheduling;rejection;credit;buffers;ownership"
+    "unit;tunnels;packetstoconnection;lwip;scheduling;rejection;credit;buffers;ownership;tsan"
   )
 endif()
 
@@ -230,15 +212,13 @@ if(LINUX AND TARGET ctp_engine_test AND TARGET ptc_engine_test)
       ${CMAKE_SOURCE_DIR}/ww/lwip/engine_runtime.c)
     target_compile_definitions(${race_target} PRIVATE
       TEST_CONNECTION_TO_PACKETS=$<STREQUAL:${bridge},connectiontopackets>)
-    target_link_libraries(${race_target} PRIVATE ctp_engine_test ptc_engine_test ww_test_support)
+    target_link_libraries(${race_target} PRIVATE ctp_engine_test ptc_engine_test)
     target_link_options(${race_target} PRIVATE "-Wl,--wrap=lineScheduleTask"
       "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=nodemanagerStopWorkerResources")
-    add_dependencies(waterwall_unit_tests ${race_target})
     add_waterwall_unit_test(waterwall.${bridge}_shutdown_refusal_unit ${race_target}
-      "unit;tunnels;${bridge};lwip;shutdown;thread;scheduling;ownership")
+      "unit;tunnels;${bridge};lwip;shutdown;thread;scheduling;ownership;tsan")
   endforeach()
 endif()
-
 
 if(LINUX AND TARGET PacketsToConnection)
   waterwall_add_native_executable(packetstoconnection_receive_batch_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/packetstoconnection_receive_batch_test.c
@@ -255,15 +235,13 @@ if(LINUX AND TARGET PacketsToConnection)
     "-Wl,--wrap=lineScheduleTaskWithBuf"
     "-Wl,--wrap=wwLwipEngineInput"
   )
-  target_link_libraries(packetstoconnection_receive_batch_test PRIVATE PacketsToConnection ww)
-  add_dependencies(waterwall_unit_tests packetstoconnection_receive_batch_test)
+  target_link_libraries(packetstoconnection_receive_batch_test PRIVATE PacketsToConnection ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.packetstoconnection_receive_batch_unit
     packetstoconnection_receive_batch_test
     "unit;tunnels;packetstoconnection;lwip;scheduling;credit;buffers;ownership"
   )
 endif()
-
 
 if(LINUX AND TARGET Ipv4StreamCodec)
   foreach(bridge IN ITEMS PacketsToStream StreamToPackets)
@@ -281,7 +259,6 @@ if(LINUX AND TARGET Ipv4StreamCodec)
       endif()
       target_link_options(${input_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=sbufAppendMerge")
       target_link_libraries(${input_test} PRIVATE Ipv4StreamCodec ww)
-      add_dependencies(waterwall_unit_tests ${input_test})
       add_waterwall_unit_test(waterwall.${bridge_lower}_input_unit ${input_test}
         "unit;tunnels;ipv4;framing;reentrant;lifetime;ownership")
     endif()

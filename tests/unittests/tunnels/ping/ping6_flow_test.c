@@ -1,15 +1,8 @@
 /*
- * Covers: ping flow; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: ping flow.
  * Cases: caseCrossWorkerCorrelationAndSequence, casePeerRequestReplay, caseUnrelatedIpv4Options,
  * casePacketDiagnostics, caseGeneratedReplyLineSurvivalGuard, caseInvalidReplySettings,
  * caseDecodedTransportArrivalWorker, caseDecodedFragmentArrivalWorker, caseForeignWorkerAdmissionIrrelevant
- * Checks: Assertion labels include: Ping diagnostic exceeds capture capacity; Ping rejection did not emit
- * exactly one diagnostic; Ping rejection diagnostic is not ERROR level; Ping diagnostic omitted the
- * specific failure reason
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ping6_flow_unit
  */
 #include "loggers/network_logger.h"

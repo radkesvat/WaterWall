@@ -7,16 +7,16 @@ CTest: waterwall.preconnect_config.
 import json
 import os
 from pathlib import Path
-import signal
 import sys
-import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.config import core_config, STARTED_MARKER
-from wwtest.process import Process, install_termination_handler
+from wwtest import require
+from wwtest.config import core_config
+from wwtest.process import install_termination_handler
 from wwtest.run_directory import RunDirectory
+from wwtest.startup import check_startup
 
 
 def node(name, kind, settings, next_name=None):
@@ -39,23 +39,9 @@ def run_case(binary, name, pool_settings, suffix, diagnostic=None):
     with RunDirectory("waterwall-preconnect-config-" + name + "-") as root:
         (root / "core.json").write_text(json.dumps(core_config()))
         (root / "config.json").write_text(json.dumps({"name": name, "nodes": nodes}))
-        output_path = root / "stdout.log"
-        with Process([str(binary)], cwd=root, log_path=output_path) as process:
-            deadline = time.monotonic() + 8
-            while process.poll() is None and time.monotonic() < deadline:
-                output = output_path.read_text(errors="replace")
-                if STARTED_MARKER in output:
-                    assert diagnostic is None, f"{name}: incompatible configuration reached startup"
-                    process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, name
-                    return
-                time.sleep(0.01)
-            output = output_path.read_text(errors="replace")
-            assert diagnostic is not None, f"{name}: valid configuration failed startup\n{output}"
-            assert process.poll() is not None, f"{name}: invalid configuration did not exit"
-            assert process.returncode > 0, f"{name}: invalid configuration succeeded or crashed\n{output}"
-            assert diagnostic in output, f"{name}: missing diagnostic {diagnostic!r}\n{output}"
-            assert "PreConnectClient" in output, f"{name}: wrong validation path\n{output}"
+        output = check_startup([binary], root, name, timeout=8, shutdown_timeout=10, error=diagnostic)
+        if diagnostic is not None:
+            require("PreConnectClient" in output, f"{name}: wrong validation path")
 
 
 def check_connector(binary, kind):

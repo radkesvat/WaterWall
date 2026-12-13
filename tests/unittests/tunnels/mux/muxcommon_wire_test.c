@@ -1,14 +1,8 @@
 /*
- * Covers: muxcommon wire; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: muxcommon wire.
  * Cases: testEveryHeaderFlag, testControlAndClientSequences, testCompleteFrameParsing,
  * testSpliceMuxPaths, testBatchFallbackEquality, testBatchWithRetainedIncoming,
  * testEncodedLengthBoundaries, testQueuedSbufCharge, Credit Mux prefaces, controls, frame grammar and packed retention
- * Checks: Assertion labels include: direct splice test payload is too large; encoded data ends inside a
- * header; encoded data contains too many frames; encoded data ends inside a payload
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxcommon_wire_unit
  * Organization: Frame parsing, encoding and retained accounting share the same buffer/stream fixture and
  * allocation oracle. Node-specific lifecycle cases are in separate client/server suites.

@@ -1,16 +1,9 @@
 /*
- * Covers: wchecksum; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wchecksum.
  * Cases: testRejectsTruncatedIpv4Headers, testRejectsMalformedIpv4Lengths,
  * testRejectsMalformedTransportLengths, testCalculatesValidChecksums,
  * testFragmentOnlyUpdatesIpv4Checksum, testIpv4HeaderOnlyRecalculation, testTcpAddressReplacement,
  * testUdpAddressReplacement; the driver lists the remaining cases
- * Checks: Assertion labels include: rejected checksum packet was modified; rejected header-only checksum
- * packet was modified; rejected address-update packet was modified; rejected transport16-update packet
- * was modified
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wchecksum_unit
  */
 #include "wchecksum.h"

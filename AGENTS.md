@@ -125,10 +125,10 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    contracts and callers.
 3. Make the smallest complete root-cause fix. Avoid unrelated cleanup,
    speculative abstractions and duplication of unsafe logic.
-4. Add focused regression coverage for new behavior, contract changes,
-   meaningful edge cases and reproducible bugs. Demonstrate failure before
-   the fix when practical. Explain if existing coverage suffices, reproduction
-   is impractical or a test adds little protection.
+4. Follow [Part 6's regression policy](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx#regression-policy).
+   Name the failure existing coverage would miss. Prefer extending the closest
+   fixture. Test diagnostics only for an observable obligation. Show failure
+   before the fix when practical.
 5. Format, validate and review the final diff for scope, ownership and cleanup.
 
 ## 5. Reviews

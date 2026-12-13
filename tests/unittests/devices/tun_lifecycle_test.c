@@ -1,12 +1,6 @@
 /*
- * Covers: tun lifecycle; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: tun lifecycle.
  * Cases: testSharedTransitionTable
- * Checks: Assertion labels include: DOWN -> STARTING verdict differed; DOWN -> STARTING final state
- * differed; STARTING -> UP verdict differed; STARTING -> UP final state differed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_lifecycle_unit
  */
 #include "devices/tun/tun_lifecycle.h"

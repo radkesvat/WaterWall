@@ -1,12 +1,7 @@
 /*
- * Covers: wlibc helpers; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wlibc helpers.
  * Cases: testBoolText, testAsciiCaseEqualsAny, testStringAppendFormat, testRotateLeft32,
  * testWriteFileReportsFlushFailure (Linux)
- * Checks: Assertion labels include: true; false; yes; no
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wlibc_helpers_unit
  */
 #include "wlibc.h"

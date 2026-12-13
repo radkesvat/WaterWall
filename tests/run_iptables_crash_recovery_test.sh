@@ -43,6 +43,8 @@ if [[ "${WATERWALL_IPTABLES_NETNS_INNER:-0}" != "1" ]]; then
     skip "iptables crash-recovery integration cannot create a network namespace"
   fi
 
+  WATERWALL_TEST_PARENT_NETNS=$(readlink /proc/self/ns/net)
+  export WATERWALL_TEST_PARENT_NETNS
   exec unshare --net --fork env \
     WATERWALL_IPTABLES_NETNS_INNER=1 \
     WATERWALL_REAL_IPTABLES="$real_iptables" \
@@ -50,9 +52,10 @@ if [[ "${WATERWALL_IPTABLES_NETNS_INNER:-0}" != "1" ]]; then
     "$BASH" "$script_path" "$binary_path" "$python_path"
 fi
 
+source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
+ww_test_require_private_netns
 real_iptables=${WATERWALL_REAL_IPTABLES:?}
 real_ip6tables=${WATERWALL_REAL_IP6TABLES:?}
-source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
 original_path=$PATH
 temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/waterwall-iptables-XXXXXX")
 echo "Run artifacts: $temp_dir" >&2

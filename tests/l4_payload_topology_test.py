@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import select
 import signal
@@ -16,6 +17,7 @@ import time
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR", str(HERE / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config, STARTED_MARKER
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -40,12 +42,12 @@ def startup(binary, config, *, conflict=(), error_terms=(), quic=False, exercise
                     if exercise:
                         exercise(process, deadline)
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, config["name"]
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, config["name"])
                     return
                 time.sleep(0.01)
 
             output = output_path.read_text(errors="replace")
-            assert (conflict or error_terms) and process.poll() == 1 and STARTED_MARKER not in output, output
+            require((conflict or error_terms) and process.poll() == 1 and STARTED_MARKER not in output, output)
             required = (*conflict, "stream", "datagram") if conflict else error_terms
             assert any(all(term in line.lower() for term in required) for line in output.splitlines()), output
             if restricted:
@@ -180,16 +182,16 @@ def routing_cases(binary):
             peer, _ = tcp.accept()
             with peer:
                 peer.settimeout(5)
-                assert exact(peer, 6) == b"stream"
+                require(exact(peer, 6) == b"stream")
                 peer.sendall(b"TCP")
-                assert exact(client, 3) == b"TCP"
+                require(exact(client, 3) == b"TCP")
         with socket.socket(type=socket.SOCK_DGRAM) as client:
             client.settimeout(5)
             client.sendto(b"datagram", ingress)
             payload, peer = udp.recvfrom(1024)
             assert payload == b"datagram"
             udp.sendto(b"UDP", peer)
-            assert client.recvfrom(1024)[0] == b"UDP"
+            require(client.recvfrom(1024)[0] == b"UDP")
 
     with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
         tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -242,7 +244,7 @@ def udp_destination_rule_case(binary):
                     payload, peer = expected.recvfrom(64)
                     assert payload == request
                     expected.sendto(payload, peer)
-                    assert client.recvfrom(64) == (request, destination)
+                    require(client.recvfrom(64) == (request, destination))
 
         startup(binary, {"name": "mapped-udp-destination", "nodes": nodes}, exercise=exchange,
                 ready_marker=f":[{port}] (UDP)")
@@ -284,10 +286,10 @@ def routing_context_cases(binary):
             peer, _ = tcp.accept()
             with peer:
                 peer.settimeout(5)
-                assert exact(peer, len(request)) == request
+                require(exact(peer, len(request)) == request)
                 response = b"HTTP/1.1 204 No Content\r\n\r\n"
                 peer.sendall(response)
-                assert exact(client, len(response)) == response
+                require(exact(client, len(response)) == response)
 
     tcp, udp = make_backends(fallback_port)
     with tcp, udp:
@@ -313,7 +315,7 @@ def header_stream_case(binary):
             first, peer = udp.recvfrom(1024)
             assert first == b"one", first
             udp.sendto(b"ack", peer)
-            assert exact(carrier, 5) == b"\x00\x03ack"
+            require(exact(carrier, 5) == b"\x00\x03ack")
             # Finish the partial frame and supply a third frame in the same write.
             carrier.sendall(b"\x03two\x00\x05three")
             for expected in (b"two", b"three"):
@@ -355,9 +357,9 @@ def header_direct_connector_cases(binary):
                             peer, _ = tcp.accept()
                             with peer:
                                 peer.settimeout(5)
-                                assert exact(peer, 1) == b"Q"
+                                require(exact(peer, 1) == b"Q")
                                 peer.sendall(b"R")
-                        assert exact(client, 1) == b"R"
+                        require(exact(client, 1) == b"R")
 
             startup(binary, {"name": "header-direct-" + ("mark" if mode == "line-mark" else "protocol"),
                              "nodes": nodes}, exercise=exchange)
@@ -381,11 +383,12 @@ def runtime_refusal_log_case(binary):
                                         failure=lambda: AssertionError("TCP ingress did not start")) as client:
                     client.settimeout(5)
                     client.sendall(b"\x11")  # HeaderServer publishes UDP before the next Init.
-                    assert client.recv(1) == b"", "refused line remained open"
+                    require(client.recv(1) == b"", "refused line remained open")
             elapsed = time.monotonic() - start
-            message = f"KeepAliveServer 'heartbeat-{port}' refused line: requires TCP, line specifies UDP"
-            count = process.log_path.read_text(errors="replace").count(message)
-            assert 1 <= count <= 1 + int(elapsed + 0.002), (message, count, elapsed)
+            # One sampled warning per node, with the required and offered transports.
+            warning = re.compile(rf"\bWARN\b.*\bheartbeat-{port}\b.*\bTCP\b.*\bUDP\b")
+            count = len(warning.findall(process.log_path.read_text(errors="replace")))
+            assert 1 <= count <= 1 + int(elapsed + 0.002), (port, count, elapsed)
 
     startup(binary, {"name": "runtime-refusal-log", "nodes": nodes}, exercise=exercise)
 
@@ -441,9 +444,9 @@ def mixed_encryption_cases(binary):
                 peer, _ = tcp.accept()
                 with peer:
                     peer.settimeout(5)
-                    assert exact(peer, len(payload)) == payload
+                    require(exact(peer, len(payload)) == payload)
                     peer.sendall(payload[::-1])
-                    assert exact(client, len(payload)) == payload[::-1]
+                    require(exact(client, len(payload)) == payload[::-1])
             with socket.create_connection(ingress, timeout=5) as client:
                 client.sendall(password + b"\x03" + address(backend[1]) + b"\r\n" +
                                frame(backend[1], b"") + frame(backend[1], b"x" * 17) +
@@ -452,7 +455,7 @@ def mixed_encryption_cases(binary):
                     received, peer = udp.recvfrom(512)
                     assert received == data, (received, data)
                     udp.sendto(received, peer)
-                    assert receive_frame(client) == (backend[1], data)
+                    require(receive_frame(client) == (backend[1], data))
 
     startup(binary, {"name": "mixed-encryption-destination", "nodes": nodes}, exercise=exchange)
 
@@ -464,7 +467,7 @@ def mixed_encryption_cases(binary):
             time.sleep(0.01)
         else:
             raise AssertionError("fixed UDP connector did not refuse the locally selected stream")
-        assert not select.select([udp], [], [], 0.2)[0], "a TCP selection reached the UDP backend"
+        require(not select.select([udp], [], [], 0.2)[0], "a TCP selection reached the UDP backend")
 
     def encrypted_datagram(process, deadline):
         record, _ = udp.recvfrom(65535)
@@ -516,7 +519,7 @@ def pinned_relay_cases(binary):
             control, _ = socks_tcp.accept()
             with control:
                 control.settimeout(5)
-                assert exact(control, 3) == b"\x05\x01\x00"
+                require(exact(control, 3) == b"\x05\x01\x00")
                 control.sendall(b"\x05\x00")
                 request = exact(control, 10)
                 assert request[:4] == b"\x05\x03\x00\x01"
@@ -524,7 +527,7 @@ def pinned_relay_cases(binary):
                 payload, peer = relay.recvfrom(1024)
                 assert payload.startswith(b"\x00\x00\x00\x01") and payload.endswith(b"relay marker")
                 relay.sendto(payload, peer)
-                assert application.recvfrom(1024)[0] == b"relay marker"
+                require(application.recvfrom(1024)[0] == b"relay marker")
 
     for protocol in ("udp", "dest_context->protocol"):
         socks["settings"]["protocol"] = protocol

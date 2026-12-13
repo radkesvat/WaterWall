@@ -1,4 +1,4 @@
-# Explicit integration registrations; preserve namespace and family variants.
+# Exercise both real TCP/Mux directions with the same integrity-checked topology.
 add_waterwall_integration_test(waterwall.mux_tcp_splice_roundtrip mux_tcp_splice_roundtrip)
 set_tests_properties(waterwall.mux_tcp_splice_roundtrip PROPERTIES ENVIRONMENT "WATERWALL_TEST_SPLICE=true")
 add_waterwall_integration_test(waterwall.mux_tcp_no_splice_roundtrip mux_tcp_splice_roundtrip)
@@ -10,6 +10,13 @@ add_waterwall_integration_test(waterwall.mux_parent_buffer_limit_roundtrip mux_p
 
 add_waterwall_probe_integration_test(waterwall.mux_flow_control_probe mux_flow_control_probe 20)
 add_waterwall_test_labels(waterwall.mux_flow_control_probe "mux")
+
+add_waterwall_probe_integration_test(waterwall.muxserver_admission_idle_probe muxserver_admission_idle_probe 15)
+add_waterwall_probe_integration_test(waterwall.mux_first_frame_probe mux_first_frame_probe 30)
+add_waterwall_probe_integration_test(waterwall.mux_udp_boundaries_probe mux_udp_boundaries_probe 15)
+set_tests_properties(waterwall.mux_udp_boundaries_probe PROPERTIES ENVIRONMENT "WATERWALL_TEST_SPLICE=true")
+add_waterwall_probe_integration_test(waterwall.mux_udp_boundaries_no_splice_probe mux_udp_boundaries_probe 15)
+set_tests_properties(waterwall.mux_udp_boundaries_no_splice_probe PROPERTIES ENVIRONMENT "WATERWALL_TEST_SPLICE=false")
 
 # Keep the Reactive Mux defaults in the original cases and select Credit Mux in private copies.
 function(add_waterwall_mux_credit_case suffix case runner seconds splice)
@@ -46,25 +53,20 @@ add_waterwall_mux_credit_case(unlimited_parent mux_parent_buffer_limit_roundtrip
   MuxServer parent-buffer-limit 0 "Mux: \"parent-buffer-limit\"")
 add_waterwall_mux_credit_case(insufficient_budget mux_parent_buffer_limit_roundtrip run_waterwall_case.sh 10 true
   MuxClient child-buffer-limit 1048576 "Credit Mux: infeasible limits")
-add_waterwall_mux_credit_case(parent_pressure_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 true)
-add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_probe "stress")
-add_waterwall_mux_credit_case(parent_pressure_no_splice_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 false)
-add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_no_splice_probe "stress")
 
-add_waterwall_integration_test(waterwall.shutdown_production_sequence shutdown_production_sequence)
-add_waterwall_integration_test(waterwall.config_variables_roundtrip config_variables_roundtrip)
-# StreamToPackets chooses a return carrier per inner flow by rendezvous hashing,
-# so adding or removing a stream line remaps some flows to a different carrier and
-# a packet may overtake one already in flight on the old carrier. That is a
-# documented property of the node, and the tester pair is a strictly ordered
-# integrity checker, so every bridge case has to keep one of the two out of play:
-#
-#   - the three multi-chunk cases below run on one worker (workers.txt), which
-#     gives them one stream line and no membership change to reorder around;
-#   - the multi-worker case keeps four workers for the affinity contract and uses
-#     chunk-count 1, so each worker exchanges a single packet and has no ordering
-#     of its own to violate.
-#
-# Cross-worker ownership and per-flow selection are covered precisely and
-# deterministically by streamtopackets_ownership_test and
-# packetstostream_bridge_affinity_test.
+# The pressure probe requires a private namespace and can apply netem to loopback.
+# Route both registration helpers through add_waterwall_netns_test even in host-serial mode.
+block(SCOPE_FOR VARIABLES)
+  set(WATERWALL_ENABLE_INTEGRATION_TEST_NETNS ON)
+  add_waterwall_probe_integration_test(waterwall.mux_parent_pressure_probe mux_parent_pressure_probe 120)
+  set_tests_properties(waterwall.mux_parent_pressure_probe PROPERTIES ENVIRONMENT "WATERWALL_TEST_SPLICE=true")
+  add_waterwall_test_labels(waterwall.mux_parent_pressure_probe "stress")
+  add_waterwall_probe_integration_test(waterwall.mux_parent_pressure_no_splice_probe mux_parent_pressure_probe 120)
+  set_tests_properties(waterwall.mux_parent_pressure_no_splice_probe PROPERTIES ENVIRONMENT "WATERWALL_TEST_SPLICE=false")
+  add_waterwall_test_labels(waterwall.mux_parent_pressure_no_splice_probe "stress")
+
+  add_waterwall_mux_credit_case(parent_pressure_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 true)
+  add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_probe "stress")
+  add_waterwall_mux_credit_case(parent_pressure_no_splice_probe mux_parent_pressure_probe run_waterwall_probe_case.sh 100 false)
+  add_waterwall_test_labels(waterwall.mux_credit_parent_pressure_no_splice_probe "stress")
+endblock()

@@ -1,12 +1,6 @@
 /*
  * Covers: local idle table indexed; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: idle callback order overflow; duplicate idle key was accepted; deadline
- * extension changed active item count; deadline extension did not preserve indexed-heap order
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.local_idle_table_indexed_unit
  */
 #include "global_state.h"

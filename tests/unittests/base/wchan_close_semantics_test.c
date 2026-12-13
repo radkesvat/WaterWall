@@ -1,15 +1,8 @@
 /*
- * Covers: wchan close semantics; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wchan close semantics.
  * Cases: testCanceledSenderReportsFailure, testCanceledReceiverStaysUsable, testBufferedRoundTrip,
  * testCapacityOneRepeatedWrap, testCapacityThreePartialDrainWrap, testMpscExactnessAndFullTransitions,
  * testCloseVersusFastFullRejection
- * Checks: Assertion labels include: timed out waiting for the worker to park on the channel; buffered send
- * should succeed; worker thread should start; closed channel should still deliver queued messages
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wchan_close_semantics_unit
  */
 // Regression tests for wchan close semantics.

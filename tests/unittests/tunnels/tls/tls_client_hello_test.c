@@ -1,11 +1,5 @@
 /*
- * Covers: tls client hello; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: valid ClientHello record was rejected; ClientHello extension metadata
- * is incomplete; ClientHello SNI offset is incorrect; ClientHello length-field offsets are incorrect
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: tls client hello.
  * CTest: waterwall.tls_client_hello_unit
  */
 #include "tls_client_hello.h"

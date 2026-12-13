@@ -149,7 +149,8 @@ async def child(cid, ready, start):
         hello = payload(cid, sequence, 16)
         writer.write(HEADER.pack(b"E", cid, sequence, 16) + hello)
         await writer.drain()
-        assert await reader.readexactly(16) == hello
+        echoed = await reader.readexactly(16)
+        assert echoed == hello
         ready[cid] = True
         await start.wait()
         if mode != b"E":
@@ -157,7 +158,8 @@ async def child(cid, ready, start):
             await writer.drain()
             if mode == b"U":
                 await produce(writer, cid, "upload")
-                assert await reader.readexactly(1) == b"K"
+                ack = await reader.readexactly(1)
+                assert ack == b"K"
             else:
                 await consume(reader, cid, "download")
             return
@@ -184,7 +186,8 @@ async def child(cid, ready, start):
                 reader, writer = await connect()
                 writer.write(HEADER.pack(b"E", cid, sequence, 16) + payload(cid, sequence, 16))
                 await writer.drain()
-                assert await reader.readexactly(16) == payload(cid, sequence, 16)
+                echoed = await reader.readexactly(16)
+                assert echoed == payload(cid, sequence, 16)
                 COUNTS["churn"] += 1
             await asyncio.sleep(0.2 if cid == HOT else min(10, max(0.2, DURATION / 10)))
     finally:
@@ -412,8 +415,8 @@ def carrier_netem():
 
 async def main():
     global RUNTIME_PID
-    parent = os.getenv("WATERWALL_TEST_PARENT_NETNS")
-    if not parent or os.readlink("/proc/self/ns/net") == parent:
+    parent = os.getenv("WATERWALL_TEST_PARENT_NETNS", "")
+    if not re.fullmatch(r"net:\[[0-9]+\]", parent) or os.readlink("/proc/self/ns/net") == parent:
         raise RuntimeError("run through tests/run_in_network_namespace.sh")
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():

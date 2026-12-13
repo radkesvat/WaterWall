@@ -1,32 +1,8 @@
 #!/usr/bin/env bash
 
-# Covers: TesterClient/TesterServer marker plus exact exit policy (0/143 after success;
-# early/missing marker/timeout fail). Setup: one private case copy/core/log set and owned runtime
-# PID. Limits: case decides bytes; readiness and 0.5s success grace remain explicit. CTest:
-# roundtrip registrations via add_waterwall_integration_test.
-
-
-# Low-level Waterwall integration-case runner.
-#
-# Purpose:
-# - run exactly one tests/cases/<name> directory against a chosen Waterwall binary
-# - copy the case into a private run directory so generated files stay out of the
-#   source tree and concurrent tests cannot clobber each other
-# - create a generated core.json so the case only needs to provide config.json
-# - fail on crash, early exit, missing success marker, or timeout
-# - print logs on failure for easier debugging
-#
-# Typical usage:
-#   tests/run_waterwall_case.sh \
-#     build/linux-gcc-x64/Release/Waterwall \
-#     tests/cases/disturber_passthrough \
-#     60
-#
-# Notes:
-# - most users should prefer running registered cases through ctest
-# - ctest uses this script underneath for each registered test case
-# - success/fail is decided inside Waterwall by TesterClient/TesterServer
-# - this script only watches for the built-in tester success marker so it knows when to stop Waterwall
+# CTest roundtrips require a TesterClient success marker and exit 0 or 143.
+# WATERWALL_TEST_REQUIRE_NATURAL_EXIT=1 also requires unassisted exit 0 before
+# the original case deadline, as in waterwall.shutdown_production_sequence.
 
 set -euo pipefail
 shopt -s nullglob
@@ -48,6 +24,11 @@ fi
 binary_path=$(realpath "$1")
 case_dir=$(realpath "$2")
 timeout_seconds=$3
+require_natural_exit=${WATERWALL_TEST_REQUIRE_NATURAL_EXIT:-0}
+if [[ $require_natural_exit != 0 && $require_natural_exit != 1 ]]; then
+  echo "WATERWALL_TEST_REQUIRE_NATURAL_EXIT must be 0 or 1." >&2
+  exit 2
+fi
 
 source "$(dirname "$(realpath "$0")")/case_run_dir.lib.sh"
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
@@ -76,7 +57,7 @@ calculate_success_exit_grace_checks() {
   '
 }
 
-if ! success_exit_grace_checks=$(calculate_success_exit_grace_checks "$success_exit_grace_seconds"); then
+if [[ $require_natural_exit == 0 ]] && ! success_exit_grace_checks=$(calculate_success_exit_grace_checks "$success_exit_grace_seconds"); then
   echo "Invalid WATERWALL_TEST_SUCCESS_EXIT_GRACE_SECONDS: expected a non-negative number, got '$success_exit_grace_seconds'" >&2
   exit 2
 fi
@@ -100,13 +81,21 @@ finish_success() {
 finish_after_success_exit_status() {
   local status=$1
 
-  if [[ $status -eq 0 || $status -eq $SIGTERM_EXIT_STATUS ]]; then
+  if [[ $status -eq 0 || ($require_natural_exit == 0 && $status -eq $SIGTERM_EXIT_STATUS) ]]; then
     finish_success
   fi
 
   echo "Waterwall exited after the success marker with non-zero status=$status." >&2
   dump_logs
   exit "$status"
+}
+
+# Linux reports monotonic boot time with two fractional digits. Read it
+# directly so an integer wall-clock tick cannot cut a short timeout in half.
+read_clock() {
+  local uptime
+  read -r uptime _ < /proc/uptime
+  now_cs=$((10#${uptime/./}))
 }
 
 wait_for_success_graceful_exit() {
@@ -158,42 +147,42 @@ fi
 
 ww_test_write_core "$generated_core_json" "$test_workers" "$TEST_RAM_PROFILE" true "$test_splice"
 
+read_clock
+deadline_cs=$((now_cs + timeout_seconds * 100))
 (
   cd "$run_dir"
   exec "$binary_path" >stdout.log 2>&1
 ) &
 pid=$!
 
-deadline=$((SECONDS + timeout_seconds))
-
 while true; do
-  if grep -Eq "$TESTER_SUCCESS_REGEX" "$run_dir"/log/network*.log /dev/null 2>/dev/null; then
+  if (( ! success_seen )) && grep -Eq "$TESTER_SUCCESS_REGEX" "$run_dir"/log/network*.log /dev/null 2>/dev/null; then
     success_seen=1
-    break
   fi
+
+  # A late exit must not win merely because it happened between polls.
+  read_clock
+  if (( now_cs >= deadline_cs )); then
+    if (( success_seen )); then
+      echo "Timed out after ${timeout_seconds}s waiting for Waterwall to exit after tester success." >&2
+    else
+      echo "Timed out after ${timeout_seconds}s waiting for tester success marker matching: $TESTER_SUCCESS_REGEX" >&2
+    fi
+    dump_logs
+    exit "$TEST_TIMEOUT_EXIT_STATUS"
+  fi
+  if (( success_seen && ! require_natural_exit )); then break; fi
 
   if ! kill -0 "$pid" 2>/dev/null; then
     set +e
     wait "$pid"
     status=$?
     set -e
+    pid=""
 
-    if grep -Eq "$TESTER_SUCCESS_REGEX" "$run_dir"/log/network*.log /dev/null 2>/dev/null; then
-      success_seen=1
-    fi
-
-    if [[ $status -eq 0 && $success_seen -eq 1 ]]; then
-      finish_success
-    fi
-
-    if [[ $success_seen -eq 1 && $status -eq $SIGTERM_EXIT_STATUS ]]; then
-      finish_success
-    fi
-
-    if [[ $success_seen -eq 1 ]]; then
-      echo "Waterwall exited after the success marker with non-zero status=$status." >&2
-      dump_logs
-      exit "$status"
+    # The marker can arrive between the first grep and process exit.
+    if (( success_seen )) || grep -Eq "$TESTER_SUCCESS_REGEX" "$run_dir"/log/network*.log /dev/null 2>/dev/null; then
+      finish_after_success_exit_status "$status"
     fi
 
     echo "Waterwall exited before the expected success marker was observed (exit=$status)." >&2
@@ -206,13 +195,12 @@ while true; do
     exit "$status"
   fi
 
-  if (( SECONDS >= deadline )); then
-    echo "Timed out after ${timeout_seconds}s waiting for tester success marker matching: $TESTER_SUCCESS_REGEX" >&2
-    dump_logs
-    exit "$TEST_TIMEOUT_EXIT_STATUS"
+  # Poll more closely at the end so we can observe a timely exit.
+  if (( deadline_cs - now_cs <= 25 )); then
+    sleep 0.01
+  else
+    sleep 0.2
   fi
-
-  sleep 0.2
 done
 
 wait_for_success_graceful_exit

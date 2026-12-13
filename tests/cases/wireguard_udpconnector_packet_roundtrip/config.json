@@ -60,6 +60,10 @@
             "publickey": "dDUfRvZSDy8jZBsB4kQflTO+iwlLbR+jgb840fumqUM=",
             "allowedips": "10.44.0.1/32",
             "persistentkeepalive": 1
+          },
+          {
+            "publickey": "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=",
+            "allowedips": "10.44.1.0/24"
           }
         ],
         "mode": "packet"

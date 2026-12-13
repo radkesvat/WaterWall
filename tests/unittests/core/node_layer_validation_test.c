@@ -1,15 +1,8 @@
 /*
- * Covers: node layer validation; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: node layer validation.
  * Cases: testValidL4Chain, testValidTransparentMiddleChainL4, testValidTransparentMiddleChainL3,
  * testValidMultiHopTransparent, testValidOppositeLayerChainL3toL4, testValidOppositeLayerChainL4toL3,
  * testValidBridgeSameLayerL3, testValidBridgeSameLayerL4; the driver lists the remaining cases
- * Checks: Assertion labels include: Valid L4 chain was rejected; layer_solution_ready not set; L4 chain
- * marked as packet chain; head next layer not L4
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.node_layer_validation_no_splice_unit; waterwall.node_layer_validation_unit
  * Organization: Metadata, topology solving and splice eligibility are one validation matrix built
  * through the same node/chain constructors. The packet execution cases check the resulting topology

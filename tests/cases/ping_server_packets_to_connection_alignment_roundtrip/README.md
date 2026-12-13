@@ -1,9 +1,6 @@
 # Ping server packets to connection alignment roundtrip
 
-
-Exercises the ping server packets to connection alignment roundtrip scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `tester-client`: `TesterClient` → `socks5-client`
 - `socks5-client`: `Socks5Client` → `proxy-connector`
@@ -20,19 +17,13 @@ Configured nodes and onward edges (`next`; listeners/connectors form the OS tran
 - `target-listener`: `TcpListener` → `tester-server`
 - `tester-server`: `TesterServer` (terminal or independently bound endpoint)
 
-Scenario choices: `connection-to-packets.mtu=1400`. These values define the workload/edge case and are not tuning advice.
+## Settings
 
-CTest selections and overrides:
+`connection-to-packets.mtu=1400`.
 
-- `waterwall.ping_server_packets_to_connection_alignment_roundtrip` — default runner settings.
+## [Tester roundtrip](../../README.md#runner-verdicts)
 
-Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
-
-Success: TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
-
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.ping_server_packets_to_connection_alignment_roundtrip$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
+- `waterwall.ping_server_packets_to_connection_alignment_roundtrip`
 
 The scenario carries a TCP roundtrip through PingServer and
 PacketsToConnection. The two Ping nodes send different ICMP type and code

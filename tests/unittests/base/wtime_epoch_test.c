@@ -1,13 +1,6 @@
 /*
- * Covers: wtime epoch; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wtime epoch.
  * Cases: testCurrentEpochTime, testWindowsFileTimeConversionBeyond2038
- * Checks: Assertion labels include: millisecond wall clock is not the current Unix epoch; microsecond wall
- * clock is not the current Unix epoch; Windows FILETIME conversion narrowed or corrupted a post-2038
- * epoch
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wtime_epoch_unit
  */
 #include "wwapi.h"

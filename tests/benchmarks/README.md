@@ -18,5 +18,42 @@ The C source headers describe fixture ownership and CLI details. Timings describ
 these workloads and their compiler/backend/host context; they do not establish
 application throughput, security, or a portable speedup. Keep source workloads,
 sample counts and correctness checks unchanged when comparing results. Generated
-reports belong outside the source tree. See [Developer Guide Part 6](../../WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx)
+reports belong outside the source tree. See [Developer Guide Part 6](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx)
 for validation and performance-decision policy.
+
+## Test harness measurements
+
+Two local Linux checks used five alternating pairs and required at least a 20%
+reduction in median wall time with the same results. These timings apply only
+to the measured setup and execution steps.
+
+| Change | Baseline | Candidate | Decision |
+| --- | ---: | ---: | --- |
+| Prepare and clean a private GNS service-close directory from the tracked test layout | 707 ms | 32 ms | **Keep** batched linking. Both layouts had the same 341 symlinks, private inputs and failure retention. |
+| Run eight warm Release fixtures after building their targets | 2.06 s | 0.27 s | **Keep** skipping redundant builds in the prebuilt Linux CI tree. All eight passed in every run. |
+
+The Release selection was base64, atomic u32, checksum, log rate limiting, HTTP
+settings, DomainResolver configuration, API JSON threads and the API dispatcher.
+The comparison kept the per-tree lock and serial execution. Developer runs
+still build missing or stale targets.
+
+The DNS configuration and HTTP client and server close-drain checks ran
+serially against the same Release binary in three alternating pairs. Each
+script used a private network namespace. The median for all three scripts
+fell from 10.06 s to 4.30 s as launches fell from 446 to 184. **Keep** the
+split. All six groups passed, and the shared parser tables passed in native
+Debug and Release. The timings cover only the process checks.
+
+For private loopback ports, three alternating pairs compared the same six
+Release cases per family with three CTest jobs and the same 20% threshold.
+Each run used a separate network namespace per case. Only the family port
+lock changed.
+
+| Selection | With lock | Without lock | Decision |
+| --- | ---: | ---: | --- |
+| DNS transport, omitted, native, direct, direct6, chain and chain-sniff | 18.43 s | 6.52 s | **Keep** |
+| Framed TCP, constant, port and v1 with splice on and off | 1.106 s | 0.447 s | **Keep** |
+| HTTP proxy client, connect, fixed and chunked with splice on and off | 1.552 s | 0.607 s | **Keep** |
+
+All samples passed. The full 128 affected cases passed together at three
+jobs. Host mode retains these locks. The shared pipe-page limit still applies.

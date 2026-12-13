@@ -1,6 +1,6 @@
 # Credit Mux wire and admission probe
 
-Run `ctest --preset linux --output-on-failure -R '^waterwall\.mux_credit_wire_probe$'`
+Run `ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.mux_credit_wire_probe$'`
 after building the production executable. The probe runner supplies one worker,
 a private Linux network namespace, loopback and a 40-second deadline.
 
@@ -33,5 +33,5 @@ The other `waterwall.mux_credit_*` paired registrations use
 [private copies of the original cases](../../mux_credit_case.py) and select
 `"flow-control": "credit"` at both endpoints. See the [flow-control probe](../mux_flow_control_probe/)
 for matching and mismatched endpoints. Select the functional Credit Mux cases with
-`ctest --preset linux --output-on-failure -R '^waterwall\.mux_credit_'`.
+`ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.mux_credit_'`.
 The [pressure probes](../mux_parent_pressure_probe/) run in the opt-in stress lane.

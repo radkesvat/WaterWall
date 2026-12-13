@@ -1,16 +1,9 @@
 /*
  * Covers: router evaluation failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseClassificationStopsAtEvaluationError, caseUndecidedLineIsClosedSafely,
  * caseHealthyGeoipStillRoutes, caseInitMetadataErrorBeforeProtocol, caseGeoipLookupOutcome,
  * caseNoEligibleAddress, caseNumericShortCircuit, caseTokenOrAndRuleOrdering, caseGeoipRecordStructure
- * Checks: Assertion labels include: the evaluation-error flag and the classification result disagree; a
- * runtime evaluation error did not surface as kRouterClassifyError; an evaluation error still selected a
- * rule target; Router opened a branch before it decided on a route
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.router_evaluation_failure_unit
  */
 /*

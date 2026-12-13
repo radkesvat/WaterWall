@@ -1,13 +1,7 @@
 /*
  * Covers: socks5server udp identity; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: spliceDatagrams, sendDatagram
- * Checks: Assertion labels include: private pipe population failed; remote capture overflow; remote parent
- * was not published before Init; UDP remote read preferences were not published before Init
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socks5server_udp_identity_unit
  */
 #ifndef _GNU_SOURCE

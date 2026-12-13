@@ -1,13 +1,7 @@
 /*
- * Covers: streamfragmenter; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: streamfragmenter.
  * Cases: configuration, boundaries, pauseAndReentry, limitsAndCleanup, delayedEst, tlsHelloFraming,
  * tlsHelloFallbackAndBounds, tlsHelloDeadlineAndLifecycle; remaining scenario calls are explicit in main
- * Checks: Assertion labels include: unexpected probability evaluation; event-loop dispatch; source pipe
- * contents; node destroyed its borrowed line
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.streamfragmenter_no_splice_unit; waterwall.streamfragmenter_normal_unit
  * Organization: Fragment scheduling, TLS-record handling and reentrant Pause/close use the same
  * controlled clock, timer callbacks and output byte/timestamp oracle. Their transitions remain explicit

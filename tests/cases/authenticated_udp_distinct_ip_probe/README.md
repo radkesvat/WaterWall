@@ -22,7 +22,7 @@ source metadata separately.
 Run the focused set with:
 
 ```bash
-ctest --preset linux --output-on-failure -R 'server_udp_distinct_ip_probe$'
+ctest --preset linux --output-on-failure --no-tests=error -R 'server_udp_distinct_ip_probe$'
 ```
 
 For a direct single-protocol run, set `WATERWALL_AUTH_UDP_PROTOCOL` to `trojan`,

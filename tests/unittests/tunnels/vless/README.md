@@ -2,7 +2,7 @@
 
 `waterwall.vlessclient_splice_unit` and `waterwall.vlessclient_no_splice_unit`
 compile the actual node and range helpers with splice enabled/disabled. Run both
-with `ctest --preset linux-unit-debug -R '^waterwall\.vlessclient_(splice|no_splice)_unit$'`
+with `ctest --preset linux-unit-debug --no-tests=error -R '^waterwall\.vlessclient_(splice|no_splice)_unit$'`
 and repeat with `linux-unit-release`. Coverage includes early Est/request ordering,
 pre-response sends, response splits/addons, opaque TCP identity, UDP length bounds,
 mixed private pipes, fallback after partial movement, padding, reentrant pressure,

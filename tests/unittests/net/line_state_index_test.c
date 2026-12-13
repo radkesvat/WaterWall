@@ -1,12 +1,6 @@
 /*
  * Covers: line state index through 255, distinct dense slots, large offsets and complete line geometry.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: large offsets, dense slot clearing, size limits, and final release of owned source and destination domains.
- * Checks: Assertion labels include: unexpected aligned line-state size; 19th line-state offset wrapped
- * below 64 KiB; indexed line-state total is incorrect; indexed and accumulated line-state totals differ
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.line_state_index_unit
  */
 #include "wwapi.h"

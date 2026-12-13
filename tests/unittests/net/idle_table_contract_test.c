@@ -1,14 +1,6 @@
 /*
- * Covers: idle table contract; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: idle table contract.
  * Cases: contractEnvSetup, runSharedCachedClockCase, runContractCases, contractEnvTeardown
- * Checks: Assertion labels include: callback received a stale owner slot; shared key namespace accepted the
- * same key for a second WID; foreign-WID lookup exposed the first owner's item; duplicate create hid the
- * original shared item
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.idle_table_contract_unit
  */
 #include "idle_table_geometry.h"

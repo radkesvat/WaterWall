@@ -12,6 +12,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import exact as read_exact
 
 BODY = bytes(range(256)) * 32
@@ -35,9 +36,9 @@ def proxy(listener):
                 assert (2 if auth else 0) in methods
                 conn.sendall(bytes([5, 2 if auth else 0]))
                 if auth:
-                    assert exact(conn, 5) == b"\x01\x01u\x01p"
+                    require(exact(conn, 5) == b"\x01\x01u\x01p")
                     conn.sendall(b"\x01\x00")
-                assert exact(conn, 10) == b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50"
+                require(exact(conn, 10) == b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50")
                 reply = b"\x05\x00\x00\x01" + bytes(6)
                 mode = case % 3
                 if mode == 0:
@@ -48,7 +49,7 @@ def proxy(listener):
                 else:
                     conn.sendall(reply[:5])
                     conn.sendall(reply[5:] + BODY)
-                assert exact(conn, 1) == b"Q"
+                require(exact(conn, 1) == b"Q")
     except BaseException as error:
         errors.append(error)
 
@@ -78,7 +79,7 @@ with socket.socket() as listener:
         for mode in range(3):
             with connect(port) as application:
                 application.sendall(b"Q")
-                assert exact(application, len(BODY)) == BODY
+                require(exact(application, len(BODY)) == BODY)
     thread.join(5)
     assert not thread.is_alive()
     if errors:

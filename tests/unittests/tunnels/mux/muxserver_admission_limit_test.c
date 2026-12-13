@@ -1,15 +1,8 @@
 /*
  * Covers: muxserver admission limit; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testAdmissionDefaults, testPlatformProductionFallback, testMemoryHysteresis,
  * testConcurrentReservations, testCidIndexesAndRejectionBucket
- * Checks: Assertion labels include: RAM-profile admission reserve drifted; RAM-profile fallback ceiling
- * drifted; Darwin unsupported production sampler did not select the conservative fallback ceiling;
- * low-pressure fresh snapshot did not admit at the hard ceiling
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxserver_admission_limit_unit
  */
 #include "MuxServer/structure.h"

@@ -1,18 +1,11 @@
 /*
  * Covers: testerclient orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: casePacketResponseMismatch, caseStreamResponseMismatch, caseRefusedHandoffAborts,
  * caseSynchronousStartRefusalPropagatesStartupStatus,
  * caseAcceptedQueuedTimerAdmissionClosureUsesCleanup, casePacketStartRefusalDoesNotArmWatchdog,
  * caseDelayedPacketStartRefusalDoesNotArmWatchdog, normal-line startup after Init; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: TesterClient armed a watchdog after request admission failed; the
- * payload generator must never return NULL; the response buffer must be recycled exactly once; a failed
- * verdict must not forward a payload
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.testerclient_orderly_shutdown_test_unit
  * Organization: Stream and packet modes use the same scheduling/process guards and owner inventory
  * fixture. The mode matrix keeps refusal, watchdog and drain outcomes comparable.

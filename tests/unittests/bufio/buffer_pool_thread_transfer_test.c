@@ -1,14 +1,7 @@
 /*
  * Covers: buffer pool thread transfer; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: startAndJoinGeneration
- * Checks: Assertion labels include: worker transfer changed medium capacity; worker transfer changed splice
- * capacity; unsupported splice checkout did not return ENOSYS; both pool owner generations did not
- * complete
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.buffer_pool_thread_transfer_unit
  */
 #include "fixtures/splice_inventory.h"

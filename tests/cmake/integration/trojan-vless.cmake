@@ -75,15 +75,62 @@ add_waterwall_integration_test(waterwall.softiplimiter_trojan_tcp_loopback softi
 add_waterwall_probe_integration_test(waterwall.softiplimiter_vless_reject_distinct_ip_probe softiplimiter_vless_reject_distinct_ip_probe 10)
 add_waterwall_integration_test(waterwall.softiplimiter_identification_failure_passthrough softiplimiter_identification_failure_passthrough)
 add_waterwall_probe_integration_test(waterwall.softiplimiter_identification_failure_close_probe softiplimiter_identification_failure_close_probe 10)
-add_waterwall_integration_test(waterwall.udp_over_tcp_roundtrip udp_over_tcp_roundtrip)
-add_waterwall_integration_test(waterwall.kcp_roundtrip kcp_roundtrip)
-add_waterwall_integration_test(waterwall.kcp_fec_roundtrip kcp_fec_roundtrip)
-add_waterwall_integration_test(waterwall.kcp_disturber_roundtrip kcp_disturber_roundtrip)
-add_waterwall_integration_test(waterwall.kcp_fec_disturber_roundtrip kcp_fec_disturber_roundtrip)
-add_waterwall_integration_test(waterwall.kcp_ack_batch_disturber_roundtrip kcp_ack_batch_disturber_roundtrip)
-add_waterwall_probe_integration_test(waterwall.kcp_service_close_probe kcp_service_close_probe 30)
-add_waterwall_probe_integration_test(waterwall.http2_service_close_probe http2_service_close_probe 60)
-add_waterwall_probe_integration_test(waterwall.kcp_upload_close_probe kcp_upload_close_probe 60)
+
+# The protocol peer is socket-connected, so ordinary server/TLS nodes cannot
+# mask TrojanClient capability. strace checks actual positive splice transfers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  foreach(protocol IN ITEMS tcp udp)
+    foreach(splice_mode IN ITEMS true false)
+      add_waterwall_isolated_test(waterwall.trojanclient_${protocol}_splice_${splice_mode}
+        "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/trojanclient_splice_integration.py"
+        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${protocol}" "${splice_mode}")
+      set_tests_properties(waterwall.trojanclient_${protocol}_splice_${splice_mode} PROPERTIES TIMEOUT 60)
+      add_waterwall_test_labels(waterwall.trojanclient_${protocol}_splice_${splice_mode} "integration" "tunnels")
+      add_waterwall_case_resource_lock(waterwall.trojanclient_${protocol}_splice_${splice_mode} trojanclient_splice)
+    endforeach()
+  endforeach()
+endif()
+# The protocol peer is socket-connected, so ordinary server/TLS nodes cannot
+# mask VlessClient capability. strace checks actual positive splice transfers.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  foreach(protocol IN ITEMS tcp udp)
+    foreach(splice_mode IN ITEMS true false)
+      add_waterwall_isolated_test(waterwall.vlessclient_${protocol}_splice_${splice_mode}
+        "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/vlessclient_splice_integration.py"
+        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${protocol}" "${splice_mode}")
+      set_tests_properties(waterwall.vlessclient_${protocol}_splice_${splice_mode} PROPERTIES TIMEOUT 60)
+      add_waterwall_test_labels(waterwall.vlessclient_${protocol}_splice_${splice_mode} "integration" "tunnels")
+      add_waterwall_case_resource_lock(waterwall.vlessclient_${protocol}_splice_${splice_mode} vlessclient_splice)
+    endforeach()
+  endforeach()
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  foreach(protocol IN ITEMS tcp tcp_db udp fallback fallback_http)
+    foreach(splice_mode IN ITEMS true false)
+      add_waterwall_isolated_test(waterwall.trojanserver_${protocol}_splice_${splice_mode}
+        "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/trojanserver_splice_integration.py"
+        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${protocol}" "${splice_mode}")
+      set_tests_properties(waterwall.trojanserver_${protocol}_splice_${splice_mode} PROPERTIES TIMEOUT 60)
+      add_waterwall_test_labels(waterwall.trojanserver_${protocol}_splice_${splice_mode} "integration" "tunnels")
+      add_waterwall_case_resource_lock(waterwall.trojanserver_${protocol}_splice_${splice_mode} trojanserver_splice)
+    endforeach()
+  endforeach()
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  foreach(protocol IN ITEMS tcp tcp_db tcp_db_bandwidth udp udp_db_bandwidth fallback fallback_http)
+    if(protocol STREQUAL "tcp_db_bandwidth" AND NOT TARGET APIServer)
+      continue()
+    endif()
+    foreach(splice_mode IN ITEMS true false)
+      add_waterwall_isolated_test(waterwall.vlessserver_${protocol}_splice_${splice_mode}
+        "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/vlessserver_splice_integration.py"
+        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${protocol}" "${splice_mode}")
+      set_tests_properties(waterwall.vlessserver_${protocol}_splice_${splice_mode} PROPERTIES TIMEOUT 60)
+      add_waterwall_test_labels(waterwall.vlessserver_${protocol}_splice_${splice_mode} "integration" "tunnels")
+      add_waterwall_case_resource_lock(waterwall.vlessserver_${protocol}_splice_${splice_mode} vlessserver_splice)
+    endforeach()
+  endforeach()
+endif()
 
 # Short independent-peer checks use the same pinned sing-box executable as
 # VMess, including builds that omit both VMess nodes.

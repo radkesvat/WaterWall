@@ -15,6 +15,7 @@ import time
 sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR", str(TESTS / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -95,7 +96,7 @@ def connect(process, port):
 
 def stop(process):
     process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "RTMP shutdown failed"
+    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "RTMP shutdown failed")
 
 
 def send_blocks(connection, payload, block_size):
@@ -115,8 +116,8 @@ def duplex(process, client, service):
             backend.sendall(BANNER)
             sending_down = executor.submit(send_blocks, backend, download[len(BANNER):], 7919)
             receiving_up = executor.submit(exact, backend, len(upload))
-            assert exact(client, len(download)) == download, "reverse RTMP data changed"
-            assert receiving_up.result(timeout=SOCKET_TIMEOUT) == upload, "forward RTMP data changed"
+            require(exact(client, len(download)) == download, "reverse RTMP data changed")
+            require(receiving_up.result(timeout=SOCKET_TIMEOUT) == upload, "forward RTMP data changed")
             sending_up.result(timeout=SOCKET_TIMEOUT)
             sending_down.result(timeout=SOCKET_TIMEOUT)
             stop(process)
@@ -140,7 +141,7 @@ def udpover_tcp(process, service):
             observed, address = service.recvfrom(65535)
             assert observed == payload, "UDP payload or boundary changed"
             service.sendto(payload[::-1], address)
-            assert client.recv(65535) == payload[::-1], "reverse UDP datagram changed"
+            require(client.recv(65535) == payload[::-1], "reverse UDP datagram changed")
 
 
 def timeout(process, backend):
@@ -148,7 +149,7 @@ def timeout(process, backend):
         started = time.monotonic()
         wire.sendall(b"\x03\x00")
         wire.settimeout(4)
-        assert wire.recv(1) == b"", "partial handshake did not expire"
+        require(wire.recv(1) == b"", "partial handshake did not expire")
         assert time.monotonic() - started >= 0.4, "handshake ended without waiting for its deadline"
     backend.setblocking(False)
     try:
@@ -161,7 +162,7 @@ def timeout(process, backend):
     # Leave a second incomplete handshake live when the runtime quiesces.
     with connect(process, WIRE_PORT) as wire:
         wire.sendall(b"\x03" + bytes(1536))
-        assert exact(wire, 3073)[0] == 3, "second handshake did not start"
+        require(exact(wire, 3073)[0] == 3, "second handshake did not start")
         stop(process)
 
 

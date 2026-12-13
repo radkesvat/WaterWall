@@ -1,13 +1,7 @@
 /*
  * Covers: http proxy common parser; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: parse
- * Checks: Assertion labels include: CONNECT success interpreted framing; ordinary ambiguous framing
- * accepted; CONNECT failure bypassed framing; HEAD body admitted
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.http_proxy_common_parser_unit
  */
 #include "HttpProxyCommon/parser.h"

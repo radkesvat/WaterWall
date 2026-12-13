@@ -1,13 +1,6 @@
 /*
- * Covers: obfuscator large stream; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: obfuscator large stream.
  * Cases: runCase; testFixedRetention
- * Checks: Assertion labels include: encoder emitted more than one callback; roundtrip changed stream bytes;
- * encoder dropped input; single record copied despite sufficient headroom
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.obfuscator_large_stream_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"

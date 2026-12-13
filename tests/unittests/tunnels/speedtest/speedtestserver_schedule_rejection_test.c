@@ -1,15 +1,8 @@
 /*
  * Covers: SpeedTestServer scheduling, fragmented splice input and optional payload verification;
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: schedule refusals, mixed ordinary/pipe fragments, coalesced frames, UDP verification modes,
  * malformed lengths, source Finish during ERROR and report expiry after deferred Finish on upload END.
- * Checks: Assertion labels include: SpeedTestServer scheduled Report after Send refusal closed the line;
- * SpeedTestServer finished an unexpected borrowed line; SpeedTestServer Hello exceeded test buffer; Send
- * refusal did not close the borrowed server line
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.speedtestserver_schedule_rejection_unit
  */
 /* A rejected Send admission must stop Hello handling before Report scheduling. */

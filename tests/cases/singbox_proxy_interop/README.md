@@ -9,7 +9,7 @@ always identifies WaterWall's endpoint.
 cmake --preset linux
 cmake --build --preset linux -j8
 cmake --build --preset linux --target waterwall_vmess_SING_BOX_reference
-ctest --preset linux --output-on-failure -j8 -R '^waterwall\.(trojan|vless)_sing_box_'
+ctest --preset linux --output-on-failure --no-tests=error -j8 -R '^waterwall\.(trojan|vless)_sing_box_'
 ```
 
 The provisioning target shares the existing VMess peer archive and executable,

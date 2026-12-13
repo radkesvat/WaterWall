@@ -1,18 +1,11 @@
 /*
  * Covers: TlsServer record delays, plaintext ordering across reentrant callbacks, large writes
  * and synchronous shutdown during handshake, application and timer output.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testServerImmediateRetirementAndDirectOutput, testServerFullRecordFallbackRetires,
  * testServerRetiresBeforeReentrantProducerResume, testServerRetirementSurvivesReentrantFinalPause,
  * testServerRetiredCloseNotifyOrdering, testServerPausedRetiredCloseNotifyFinishes,
  * testServerCombinesWireAndShapingPressure, testServerSynchronousFinishSuppressesIncomingPayload;
  * the driver lists the remaining cases
- * Checks: Assertion labels include: delay lifecycle client handshake failed; delay lifecycle client
- * handshake transfer failed; delay lifecycle TlsServer handshake failed; delay lifecycle server
- * handshake transfer failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsserver_record_delay_lifecycle_unit
  */
 #include "TlsServer/structure.h"

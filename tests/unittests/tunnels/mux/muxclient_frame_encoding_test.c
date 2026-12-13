@@ -1,18 +1,11 @@
 /*
  * Covers: muxclient frame encoding; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseUpstreamFraming, caseLargeCompleteBatchIsDrained,
  * caseReentrantParentCloseReturnsImmediately, caseParentBufferLimitClosesActualLargestQueue,
  * caseParentBufferLimitCanBeDisabled, caseCoalescedDataStream,
  * caseParsedTinyFrameUsesAllocationCharge, caseParsedTinyFrameTransfersToDetachedAccounting; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: the encoded stream ends inside a frame header; the encoded stream has
- * more frames than the test can hold; the encoded stream ends inside a frame body; a fragment carries a
- * flag other than Data
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxclient_frame_encoding_test_unit
  * Organization: Client parent/child admission, reentrant pressure and detached accounting use one
  * ownership fixture and node seam. Server cases and common wire parsing are compiled separately.

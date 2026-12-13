@@ -22,8 +22,10 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.fixtures.http_proxy import header as http_header
+from wwtest.linux_commands import require_private_network
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
 from wwtest.sockets import connect_when_ready, exact
@@ -208,7 +210,7 @@ def request(process, name, port=APP, numeric=False):
     try:
         peer.settimeout(8)
         peer.sendall(b"\x05\x01\x00")
-        assert exact(peer, 2) == b"\x05\x00"
+        require(exact(peer, 2) == b"\x05\x00")
         address = b"\x01" + socket.inet_aton(name) if numeric else b"\x03" + bytes([len(name.encode())]) + name.encode()
         peer.sendall(b"\x05\x01\x00" + address + struct.pack(">H", SERVICE))
         return peer
@@ -223,10 +225,10 @@ def roundtrip(process, name, port=APP, numeric=False):
 
 
 def complete_roundtrip(peer, name):
-    assert exact(peer, 10)[:2] == b"\x05\x00", f"CONNECT failed for {name}"
+    require(exact(peer, 10)[:2] == b"\x05\x00", f"CONNECT failed for {name}")
     body = (name + "|ordered application data").encode() * 100
     peer.sendall(body)
-    assert exact(peer, len(body)) == body, f"echo mismatch for {name}"
+    require(exact(peer, len(body)) == body, f"echo mismatch for {name}")
 
 
 def udp_application(process, name, numeric=False):
@@ -235,7 +237,7 @@ def udp_application(process, name, numeric=False):
                             failure=lambda: AssertionError("UDP application runtime exited")) as control:
         control.settimeout(5)
         control.sendall(b"\x05\x01\x00")
-        assert exact(control, 2) == b"\x05\x00"
+        require(exact(control, 2) == b"\x05\x00")
         control.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
         reply = exact(control, 10)
         assert reply[:4] == b"\x05\x00\x00\x01", "UDP association failed"
@@ -416,7 +418,7 @@ def run_udp_balancing(binary, mode):
                 other = fixture if mode == "native" else native
                 assert other.counts == {"udp": 0, "tcp": 0}, f"UDP DNS transport fallback: {other.counts}"
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=8) == 128 + signal.SIGTERM, "UDP DNS shutdown failed"
+            require(process.wait(timeout=8) == 128 + signal.SIGTERM, "UDP DNS shutdown failed")
     print(f"UDP packet balancing {mode}: initial/later DNS, TCP fallback, numeric destinations and no escape passed")
     return 0
 
@@ -495,9 +497,7 @@ def main():
         if mode == "ctp-pinned":
             # The virtual lwIP stack keeps 127/8 local instead of emitting it
             # through CTP. Keep the real fixture on this namespace's loopback.
-            parent_netns = os.environ.get("WATERWALL_TEST_PARENT_NETNS")
-            assert parent_netns and os.readlink("/proc/self/ns/net") != parent_netns, \
-                "CTP DNS test requires the private network namespace wrapper"
+            require_private_network()
             dns_host = "10.27.0.53"
             subprocess.run(["ip", "address", "add", dns_host + "/32", "dev", "lo"], check=True, timeout=5)
             stack.callback(subprocess.run, ["ip", "address", "del", dns_host + "/32", "dev", "lo"],
@@ -579,7 +579,7 @@ def main():
                         if len(reply) >= 2 and reply[:2] == b"\x05\x00":
                             # Transport Est can precede a remote protocol's refusal.
                             peer.sendall(b"unresolved target must not be delivered")
-                            assert peer.recv(4096) == b"", "unresolved destination carried application data"
+                            require(peer.recv(4096) == b"", "unresolved destination carried application data")
                     except (ConnectionResetError, BrokenPipeError):
                         pass
                 roundtrip(process, HOST, numeric=True)
@@ -587,7 +587,7 @@ def main():
                     udp_application(process, HOST, numeric=True)
                 assert fixture.counts == native.counts == {"udp": 0, "tcp": 0}, "disabled consumer queried DNS"
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=8) == 128 + signal.SIGTERM, "disabled consumer shutdown failed"
+                require(process.wait(timeout=8) == 128 + signal.SIGTERM, "disabled consumer shutdown failed")
                 print(f"{consumer}: disabled lookup preserved numeric destinations and made no DNS queries")
                 return 0
             if mode == "rejected":
@@ -599,7 +599,7 @@ def main():
                     assert len(reply) < 2 or reply[:2] != b"\x05\x00", "rejected route resolved"
                 assert fixture.counts == native.counts == {"udp": 0, "tcp": 0}, "route rejection escaped"
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=8) == 128 + signal.SIGTERM
+                require(process.wait(timeout=8) == 128 + signal.SIGTERM)
                 return 0
             roundtrip(process, "udp.test")
             roundtrip(process, "tcp.test")
@@ -642,7 +642,7 @@ def main():
                             assert reply[0] == 5, f"unexpected CONNECT reply for {name}: {reply!r}"
                             if reply[1] == 0:
                                 peer.sendall(b"unresolved target must not be delivered")
-                        assert peer.recv(1) == b"", f"unresolved destination carried application data for {name}"
+                        require(peer.recv(1) == b"", f"unresolved destination carried application data for {name}")
                     except (ConnectionResetError, BrokenPipeError):
                         pass
             assert expected.counts["udp"] > 0 and expected.counts["tcp"] > 0, expected.counts
@@ -667,7 +667,7 @@ def main():
             with request(process, "pending.test"):
                 wait_query(expected, "pending.test")
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=8) == 128 + signal.SIGTERM, "resolver shutdown failed"
+                require(process.wait(timeout=8) == 128 + signal.SIGTERM, "resolver shutdown failed")
         print(f"{mode}: UDP/TCP, retry, wrong peer, concurrency, no escape and shutdown passed")
     return 0
 

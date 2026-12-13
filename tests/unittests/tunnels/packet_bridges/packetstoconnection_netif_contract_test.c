@@ -1,13 +1,7 @@
 /*
  * Covers: packetstoconnection netif contract; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: checkResponse
- * Checks: Assertion labels include: wrong interface used for response; fragment exceeds instance MTU;
- * response send failed; response was not fragmented
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packetstoconnection_netif_contract_unit
  */
 #include "PacketsToConnection/structure.h"

@@ -13,7 +13,7 @@ add_dependencies(test_support_regression test_support_cpp_header)
 
 add_test(NAME waterwall.test_support_unit
   COMMAND "${CMAKE_COMMAND}"
-    "-DSUPPORT_EXECUTABLE=$<TARGET_FILE:test_support_regression>"
+    "-DSUPPORT_EXECUTABLE=$<TARGET_FILE_DIR:test_support_regression>/$<TARGET_FILE_NAME:test_support_regression>"
     "-DSUPPORT_BUILD_DIR=${CMAKE_BINARY_DIR}"
     "-DSUPPORT_CONFIG=$<CONFIG>"
     "-DSUPPORT_SOURCE_DIR=${CMAKE_SOURCE_DIR}"

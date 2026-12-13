@@ -1,13 +1,7 @@
 /*
  * Covers: tun windows receive policy; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testPacketSizeDecision, testOnlyAnExhaustedRingIsRecoverable, testUndocumentedErrorsAreTerminal
- * Checks: Assertion labels include: zero-length packet flagged oversized; under-MTU packet flagged
- * oversized; packet equal to MTU flagged oversized; packet one byte over MTU not flagged
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_windows_receive_policy_unit
  */
 #include "tun_windows_receive_policy.h"

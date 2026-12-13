@@ -1,22 +1,13 @@
 # Bridge nonreciprocal pair rejected
 
-
-Exercises the bridge nonreciprocal pair rejected scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `bridge-a`: `Bridge` paired with `bridge-b`
 - `bridge-b`: `Bridge` paired with `bridge-c`
 - `bridge-c`: `Bridge` paired with `bridge-b`
 
-CTest selections and overrides:
+## [Expected failure](../../README.md#runner-verdicts)
 
-- `waterwall.bridge_nonreciprocal_pair_rejected` — default runner settings.
+- `waterwall.bridge_nonreciprocal_pair_rejected`
 
-Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
-
-Success: The runtime must exit with status `1` and include the diagnostic `Bridge: pair configuration for node "bridge-a" is not reciprocal`. Signals, hard aborts, and missing or different diagnostics fail; the accepted expected failure counts as a successful enclosing test.
-
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.bridge_nonreciprocal_pair_rejected$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
+The runtime must exit with status `1` and include the diagnostic `Bridge: pair configuration for node "bridge-a" is not reciprocal`.

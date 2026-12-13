@@ -1,12 +1,5 @@
 /*
- * Covers: muxclient cid index; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: muxclient_cid_index_test; client map/list/count join invariant failed;
- * client CID index resolved the wrong child; client arbitrary removals broke map/list/count agreement
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: muxclient cid index.
  * CTest: waterwall.muxclient_cid_index_unit
  */
 #include "MuxClient/structure.h"

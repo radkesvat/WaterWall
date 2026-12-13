@@ -1,12 +1,6 @@
 /*
  * Covers: Verifies the KCP Reed-Solomon FEC helper directly, including one missing data shard
  * recovery, encoder reset after a failed parity emit callback, and malformed packet rejection.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: FEC encode failed unexpectedly; expected 3 data shards and 2 parity
- * shards; FEC decode failed unexpectedly; FEC did not recover the missing data shard
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.kcp_fec_unit
  */
 #include "ww_fec.h"

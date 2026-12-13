@@ -1,16 +1,10 @@
 /*
  * Covers: muxserver idle lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseNaturalExpiryDetachesBeforeAddressReuse, caseDrainCallbackSkipsSecondRemoval,
  * caseIdleActivityAndSiblingIsolation, caseOutgoingDataIndependentlyPromotes,
  * caseDetachedActualIdleExpirySendsNoParentClose, casePayloadAfterWorkerStopCannotReopenInventory,
  * caseQuiescenceDropsPayload, caseShutdownFullInventory; the driver lists the remaining cases
- * Checks: Assertion labels include: idle Close re-entry reached the wrong parent; idle expiry emitted a
- * non-control frame; idle expiry emitted malformed Close bytes; idle expiry closed the replacement CID
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxserver_idle_lifecycle_unit
  */
 #include "MuxServer/structure.h"

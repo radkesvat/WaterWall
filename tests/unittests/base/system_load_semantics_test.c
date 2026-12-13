@@ -1,13 +1,5 @@
 /*
- * Covers: system load semantics; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: system_load_semantics_test; the initial load-sampler warm-up did not
- * fail open; a stale load-sampler warm-up did not fail closed; a load-sampler read error did not fail
- * closed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: system load semantics.
  * CTest: waterwall.system_load_semantics_unit
  */
 #include "wwapi.h"

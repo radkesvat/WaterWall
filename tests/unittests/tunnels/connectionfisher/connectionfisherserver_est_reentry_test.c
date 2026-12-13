@@ -1,13 +1,7 @@
 /*
  * Covers: connectionfisherserver est reentry; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: payload
- * Checks: Assertion labels include: exact temporary input bound rejected; active Init body was omitted from
- * the pending bound; probe reply changed; server state survived close
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.connectionfisherserver_est_reentry_unit
  */
 #include "ConnectionFisherServer/structure.h"

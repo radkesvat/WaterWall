@@ -39,6 +39,21 @@
 case_run_root=""
 case_run_dir=""
 
+# Pass each level to ln as a batch. Keep the selected directory real so
+# the runner never writes through a symlink to its original inputs.
+ww_test_link_siblings() {
+  local source_dir=$1 excluded=$2 destination=$3 entry
+  local -a siblings=()
+  for entry in "$source_dir"/*; do
+    if [[ "$entry" != "$excluded" ]]; then
+      siblings+=("$entry")
+    fi
+  done
+  if (( ${#siblings[@]} )); then
+    ln -s -- "${siblings[@]}" "$destination/"
+  fi
+}
+
 prepare_case_run_dir() {
   local case_dir
   local case_name
@@ -48,8 +63,6 @@ prepare_case_run_dir() {
   local run_tests_dir
   local run_group_dir
   local run_dir
-  local entry
-  local entry_name
 
   case_dir=$(realpath "$1")
   case_name=$(basename "$case_dir")
@@ -69,28 +82,16 @@ prepare_case_run_dir() {
   run_dir="$run_group_dir/$case_name"
   mkdir -p "$run_group_dir"
 
-  # Everything except the case under test is linked, not copied: the tests tree
-  # is read-only input and linking keeps this cheap enough to do per test.
-  for entry in "$tests_dir"/*; do
-    entry_name=$(basename "$entry")
-    if [[ "$entry_name" != "$group_name" ]]; then
-      ln -s "$entry" "$run_tests_dir/$entry_name"
-    fi
-  done
-
-  for entry in "$group_dir"/*; do
-    entry_name=$(basename "$entry")
-    if [[ "$entry_name" != "$case_name" ]]; then
-      ln -s "$entry" "$run_group_dir/$entry_name"
-    fi
-  done
-
+  ww_test_link_siblings "$tests_dir" "$group_dir" "$run_tests_dir"
+  ww_test_link_siblings "$group_dir" "$case_dir" "$run_group_dir"
   cp -R "$case_dir" "$run_dir"
 
   # A dirty source tree must not leak into the run: drop anything an older
   # in-place run may have left behind so log greps only see this run's output.
   rm -rf "$run_dir/core.json" "$run_dir/stdout.log" "$run_dir/log"
 
+  # The sourcing runner reads this output variable after setup returns.
+  # shellcheck disable=SC2034
   case_run_dir=$run_dir
   export WATERWALL_TEST_SUPPORT_DIR="$tests_dir/support/python"
 }

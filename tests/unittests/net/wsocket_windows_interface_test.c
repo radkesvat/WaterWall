@@ -1,13 +1,6 @@
 /*
  * Covers: wsocket windows interface; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: wsocket_windows_interface_test; interface name resolved to the wrong
- * adapter address; a real adapter FriendlyName must resolve; a lower-case adapter FriendlyName must
- * resolve
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wsocket_windows_interface_unit
  */
 #include "wlibc.h"

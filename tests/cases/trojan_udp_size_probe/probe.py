@@ -5,6 +5,9 @@ from pathlib import Path
 import socket
 import time
 
+if not __debug__:
+    raise RuntimeError("Run the UDP size probe with Python assertions enabled")
+
 
 def payload(size):
     return bytes(range(256)) * (size // 256) + bytes(range(size % 256))
@@ -61,10 +64,12 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
     establish(client, target)
     for request_size, reply_size in zip(sizes, reversed(sizes)):
         request, reply = payload(request_size), payload(reply_size)
-        assert client.sendto(request, ("127.0.0.1", 28430)) == request_size
+        sent = client.sendto(request, ("127.0.0.1", 28430))
+        assert sent == request_size
         received, remote = receive_payload(target)
         assert received == request, f"request boundary/content changed at {request_size} bytes"
-        assert target.sendto(reply, remote) == reply_size
+        sent = target.sendto(reply, remote)
+        assert sent == reply_size
         received, _ = receive_payload(client)
         assert received == reply, f"reply boundary/content changed at {reply_size} bytes"
         print(f"Trojan UDP: {request_size}-byte request / {reply_size}-byte reply passed", flush=True)

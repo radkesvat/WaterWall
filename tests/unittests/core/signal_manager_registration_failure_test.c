@@ -1,12 +1,6 @@
 /*
  * Covers: signal manager registration failure; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Checks: Assertion labels include: signal-manager registration failure did not exit normally;
- * signal-manager registration failure did not return cleanly
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.signal_manager_registration_failure_unit
  */
 #include "wwapi.h"

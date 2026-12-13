@@ -7,8 +7,14 @@ import os
 from pathlib import Path
 import queue
 import socket
+import sys
 import threading
 import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
+                                str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
 
 
 class Wire:
@@ -57,7 +63,7 @@ class Wire:
                         pass
                     return data
                 data += self.exact(count)
-                assert self.exact(2) == b"\r\n"
+                require(self.exact(2) == b"\r\n")
         data, self.buf = self.buf, b""
         while True:
             part = self.sock.recv(65536)
@@ -107,7 +113,8 @@ class Origin:
 
     def wait_connections(self, expected):
         with self.lock:
-            assert self.lock.wait_for(lambda: self.connections >= expected, timeout=8), "origin connection was not accepted"
+            require(self.lock.wait_for(lambda: self.connections >= expected, timeout=8),
+                    "origin connection was not accepted")
             assert self.connections == expected, "origin accepted extra connections"
 
     def serve(self, sock, identity):
@@ -142,7 +149,7 @@ class Origin:
                     upload = wire.body(headers) if b"content-length" in headers or b"transfer-encoding" in headers else b""
                     if path in (b"/slow", b"/slow-large"):
                         self.slow_started.set()
-                        assert self.slow_release.wait(5), "slow response release missing"
+                        require(self.slow_release.wait(5), "slow response release missing")
                     if path == b"/info":
                         sock.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
                     if path == b"/chunk":
@@ -229,24 +236,24 @@ def local_auth(pair):
 def local_users(a, b, sentinel, echo):
     # Run before tracked-listener traffic; local access has no account-service dependency.
     for pair in (b"alice:one", b"bob:two", b"alice:other", b"carol:two", "caf\u00e9:cl\u00e9:secret".encode()):
-        assert once(request(a, extra=local_auth(pair) + b"Authorization: Bearer origin\r\n"), 29085)[0] == 200
+        require(once(request(a, extra=local_auth(pair) + b"Authorization: Bearer origin\r\n"), 29085)[0] == 200)
         assert a.requests[-1][3][b"authorization"] == b"Bearer origin"
     for pair in (b"alice:one", b"bob:two"):
         wire = connect(29085)
         with wire.sock:
             wire.sock.sendall((f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: a\r\n").encode() + local_auth(pair) + b"\r\nearly")
-            assert wire.response(head=True)[0] == 200
-            assert wire.exact(len(b"destination-firstearly")) == b"destination-firstearly"
+            require(wire.response(head=True)[0] == 200)
+            require(wire.exact(len(b"destination-firstearly")) == b"destination-firstearly")
     before = a.connections
     credentials = [b"", b"Proxy-Authorization: Digest a\r\n", b"Proxy-Authorization: Basic !!!\r\n"]
     credentials += [local_auth(pair) for pair in (b"Alice:one", b"alice:One", b"alice:two", b"bob:one", b"unknown:one")]
     for extra in credentials:
         code, headers, _ = once(request(a, extra=extra), 29085)
         assert code == 407 and headers[b"proxy-authenticate"] == b'Basic realm="WaterWall"'
-    assert once(request(a, extra=local_auth(b"alice:one") * 2), 29085)[0] == 400
+    require(once(request(a, extra=local_auth(b"alice:one") * 2), 29085)[0] == 400)
     assert a.connections == before, "L2 refused local credentials contacted origin"
-    assert once(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", 29085)[0] == 407
-    assert once(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n" + local_auth(b"alice:one") + b"\r\n", 29085)[0] == 200
+    require(once(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", 29085)[0] == 407)
+    require(once(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n" + local_auth(b"alice:one") + b"\r\n", 29085)[0] == 200)
     wire = connect(29085)
     with wire.sock:
         identities = []
@@ -264,17 +271,17 @@ def local_users(a, b, sentinel, echo):
         assert first[1][b"x-connection"] == second[1][b"x-connection"]
         before_b = b.connections
         wire.sock.sendall(request(b, extra=local_auth(b"bob:two")))
-        assert wire.response()[0] == 200 and b.connections == before_b + 1
+        require(wire.response()[0] == 200 and b.connections == before_b + 1)
         before_requests = len(b.requests)
         wire.sock.sendall(request(b, b"/ordered", extra=local_auth(b"bob:two")) + request(b))
-        assert wire.response()[2] == b"/ordered" and wire.response()[0] == 407
+        require(wire.response()[2] == b"/ordered" and wire.response()[0] == 407)
         assert len(b.requests) == before_requests + 1, "L3 failed reauthentication forwarded a request"
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
         data = (f"GET http://127.0.0.1:{port}/local-routed HTTP/1.1\r\nHost: a\r\n").encode()
         before = sentinel.connections
-        assert once(data + local_auth(b"route:route:pass") + b"\r\n", 29085)[2] == b"/local-routed"
+        require(once(data + local_auth(b"route:route:pass") + b"\r\n", 29085)[2] == b"/local-routed")
         assert sentinel.connections == before + 1, "L4 local Router credentials did not select route"
     print("http_proxy: L2-L4 local authentication, reauthentication, pair reuse, UTF-8 and credential routing passed")
 
@@ -292,11 +299,11 @@ def authentication_fallback(origin, raw_service):
                 raw = request(origin, b"/raw", b"POST", extra + b"Content-Length: 3\r\n"
                               b"Expect: 100-continue\r\nConnection: X-Hop\r\nX-Hop: value\r\n") + b"abcTAIL"
                 wire.sock.sendall(raw)
-                assert wire.exact(len(b"destination-first")) == b"destination-first"
-                assert wire.exact(len(raw)) == raw, "fallback changed failed request bytes"
+                require(wire.exact(len(b"destination-first")) == b"destination-first")
+                require(wire.exact(len(raw)) == raw, "fallback changed failed request bytes")
                 later = request(origin, extra=local_auth(pair))
                 wire.sock.sendall(later)
-                assert wire.exact(len(later)) == later, "fallback returned to protected parsing"
+                require(wire.exact(len(later)) == later, "fallback returned to protected parsing")
         assert origin.connections == before, "authentication fallback contacted requested origin"
         for raw in (b"CONNECT untrusted.invalid:443 HTTP/1.1\r\nHost: a\r\n\r\nTLSbytes",
                     b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -305,16 +312,16 @@ def authentication_fallback(origin, raw_service):
             wire = connect(port)
             with wire.sock:
                 wire.sock.sendall(raw)
-                assert wire.exact(len(b"destination-first")) == b"destination-first"
-                assert wire.exact(len(raw)) == raw
+                require(wire.exact(len(b"destination-first")) == b"destination-first")
+                require(wire.exact(len(raw)) == raw)
         before_fallback = raw_service.connections
         wire = connect(port)
         with wire.sock:
             wire.sock.sendall(request(origin, extra=local_auth(pair)))
-            assert wire.response()[0] == 200
+            require(wire.response()[0] == 200)
             wire.sock.sendall(request(origin))
-            assert wire.response()[0] == 407
-        assert once(request(origin, extra=local_auth(pair) * 2), port)[0] == 400
+            require(wire.response()[0] == 407)
+        require(once(request(origin, extra=local_auth(pair) * 2), port)[0] == 400)
         assert raw_service.connections == before_fallback, "committed/malformed request selected fallback"
     print("http_proxy: local/tracked fallback exact replay, fixed-domain branch, permanent handoff and commitment passed")
 
@@ -341,19 +348,19 @@ def run():
             code, headers, body = once(request(a, method=method), head=method == b"HEAD")
             assert code == 200 and headers[b"set-cookie"] == b"a=b"
             assert body == (b"" if method == b"HEAD" else b"/a")
-        assert once(request(a, b"/redirect"))[0] == 302
-        assert once(request(a, b"/chunk"))[2] == b"abcde"
-        assert once(request(a, b"/chunk", version=b"1.0"))[2] == b"abcde"
-        assert once(request(a, b"/close"))[2] == b"close-body"
-        assert once(request(a, b"/large"))[2] == bytes(range(256)) * 4096
-        assert once(request(a, b"/bad"))[0] == 502
-        assert once(request(a, b"/bare-cr"))[0] == 502, "R2 malformed response accepted"
+        require(once(request(a, b"/redirect"))[0] == 302)
+        require(once(request(a, b"/chunk"))[2] == b"abcde")
+        require(once(request(a, b"/chunk", version=b"1.0"))[2] == b"abcde")
+        require(once(request(a, b"/close"))[2] == b"close-body")
+        require(once(request(a, b"/large"))[2] == bytes(range(256)) * 4096)
+        require(once(request(a, b"/bad"))[0] == 502)
+        require(once(request(a, b"/bare-cr"))[0] == 502, "R2 malformed response accepted")
         before = a.connections
         wire = connect()
         with wire.sock:
             wire.sock.sendall(request(a, extra=b"\rIgnored: invalid\r\nContent-Length: 0\r\n"))
-            assert wire.response()[0] == 400, "R2 bare CR request accepted"
-            assert wire.sock.recv(1) == b"", "R2 malformed request did not close"
+            require(wire.response()[0] == 400, "R2 bare CR request accepted")
+            require(wire.sock.recv(1) == b"", "R2 malformed request did not close")
         assert a.connections == before, "R2 malformed request contacted origin"
         # This listener has 5s header/idle deadlines; a 2s receive deadline proves EOF settlement.
         eof_auth = b"Proxy-Authorization: Basic " + base64.b64encode(b"user:pass") + b"\r\n"
@@ -375,11 +382,11 @@ def run():
                     expected_tail = {b"/eof-size": b"", b"/eof-delimiter": b"1\r\nx",
                                      b"/eof-trailer": b"0\r\n", b"/eof-fixed": b"x"}[path]
                     assert raw.split(b"\r\n\r\n", 1)[1] == expected_tail, (path, raw)
-        assert once(request(a, b"/trickle"))[0] == 504, "response header trickle reset deadline"
-        assert once(request(a, method=b"TRACE"))[0] == 405
-        assert once(request(a, extra=b"Upgrade: websocket\r\n"))[0] == 501
-        assert once(b"OPTIONS * HTTP/1.1\r\nHost: proxy\r\n\r\n")[0] == 200
-        assert once(request(a, method=b"OPTIONS", extra=b"Max-Forwards: 0\r\n"))[0] == 200
+        require(once(request(a, b"/trickle"))[0] == 504, "response header trickle reset deadline")
+        require(once(request(a, method=b"TRACE"))[0] == 405)
+        require(once(request(a, extra=b"Upgrade: websocket\r\n"))[0] == 501)
+        require(once(b"OPTIONS * HTTP/1.1\r\nHost: proxy\r\n\r\n")[0] == 200)
+        require(once(request(a, method=b"OPTIONS", extra=b"Max-Forwards: 0\r\n"))[0] == 200)
         code, headers, _ = once(request(a, extra=b"Connection: X-Hop\r\nX-Hop: secret\r\nProxy-Authorization: secret\r\n"))
         assert code == 200
         upload = bytes(range(256)) * 4096  # 1 MiB, sixteen times the aggregate pending limit
@@ -388,16 +395,16 @@ def run():
             wire.sock.sendall(request(a, b"/expect10", b"POST", b"Content-Length: 3\r\nExpect: 100-continue\r\n", b"1.0") + b"abc")
             status, headers = wire.headers()
             assert status.startswith(b"HTTP/1.0 200 "), "R4 ignored expectation was rejected or generated Continue"
-            assert wire.body(headers) == hashlib.sha256(b"abc").hexdigest().encode()
-            assert wire.sock.recv(1) == b"", "R4 HTTP/1.0 did not close"
+            require(wire.body(headers) == hashlib.sha256(b"abc").hexdigest().encode())
+            require(wire.sock.recv(1) == b"", "R4 HTTP/1.0 did not close")
         for version in (b"1.0", b"1.1"):
-            assert once(request(a, extra=b"Expect: unsupported\r\n", version=version))[0] == 417
+            require(once(request(a, extra=b"Expect: unsupported\r\n", version=version))[0] == 417)
         wire = connect()
         with wire.sock:
             wire.sock.sendall(request(a, b"/upload", b"POST", b"Content-Length: " + str(len(upload)).encode() + b"\r\nExpect: 100-continue\r\n"))
-            assert wire.response()[0] == 100
+            require(wire.response()[0] == 100)
             wire.sock.sendall(upload)
-            assert wire.response()[2] == hashlib.sha256(upload).hexdigest().encode()
+            require(wire.response()[2] == hashlib.sha256(upload).hexdigest().encode())
         wire = connect()
         with wire.sock:
             wire.sock.sendall(request(a, b"/upload", b"POST", b"Transfer-Encoding: chunked\r\n"))
@@ -405,24 +412,24 @@ def run():
                 data = upload[offset:offset + 8192]
                 wire.sock.sendall(b"2000;x=y\r\n" + data + b"\r\n")
             wire.sock.sendall(b"0\r\nX-Checksum: yes\r\n\r\n")
-            assert wire.response()[2] == hashlib.sha256(upload).hexdigest().encode()
+            require(wire.response()[2] == hashlib.sha256(upload).hexdigest().encode())
         wire = connect()
         with wire.sock:
             wire.sock.sendall(request(a, b"/early", b"POST", b"Content-Length: 99999\r\nExpect: 100-continue\r\n"))
-            assert wire.response()[0] == 413
+            require(wire.response()[0] == 413)
         wire = connect()
         with wire.sock:
             wire.sock.sendall(request(a, b"/info"))
-            assert wire.response()[0] == 103 and wire.response()[0] == 200
+            require(wire.response()[0] == 103 and wire.response()[0] == 200)
         wire = connect()
         with wire.sock:
             before = len(b.requests)
             wire.sock.sendall(request(a, b"/slow") + request(b, b"/second"))
-            assert a.slow_started.wait(3)
+            require(a.slow_started.wait(3))
             assert len(b.requests) == before, "second request overtook slow response"
             a.slow_release.set()
-            assert wire.response()[2] == b"/slow"
-            assert wire.response()[2] == b"/second"
+            require(wire.response()[2] == b"/slow")
+            require(wire.response()[2] == b"/second")
         for size, path in ((10000, b"/slow"), (50000, b"/slow"), (50000, b"/slow-large")):
             a.slow_started.clear()
             a.slow_release.clear()
@@ -435,10 +442,10 @@ def run():
                                                      b"Content-Length: " + str(size).encode() + b"\r\n") + upload
                 assert len(pipeline) < 65536
                 wire.sock.sendall(pipeline)
-                assert a.slow_started.wait(3), "R1 origin did not receive first request"
+                require(a.slow_started.wait(3), "R1 origin did not receive first request")
                 assert len(a.requests) == before + 1, "R1 second request forwarded prematurely"
                 a.slow_release.set()
-                assert a.slow_sent.wait(3), "R1 origin did not send first response"
+                require(a.slow_sent.wait(3), "R1 origin did not send first response")
                 wire.sock.settimeout(3)  # Shorter than the 5s idle deadline.
                 first = wire.response()
                 second = wire.response()
@@ -453,13 +460,13 @@ def run():
                 data = ("CONNECT %s:%d HTTP/1.1\r\nHost: proxy\r\n\r\n" % (host, target.port)).encode()
                 wire.sock.sendall(data[:9])
                 wire.sock.sendall(data[9:] + b"early")
-                assert wire.response(head=True)[0] == 200
-                assert wire.exact(len(b"destination-firstearly")) == b"destination-firstearly"
+                require(wire.response(head=True)[0] == 200)
+                require(wire.exact(len(b"destination-firstearly")) == b"destination-firstearly")
                 binary = bytes(range(256)) * 100
                 wire.sock.sendall(binary)
-                assert wire.exact(len(binary)) == binary
+                require(wire.exact(len(binary)) == binary)
                 wire.sock.shutdown(socket.SHUT_WR)
-                assert wire.sock.recv(1) == b"", "current EOF closure contract"
+                require(wire.sock.recv(1) == b"", "current EOF closure contract")
         before = a.connections
         for credential in (None, b"Basic !!!", b"Basic " + base64.b64encode(b"disabled:pass")):
             extra = b"" if credential is None else b"Proxy-Authorization: " + credential + b"\r\n"
@@ -468,19 +475,19 @@ def run():
         assert a.connections == before, "auth refusal contacted destination"
         quota = b"Proxy-Authorization: Basic " + base64.b64encode(b"quota:pass") + b"\r\n"
         before = a.connections
-        assert once(request(a, extra=quota), 29081)[0] == 502
+        require(once(request(a, extra=quota), 29081)[0] == 502)
         # The 502 can arrive before the origin thread counts the admitted connection.
         a.wait_connections(before + 1)
         before = a.connections
-        assert once(request(a, extra=quota), 29081)[0] == 407
+        require(once(request(a, extra=quota), 29081)[0] == 407)
         assert a.connections == before, "quota rejection reconnected to destination"
         single = b"Proxy-Authorization: Basic " + base64.b64encode(b"single:pass") + b"\r\n"
         wire = connect(29081)
         with wire.sock:
             wire.sock.sendall(request(a, extra=single))
-            assert wire.response()[0] == 200
+            require(wire.response()[0] == 200)
             before = a.connections
-            assert once(request(a, extra=single), 29081)[0] == 502
+            require(once(request(a, extra=single), 29081)[0] == 502)
             assert a.connections == before, "connection admission bypassed UserController"
         deadline = time.monotonic() + 3
         while True:
@@ -502,34 +509,34 @@ def run():
             assert any(left == right for left, right in zip(identities[:5], identities[1:6])), identities
             assert identities[6] != identities[5], identities
             wire.sock.sendall(request(a))
-            assert wire.response()[0] == 407, "reuse skipped authentication"
+            require(wire.response()[0] == 407, "reuse skipped authentication")
         before = a.connections
         for extra in (b"Content-Length: 1\r\nContent-Length: 1\r\n", b"Content-Length: 1\r\nTransfer-Encoding: chunked\r\n"):
-            assert once(request(a, extra=extra))[0] == 400
+            require(once(request(a, extra=extra))[0] == 400)
         assert a.connections == before
-        assert once(request(a, extra=b"X-Large: " + b"a" * 32768 + b"\r\n"))[0] == 431
+        require(once(request(a, extra=b"X-Large: " + b"a" * 32768 + b"\r\n"))[0] == 431)
         wire = connect()
         with wire.sock:
             wire.sock.sendall(b"GET http://")
-            assert wire.response()[0] == 408
+            require(wire.response()[0] == 408)
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
             wire = connect()
             with wire.sock:
                 wire.sock.sendall((f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: a\r\n\r\n").encode())
-                assert wire.response(head=True)[0] == 200
-                assert not wire.buf and wire.sock.recv(1) == b"", "refused dial left data after CONNECT success"
+                require(wire.response(head=True)[0] == 200)
+                require(not wire.buf and wire.sock.recv(1) == b"", "refused dial left data after CONNECT success")
             # Requested transport is unavailable: only the configured Router branch can reach the sentinel.
             data = (f"GET http://127.0.0.1:{port}/routed HTTP/1.1\r\nHost: a\r\n\r\n").encode()
-            assert once(data, 29082)[2] == b"/routed"
+            require(once(data, 29082)[2] == b"/routed")
         assert sentinel.connections == sentinel_base + 1
         wire = connect(29084)
         with wire.sock:
             wire.sock.sendall(b"\x05\x01\x00")
-            assert wire.exact(2) == b"\x05\x00"
+            require(wire.exact(2) == b"\x05\x00")
         def parallel(_):
-            assert once(request(a))[2] == b"/a"
+            require(once(request(a))[2] == b"/a")
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             list(executor.map(parallel, range(32)))
         print("http_proxy: forwarding, framing, reuse, CONNECT, auth, routing, limits, and concurrency passed")
@@ -539,30 +546,30 @@ def run():
             held.append(incomplete)
             idle = connect()
             idle.sock.sendall(request(a))
-            assert idle.response()[0] == 200
+            require(idle.response()[0] == 200)
             held.append(idle)
             upload_wait = connect()
             upload_wait.sock.sendall(request(a, b"/upload", b"POST", b"Content-Length: 1000000\r\n") + b"x" * 1024)
             held.append(upload_wait)
             relay = connect()
             relay.sock.sendall((f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: a\r\n\r\n").encode())
-            assert relay.response(head=True)[0] == 200
-            assert relay.exact(len(b"destination-first")) == b"destination-first"
+            require(relay.response(head=True)[0] == 200)
+            require(relay.exact(len(b"destination-first")) == b"destination-first")
             held.append(relay)
             local_idle = connect(29085)
             local_idle.sock.sendall(request(a, extra=local_auth(b"alice:one")))
-            assert local_idle.response()[0] == 200
+            require(local_idle.response()[0] == 200)
             held.append(local_idle)
             local_relay = connect(29085)
             local_relay.sock.sendall((f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: a\r\n").encode() +
                                      local_auth(b"bob:two") + b"\r\n")
-            assert local_relay.response(head=True)[0] == 200
-            assert local_relay.exact(len(b"destination-first")) == b"destination-first"
+            require(local_relay.response(head=True)[0] == 200)
+            require(local_relay.exact(len(b"destination-first")) == b"destination-first")
             held.append(local_relay)
             raw_pending = connect(29086)
             raw_pending.sock.sendall(request(a))
-            assert raw_pending.exact(len(b"destination-first")) == b"destination-first"
-            assert raw_pending.exact(len(request(a))) == request(a)
+            require(raw_pending.exact(len(b"destination-first")) == b"destination-first")
+            require(raw_pending.exact(len(request(a))) == request(a))
             held.append(raw_pending)
             Path("stop-probe-ready").touch()
             deadline = time.monotonic() + 30
@@ -571,7 +578,7 @@ def run():
                 time.sleep(.02)
             for pending in held:
                 try:
-                    assert pending.sock.recv(1) == b"", "runtime retained a live connection after stop"
+                    require(pending.sock.recv(1) == b"", "runtime retained a live connection after stop")
                 except (ConnectionResetError, ConnectionAbortedError):
                     pass
             print("http_proxy: native stop closed incomplete headers, idle child, upload, and CONNECT")
@@ -587,8 +594,8 @@ if __name__ == "__main__":
         origin = Origin()
         try:
             for pair in (b"alice:replace-alice-password", b"bob:replace-bob-password"):
-                assert once(request(origin, extra=local_auth(pair)), 8080)[2] == b"/a"
-            assert once(request(origin), 8080)[0] == 407
+                require(once(request(origin, extra=local_auth(pair)), 8080)[2] == b"/a")
+            require(once(request(origin), 8080)[0] == 407)
             print("http_proxy: L1/L6 standalone local-users example passed without account services or database")
         finally:
             origin.close()

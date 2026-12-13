@@ -1,14 +1,8 @@
 /*
- * Covers: users index; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: users index.
  * Cases: testPasswordHitSingleHash, testPasswordMissSingleHash, testExactVerificationDerivesNoHash,
  * testCollisionFailsClosed, testNameIndex, testPointerIndexAndRemoval, testAllowedIpIndex,
  * testValidationAtScaleAndCorruption; the driver lists the remaining cases
- * Checks: Assertion labels include: stored user vanished before naming; password hit returned NULL;
- * password hit returned the wrong user; password hit
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.users_index_unit
  * Organization: Lookup, mutation, removal and copy check the users table indexes through
  * allocation counting and crypto seams. Invalid updates and crypto failures retain transactional checks.

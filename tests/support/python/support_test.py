@@ -18,9 +18,12 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wwtest.config import STARTED_MARKER
+from wwtest.linux_commands import require_private_network
 from wwtest.process import Process, close_on_error, run_logged
 from wwtest.run_directory import RunDirectory
 from wwtest.sockets import exact
+from wwtest.startup import check_startup
 from wwtest.trace import successful_calls
 
 
@@ -162,6 +165,41 @@ class Helpers(unittest.TestCase):
                     raise error
             self.assertIs(caught.exception, error)
             self.assertEqual((root / "result.txt").read_text(), "failed\n")
+
+    def test_optimized_python_rejected_before_setup(self):
+        result = subprocess.run([sys.executable, "-B", "-O", "-c", "import wwtest"],
+                                cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PYTHONOPTIMIZE", result.stderr)
+
+    def test_private_network_requires_namespace_change(self):
+        marker = "WATERWALL_TEST_PARENT_NETNS"
+        with patch.dict(os.environ):
+            os.environ.pop(marker, None)
+            with self.assertRaises(RuntimeError):
+                require_private_network()
+            os.environ[marker] = os.readlink("/proc/self/ns/net")
+            with self.assertRaises(RuntimeError):
+                require_private_network()
+
+    def test_constructor_verdict(self):
+        def check(script, error=None):
+            with RunDirectory("constructor-", parent=self.root) as root:
+                check_startup([sys.executable, "-u", "-c", script], root, "fixture",
+                              timeout=3, shutdown_timeout=3, error=error)
+
+        marker = f"print({STARTED_MARKER!r})\n"
+        check("import signal, sys\nsignal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))\n"
+              + marker + "signal.pause()")
+        reject = "print('invalid field')\n"
+        check(reject + "raise SystemExit(1)", "invalid field")
+        for script in (reject, reject + "raise SystemExit(17)",
+                       reject + "import signal\nsignal.raise_signal(signal.SIGTERM)",
+                       reject + marker + "raise SystemExit(1)", "raise SystemExit(1)"):
+            with self.subTest(script=script), self.assertRaises(AssertionError):
+                check(script, "invalid field")
+        with self.assertRaises(AssertionError):
+            check(marker + "raise SystemExit(55)")
 
     def test_startup_exit_and_log_capture(self):
         run = RunDirectory("startup-", parent=self.root)

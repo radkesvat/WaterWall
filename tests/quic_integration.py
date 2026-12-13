@@ -19,7 +19,6 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import re
 import select
 import shutil
 import signal
@@ -31,10 +30,12 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
 from wwtest.sockets import configure_listener, connect_when_ready, exact
+from wwtest.speedtest import client_summary
 
 
 TESTS = Path(__file__).resolve().parent
@@ -62,7 +63,7 @@ def write_inputs(root, nodes, *, workers=1):
 
 def orderly_stop(process):
     process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "QUIC runtime shutdown failed"
+    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "QUIC runtime shutdown failed")
 
 
 class DatagramRelay:
@@ -292,22 +293,22 @@ def roundtrip(binary, mode):
                     with backend.accept()[0] as connection:
                         connection.settimeout(15)
                         connection.sendall(greeting)
-                        assert exact(connection, len(upload)) == upload, "QUIC upload changed byte order"
+                        require(exact(connection, len(upload)) == upload, "QUIC upload changed byte order")
                         # Split application writes as well as QUIC's independent packetization.
                         for offset in range(0, len(download), 8191):
                             connection.sendall(download[offset:offset + 8191])
                         # Every byte is received before Finish. Runtime owner
                         # drain closes this socket even if a final QUIC packet
                         # is lost or local Finish retires its borrowed carrier.
-                        assert connection.recv(1) == b"", "application emitted trailing bytes"
+                        require(connection.recv(1) == b"", "application emitted trailing bytes")
 
                 with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                     client.settimeout(15)
                     task = executor.submit(peer)
-                    assert exact(client, len(greeting)) == greeting, "server-first data or opening marker changed"
+                    require(exact(client, len(greeting)) == greeting, "server-first data or opening marker changed")
                     for offset in range(0, len(upload), 10007):
                         client.sendall(upload[offset:offset + 10007])
-                    assert exact(client, len(download)) == download, "QUIC download changed byte order"
+                    require(exact(client, len(download)) == download, "QUIC download changed byte order")
                     if isinstance(relay, StreamRelay):
                         relay.transfer_complete.set()
                     elif isinstance(relay, DatagramRelay):
@@ -337,15 +338,16 @@ def service_close(binary, mode):
                     def service():
                         with backend.accept()[0] as connection:
                             connection.settimeout(15)
-                            assert exact(connection, 7) == b"request", "QUIC changed the request"
+                            require(exact(connection, 7) == b"request", "QUIC changed the request")
                             connection.sendall(response)
 
                     with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                         client.settimeout(15)
                         task = executor.submit(service)
                         client.sendall(b"request")
-                        assert exact(client, len(response), max_chunk=1 << 20) == response, "QUIC changed the response"
-                        assert client.recv(1) == b"", "missing EOF after the response"
+                        require(exact(client, len(response), max_chunk=1 << 20) == response,
+                                "QUIC changed the response")
+                        require(client.recv(1) == b"", "missing EOF after the response")
                         task.result(timeout=20)
                 orderly_stop(process)
     print(f"QUIC service close {mode}: every byte and then EOF passed")
@@ -365,9 +367,9 @@ def upload_close(binary, mode):
                     def service():
                         with backend.accept()[0] as connection:
                             connection.settimeout(15)
-                            assert exact(connection, len(upload), max_chunk=1 << 20) == upload, \
-                                "QUIC lost or changed bytes after application close"
-                            assert connection.recv(1) == b"", "missing backend EOF after upload"
+                            require(exact(connection, len(upload), max_chunk=1 << 20) == upload,
+                                    "QUIC lost or changed bytes after application close")
+                            require(connection.recv(1) == b"", "missing backend EOF after upload")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                         task = executor.submit(service)
@@ -396,15 +398,15 @@ def server_first_close(binary, mode):
                     client.settimeout(15)
                     with backend.accept()[0] as connection:
                         connection.settimeout(15)
-                        assert relay.first_reply.wait(10), "server did not start its handshake"
+                        require(relay.first_reply.wait(10), "server did not start its handshake")
                         connection.sendall(greeting)
                     # No server handshake flight has reached the client yet. The
                     # backend has already sent and closed without any client bytes.
                     gate.set()
                     if isinstance(relay, StreamRelay):
                         relay.transfer_complete.set()
-                    assert exact(client, len(greeting)) == greeting, "pre-ready service response was lost"
-                    assert client.recv(1) == b"", "missing EOF after pre-ready service close"
+                    require(exact(client, len(greeting)) == greeting, "pre-ready service response was lost")
+                    require(client.recv(1) == b"", "missing EOF after pre-ready service close")
                 if isinstance(relay, DatagramRelay):
                     relay.stop_forwarding()
                 orderly_stop(process)
@@ -423,9 +425,9 @@ def direct(binary):
     with RunDirectory("waterwall-quic-direct-") as root:
         write_inputs(root, nodes, workers=2)
         with Process([binary], cwd=root, log_path=root / "stdout.log") as process:
-            assert process.wait(timeout=30) == 0, "direct QUIC test runtime failed"
-            assert "TesterClient: all 2 worker lines completed successfully" in (root / "stdout.log").read_text(), \
-                "direct QUIC chain did not complete both worker lines"
+            require(process.wait(timeout=30) == 0, "direct QUIC test runtime failed")
+            require("TesterClient: all 2 worker lines completed successfully" in (root / "stdout.log").read_text(),
+                    "direct QUIC chain did not complete both worker lines")
     print("QUIC direct: production transforms, verified binary streams and two workers passed")
 
 
@@ -458,7 +460,7 @@ def shutdown(binary):
                     # Shutdown may close either socket before reading its pending bytes,
                     # which legitimately produces a TCP reset instead of EOF.
                     with contextlib.suppress(ConnectionResetError):
-                        assert client.recv(1) == b"", "application owner survived runtime shutdown"
+                        require(client.recv(1) == b"", "application owner survived runtime shutdown")
                     with contextlib.suppress(ConnectionResetError):
                         while carrier.recv(65535):
                             pass
@@ -486,7 +488,7 @@ def failures(binary):
                     with client_socket:
                         client_socket.settimeout(3)
                         client_socket.sendall(b"application must wait for authenticated readiness")
-                        assert client_socket.recv(1) == b"", f"{mismatch}: failed peer exposed application data"
+                        require(client_socket.recv(1) == b"", f"{mismatch}: failed peer exposed application data")
                     orderly_stop(process)
     print("QUIC ALPN, hostname and trust mismatches close within finite deadline")
 
@@ -498,15 +500,11 @@ def speed(binary):
     with RunDirectory("waterwall-quic-vless-speed-") as root:
         write_inputs(root, config["nodes"], workers=1)
         with Process([binary], cwd=root, log_path=root / "stdout.log") as process:
-            assert process.wait(timeout=40) == 0, "VLESS/QUIC verified speed workload failed"
+            require(process.wait(timeout=40) == 0, "VLESS/QUIC verified speed workload failed")
             output = (root / "stdout.log").read_text(errors="replace")
-            reports = re.findall(r"SpeedTestClient: json-summary (\{[^\r\n]+\})", output)
-            assert len(reports) == 1, "missing or duplicate aggregate SpeedTestClient report"
-            report = json.loads(reports[0])
-            assert report["success"] and report["verification_enabled"]
-            assert report["failed"] == report["validation_errors"] == report["lost_packets"] == 0
-            assert report["streams"] == settings["connection-count"]
-            assert report["sent_bytes"] > 0 and report["received_bytes"] > 0
+            report = client_summary(output, settings)
+            if not report["verification_enabled"] or not report["sent_bytes"] or not report["received_bytes"]:
+                raise AssertionError("QUIC speed workload must verify traffic in both directions")
             seconds = settings["duration-ms"] / 1000
             result = {**report, "duration_ms": settings["duration-ms"],
                       "upload_mbps": report["sent_bytes"] * 8 / seconds / 1_000_000,

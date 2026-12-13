@@ -1,13 +1,7 @@
 /*
  * Covers: packetcounter protocol settings; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: checkValid, checkInvalid, checkReport
- * Checks: Assertion labels include: valid protocol selection was rejected; wrong number of selected
- * protocols; selected protocol order changed; selected protocol slot is wrong
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packetcounter_protocol_settings_unit
  */
 #include "PacketCounter/interface.h"

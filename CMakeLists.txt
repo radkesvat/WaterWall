@@ -1617,7 +1617,22 @@ if(BUILD_TESTING AND WW_BUILD_UNIT_TESTS)
 endif()
 
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
-  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PRIVATE WATERWALL_SYSTEM_LOAD_TEST_HOOKS=1)
+  option(WW_BUILD_LOAD_TESTS "Build forced-load WireGuard tests with a separate application" ON)
+  if(WW_BUILD_LOAD_TESTS AND TARGET WireGuardServer AND TARGET WireGuardClient)
+    # Reuse the configured application inputs, including the startup guard and
+    # enabled tunnels. Never compile the test override into the release product
+    # or the application embedded in a packed launcher.
+    get_target_property(load_sources ${WATERWALL_APPLICATION_TARGET} SOURCES)
+    add_executable(WaterwallLoadTest EXCLUDE_FROM_ALL ${load_sources})
+    foreach(property IN ITEMS COMPILE_DEFINITIONS INCLUDE_DIRECTORIES LINK_DIRECTORIES
+                              LINK_LIBRARIES LINK_OPTIONS LINKER_LANGUAGE POSITION_INDEPENDENT_CODE)
+      get_property(value TARGET ${WATERWALL_APPLICATION_TARGET} PROPERTY ${property})
+      if(DEFINED value)
+        set_property(TARGET WaterwallLoadTest PROPERTY ${property} "${value}")
+      endif()
+    endforeach()
+    target_compile_definitions(WaterwallLoadTest PRIVATE WATERWALL_SYSTEM_LOAD_TEST_HOOKS=1)
+  endif()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tests)
 elseif(BUILD_TESTING)
   # The tests/ subtree above is Linux-only, but neither tunnel hard-abort test

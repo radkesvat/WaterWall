@@ -1,17 +1,10 @@
 /*
  * Covers: httpserver reentrant finish; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: Reentrant final writes, deferred carrier close/reset, later DATA and queued DATA after service Finish;
  * graceful GOAWAY on the accepted stream, fixed drain deadlines, timer refusal and quiesced cleanup; service context
  * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement;
  * constructor callback registration, immutable callback tables and HTTP/2 DATA admission during a credit stall.
- * Checks: Assertion labels include: HttpServer sent payload after the previous direction finished;
- * HttpServer emitted a callback after re-entrant Finish; HttpServer did not stop after the first
- * payload; HttpServer did not use the forced first chunk
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpserver_reentrant_finish_unit
  */
 /*

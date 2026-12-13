@@ -1,18 +1,11 @@
 /*
  * Covers: disturber packet lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseUpstreamFinishSuppressesScheduledDelayedPayload, caseDownstreamFinishSettlesHeldPayload,
  * caseUpstreamFinishSuppressesQueuedDownstreamReflection,
  * caseDownstreamFinishSuppressesQueuedUpstreamReflection, caseWorkerStopSettlesPacketStateOnOwnerWorker,
  * caseWorkerStopAllowsFinalizedStreamOnlySlot, caseValidNormalLineInPacketChainKeepsNormalFinishRole,
  * caseFinalizedPacketGeometryAborts; the driver lists the remaining cases
- * Checks: Assertion labels include: the delayed payload ran inline instead of being scheduled; the
- * scheduled payload did not retain the packet line; the delayed payload did not arm its owner-worker
- * timer; upstream packet Finish was not forwarded toward next
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.disturber_packet_lifecycle_unit
  */
 /*

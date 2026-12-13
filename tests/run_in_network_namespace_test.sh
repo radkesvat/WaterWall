@@ -18,11 +18,57 @@ fi
 
 wrapper_script=$(realpath "$1")
 python_bin=$(realpath "$2")
+ww_test_require_python_assertions "$python_bin"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "Skipping network namespace test on non-Linux platform."
   exit 77
 fi
+
+tmp_dir=$(mktemp -d)
+echo "Run artifacts: $tmp_dir" >&2
+trap 'status=$?; ww_test_finish_directory "$tmp_dir" "$status"; exit "$status"' EXIT
+
+# An ineffective unshare and direct calls outside the private namespace must
+# fail before even attempting network setup or cleanup. Never use real tools.
+tests_dir=$(dirname "$wrapper_script")
+mkdir "$tmp_dir/bin"
+cat >"$tmp_dir/bin/ip" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$NETWORK_COMMANDS"
+exit 1
+STUB
+cat >"$tmp_dir/bin/unshare" <<'STUB'
+#!/usr/bin/env bash
+while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+shift
+exec "$@"
+STUB
+chmod +x "$tmp_dir/bin/"*
+expect_refused() {
+  local status=0
+  "$@" >"$tmp_dir/refusal.log" 2>&1 || status=$?
+  if [[ $status != 1 || -e $NETWORK_COMMANDS ]]; then
+    echo "FAIL: expected namespace refusal before network changes for $*" >&2
+    exit 1
+  fi
+}
+parent_network_namespace=$(readlink /proc/self/ns/net)
+(
+  export PATH="$tmp_dir/bin:$PATH" NETWORK_COMMANDS="$tmp_dir/network-commands"
+  export WATERWALL_IP="$tmp_dir/bin/ip" WATERWALL_UNSHARE="$tmp_dir/bin/unshare"
+  expect_refused "$wrapper_script" /bin/true
+  export WATERWALL_IPTABLES_NETNS_INNER=1 WATERWALL_REAL_IPTABLES="$WATERWALL_IP" WATERWALL_REAL_IP6TABLES="$WATERWALL_IP"
+  for marker in "" "$parent_network_namespace"; do
+    unset WATERWALL_TEST_PARENT_NETNS
+    if [[ -n "$marker" ]]; then export WATERWALL_TEST_PARENT_NETNS=$marker; fi
+    expect_refused bash "$tests_dir/run_waterwall_privileged_probe_case.sh" \
+      /bin/true "$tests_dir/cases/tundevice_write_mtu" 1 "$python_bin"
+    expect_refused bash "$tests_dir/cases/tundevice_gso_live/run.sh" \
+      /bin/true "$tests_dir/cases/tundevice_gso_live" "$python_bin"
+    expect_refused bash "$tests_dir/run_iptables_crash_recovery_test.sh" /bin/true "$python_bin"
+  done
+)
 
 # 1. Reject empty command with exit status 2
 set +e
@@ -48,7 +94,6 @@ done
 
 # The wrapper publishes its caller's namespace without inspecting host PID 1.
 # A stale marker from an outer wrapper must not bypass the isolation check.
-parent_network_namespace=$(readlink /proc/self/ns/net)
 WATERWALL_TEST_PARENT_NETNS=stale "$wrapper_script" "$python_bin" -c '
 import os, sys
 assert os.environ["WATERWALL_TEST_PARENT_NETNS"] == sys.argv[1]
@@ -97,7 +142,8 @@ c4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 c4.connect(("127.0.0.1", port4))
 conn4, _ = s4.accept()
 c4.sendall(b"ping4")
-assert conn4.recv(5) == b"ping4"
+received4 = conn4.recv(5)
+assert received4 == b"ping4"
 c4.close()
 conn4.close()
 s4.close()
@@ -112,7 +158,8 @@ try:
     c6.connect(("::1", port6))
     conn6, _ = s6.accept()
     c6.sendall(b"ping6")
-    assert conn6.recv(5) == b"ping6"
+    received6 = conn6.recv(5)
+    assert received6 == b"ping6"
     c6.close()
     conn6.close()
     s6.close()
@@ -122,11 +169,6 @@ except OSError:
 
 # 6. Two concurrent wrappers can bind the same fixed port without collision
 test_port=47891
-tmp_dir=$(mktemp -d)
-echo "Run artifacts: $tmp_dir" >&2
-
-trap 'status=$?; ww_test_finish_directory "$tmp_dir" "$status"; exit "$status"' EXIT
-
 ready1="$tmp_dir/ready1"
 ready2="$tmp_dir/ready2"
 done1="$tmp_dir/done1"

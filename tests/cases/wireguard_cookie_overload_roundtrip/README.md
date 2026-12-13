@@ -6,6 +6,8 @@ Exercises real handshakes and bidirectional inner packets over loopback:
 The server learns the authenticated client endpoint. The client carrier has no
 fabricated source metadata. Run through the registered namespace test harness.
 
+Build the test-only `WaterwallLoadTest` target for
+`waterwall.wireguard_cookie_overload_roundtrip` and both source-port variants.
 The recording relay verifies that fresh handshake messages carry a cookie MAC.
 The initiator retries on its ordinary timer, and the responder uses
 its cookie when answering a new initiation. The `wireguard_cookie_source_port_1`

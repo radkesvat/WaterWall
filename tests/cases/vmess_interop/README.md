@@ -10,7 +10,7 @@ references before entering namespaces:
 
 ```sh
 cmake --build --preset linux --target waterwall_vmess_reference
-ctest --preset linux -R '^waterwall\.vmess_' --output-on-failure
+ctest --preset linux -R '^waterwall\.vmess_' --output-on-failure --no-tests=error
 ```
 
 `tests/provision_vmess_reference.py` supports native Linux x86_64 and aarch64 and
@@ -69,9 +69,9 @@ The maximum usable payload depends on direction, framing profile and endpoint
 implementation, and is separate from TCP stream transfer size.
 
 Run these positive and negative size checks with
-`ctest --preset linux --output-on-failure -R 'udp_size_(8k|limit)$'`.
+`ctest --preset linux --output-on-failure --no-tests=error -R 'udp_size_(8k|limit)$'`.
 
-See [Developer Guide Part 6](../../../WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx#vmess-independent-client-coverage)
+See [VMess independent-client coverage](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/reference/specialized-validation.mdx#vmess-independent-client-coverage)
 for the peer matrix, focused Debug/Release and sanitizer commands, and dependency
 closure checks. Tests require Linux namespaces (`unshare`, `ip`), Python 3,
 WaterWall and the pinned references. Exact bytes, datagram boundaries, protected

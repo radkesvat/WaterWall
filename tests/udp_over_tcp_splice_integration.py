@@ -19,6 +19,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -95,7 +96,7 @@ def run(binary, enabled):
                             f"UDP download boundary/content changed at {index}"
                     future.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean UdpOverTcp shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean UdpOverTcp shutdown")
                 calls = list(successful_calls((root / "splice.log").read_text()))
                 if enabled:
                     inputs = set()

@@ -38,8 +38,10 @@ def main():
                 actual, peer = receiver.recvfrom(65535)
             except socket.timeout as error:
                 raise AssertionError(f"TUN failed to inject a {size + 28}-byte IP packet") from error
-            assert actual == expected, f"TUN changed a {size + 28}-byte IP packet"
-            assert peer == ("10.253.83.2", sender.getsockname()[1]), "unexpected rewritten peer"
+            if actual != expected:
+                raise AssertionError(f"TUN changed a {size + 28}-byte IP packet")
+            if peer != ("10.253.83.2", sender.getsockname()[1]):
+                raise AssertionError("unexpected rewritten peer")
     print("TUN MTU 1200: delivered IP sizes 1200, 1201, 1500, 65535 and 29")
 
 

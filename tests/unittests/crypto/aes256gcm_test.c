@@ -3,16 +3,9 @@
  * data, wrong-key failure, wrong-associated-data failure, and tampered-ciphertext failure. If the
  * selected crypto backend or CPU does not expose AES256-GCM, the test exits successfully after reporting
  * that the AES-specific cases were skipped.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: test_known_answer, test_encryption_decryption, test_encryption_decryption_empty_ad,
  * test_decryption_failure_wrong_key, test_decryption_failure_wrong_ad,
  * test_decryption_failure_tampered_ciphertext
- * Checks: Assertion labels include: AES-256-GCM known-answer encryption failed; AES-256-GCM known-answer
- * ciphertext/tag mismatch; AES-256-GCM known-answer decryption failed; AES-256-GCM known-answer
- * plaintext mismatch
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.aes256gcm_unit
  */
 #include "wcrypto.h"

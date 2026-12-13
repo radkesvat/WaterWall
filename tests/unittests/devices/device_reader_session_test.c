@@ -1,18 +1,10 @@
 /*
- * Covers: device reader session; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: device reader session.
  * Cases: testQueuedCleanupOutlivesDeviceReference, testClosedAndStaleDeliveriesAreDropped,
  * testSingleAndBatchedMessagesRoundTrip, testFailedPostBalancesReference,
  * testTrackedSingletonSettlement, testOversizedBatchIsRejectedAndRecycled,
  * testEndWaitsForEnteredDelivery, testTrackedEnvelopeStaleAfterReopenIsRejected; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: captured-message queue overflow; reader session was destroyed with
- * output packet reservations; ordinary packet overtook unfinished worker work; prepared output did not
- * reach its selected event worker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.device_reader_session_unit
  * Organization: Queued delivery, output budgets and worker continuations share one session-generation
  * fixture and buffer/refcount oracle. Stale delivery and cancellation are transitions of that session.

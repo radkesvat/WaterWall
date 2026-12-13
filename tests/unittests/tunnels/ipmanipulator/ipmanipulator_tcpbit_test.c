@@ -1,17 +1,10 @@
 /*
  * Covers: Verifies `IpManipulator` TCP-bit rewriting handles the full TCP flags byte, including
  * downstream CWR/ECE handling and carried original flag restore.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testTunnelState, testDownstreamCanClearCwr, testDownstreamCanCopyPacketCwr,
  * testPreservedBitflagsCanClearCwrEceOnRestore, testPreservedBitflagsAppend,
  * testSimpleTcpFlagPreExistingFlagPreserved, testPreserveRejectsForgedIpv4TotalLength,
  * testPreservedBitflagsRoundTrip; the driver lists the remaining cases
- * Checks: Assertion labels include: packet was unexpectedly dropped; downstream CWR action did not clear
- * CWR; downstream simple CWR change modified recalculate_checksum flag; downstream CWR cleared packet
- * mismatch with oracle
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_tcpbit_unit
  */
 #include "IpManipulator/structure.h"

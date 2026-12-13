@@ -1,15 +1,8 @@
 /*
- * Covers: tun linux offload; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: tun linux offload.
  * Cases: testOrdinary, testGenericChecksum, testOrdinaryIpv6, testMultiAndOneSegment,
  * testSourceRouteAndPartialSeed, testZeroTcpChecksum, testDetachedCompletion, testLargeExpansion; the
  * driver lists the remaining cases
- * Checks: Assertion labels include: incorrect IPv4 checksum; incorrect TCP checksum; unaligned test
- * options; oversized test options
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_linux_offload_unit
  */
 #include "devices/tun/tun_linux_gso_write.h"

@@ -28,6 +28,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.sockets import configure_listener, connect_when_ready
 
@@ -93,12 +94,12 @@ def run(binary, enabled, server_closes=False, paths="shared"):
                 def peer():
                     with backend.accept()[0] as conn:
                         conn.settimeout(15)
-                        assert exact(conn, 5) == b"first"
+                        require(exact(conn, 5) == b"first")
                         conn.sendall(b"ready")
-                        assert exact(conn, len(data)) == data
+                        require(exact(conn, len(data)) == data)
                         conn.sendall(data[::-1])
                         if not server_closes:
-                            assert conn.recv(1) == b""
+                            require(conn.recv(1) == b"")
 
                 # Close the client before joining the peer if a check fails;
                 # the existing socket deadlines bound any unfinished exchange.
@@ -106,18 +107,18 @@ def run(binary, enabled, server_closes=False, paths="shared"):
                     client.settimeout(15)
                     task = executor.submit(peer)
                     client.sendall(b"first")
-                    assert exact(client, 5) == b"ready"
+                    require(exact(client, 5) == b"ready")
                     if not server_closes:
                         boundary = len((root / "splice.log").read_text())
                     client.sendall(data)
-                    assert exact(client, len(data)) == data[::-1]
+                    require(exact(client, len(data)) == data[::-1])
                     if server_closes:
-                        assert client.recv(1) == b"", "server response did not end with EOF"
+                        require(client.recv(1) == b"", "server response did not end with EOF")
                     else:
                         client.shutdown(socket.SHUT_RDWR)
                     task.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM)
                 if server_closes:
                     return
                 calls = list(successful_calls((root / "splice.log").read_text()[boundary:]))
@@ -156,8 +157,8 @@ def run_upload_close(binary, enabled, workers, expiry):
 
                 def check_service(conn, expected):
                     conn.settimeout(10)
-                    assert exact(conn, len(expected)) == expected, "service received incorrect upload bytes"
-                    assert conn.recv(1) == b"", "service received extra bytes or no EOF after the upload"
+                    require(exact(conn, len(expected)) == expected, "service received incorrect upload bytes")
+                    require(conn.recv(1) == b"", "service received extra bytes or no EOF after the upload")
 
                 pair_id = bytes(range(16))
                 # Consecutive carrier accepts put the detached upload and later download on
@@ -165,7 +166,7 @@ def run_upload_close(binary, enabled, workers, expiry):
                 with connect() as upload:
                     upload.sendall(b"\x7f" + pair_id + body)
                     upload.shutdown(socket.SHUT_WR)
-                    assert upload.recv(1) == b"", "server did not retire the finished upload socket"
+                    require(upload.recv(1) == b"", "server did not retire the finished upload socket")
 
                 if expiry:
                     deadline = time.monotonic() + 35
@@ -179,7 +180,7 @@ def run_upload_close(binary, enabled, workers, expiry):
                         replacement = body[::-1]
                         upload.sendall(b"\x7f" + pair_id + replacement)
                         upload.shutdown(socket.SHUT_WR)
-                        assert upload.recv(1) == b"", "expired ID retained an upload claim"
+                        require(upload.recv(1) == b"", "expired ID retained an upload claim")
                 else:
                     replacement = body
 
@@ -187,7 +188,7 @@ def run_upload_close(binary, enabled, workers, expiry):
                     download.sendall(b"\x80" + pair_id)
                     with backend.accept()[0] as conn:
                         check_service(conn, replacement)
-                    assert download.recv(1) == b"", "download stayed live after service completion"
+                    require(download.recv(1) == b"", "download stayed live after service completion")
 
                 if not expiry:
                     pair_id = bytes(reversed(pair_id))
@@ -198,7 +199,7 @@ def run_upload_close(binary, enabled, workers, expiry):
                         # The duplicate claim's EOF establishes that one download Intro is
                         # already registered, independent of which socket the worker read first.
                         rejected, _, _ = select.select(downloads, [], [], 5)
-                        assert len(rejected) == 1 and rejected[0].recv(1) == b"", "download claim was not exclusive"
+                        require(len(rejected) == 1 and rejected[0].recv(1) == b"", "download claim was not exclusive")
                         download = next(candidate for candidate in downloads if candidate is not rejected[0])
                         upload = sockets.enter_context(connect())
                         upload.sendall(b"\x7f" + pair_id)
@@ -206,10 +207,10 @@ def run_upload_close(binary, enabled, workers, expiry):
                             upload.sendall(body)
                             upload.shutdown(socket.SHUT_WR)
                             check_service(conn, body)
-                        assert download.recv(1) == b"", "download stayed live after delayed upload completion"
+                        require(download.recv(1) == b"", "download stayed live after delayed upload completion")
 
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM)
 
 
 def run_delayed_upload(binary, enabled):
@@ -256,24 +257,24 @@ def run_delayed_upload(binary, enabled):
             server_download.sendall(exact(client_download, 17))
             server_upload.sendall(exact(client_upload, 18))
             service = accept(backend)
-            assert exact(service, 1) == b"A"
+            require(exact(service, 1) == b"A")
 
             body = bytes(range(256)) * 256
             app.sendall(body)
             app.shutdown(socket.SHUT_WR)
             held = exact(client_upload, len(body))
-            assert held == body and client_upload.recv(1) == b"", "client upload did not finish after its full body"
+            require(held == body and client_upload.recv(1) == b"", "client upload did not finish after its full body")
             # Upload has demonstrably closed on the client. Withhold its data and EOF from the
             # server. An early download close here can reach the server ahead of those bytes.
-            assert not select.select([client_download], [], [], 0.25)[0], "client closed download ahead of upload"
+            require(not select.select([client_download], [], [], 0.25)[0], "client closed download ahead of upload")
             server_upload.sendall(held)
             server_upload.shutdown(socket.SHUT_WR)
-            assert exact(service, len(body)) == body and service.recv(1) == b"", "delayed upload lost bytes or EOF"
-            assert server_download.recv(1) == b"", "server download did not settle after the upload reached service"
+            require(exact(service, len(body)) == body and service.recv(1) == b"", "delayed upload lost bytes or EOF")
+            require(server_download.recv(1) == b"", "server download did not settle after the upload reached service")
             client_download.shutdown(socket.SHUT_WR)
-            assert client_download.recv(1) == b"", "client download stayed open after remote completion"
+            require(client_download.recv(1) == b"", "client download stayed open after remote completion")
             process.send_signal(signal.SIGTERM)
-            assert process.wait(timeout=10) == 128 + signal.SIGTERM
+            require(process.wait(timeout=10) == 128 + signal.SIGTERM)
 
 
 def interrupted(signum, _frame):

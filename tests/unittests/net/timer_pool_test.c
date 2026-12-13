@@ -1,12 +1,6 @@
 /*
- * Covers: timer pool; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: timer pool.
  * Cases: testReuseAndMasterTransfer, testAllocationFailureIsFatal, testDeferredReclamation
- * Checks: Assertion labels include: an unexpired or cancelled timer ran; timer installation failed; timer
- * lost its pool provenance; pool construction failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.timer_pool_unit
  */
 #include "ev_memory.h"

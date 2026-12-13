@@ -1,16 +1,9 @@
 /*
  * Covers: connectiontopackets schedule rejection; the explicit inputs, callbacks and expected results
  * below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
  * caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
  * caseTerminalPayloadReentry, caseStopOrdering
- * Checks: Assertion labels include: test engine entry refused; ConnectionToPackets read PCB statistics
- * without the owner engine; lwIP did not publish TCP PCB pool statistics; ConnectionToPackets submitted
- * an unexpected no-buffer task
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.connectiontopackets_schedule_rejection_unit
  */
 /* Real CTP owner-engine callbacks reconcile refused scheduled work without

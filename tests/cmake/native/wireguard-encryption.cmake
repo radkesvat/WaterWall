@@ -2,7 +2,6 @@
 if(TARGET WireGuardCommon)
   waterwall_add_native_executable(wireguard_transport_buffer_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/wireguard/wireguard_transport_buffer_test.c)
   target_link_libraries(wireguard_transport_buffer_test PRIVATE WireGuardCommon ww)
-  add_dependencies(waterwall_unit_tests wireguard_transport_buffer_test)
   add_waterwall_unit_test(waterwall.wireguard_transport_buffer_unit wireguard_transport_buffer_test "unit;tunnels;wireguard;transport;buffer;security")
 endif()
 
@@ -17,14 +16,13 @@ if(LINUX AND TARGET WireGuardServer)
     "-Wl,--wrap=bufferpoolGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
-  add_dependencies(waterwall_unit_tests wireguard_server_endpoint_test)
   add_waterwall_unit_test(waterwall.wireguard_server_endpoint_unit wireguard_server_endpoint_test
     "unit;tunnels;wireguard;endpoint;security")
 endif()
 if(LINUX AND TARGET WireGuardCommon)
   waterwall_add_native_executable(wireguard_crypto_failure_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/wireguard_crypto_failure_test.c
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/WireGuardCommon/src/wireguard.c)
-  target_link_libraries(wireguard_crypto_failure_test PRIVATE ww_test_support WireGuardCommon)
+  target_link_libraries(wireguard_crypto_failure_test PRIVATE WireGuardCommon)
   target_include_directories(wireguard_crypto_failure_test PRIVATE
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/WireGuardCommon/include
   )
@@ -40,8 +38,6 @@ if(LINUX AND TARGET WireGuardCommon)
     "-Wl,--wrap=wCryptoChaCha20Poly1305Encrypt"
     "-Wl,--wrap=wwBase64Decode"
   )
-  add_dependencies(waterwall_unit_tests wireguard_crypto_failure_test)
-
   add_waterwall_unit_test(
     waterwall.wireguard_crypto_failure_unit
     wireguard_crypto_failure_test
@@ -55,7 +51,6 @@ if(LINUX AND TARGET EncryptionClient)
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/common/helpers.c
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/common/line_state.c
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/downstream/payload.c)
-  target_link_libraries(encryptionclient_crypto_failure_test PRIVATE ww_test_support)
   target_compile_definitions(encryptionclient_crypto_failure_test PRIVATE TEST_ENCRYPTION_CLIENT=1)
   target_include_directories(encryptionclient_crypto_failure_test PRIVATE
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionClient/include
@@ -65,8 +60,6 @@ if(LINUX AND TARGET EncryptionClient)
   target_link_options(encryptionclient_crypto_failure_test PRIVATE
     "-Wl,--wrap=wCryptoChaCha20Poly1305Decrypt"
   )
-  add_dependencies(waterwall_unit_tests encryptionclient_crypto_failure_test)
-
   add_waterwall_unit_test(
     waterwall.encryptionclient_crypto_failure_unit
     encryptionclient_crypto_failure_test
@@ -80,7 +73,6 @@ if(LINUX AND TARGET EncryptionServer)
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/common/helpers.c
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/common/line_state.c
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/upstream/payload.c)
-  target_link_libraries(encryptionserver_crypto_failure_test PRIVATE ww_test_support)
   target_compile_definitions(encryptionserver_crypto_failure_test PRIVATE TEST_ENCRYPTION_SERVER=1)
   target_include_directories(encryptionserver_crypto_failure_test PRIVATE
     ${CMAKE_SOURCE_DIR}/tunnels/EncryptionServer/include
@@ -90,8 +82,6 @@ if(LINUX AND TARGET EncryptionServer)
   target_link_options(encryptionserver_crypto_failure_test PRIVATE
     "-Wl,--wrap=wCryptoChaCha20Poly1305Decrypt"
   )
-  add_dependencies(waterwall_unit_tests encryptionserver_crypto_failure_test)
-
   add_waterwall_unit_test(
     waterwall.encryptionserver_crypto_failure_unit
     encryptionserver_crypto_failure_test
@@ -103,7 +93,6 @@ if(LINUX AND TARGET EncryptionCommon)
   waterwall_add_native_executable(encryption_packet_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_packet_test.c
     LIBRARIES EncryptionCommon ww)
-  add_dependencies(waterwall_unit_tests encryption_packet_test)
   add_waterwall_unit_test(waterwall.encryption_packet_unit encryption_packet_test
     "unit;tunnels;encryption;crypto;packet")
 
@@ -116,7 +105,6 @@ if(LINUX AND TARGET EncryptionCommon)
       "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetBestFit"
       "-Wl,--wrap=bufferpoolTryGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"
       "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
-    add_dependencies(waterwall_unit_tests encryption_packet_nodes_test)
     add_waterwall_unit_test(waterwall.encryption_packet_nodes_unit encryption_packet_nodes_test
       "unit;tunnels;encryption;crypto;packet")
   endif()
@@ -136,7 +124,6 @@ if(LINUX AND TARGET EncryptionCommon)
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_record_test.c ${encryption_test_sources}
     LIBRARIES EncryptionCommon ww)
   target_link_options(encryption_record_test PRIVATE ${encryption_test_wraps} "-Wl,--wrap=sbufAppendMerge")
-  add_dependencies(waterwall_unit_tests encryption_record_test)
   add_waterwall_unit_test(waterwall.encryption_record_unit encryption_record_test
     "unit;tunnels;encryption;crypto;framing")
 
@@ -158,13 +145,11 @@ if(LINUX AND TARGET EncryptionCommon)
       target_include_directories(${encryption_test} PRIVATE
         ${encryption_dir}/include ${encryption_dir}/include/Encryption${encryption_role})
       target_link_options(${encryption_test} PRIVATE ${encryption_test_wraps})
-      add_dependencies(waterwall_unit_tests ${encryption_test})
       add_waterwall_unit_test(waterwall.encryption${encryption_role_lower}_reentrant_output_unit ${encryption_test}
         "unit;tunnels;encryption;crypto;lifetime;reentrant")
     endif()
   endforeach()
 endif()
-
 
 if(LINUX AND TARGET WireGuardClient)
   waterwall_add_native_executable(wireguard_client_carrier_test SUPPORT
@@ -178,7 +163,6 @@ if(LINUX AND TARGET WireGuardClient)
     "-Wl,--wrap=bufferpoolGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
-  add_dependencies(waterwall_unit_tests wireguard_client_carrier_test)
   add_waterwall_unit_test(waterwall.wireguard_client_carrier_unit wireguard_client_carrier_test
     "unit;tunnels;wireguard;carrier;lifetime")
 endif()
@@ -194,7 +178,7 @@ if(LINUX AND TARGET WireGuardCommon)
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/WireGuardCommon/src/input.c
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/WireGuardCommon/src/output.c
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/WireGuardCommon/src/settings.c)
-  target_link_libraries(wireguard_protocol_test PRIVATE ww_test_support WireGuardCommon)
+  target_link_libraries(wireguard_protocol_test PRIVATE WireGuardCommon)
   set_target_properties(wireguard_protocol_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF
     INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
   target_link_options(wireguard_protocol_test PRIVATE
@@ -204,7 +188,6 @@ if(LINUX AND TARGET WireGuardCommon)
     "-Wl,--wrap=bufferpoolGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
-  add_dependencies(waterwall_unit_tests wireguard_protocol_test)
   add_waterwall_unit_test(waterwall.wireguard_protocol_unit wireguard_protocol_test "unit;tunnels;wireguard;protocol;security")
 endif()
 
@@ -220,7 +203,6 @@ if(LINUX AND TARGET WireGuardServer)
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
   target_link_options(wireguard_user_binding_test PRIVATE "-Wl,--wrap=getTickMS" "-Wl,--wrap=nodemanagerGetConfigNodeByName"
     "-Wl,--wrap=authenticationclientRecoverControlLine" "-Wl,--wrap=authenticationclientResumeSync")
-  add_dependencies(waterwall_unit_tests wireguard_user_binding_test)
   add_waterwall_unit_test(waterwall.wireguard_user_binding_unit wireguard_user_binding_test
     "unit;tunnels;wireguard;authentication;usercontroller;ip;identity")
 
@@ -237,7 +219,6 @@ if(LINUX AND TARGET WireGuardServer)
     "-Wl,--wrap=bufferpoolGetBestFit" "-Wl,--wrap=bufferpoolGetSpliceBuffer"
     "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
     "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
-  add_dependencies(waterwall_unit_tests wireguard_server_lifecycle_test)
   add_waterwall_unit_test(waterwall.wireguard_server_lifecycle_unit wireguard_server_lifecycle_test
     "unit;tunnels;wireguard;lifecycle;shutdown;failure;workers")
 endif()

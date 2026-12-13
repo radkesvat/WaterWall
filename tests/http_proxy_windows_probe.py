@@ -18,6 +18,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.process import run_logged
 from wwtest.process import kill_and_reap
 from wwtest.run_directory import RunDirectory
@@ -55,8 +56,8 @@ def main():
                                            startupinfo=info, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 try:
-                    assert kernel.WaitForSingleObject(ready, 60000) == 0, "startup did not signal readiness"
-                    assert process.poll() is None, "runtime exited during startup"
+                    require(kernel.WaitForSingleObject(ready, 60000) == 0, "startup did not signal readiness")
+                    require(process.poll() is None, "runtime exited during startup")
                     env = dict(os.environ, HTTP_PROXY_STOP_PROBE="1",
                                WATERWALL_TEST_SUPPORT_DIR=str(repo / "tests/support/python"))
                     probe = subprocess.Popen([os.sys.executable, "probe.py"], cwd=root, env=env,
@@ -112,14 +113,14 @@ def main():
             shutil.copytree(repo / "tunnels/HttpProxyServer/examples/local-users", example)
             shutil.copy(repo / "tests/cases/http_proxy/probe.py", example / "probe.py")
             for handle in handles:
-                assert kernel.ResetEvent(handle), "reset example capabilities"
+                require(kernel.ResetEvent(handle), "reset example capabilities")
             with (example / "stdout.log").open("wb") as log:
                 process = subprocess.Popen([str(args.launcher.resolve()), "--restricted-config", "--console:hidden",
                                             f"--stop-event:{stop}", f"--ready-event:{ready}"], cwd=example,
                                            startupinfo=info, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW,
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 try:
-                    assert kernel.WaitForSingleObject(ready, 60000) == 0 and process.poll() is None
+                    require(kernel.WaitForSingleObject(ready, 60000) == 0 and process.poll() is None)
                     result = run_logged([os.sys.executable, "probe.py"], cwd=example,
                                             env=dict(os.environ, HTTP_PROXY_LOCAL_EXAMPLE="1",
                                                      WATERWALL_TEST_SUPPORT_DIR=str(repo / "tests/support/python")),

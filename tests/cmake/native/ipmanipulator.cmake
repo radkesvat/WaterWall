@@ -1,4 +1,3 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
 if(TARGET IpManipulator)
   waterwall_add_native_executable(ipmanipulator_tcpbit_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/ipmanipulator/ipmanipulator_tcpbit_test.c)
   target_include_directories(ipmanipulator_tcpbit_test PRIVATE
@@ -7,8 +6,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_tcpbit_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_tcpbit_test)
-
   add_waterwall_unit_test(waterwall.ipmanipulator_tcpbit_unit ipmanipulator_tcpbit_test "unit;tunnels;ipmanipulator")
 
   waterwall_add_native_executable(ipmanipulator_syn_predicate_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/ipmanipulator/ipmanipulator_syn_predicate_test.c)
@@ -18,8 +15,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_syn_predicate_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_syn_predicate_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_syn_predicate_unit
     ipmanipulator_syn_predicate_test
@@ -34,8 +29,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_flow_table_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_flow_table_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_flow_table_unit
     ipmanipulator_flow_table_test
@@ -54,8 +47,6 @@ if(TARGET IpManipulator)
   )
   target_compile_definitions(ipmanipulator_delay_barrier_test PRIVATE IPMANIPULATOR_DELAY_BARRIER_TEST_HOOKS=1)
   target_link_libraries(ipmanipulator_delay_barrier_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_delay_barrier_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_delay_barrier_unit
     ipmanipulator_delay_barrier_test
@@ -69,8 +60,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_config_validation_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_config_validation_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_config_validation_unit
     ipmanipulator_config_validation_test
@@ -84,8 +73,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_protoswap_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_protoswap_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_protoswap_unit
     ipmanipulator_protoswap_test
@@ -107,7 +94,6 @@ if(TARGET IpManipulator)
       -Wl,--wrap=sbufDestroy
       -Wl,--wrap=bufferpoolReuseBuffer
     )
-    add_dependencies(waterwall_unit_tests ipmanipulator_affinity_test)
     add_waterwall_unit_test(
       waterwall.ipmanipulator_affinity_unit
       ipmanipulator_affinity_test
@@ -126,8 +112,6 @@ if(TARGET IpManipulator)
     target_link_libraries(ipmanipulator_egress_test PRIVATE IpOverrider)
     target_compile_definitions(ipmanipulator_egress_test PRIVATE TEST_PROTOSWAP_IPOVERRIDER=1)
   endif()
-  add_dependencies(waterwall_unit_tests ipmanipulator_egress_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_egress_unit
     ipmanipulator_egress_test
@@ -141,8 +125,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_worker_mismatch_log_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_worker_mismatch_log_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_worker_mismatch_log_unit
     ipmanipulator_worker_mismatch_log_test
@@ -156,8 +138,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_firstsni_offsets_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_firstsni_offsets_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_firstsni_offsets_unit
     ipmanipulator_firstsni_offsets_test
@@ -177,8 +157,6 @@ if(TARGET IpManipulator)
   )
   target_compile_definitions(ipmanipulator_echsni_delay_test PRIVATE IPMANIPULATOR_ECHSNI_TEST_HOOKS=1)
   target_link_libraries(ipmanipulator_echsni_delay_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_echsni_delay_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_echsni_delay_unit
     ipmanipulator_echsni_delay_test
@@ -192,8 +170,6 @@ if(TARGET IpManipulator)
     ${CMAKE_SOURCE_DIR}/tunnels/IpManipulator/common
   )
   target_link_libraries(ipmanipulator_smugglesni_capture_test PRIVATE IpManipulator ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_smugglesni_capture_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_smugglesni_capture_unit
     ipmanipulator_smugglesni_capture_test
@@ -212,8 +188,6 @@ if(TARGET IpManipulator)
   )
   target_compile_definitions(ipmanipulator_smugglefin_pause_test PRIVATE IPMANIPULATOR_SMUGGLEFIN_TEST_HOOKS=1)
   target_link_libraries(ipmanipulator_smugglefin_pause_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_smugglefin_pause_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_smugglefin_pause_unit
     ipmanipulator_smugglefin_pause_test
@@ -234,8 +208,6 @@ if(TARGET IpManipulator)
   )
   target_compile_definitions(ipmanipulator_overlap_hold_test PRIVATE IPMANIPULATOR_OVERLAP_TEST_HOOKS=1)
   target_link_libraries(ipmanipulator_overlap_hold_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_overlap_hold_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_overlap_hold_unit
     ipmanipulator_overlap_hold_test
@@ -256,8 +228,6 @@ if(TARGET IpManipulator)
   )
   target_compile_definitions(ipmanipulator_synfin_hold_test PRIVATE IPMANIPULATOR_SYNFIN_TEST_HOOKS=1)
   target_link_libraries(ipmanipulator_synfin_hold_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests ipmanipulator_synfin_hold_test)
-
   add_waterwall_unit_test(
     waterwall.ipmanipulator_synfin_hold_unit
     ipmanipulator_synfin_hold_test
@@ -274,8 +244,6 @@ if(TARGET IpManipulator)
     target_link_libraries(ipmanipulator_internal_tls_child_test PRIVATE
       IpManipulator TlsClient ww ssl crypto
     )
-    add_dependencies(waterwall_unit_tests ipmanipulator_internal_tls_child_test)
-
     add_waterwall_unit_test(
       waterwall.ipmanipulator_internal_tls_child_unit
       ipmanipulator_internal_tls_child_test
@@ -283,4 +251,3 @@ if(TARGET IpManipulator)
     )
   endif()
 endif()
-

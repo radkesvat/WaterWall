@@ -1,19 +1,12 @@
 /*
  * Covers: wireguard crypto failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
  * Cases: testConstructionHashFailure, testSessionKdfFailureInvalidatesHandshake,
  * testHandshakeResponseFailureClearsPendingState, testInitiationConstructionFailureClearsPendingState,
  * testResponseConstructionFailureInvalidatesHandshake, testCookieMacFailureSuppressesResponse,
  * testClearHandshakeStateErasesActiveAndPendingState, testDeviceDestroyErasesSecrets,
  * testRawDeviceInitialization, testAllowedRangeErrors, testConfiguredKeysRejectMalformedBase64,
  * testConfiguredKeysAcceptCanonicalBase64
- * Checks: Assertion labels include: WireGuard construction-hash failure was not propagated; WireGuard
- * accepted a failed session KDF; failed session KDF retained handshake secrets; failed session KDF
- * retained pending handshake authentication data
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wireguard_crypto_failure_unit
  */
 #include "WireGuardCommon/engine.h"

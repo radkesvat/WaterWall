@@ -10,6 +10,8 @@ usage() {
   cat <<EOF >&2
 usage: $0 <lane> [test-dir] [config] [extra ctest args...]
 
+Empty selections fail by default. Use --no-tests=ignore for an optional selection.
+
 Lanes:
   support      Production policy and harness tests (serial)
   functional   Deterministic functional tests in isolated network namespaces (adaptive parallel jobs)
@@ -98,8 +100,7 @@ Common causes:
   - Container runtime / seccomp profile blocking unshare(CLONE_NEWUSER | CLONE_NEWNET)
   - Missing util-linux (unshare) or iproute2 (ip) packages
 
-To run tests serially on the host network without isolation, reconfigure CMake with:
-  -DWATERWALL_ENABLE_INTEGRATION_TEST_NETNS=OFF
+Run network tests on a host with namespace support.
 EOF
     exit 1
   fi
@@ -107,7 +108,7 @@ EOF
 
 if [[ "$lane" == "preflight" ]]; then
   if [[ "$mode" == "host-serial" ]]; then
-    echo "Notice: Network namespace isolation is disabled in build tree '${test_dir}' (mode: host-serial). Preflight skipped."
+    echo "Notice: host-serial mode in '${test_dir}'. Preflight skipped. Private namespaces remain mandatory for network changes."
     exit 0
   fi
   check_netns_capability
@@ -117,7 +118,7 @@ fi
 
 ensure_lane_preflight() {
   if [[ "${mode}" == "host-serial" ]]; then
-    echo "Notice: Network namespace isolation is disabled in build tree '${test_dir}' (mode: host-serial). Running tests sequentially on host network."
+    echo "Notice: host-serial mode in '${test_dir}'. Running sequentially. Fixtures requiring isolation still use a private namespace."
     return 0
   fi
   check_netns_capability
@@ -165,7 +166,7 @@ run_ctest() {
   local parallel_jobs=$1
   shift
   local ctest_bin="${CTEST_EXECUTABLE:-ctest}"
-  local ctest_cmd=("$ctest_bin")
+  local ctest_cmd=("$ctest_bin" --no-tests=error)
   if [[ ${#extra_ctest_args[@]} -gt 0 ]]; then
     ctest_cmd+=("${extra_ctest_args[@]}")
   fi
@@ -212,6 +213,10 @@ case "$lane" in
     ;;
 
   privileged)
+    if [[ "$mode" != "isolated" ]]; then
+      echo "error: the privileged lane requires an isolated build tree" >&2
+      exit 1
+    fi
     ensure_lane_preflight
     echo "Running privileged integration tests (serial)..."
     run_ctest 1 -L privileged

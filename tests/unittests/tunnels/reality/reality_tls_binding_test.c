@@ -1,16 +1,9 @@
 /*
- * Covers: reality tls binding; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: reality tls binding.
  * Cases: testProgressiveTlsRecordPrefixClassification, testClientHelloEveryCallbackSplit,
  * testClientHelloSpansRecords, testServerHelloEveryCallbackSplit, testServerHelloSpansRecords,
  * testTls13ServerHelloAndMultipleRecords, testTls12ServerHello, testHelloRetryRequestWaitsForFinal; the
  * driver lists the remaining cases
- * Checks: Assertion labels include: ClientHello capture not ready; ClientHello legacy version mismatch;
- * ClientHello random mismatch; ServerHello capture not ready
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reality_tls_binding_unit
  * Organization: TLS record/hello classification and epoch tracking share the same binding-state fixture.
  * Every-callback-split cases test the same parser state transitions with unchanged input bytes.

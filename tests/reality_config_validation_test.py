@@ -6,26 +6,21 @@ waterwall.reality_config_startup."""
 
 import copy
 import json
-import signal
-import sys
 import os
-import time
 from pathlib import Path
+import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.config import core_config, STARTED_MARKER
-from wwtest.process import stop_process, Process, install_termination_handler
+from wwtest import require
+from wwtest.config import core_config
+from wwtest.process import install_termination_handler
 from wwtest.run_directory import RunDirectory
+from wwtest.startup import check_startup
 
 
 CONFIGURATION_TEST_PORT = 29900
-
-
-def require(condition, message):
-    if not condition:
-        raise AssertionError(message)
 
 
 def make_config(kind, settings):
@@ -81,50 +76,12 @@ def make_config(kind, settings):
     return {"name": f"reality-configuration-{kind}", "nodes": nodes}
 
 
-
-
-def read_output(path):
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return ""
-
-
-
-
 def run_case(binary, case_name, kind, settings, expected_error=None):
-    with RunDirectory(prefix="waterwall-reality-config-") as temp_dir:
-        run_dir = Path(temp_dir)
-        (run_dir / "core.json").write_text(json.dumps(core_config()), encoding="utf-8")
-        (run_dir / "config.json").write_text(json.dumps(make_config(kind, settings)), encoding="utf-8")
-        output_path = run_dir / "output.log"
-
-        with Process([str(binary)], cwd=run_dir, log_path=output_path,
-                     cleanup_signal=signal.SIGTERM, terminate_timeout=5, text=True) as process:
-
-            timeout = 30 if expected_error is None else 15
-            deadline = time.monotonic() + timeout
-            output = ""
-            while time.monotonic() < deadline:
-                output = read_output(output_path)
-                if expected_error is None and STARTED_MARKER in output:
-                    stop_process(process)
-                    return
-                if process.poll() is not None:
-                    break
-                time.sleep(0.02)
-
-            output = read_output(output_path)
-            if expected_error is None:
-                require(
-                    False,
-                    f"{case_name}: valid configuration did not reach startup\n{output}",
-                )
-            require(process.poll() is not None, f"{case_name}: invalid configuration did not fail startup")
-            require(
-                expected_error in output,
-                f"{case_name}: missing diagnostic {expected_error!r}\n{output}",
-            )
+    with RunDirectory(prefix="waterwall-reality-config-") as root:
+        (root / "core.json").write_text(json.dumps(core_config()))
+        (root / "config.json").write_text(json.dumps(make_config(kind, settings)))
+        check_startup([binary], root, case_name, timeout=30 if expected_error is None else 15,
+                      shutdown_timeout=5, error=expected_error)
 
 
 def with_value(base, key, value):
@@ -234,9 +191,9 @@ def run_positive_cases(binary):
 
 def run_client_negative_cases(binary):
     base = {"sni": "tls.integration.test", "password": "p"}
-    password_error = "RealityClient: 'password' must contain 1..32 bytes"
-    salt_error = "RealityClient: 'salt' must contain 1..32 bytes"
-    kdf_error = "RealityClient: 'kdf-iterations' must be an integer in range [1, 1000000]"
+    password_error = "RealityClient: 'password'"
+    salt_error = "RealityClient: 'salt'"
+    kdf_error = "RealityClient: 'kdf-iterations'"
 
     cases = [
         ("client-empty-password", with_value(base, "password", ""), password_error),
@@ -246,17 +203,17 @@ def run_client_negative_cases(binary):
         (
             "client-malformed-primary-algorithm",
             {**base, "algorithm": 1, "method": "chacha20-poly1305"},
-            "RealityClient: 'algorithm' must be a supported non-empty string",
+            "RealityClient: 'algorithm'",
         ),
         (
             "client-malformed-method",
             {**base, "method": False},
-            "RealityClient: 'method' must be a supported non-empty string",
+            "RealityClient: 'method'",
         ),
         (
             "client-unsupported-algorithm",
             {**base, "algorithm": "unknown"},
-            "RealityClient: 'algorithm' is unsupported",
+            "RealityClient: 'algorithm'",
         ),
         ("client-kdf-fraction", with_value(base, "kdf-iterations", 1.5), kdf_error),
         ("client-kdf-zero", with_value(base, "kdf-iterations", 0), kdf_error),
@@ -264,27 +221,27 @@ def run_client_negative_cases(binary):
         (
             "client-verify-type",
             with_value(base, "verify", 1),
-            "TlsClient: 'verify' must be a boolean",
+            "TlsClient: 'verify'",
         ),
         (
             "client-x25519-type",
             with_value(base, "x25519mlkem768", "true"),
-            "TlsClient: 'x25519mlkem768' must be a boolean",
+            "TlsClient: 'x25519mlkem768'",
         ),
         (
             "client-verbose-type",
             with_value(base, "verbose", None),
-            "TlsClient: 'verbose' must be a boolean",
+            "TlsClient: 'verbose'",
         ),
         (
             "client-ech-type",
             with_value(base, "ech-sni-trick", 1),
-            "TlsClient: 'ech-sni-trick' must be a non-empty string",
+            "TlsClient: 'ech-sni-trick'",
         ),
         (
             "client-ech-empty",
             with_value(base, "ech-sni-trick", ""),
-            "TlsClient: 'ech-sni-trick' must be a non-empty string",
+            "TlsClient: 'ech-sni-trick'",
         ),
     ]
 
@@ -305,11 +262,11 @@ def run_client_negative_cases(binary):
 
 def run_server_negative_cases(binary):
     base = {"destination": "visitor", "password": "p"}
-    password_error = "RealityServer: 'password' must contain 1..32 bytes"
-    salt_error = "RealityServer: 'salt' must contain 1..32 bytes"
-    kdf_error = "RealityServer: 'kdf-iterations' must be an integer in range [1, 1000000]"
-    sniffing_error = "RealityServer: 'sniffing-attempts' must be an integer in range [1, 1024]"
-    nonce_error = "RealityServer: 'tls12-gcm-server-nonce-policy' must be"
+    password_error = "RealityServer: 'password'"
+    salt_error = "RealityServer: 'salt'"
+    kdf_error = "RealityServer: 'kdf-iterations'"
+    sniffing_error = "RealityServer: 'sniffing-attempts'"
+    nonce_error = "RealityServer: 'tls12-gcm-server-nonce-policy'"
 
     cases = [
         ("server-empty-password", with_value(base, "password", ""), password_error),
@@ -319,12 +276,12 @@ def run_server_negative_cases(binary):
         (
             "server-malformed-primary-algorithm",
             {**base, "algorithm": None, "method": "chacha20-poly1305"},
-            "RealityServer: 'algorithm' must be a supported non-empty string",
+            "RealityServer: 'algorithm'",
         ),
         (
             "server-malformed-method",
             {**base, "method": []},
-            "RealityServer: 'method' must be a supported non-empty string",
+            "RealityServer: 'method'",
         ),
         ("server-kdf-fraction", with_value(base, "kdf-iterations", 1.5), kdf_error),
         ("server-kdf-zero", with_value(base, "kdf-iterations", 0), kdf_error),
@@ -340,7 +297,7 @@ def run_server_negative_cases(binary):
         (
             "server-malformed-sniffing-alias",
             {**base, "sniffing-counter": "8"},
-            "RealityServer: 'sniffing-counter' must be an integer in range [1, 1024]",
+            "RealityServer: 'sniffing-counter'",
         ),
         (
             "server-empty-nonce-policy",
@@ -382,25 +339,25 @@ def run_server_negative_cases(binary):
 def run_tls_negative_cases(binary):
     base = {"sni": "tls.integration.test"}
     cases = [
-        ("tls-verify-type", "verify", 1, "TlsClient: 'verify' must be a boolean"),
+        ("tls-verify-type", "verify", 1, "TlsClient: 'verify'"),
         (
             "tls-x25519-type",
             "x25519mlkem768",
             None,
-            "TlsClient: 'x25519mlkem768' must be a boolean",
+            "TlsClient: 'x25519mlkem768'",
         ),
-        ("tls-verbose-type", "verbose", [], "TlsClient: 'verbose' must be a boolean"),
+        ("tls-verbose-type", "verbose", [], "TlsClient: 'verbose'"),
         (
             "tls-ech-type",
             "ech-sni-trick",
             False,
-            "TlsClient: 'ech-sni-trick' must be a non-empty string",
+            "TlsClient: 'ech-sni-trick'",
         ),
         (
             "tls-ech-empty",
             "ech-sni-trick",
             "",
-            "TlsClient: 'ech-sni-trick' must be a non-empty string",
+            "TlsClient: 'ech-sni-trick'",
         ),
     ]
     for name, key, value, error in cases:

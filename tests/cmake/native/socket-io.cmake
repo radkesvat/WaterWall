@@ -1,163 +1,105 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
-waterwall_add_native_executable(bound_udp_socket_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/bound_udp_socket_test.c
-  ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-target_link_options(bound_udp_socket_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-if(LINUX)
-  target_link_options(bound_udp_socket_test PRIVATE "-Wl,--wrap=setsockopt")
-endif()
-target_link_libraries(bound_udp_socket_test PRIVATE ww)
-add_dependencies(waterwall_unit_tests bound_udp_socket_test)
-add_waterwall_unit_test(
-  waterwall.bound_udp_socket_unit
-  bound_udp_socket_test
-  "unit;net;udp;socket;bound;ephemeral"
-)
+if(TARGET ww)
+  waterwall_add_native_executable(wsocket_validation_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/wsocket_validation_test.c)
+  target_link_libraries(wsocket_validation_test PRIVATE ww)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(wsocket_validation_test PRIVATE WW_TEST_WRAP_GETADDRINFO=1)
+    target_link_options(wsocket_validation_test PRIVATE "-Wl,--wrap=getaddrinfo")
+  endif()
+  add_waterwall_unit_test(waterwall.wsocket_validation_unit wsocket_validation_test "unit;net;socket;validation")
 
-if(TARGET UdpListener)
-  waterwall_add_native_executable(udplistener_acl_copy_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/udplistener_acl_copy_test.c
-    ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/instance/create.c
-    ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/instance/destroy.c)
-  set_target_properties(udplistener_acl_copy_test PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
-  target_compile_definitions(udplistener_acl_copy_test PRIVATE UDPLISTENER_CREATE_TEST_HOOKS=1)
-  target_include_directories(
-    udplistener_acl_copy_test
-    PRIVATE
-      ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include
-      ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include/UdpListener
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    waterwall_add_native_executable(tcp_socket_diag_test SUPPORT
+      SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/tcp_socket_diag_test.c LIBRARIES ww)
+    target_link_options(tcp_socket_diag_test PRIVATE
+      "-Wl,--wrap=socket" "-Wl,--wrap=sendto" "-Wl,--wrap=recvmsg")
+    add_waterwall_unit_test(waterwall.tcp_socket_diag_unit tcp_socket_diag_test "unit;net;socket;diagnostics")
+  endif()
+
+  waterwall_add_native_executable(wsocket_windows_interface_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/wsocket_windows_interface_test.c)
+  target_link_libraries(wsocket_windows_interface_test PRIVATE ww)
+  add_waterwall_unit_test(
+    waterwall.wsocket_windows_interface_unit
+    wsocket_windows_interface_test
+    "unit;net;socket;windows;interface"
   )
+
+  waterwall_add_native_executable(socket_narrowing_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/socket_narrowing_test.c)
+  target_link_libraries(socket_narrowing_test PRIVATE ww)
+  add_waterwall_unit_test(
+    waterwall.socket_narrowing_unit
+    socket_narrowing_test
+    "unit;net;socket;narrowing;bounds"
+  )
+
+  waterwall_add_native_executable(address_context_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/address_context_test.c)
+  target_link_libraries(address_context_test PRIVATE ww)
+  add_waterwall_unit_test(waterwall.address_context_unit address_context_test "unit;net;address-context")
+
+  waterwall_add_native_executable(ipv4_packet_view_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/ipv4_packet_view_test.c)
+  target_link_libraries(ipv4_packet_view_test PRIVATE ww)
+  add_waterwall_unit_test(waterwall.ipv4_packet_view_unit ipv4_packet_view_test "unit;net;packet-view")
+
+  waterwall_add_native_executable(udp_zero_length_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/udp_zero_length_test.c)
+  target_link_libraries(udp_zero_length_test PRIVATE ww)
   if(LINUX)
-    target_link_options(udplistener_acl_copy_test PRIVATE
-      "-Wl,--wrap=socketacceptorRegister"
-      "-Wl,--wrap=socketfilteroptionDeInit"
-      "-Wl,--wrap=tunnelDestroy"
-    )
-    if(TARGET TcpListener)
-      target_compile_definitions(udplistener_acl_copy_test PRIVATE LISTENER_PORT_TEST_WITH_TCP=1)
-      target_link_libraries(udplistener_acl_copy_test PRIVATE TcpListener)
-    endif()
+    target_compile_definitions(udp_zero_length_test PRIVATE WW_UDP_READ_IOCTL_TEST=1)
+    target_link_options(udp_zero_length_test PRIVATE "-Wl,--wrap=ioctl" "-Wl,--wrap=bind")
   endif()
-  target_link_libraries(udplistener_acl_copy_test PRIVATE UdpListener ww)
-  add_dependencies(waterwall_unit_tests udplistener_acl_copy_test)
-  add_waterwall_unit_test(
-    waterwall.udplistener_acl_copy_unit
-    udplistener_acl_copy_test
-    "unit;tunnels;udplistener;acl;allocation;startup"
-  )
-
-  if(TARGET TcpUdpListener)
-    waterwall_add_native_executable(tcpudplistener_dynamic_provider_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/tcpudp/tcpudplistener_dynamic_provider_test.c)
-    target_include_directories(
-      tcpudplistener_dynamic_provider_test
-      PRIVATE
-        ${CMAKE_SOURCE_DIR}/tunnels/TcpUdpListener/include
-        ${CMAKE_SOURCE_DIR}/tunnels/TcpUdpListener/include/TcpUdpListener
-        ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include
-        ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include/UdpListener
-    )
-    target_link_libraries(tcpudplistener_dynamic_provider_test PRIVATE TcpUdpListener UdpListener ww)
-    add_dependencies(waterwall_unit_tests tcpudplistener_dynamic_provider_test)
-    add_waterwall_unit_test(
-      waterwall.tcpudplistener_dynamic_provider_unit
-      tcpudplistener_dynamic_provider_test
-      "unit;tunnels;tcpudplistener;udplistener;udp;dynamic;provider;delegation"
-    )
-  endif()
-
-  waterwall_add_native_executable(udplistener_dynamic_endpoint_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/udplistener_dynamic_endpoint_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-  waterwall_line_failure_test_use_tunnel(udplistener_dynamic_endpoint_test UdpListener)
-  target_compile_definitions(udplistener_dynamic_endpoint_test PRIVATE UDPLISTENER_DYNAMIC_ENDPOINT_TEST_HOOKS=1)
-  target_link_options(udplistener_dynamic_endpoint_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  if(LINUX)
-    target_link_options(udplistener_dynamic_endpoint_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer")
-  endif()
-  target_link_libraries(udplistener_dynamic_endpoint_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests udplistener_dynamic_endpoint_test)
-
-  add_waterwall_unit_test(
-    waterwall.udplistener_dynamic_endpoint_unit
-    udplistener_dynamic_endpoint_test
-    "unit;tunnels;udplistener;udp;dynamic;endpoint;lifecycle"
-  )
+  add_waterwall_unit_test(waterwall.udp_zero_length_unit udp_zero_length_test "unit;event;udp")
 endif()
 
-if(TARGET UdpConnector)
-  waterwall_add_native_executable(udpconnector_socket_pool_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/udpconnector_socket_pool_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-  waterwall_line_failure_test_use_tunnel(udpconnector_socket_pool_test UdpConnector)
-  target_compile_definitions(udpconnector_socket_pool_test PRIVATE UDPCONNECTOR_POOL_TEST_HOOKS=1)
-  target_link_options(udpconnector_socket_pool_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  if(LINUX)
-    target_link_options(udpconnector_socket_pool_test PRIVATE "-Wl,--wrap=wioRead" "-Wl,--wrap=udpSendBuffer" "-Wl,--wrap=wtimerAdd")
-    target_link_options(udpconnector_socket_pool_test PRIVATE "-Wl,--wrap=wioWriteDatagram")
-  endif()
-  target_link_libraries(udpconnector_socket_pool_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests udpconnector_socket_pool_test)
-
+if(TARGET ww AND LINUX)
+  # Wraps send/sendto for a deterministic EAGAIN/EINTR/ENOBUFS seam.
+  waterwall_add_native_executable(udp_datagram_write_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/udp_datagram_write_test.c)
+  target_link_libraries(udp_datagram_write_test PRIVATE ww)
+  target_link_options(udp_datagram_write_test PRIVATE
+    "-Wl,--wrap=splice" "-Wl,--wrap=read"
+    "-Wl,--wrap=sendto"
+    "-Wl,--wrap=send"
+  )
   add_waterwall_unit_test(
-    waterwall.udpconnector_socket_pool_unit
-    udpconnector_socket_pool_test
-    "unit;tunnels;udpconnector;udp;socket;pool;lifecycle;tsan"
+    waterwall.udp_datagram_write_unit
+    udp_datagram_write_test
+    "unit;event;udp;datagram"
+  )
+
+  waterwall_add_native_executable(udp_datagram_write_no_splice_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/udp_datagram_write_test.c
+    ${CMAKE_SOURCE_DIR}/ww/event/udp_send.c)
+  target_compile_definitions(udp_datagram_write_no_splice_test PRIVATE WW_HAVE_SPLICE=0)
+  target_link_libraries(udp_datagram_write_no_splice_test PRIVATE ww)
+  target_link_options(udp_datagram_write_no_splice_test PRIVATE "-Wl,--wrap=sendto" "-Wl,--wrap=send")
+  add_waterwall_unit_test(waterwall.udp_datagram_write_no_splice_unit udp_datagram_write_no_splice_test
+    "unit;event;udp;datagram;no-splice")
+
+  waterwall_add_native_executable(os_helpers_bbr_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/os_helpers_bbr_test.c
+    ${CMAKE_SOURCE_DIR}/core/os_helpers.c)
+  target_include_directories(os_helpers_bbr_test PRIVATE ${CMAKE_SOURCE_DIR}/core)
+  target_link_libraries(os_helpers_bbr_test PRIVATE ww)
+  add_waterwall_unit_test(
+    waterwall.os_helpers_bbr_unit
+    os_helpers_bbr_test
+    "unit;core;linux;bbr"
+  )
+
+  waterwall_add_native_executable(os_helpers_tcp_tune_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/os_helpers_tcp_tune_test.c
+    ${CMAKE_SOURCE_DIR}/core/os_helpers.c)
+  target_include_directories(os_helpers_tcp_tune_test PRIVATE ${CMAKE_SOURCE_DIR}/core)
+  target_link_libraries(os_helpers_tcp_tune_test PRIVATE ww)
+  target_link_options(os_helpers_tcp_tune_test PRIVATE "-Wl,--wrap=sysinfo" "-Wl,--wrap=sysconf")
+  add_waterwall_unit_test(
+    waterwall.os_helpers_tcp_tune_unit
+    os_helpers_tcp_tune_test
+    "unit;core;linux;tcp;startup"
+  )
+
+  waterwall_add_native_executable(os_helpers_pipe_limit_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/os_helpers_pipe_limit_test.c
+    ${CMAKE_SOURCE_DIR}/core/os_helpers.c)
+  target_include_directories(os_helpers_pipe_limit_test PRIVATE ${CMAKE_SOURCE_DIR}/core)
+  target_link_libraries(os_helpers_pipe_limit_test PRIVATE ww)
+  target_link_options(os_helpers_pipe_limit_test PRIVATE "-Wl,--wrap=sysconf" "-Wl,--wrap=getrlimit" "-Wl,--wrap=opendir")
+  add_waterwall_unit_test(
+    waterwall.os_helpers_pipe_limit_unit
+    os_helpers_pipe_limit_test
+    "unit;core;linux;pipe;startup"
   )
 endif()
-
-if(TARGET UdpConnector AND TARGET PacketsToStream AND TARGET PacketGenerator)
-  waterwall_add_native_executable(udpconnector_layer_metadata_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/udp/udpconnector_layer_metadata_test.c)
-  target_link_libraries(udpconnector_layer_metadata_test PRIVATE
-    UdpConnector
-    PacketsToStream
-    PacketGenerator
-    ww
-  )
-  add_dependencies(waterwall_unit_tests udpconnector_layer_metadata_test)
-
-  add_waterwall_unit_test(
-    waterwall.udpconnector_layer_metadata_unit
-    udpconnector_layer_metadata_test
-    "unit;tunnels;udpconnector;packetstostream;layer;metadata"
-  )
-endif()
-
-if(TARGET PacketCounter)
-  waterwall_add_native_executable(packetcounter_protocol_settings_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/packetcounter_protocol_settings_test.c)
-  target_link_libraries(packetcounter_protocol_settings_test PRIVATE PacketCounter ww)
-  add_dependencies(waterwall_unit_tests packetcounter_protocol_settings_test)
-  add_waterwall_unit_test(
-    waterwall.packetcounter_protocol_settings_unit
-    packetcounter_protocol_settings_test
-    "unit;tunnels;packetcounter;packet-analysis;configuration"
-  )
-endif()
-
-if(TARGET SynReply)
-  waterwall_add_native_executable(synreply_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_io/synreply_test.c)
-  target_link_libraries(synreply_test PRIVATE SynReply ww)
-  add_waterwall_unit_test(
-    waterwall.synreply_unit
-    synreply_test
-    "unit;tunnels;synreply;packet;checksum;lifecycle"
-  )
-endif()
-
-waterwall_add_native_executable(local_idle_table_indexed_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/local_idle_table_indexed_test.c)
-  target_link_libraries(local_idle_table_indexed_test PRIVATE ww_test_support)
-target_link_libraries(local_idle_table_indexed_test PRIVATE ww)
-add_dependencies(waterwall_unit_tests local_idle_table_indexed_test)
-add_waterwall_unit_test(
-  waterwall.local_idle_table_indexed_unit
-  local_idle_table_indexed_test
-  "unit;base;local-idle;heap;lifetime;tsan"
-)
-
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  waterwall_add_native_executable(system_memory_linux_provider_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/base/system_memory_linux_provider_test.c)
-  target_link_libraries(system_memory_linux_provider_test PRIVATE ww_test_support)
-  target_link_libraries(system_memory_linux_provider_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests system_memory_linux_provider_test)
-  add_waterwall_unit_test(
-    waterwall.system_memory_linux_provider_unit
-    system_memory_linux_provider_test
-    "unit;base;system-memory;linux;cgroup;provider"
-  )
-endif()
-

@@ -1,9 +1,10 @@
 # Native tests
 
 Native tests range from pure library checks to runtime/component fixtures with
-workers, callbacks, OS seams and subprocesses. Each executable source's opening
-comment describes the actual contract, important scenarios, limitations and
-CTest selections. Auxiliary modules refer to their owning driver.
+workers, callbacks, OS seams and subprocesses. In the opening comment, give the
+CTest name and explain the failure, unusual setup, ownership or ordering that a
+reader might miss. Leave the individual assertions in the cases themselves.
+Auxiliary modules refer to their owning driver.
 
 | Directory | Owning contract |
 | --- | --- |
@@ -43,7 +44,8 @@ run the relevant cases in each.
 
 Stop once the selected tests pass and cover the affected paths. Reserve complete
 local suites for an explicit request or a concrete risk that narrower checks
-cannot cover. Linux CI runs the full Debug and Release suites.
+cannot cover. Linux CI runs the ordinary Debug and Release suites and selects
+the privileged kernel steering check separately in Release.
 
 Focused native CTest auto-builds each selected fixture's target through
 [run_unit_test.cmake](run_unit_test.cmake), using the accepted per-tree lock and
@@ -54,6 +56,10 @@ Failure/interruption/timeout/initialized skip retains artifacts; success removes
 them unless `WATERWALL_TEST_KEEP_RUN_DIR=1`. Keep the production LTO tree separate
 and do not build units there. Platform configurations use
 `waterwall_platform_unit_tests`; cross-compilation proves building, not execution.
+
+Only the prebuilt Linux native CI jobs set `WATERWALL_CI_PREBUILT_DIR` after
+building the aggregate. They keep the same lock and serialization. Leave it
+unset locally and in ThreadSanitizer runs to rebuild stale targets.
 
 For a new unit, use [base64](base/base64_test.c) for small ordered cases,
 [atomic_u32](base/atomic_u32_test.c) for portable/thread variants, or
@@ -78,4 +84,17 @@ teardown races. Final accessor death checks run after shared shutdown; the
 
 Format changed C/header ranges with portable `clang-format --style=file`.
 [Developer Guide Part 6](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx)
-is canonical for validation scope, sanitizer commands and lane timings.
+defines validation scope and links to the sanitizer commands.
+
+## Manual restricted JSON corpus
+
+The [differential driver](../restricted_json_corpus_test.py) compares a
+deterministic collection of valid and malformed inputs against Python's JSON
+decoder with duplicate-key rejection. Use it when investigating restricted
+parser behavior. It runs separately from CTest and CI.
+
+```bash
+cmake --preset linux-unit-tests
+cmake --build --preset linux-unit-release --target restricted_config_test -j8
+python3 -B tests/restricted_json_corpus_test.py build/linux-unit-tests/tests/unittests/Release/restricted_config_test
+```

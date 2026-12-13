@@ -1,12 +1,6 @@
 /*
- * Covers: wendian; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wendian.
  * Cases: testHtonll64, testBigEndianUnalignedAccess, testLittleEndianUnalignedAccess
- * Checks: Assertion labels include: htonll produced the wrong network byte order; ntohll did not decode the
- * network byte order; ntohll(htonll(x)) was not the identity; htonll(ntohll(x)) was not the identity
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wendian_unit
  */
 #include "wlibc.h"

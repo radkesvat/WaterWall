@@ -1,18 +1,11 @@
 /*
  * Covers: trojanserver fallback finish lifetime; the explicit inputs, callbacks and expected results
  * below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseNoPendingPayload, casePendingFifoFlushAndDeadTask,
  * caseReentrantNonterminalCallbacksAreAbsorbed, caseReentrantBranchFinishIsAbsorbed,
  * caseOrdinaryDelayedBatchIgnoresAdvisoryPause, caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake,
  * caseAlreadyPausedCloseFlushesLocalBatch, caseMixedSpliceFinalBatch; the driver lists the remaining
  * cases
- * Checks: Assertion labels include: TrojanServer state survived fallback Finish; TrojanServer close
- * retained an unexpected line reference; fallback did not receive one Finish; empty fallback close
- * delivered payload
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.trojanserver_fallback_finish_lifetime_unit
  */
 #include "TrojanServer/internal.h"

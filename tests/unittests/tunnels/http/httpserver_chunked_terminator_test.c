@@ -1,17 +1,10 @@
 /*
  * Covers: httpserver chunked terminator; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes,
  * caseBodylessRequestStaysOpenForResponse, caseHeaderLimitExcludesDeliveredBody,
  * caseCustomUpgradeBypassesAfterReentrantTails, caseChunkedSuffixTailroom,
  * HTTP/1 and HTTP/2 method mismatch diagnostics with safe protocol names.
- * Checks: Assertion labels include: HttpServer destroyed its state at HTTP body end; HttpServer completed a
- * partial trailer block; HttpServer did not forward exactly one body chunk; HttpServer forwarded the
- * wrong body length
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpserver_chunked_terminator_unit
  */
 /*

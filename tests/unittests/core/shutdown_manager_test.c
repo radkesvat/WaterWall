@@ -1,14 +1,7 @@
 /*
- * Covers: shutdown manager; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: shutdown manager.
  * Cases: process shutdown scenarios, admission while owners are publishing,
  * wake registration rollback, and durable degraded requests and finalization.
- * Checks: Assertion labels include: not every shutdown requester entered its callback; worker request with
- * a non-zero status was not accepted; worker request was not accepted while holding the probe mutex; the
- * first duplicate request was not accepted
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.shutdown_manager_unit
  * Organization: Subprocess scenarios and handoff races share the coordinator event trace and crash-safe
  * status oracle. They stay together so admission, degraded handoff and finalization are checked against

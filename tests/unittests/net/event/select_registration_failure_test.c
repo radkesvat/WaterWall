@@ -1,13 +1,6 @@
 /*
  * Covers: Verifies select registration failures close owned reads, listeners, and connections, roll back
  * connection state, and release borrowed event wrappers without closing their descriptors.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Checks: Assertion labels include: owned high descriptor registration did not fail; registration error was
- * not recorded on owned io; rejected owned io did not invoke its close callback; rejected owned
- * descriptor remained open
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.select_registration_failure_unit
  */
 #include "wevent.h"

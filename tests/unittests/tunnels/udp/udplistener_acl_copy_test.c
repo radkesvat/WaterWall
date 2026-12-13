@@ -1,14 +1,8 @@
 /*
  * Covers: UdpListener ACL copying and socket listener port configuration.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
  * Cases: testEmptyAclCopiesKeepInitializedStorage, testAclCopiesGrowAndPreserveMatching,
  * testAclCopyRejectsUnrepresentableGeometry,
  * testCreateDestroyEmptyAndPopulatedAcls, testListenerPortSettings
- * Checks: Assertion labels include: empty whitelist copy failed; empty blacklist copy failed; empty
- * whitelist copy replaced initialized storage; empty blacklist copy replaced initialized storage
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udplistener_acl_copy_unit
  */
 #include "UdpListener/structure.h"

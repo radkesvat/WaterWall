@@ -26,9 +26,10 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.run_directory import RunDirectory
 from wwtest.process import Process, install_termination_handler
-from wwtest.linux_commands import command, iptables
+from wwtest.linux_commands import command, iptables, require_private_network
 
 
 def capture_rules_by_source(protocol_filter, direct_sources):
@@ -327,7 +328,7 @@ def run(binary, directory, exclude_protocols):
         iptables("-t", "mangle", "-A", "WWCAP_TEST_CT", "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED")
 
         send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"before", 1)
-        assert receiver.recv(65535) == b"before"
+        require(receiver.recv(65535) == b"before")
         expect_counters((0, 1))
 
         with (directory / "stdout.log").open("w") as log:
@@ -347,7 +348,7 @@ def run(binary, directory, exclude_protocols):
                 rules_by_source = capture_rules_by_source(exclude_protocols, direct_sources={"127.0.0.2"})
                 expected_sources = {"127.0.0.2", "127.0.0.2/31", "127.0.0.4"} if exclude_protocols else {"127.0.0.2"}
                 assert set(rules_by_source) == expected_sources, rules_by_source
-                assert "WWRAW_NOTRACK_" in iptables("-t", "raw", "-S", "OUTPUT")
+                require("WWRAW_NOTRACK_" in iptables("-t", "raw", "-S", "OUTPUT"))
 
                 send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"captured", 2)
                 expect_counters((0, 1))
@@ -362,7 +363,7 @@ def run(binary, directory, exclude_protocols):
                 expect_no_delivery(receiver)
 
                 send_packet(sender, "127.0.0.3", "127.0.0.1", port, b"unrelated", 4)
-                assert receiver.recv(65535) == b"unrelated"
+                require(receiver.recv(65535) == b"unrelated")
                 expect_counters((0, 2))
                 # The miss must also traverse later rules in the same raw chain.
                 late_drop = ("PREROUTING", "-s", "127.0.0.3", "-p", "udp", "--dport", str(port), "-j", "DROP")
@@ -382,20 +383,20 @@ def run(binary, directory, exclude_protocols):
                     send_packet(sender, "127.0.0.2", destination, port, b"non-unicast", 20 + index)
                     expect_counters((0, 4 + index))
                     expect_capture_count(2)
-                assert "WWCAP" not in iptables("-t", "raw", "-S", "OUTPUT")
+                require("WWCAP" not in iptables("-t", "raw", "-S", "OUTPUT"))
 
                 if exclude_protocols:
                     exercise_protocol_exclusions(sender)
                     exercise_overlapping_sources(sender, rules_by_source, startup_log)
 
                 process.terminate()
-                assert process.wait(timeout=15) in (0, 143)
-                assert "WWCAP" not in iptables("-t", "raw", "-S")
+                require(process.wait(timeout=15) in (0, 143))
+                require("WWCAP" not in iptables("-t", "raw", "-S"))
                 iptables("-t", "raw", "-C", *late_drop)
-                assert "WWCAP" not in iptables("-S", "INPUT")
-                assert "WWRAW_NOTRACK_" not in iptables("-t", "raw", "-S", "OUTPUT")
+                require("WWCAP" not in iptables("-S", "INPUT"))
+                require("WWRAW_NOTRACK_" not in iptables("-t", "raw", "-S", "OUTPUT"))
                 send_packet(sender, "127.0.0.2", "127.0.0.1", port, b"restored", 6)
-                assert receiver.recv(65535) == b"restored"
+                require(receiver.recv(65535) == b"restored")
                 expect_counters((0, 6))
 
 
@@ -538,12 +539,12 @@ def exercise_tree_boundaries_and_accept(sender, collector, process, expected, ru
 
         before = queue_statistics()
         send_packet(sender, "127.0.0.3", "127.0.0.1", port, b"source-miss", 700)
-        assert receiver.recv(65535) == b"source-miss"
+        require(receiver.recv(65535) == b"source-miss")
         with socket.socket(socket.AF_INET, socket.SOCK_RAW, 253) as excluded:
             excluded.bind(("127.0.0.1", 0))
             excluded.settimeout(3)
             packet = send_ipv4(sender, "127.0.0.2", "127.0.0.1", 253, b"protocol-miss", 701)[0]
-            assert excluded.recv(65535) == packet
+            require(excluded.recv(65535) == packet)
         command("ip", "route", "replace", "203.0.113.0/24", "dev", "lo")
         nonlocal_match = ("-s", "127.0.0.2", "-d", "203.0.113.1", "-p", "udp", "--dport", str(port))
         iptables("-t", "mangle", "-N", "WWFLOW_NONLOCAL")
@@ -552,7 +553,7 @@ def exercise_tree_boundaries_and_accept(sender, collector, process, expected, ru
         try:
             send_packet(sender, "127.0.0.2", "203.0.113.1", port, b"nonlocal", 702, ttl=1)
             expect_counters((1,), "WWFLOW_NONLOCAL")
-            assert queue_statistics() == before, "entry admission misses reached an NFQUEUE"
+            require(queue_statistics() == before, "entry admission misses reached an NFQUEUE")
         finally:
             iptables("-t", "mangle", "-D", "PREROUTING", *nonlocal_match, "-j", "WWFLOW_NONLOCAL")
             iptables("-t", "mangle", "-D", "WWFLOW_NONLOCAL")
@@ -586,16 +587,16 @@ def exercise_tree_boundaries_and_accept(sender, collector, process, expected, ru
                     udp = struct.pack("!HHHH", ports[2], port, len(payload) + 8, 0) + payload
                     packet = send_ipv4(sender, "127.0.0.2", "127.0.0.1", 17, udp, 60100 + int(accepted))[0]
                     if accepted:
-                        assert queue.accept_one() == packet, "test listener did not receive the selected upper leaf"
-                    assert receiver.recv(65535) == payload
+                        require(queue.accept_one() == packet, "test listener did not receive the selected upper leaf")
+                    require(receiver.recv(65535) == payload)
                     receiver.settimeout(0.1)
                     expect_no_delivery(receiver)
                     receiver.settimeout(3)
                     after = queue_statistics()
                     assert all(after[q]["sequence"] == before[q]["sequence"] for q in queues), \
                         ("accepted/bypassed packet fell through into a sibling queue", before, after)
-            assert counters("WWFLOW_HOST") == (2,), "normal host processing did not run exactly once per packet"
-            assert counters("WWFLOW_RAW", "raw") == (0,), "accepted packet resumed inside the queued table"
+            require(counters("WWFLOW_HOST") == (2,), "normal host processing did not run exactly once per packet")
+            require(counters("WWFLOW_RAW", "raw") == (0,), "accepted packet resumed inside the queued table")
         finally:
             iptables("-t", "raw", "-R", chain, str(position), *original[2:])
             for table, counter in (("raw", "WWFLOW_RAW"), ("mangle", "WWFLOW_HOST")):
@@ -697,8 +698,8 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode, workers=4):
                 task_count = len(list(Path(f"/proc/{process.child.pid}/task").iterdir()))
                 if not capture:
                     baseline_tasks = task_count
-                    assert "WWCAP_" not in iptables("-S", "INPUT")
-                    assert "WWCAP_" not in iptables("-t", "raw", "-S")
+                    require("WWCAP_" not in iptables("-S", "INPUT"))
+                    require("WWCAP_" not in iptables("-t", "raw", "-S"))
                 else:
                     assert task_count == baseline_tasks, ("capture added a reader thread", baseline_tasks, task_count)
                     requested_mode = opaque_mode or "prefix"
@@ -711,7 +712,7 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode, workers=4):
                                                              direct_sources={"127.0.0.2"} if single_queue else set())
                     assert set(rules_by_source) == {"127.0.0.2"}, rules_by_source
                     rules = rules_by_source["127.0.0.2"]
-                    assert "WWCAP_" not in iptables("-S", "INPUT")
+                    require("WWCAP_" not in iptables("-S", "INPUT"))
                     queue_numbers = capture_queue_numbers(rules)
                     assert len(queue_numbers) == (1 if single_queue else workers), rules
                     assert f"up with {len(queue_numbers)} worker-owned receive queue(s), opaque-flow-mode={effective_mode}" in startup_log
@@ -837,12 +838,12 @@ def run_queue_receive(binary, directory, single_queue, opaque_mode, workers=4):
                           f"packets={deltas} processing workers={workers} "
                           f"threads={task_count} (write-only={baseline_tasks})")
                 process.terminate()
-                assert process.wait(timeout=15) in (0, 143)
-                assert "WWCAP" not in iptables("-S", "INPUT")
-                assert "WWCAP" not in iptables("-t", "raw", "-S")
-                assert "WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT")
+                require(process.wait(timeout=15) in (0, 143))
+                require("WWCAP" not in iptables("-S", "INPUT"))
+                require("WWCAP" not in iptables("-t", "raw", "-S"))
+                require("WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT"))
                 if capture:
-                    assert not queue_statistics(), "capture left a bound NFQUEUE after shutdown"
+                    require(not queue_statistics(), "capture left a bound NFQUEUE after shutdown")
 
 
 def run_busy_root_cleanup(binary, directory):
@@ -885,7 +886,7 @@ def run_busy_root_cleanup(binary, directory):
             iptables("-t", "raw", "-A", administrator_chain, "-j", root)
             reference_installed = True
             process.terminate()
-            assert process.wait(timeout=15) in (0, 143)
+            require(process.wait(timeout=15) in (0, 143))
             after = iptables("-t", "raw", "-S").splitlines()
             remaining = {line.split()[1] for line in after if line.startswith("-N WWCAP_")}
             rules = [shlex.split(line) for line in after if line.startswith("-A ")]
@@ -894,7 +895,7 @@ def run_busy_root_cleanup(binary, directory):
                            for fields in rules), ("shutdown retained owned rules", after)
             assert remaining == {root}, ("busy root stranded unrelated empty chains", remaining, {root})
             assert ["-A", administrator_chain, "-j", root] in rules, "cleanup removed the foreign reference"
-            assert not queue_statistics(), "busy-root cleanup left bound queues"
+            require(not queue_statistics(), "busy-root cleanup left bound queues")
     finally:
         if reference_installed:
             iptables("-t", "raw", "-D", administrator_chain, "-j", root)
@@ -961,16 +962,16 @@ def run_partial_tree_failure(binary, directory):
         assert len([line for line in snapshot if line.startswith("-A PREROUTING ") and "WWCAP_ENTRY_" in line]) == 1, snapshot
         rules = capture_rules_by_source(True, {"127.0.0.2", "127.0.0.4"})
         assert set(rules) == {"127.0.0.2", "127.0.0.4"}, rules
-        assert len(queue_statistics()) == 1, "fallback retained extra bound queues"
+        require(len(queue_statistics()) == 1, "fallback retained extra bound queues")
         with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800)) as sender:
             sender.bind(("lo", 0))
             before = sum(row["sequence"] for row in queue_statistics().values())
             send_packet(sender, "127.0.0.4", "127.0.0.1", 49100, b"after-rollback", 800)
             expect_capture_count(before + 1)
         process.terminate()
-        assert process.wait(timeout=15) in (0, 143)
-        assert "WWCAP" not in iptables("-t", "raw", "-S"), "partial startup left owned graph objects"
-        assert not queue_statistics(), "partial startup left bound queues"
+        require(process.wait(timeout=15) in (0, 143))
+        require("WWCAP" not in iptables("-t", "raw", "-S"), "partial startup left owned graph objects")
+        require(not queue_statistics(), "partial startup left bound queues")
 
 
 def main():
@@ -979,6 +980,7 @@ def main():
     parser.add_argument("--exclude-protocols", action="store_true", help="exclude ICMP, TCP, and protocol-byte boundaries")
     parser.add_argument("--queue-mode", choices=("multi", "single"), help="exercise four worker capture and queue steering")
     args = parser.parse_args()
+    require_private_network()
     binary = str(Path(args.binary).resolve())
     with RunDirectory(prefix="waterwall-capture-notrack-") as temporary:
         directory = Path(temporary)

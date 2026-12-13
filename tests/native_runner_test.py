@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
@@ -40,7 +41,7 @@ def main():
     def configure(build, value="original"):
         command([args.cmake, "-S", str(source / "fixtures/native_runner"), "-B", str(build),
                  "-G", "Ninja Multi-Config", f"-DCMAKE_C_COMPILER={args.compiler}",
-                 f"-DRUNNER={runner}", f"-DFIXTURE_VALUE={value}"])
+                 f"-DFIXTURE_VALUE={value}"])
 
     def executable(build, config):
         return (build / f"executable-{config}.txt").read_text()
@@ -66,7 +67,7 @@ def main():
                          env=dict(env, WATERWALL_TEST_KEEP_RUN_DIR="1" if keep else ""))
         path = artifact(output)
         assert path.parent.parent.name == config, path
-        if expected or keep or mode == "skip":
+        if expected or keep:
             assert path.is_dir(), output
         else:
             assert not path.exists(), output
@@ -75,6 +76,12 @@ def main():
     try:
         build = root / "one"
         configure(build)
+        # A prebuilt CI tree must fail on a missing artifact. Ordinary runs
+        # (including a different tree in the same job) must still rebuild it.
+        prebuilt = dict(env, WATERWALL_CI_PREBUILT_DIR=str(build))
+        output = command(run_command(build, "Release", "pass", "missing"), expected=1, env=prebuilt)
+        assert not Path(executable(build, "Release")).exists(), output
+        assert not (artifact(output) / "child.result.txt").exists()
         for config in ("Debug", "Release"):
             # A focused CTest run must recreate a missing executable.
             output = command([args.ctest, "--test-dir", str(build), "-C", config,
@@ -82,31 +89,46 @@ def main():
             assert Path(executable(build, config)).is_file(), output
             assert not artifact(output).exists()
             Path(executable(build, config)).unlink()
-            command([args.ctest, "--test-dir", str(build), "-C", config,
-                     "-R", "^fixture_pass$", "--no-tests=error"])
+            report = root / f"skip-{config}.xml"
+            output = command([args.ctest, "--test-dir", str(build), "-C", config, "-V",
+                              "-R", "^fixture_skip$", "--no-tests=error", "--output-junit", str(report)])
             assert Path(executable(build, config)).is_file()
-            run(build, config)
-            path, _ = run(build, config, keep=True)
-            assert (path / "generated.txt").read_text() == f"{config}:one:original\n"
-            path, output = run(build, config, "fail", expected=1)
+            case = ET.parse(report).find("./testcase")
+            assert case is not None and case.find("skipped") is not None, output
+            path = artifact(output)
+            assert "skipped (exit 77)" in output, output
+            child_result = (path / "child.result.txt").read_text().strip()
+            assert child_result == "77", child_result
+            generated = (path / "generated.txt").read_text()
+            assert generated == f"{config}:ctest:original\n", generated
+
+            output = command([args.ctest, "--test-dir", str(build), "-C", config, "-V",
+                              "-R", "^fixture_fail$", "--no-tests=error"], expected=1)
             assert "execution failed: 7" in output, output
-            assert f"{config}:one:fail:stdout" in (path / "child.stdout.log").read_text()
-            assert f"{config}:one:fail:stderr" in (path / "child.stderr.log").read_text()
+            path = artifact(output)
+            for stream in ("stdout", "stderr"):
+                log = (path / f"child.{stream}.log").read_text()
+                assert f"{config}:ctest:fail:{stream}" in log, log
+
+            run(build, config)
+            command(run_command(build, config, "pass", "prebuilt"), env=prebuilt)
+            path, _ = run(build, config, keep=True)
+            generated = (path / "generated.txt").read_text()
+            assert generated == f"{config}:one:original\n", generated
             _, output = run(build, config, "timeout", expected=1, TIMEOUT=1)
             assert "timeout" in output.lower(), output
-            path, output = run(build, config, "skip", SKIP_CODE=77)
-            assert "skipped (exit 77)" in output, output
-            assert (path / "child.result.txt").read_text().strip() == "77"
 
         path, _ = run(build, "Debug", keep=True, BUILD_DIR=os.path.relpath(build))
         assert (path / "generated.txt").is_file()
 
         configure(build, "stale-rebuilt")
         for config in ("Debug", "Release"):
-            command([args.ctest, "--test-dir", str(build), "-C", config,
-                     "-R", "^fixture_pass$", "--no-tests=error"])
-            path, _ = run(build, config, keep=True)
-            assert "stale-rebuilt" in (path / "generated.txt").read_text()
+            # Inspect the CTest child's own receipt before a second build can refresh it.
+            output = command([args.ctest, "--test-dir", str(build), "-C", config, "-V",
+                              "-R", "^fixture_pass$", "--no-tests=error"],
+                             env=dict(env, WATERWALL_TEST_KEEP_RUN_DIR="1"))
+            generated = (artifact(output) / "generated.txt").read_text()
+            assert generated == f"{config}:ctest:stale-rebuilt\n", generated
         output = command([args.ctest, "--test-dir", str(build), "-C", "Debug", "-V",
                           "-R", "^fixture_build_failure$", "--no-tests=error"], expected=1)
         assert "Build failed for build_failure" in output, output
@@ -137,7 +159,8 @@ def main():
         try:
             deadline = time.monotonic() + 15
             while not (build / "child-active").exists():
-                assert active.poll() is None, active.stdout.read()
+                if active.poll() is not None:
+                    raise AssertionError(active.stdout.read())
                 assert time.monotonic() < deadline, "fixture did not start"
                 time.sleep(0.02)
             _, output = run(build, "Release", expected=1, LOCK_TIMEOUT=1)
@@ -172,7 +195,9 @@ def main():
                 assert time.monotonic() < deadline, "fixture did not start"
                 time.sleep(0.02)
             second = pool.submit(run, other, "Debug", "pass", "tree-two", keep=True, LOCK_TIMEOUT=1)
-            assert first.result()[0] != second.result()[0]
+            first_path, _ = first.result()
+            second_path, _ = second.result()
+            assert first_path != second_path
 
         # Keep the hard-abort boundary's exact numeric result, including signals.
         abort_runner = source / "unittests/run_tunnels_abort_runtime_test.cmake"

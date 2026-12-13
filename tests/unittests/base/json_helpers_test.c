@@ -1,13 +1,7 @@
 /*
- * Covers: json helpers; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: json helpers.
  * Cases: integer ranges/provenance and opt-in exact strings across parse, duplicate,
  * references and string/key replacement.
- * Checks: Assertion labels include: valid uint64 string was rejected; valid uint64 string produced the
- * wrong value; invalid uint64 string was accepted; rejected uint64 string modified the destination
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.json_helpers_unit
  */
 #include "wwapi.h"

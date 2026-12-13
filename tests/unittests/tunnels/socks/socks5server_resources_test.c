@@ -1,13 +1,6 @@
 /*
- * Covers: socks5server resources; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: socks5server resources.
  * Cases: roles, queueFailure, remoteReuse
- * Checks: Assertion labels include: client reference leak; unused role reserved backing storage; first
- * queue refusal did not close and settle the flow; remote reuse destroyed borrowed client
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socks5server_resources_unit
  */
 #include "Socks5Server/internal.h"

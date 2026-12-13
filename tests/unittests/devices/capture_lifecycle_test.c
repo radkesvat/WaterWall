@@ -1,12 +1,5 @@
 /*
- * Covers: capture lifecycle; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: capture_lifecycle_test; DOWN -> STARTING failed; STARTING was not
- * published; STARTING -> UP failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: capture lifecycle.
  * CTest: waterwall.capture_lifecycle_unit
  */
 #include "devices/capture/capture_lifecycle.h"

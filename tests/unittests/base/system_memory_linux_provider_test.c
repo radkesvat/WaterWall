@@ -1,17 +1,10 @@
 /*
  * Covers: system memory linux provider; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testV1LimitClassifier, testKernelLongWidthDetection, testHierarchicalV2Sampling,
  * testMissingPairsAndAllUnbounded, testV1Hierarchy, testV1KernelSentinelHierarchies,
  * testDeterministicCandidateSelection, testCanonicalPathsEscapesAndDepth; the driver lists the remaining
  * cases
- * Checks: Assertion labels include: cgroup v1 sentinel neighbor construction would overflow; known-32 exact
- * cgroup v1 sentinel was not unbounded; known-32 value one page below the cgroup v1 sentinel was not
- * finite; known-32 value above the cgroup v1 kernel maximum did not fail closed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.system_memory_linux_provider_unit
  * Organization: Cgroup discovery, identity replacement and cached sampling use the same injected
  * filesystem/clock provider. The per-case file tables make these provider transitions visible without

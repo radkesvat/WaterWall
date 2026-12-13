@@ -1,14 +1,7 @@
 /*
  * Covers: rawsocket startup failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runRawSocketStartWithCaptureBringupFailure
- * Checks: Assertion labels include: RawSocket did not pass a capture device name; RawSocket did not pass
- * capture ranges; RawSocket passed the wrong capture range count; RawSocket did not pass skip-sysctl to
- * the capture device
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.rawsocket_startup_failure_unit
  */
 #include "RawSocket/structure.h"

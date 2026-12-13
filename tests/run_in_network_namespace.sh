@@ -45,6 +45,7 @@ fi
 # not inspect the host's PID 1. Replace any marker inherited from an outer run.
 WATERWALL_TEST_PARENT_NETNS=$(readlink /proc/self/ns/net)
 export WATERWALL_TEST_PARENT_NETNS
+runner_lib="$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
 
 # The inner script is deliberately single-quoted so its positional parameters
 # are expanded only after unshare starts the inner shell. A caller that already
@@ -54,7 +55,9 @@ export WATERWALL_TEST_PARENT_NETNS
 exec "$unshare_bin" "${unshare_args[@]}" -- \
   "$bash_bin" -c '
     set -euo pipefail
+    source "$2"
+    ww_test_require_private_netns
     "$1" link set dev lo up
     shift 2
     exec "$@"
-  ' waterwall-netns "$ip_bin" "$bash_bin" "$@"
+  ' waterwall-netns "$ip_bin" "$runner_lib" "$@"

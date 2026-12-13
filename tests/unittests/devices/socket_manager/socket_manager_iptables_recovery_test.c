@@ -1,16 +1,10 @@
 /*
  * Covers: socket manager iptables recovery; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
  * Cases: testNameFormattingAndParsing, testStrictNameRejection, testLegacyNameParsing,
  * testLegacyNameRejection, testOneStaleIpv4Chain, testPairedActiveTokenPreservesBothFamilies,
  * testDuplicateJumpsAndOrphanChain, testUnexpectedReferencesBlockCandidate; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: too many probe calls; too many cleanup calls; format v4 chain failed;
- * v4 chain format mismatch
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socket_manager_iptables_recovery_unit
  */
 #include "managers/socket_manager_iptables_recovery.h"

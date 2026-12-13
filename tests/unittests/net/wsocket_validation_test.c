@@ -1,15 +1,8 @@
 /*
- * Covers: wsocket validation; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wsocket validation.
  * Cases: testValidCases, testInvalidCases, testImmutability, testNumericAddresses,
  * testResolverFallback. On Linux, getaddrinfo is wrapped to refuse resolution,
  * proving numeric parsing works independently of DNS and configured IP families.
- * Checks: Assertion labels include: <null>; writable IPv4 endpoint was rejected; verifyIPPort modified a
- * valid IPv4 input; writable IPv6 endpoint was rejected
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wsocket_validation_unit
  */
 #include "wsocket.h"

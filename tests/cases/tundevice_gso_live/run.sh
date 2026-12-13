@@ -13,7 +13,6 @@ set -euo pipefail
 
 readonly SKIP_STATUS=77
 readonly TUN_NAME=wwgsolive0
-readonly DESTINATION_IP=10.253.82.2
 readonly MARK=99
 readonly ROUTE_TABLE=100
 readonly VETH_OUT=wwgsoout0
@@ -26,9 +25,11 @@ fi
 binary_path=$(realpath "$1")
 case_dir=$(realpath "$2")
 python_path=$3
-tests_dir=$(dirname "$(dirname "$case_dir")")
+tests_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 source "$tests_dir/case_run_dir.lib.sh"
 source "$tests_dir/support/shell/runner.lib.sh"
+ww_test_require_private_netns
+ww_test_require_python_assertions "$python_path"
 
 if [[ "$(uname -s)" != Linux || $(id -u) != 0 || ! -c /dev/net/tun ]]; then
   echo "TUN GSO live test requires Linux, root/CAP_NET_ADMIN and /dev/net/tun"

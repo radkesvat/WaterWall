@@ -1,14 +1,7 @@
 /*
  * Covers: usercontroller orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseWorkerOneTimerFailure, caseRefusedHandoffAborts
- * Checks: Assertion labels include: worker 0 must publish its timer; the failed worker must leave its timer
- * slot NULL; a failed worker must not delete another worker's timer; worker quiesce must delete its
- * published timer
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.usercontroller_orderly_shutdown_test_unit
  */
 /* UserController per-worker timer failure injection through the real queue. */

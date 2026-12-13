@@ -5,15 +5,9 @@
  * vectors when Router QUIC sniffing is compiled in. The QUIC vector generator is kept at
  * `tests/unittests/fixtures/router_quic_sni/gen_quic_sni_vectors.go`; generated binary vectors are
  * checked in under `tests/unittests/fixtures/router_quic_sni/vectors`.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testSniffingConfig, testQuicSniffingRejectsNonQuicPayload, testQuicVectorFixtures,
  * testQuicHttp3AliasRoutesVector, testQuicSniffingSkippedOnTcpVector, testQuicBadVectorFallsThrough,
  * testProtocolConfig, testProtocolDescriptorTable; the driver lists the remaining cases
- * Checks: Assertion labels include: test JSON is not an object; realloc failed while collecting HTTP/2 test
- * request; HTTP/2 client settings submit failed; HTTP/2 request submit failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.router_sniffing_unit
  * Organization: Configuration and protocol classification share one routing fixture and
  * detected-metadata oracle. QUIC vectors are immutable external inputs; splice representations have a

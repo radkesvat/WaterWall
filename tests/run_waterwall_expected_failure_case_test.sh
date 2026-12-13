@@ -13,10 +13,9 @@ case "${1:-}" in
     echo "expected diagnostic"
     exit 139
     ;;
-  fake-hard-abort)
+  fake-wrong-status)
     echo "expected diagnostic"
-    echo "SignalManager: aborting immediately, registered cleanup is SKIPPED" >&2
-    exit 1
+    exit 55
     ;;
   fake-timeout)
     echo "expected diagnostic"
@@ -39,6 +38,13 @@ fi
 
 expected_failure_runner=$1
 
+# Rejected children retain captures. The enclosing self-test owns them all.
+source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
+test_root=$(mktemp -d "${TMPDIR:-/tmp}/waterwall-expected-runner-XXXXXX")
+echo "Run artifacts: $test_root" >&2
+trap 'status=$?; ww_test_finish_directory "$test_root" "$status"; exit "$status"' EXIT
+export TMPDIR="$test_root"
+
 if ! bash "$expected_failure_runner" "$0" fake-expected unused 1 "expected diagnostic" >/dev/null 2>&1; then
   echo "Expected-failure runner rejected the expected status and diagnostic." >&2
   exit 1
@@ -49,7 +55,7 @@ if ! bash "$expected_failure_runner" "$0" fake-timeout unused 1 "expected diagno
   exit 1
 fi
 
-for rejected_mode in fake-signal fake-hard-abort fake-timeout fake-clean fake-wrong-diagnostic; do
+for rejected_mode in fake-signal fake-wrong-status fake-timeout fake-clean fake-wrong-diagnostic; do
   if bash "$expected_failure_runner" "$0" "$rejected_mode" unused 1 "expected diagnostic" >/dev/null 2>&1; then
     echo "Expected-failure runner accepted invalid result: $rejected_mode" >&2
     exit 1

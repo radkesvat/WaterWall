@@ -1,15 +1,8 @@
 /*
- * Covers: bgp4 large stream; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: bgp4 large stream.
  * Cases: testDecodeIdentity, testEncodeAdvisory, testDirectRepresentations, testDecodeFragments,
  * testDecodeAdvisoryAndFallback, testDecoderReentry, testEncoderPipeFallback, testNotificationReentry;
  * the driver lists the remaining cases
- * Checks: Assertion labels include: roundtrip changed stream bytes; encoder dropped input; truncated frame
- * header; invalid marker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.bgp4_large_stream_unit; waterwall.bgp4_no_splice_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"

@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
 from vmess_reference import command as reference_command, validate_reference
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -125,9 +126,9 @@ def tcp_case(application, target):
                 request, reply = payload(request_size, index + 1), payload(reply_size, index + 101)
                 if index:
                     client.sendall(request)
-                assert exact(peer, request_size) == request, f"TCP request changed at {request_size} bytes"
+                require(exact(peer, request_size) == request, f"TCP request changed at {request_size} bytes")
                 peer.sendall(reply)
-                assert exact(client, reply_size) == reply, f"TCP reply changed at {reply_size} bytes"
+                require(exact(client, reply_size) == reply, f"TCP reply changed at {reply_size} bytes")
                 print(f"TCP: {request_size}-byte request / {reply_size}-byte reply passed", flush=True)
 
 
@@ -145,7 +146,7 @@ def establish_udp(client, target, waterwall, reference):
             received, origin = target.recvfrom(65535)
             assert received == READY, "UDP readiness request changed"
             target.sendto(READY, origin)
-            assert client.recv(65535) == READY, "UDP readiness reply changed"
+            require(client.recv(65535) == READY, "UDP readiness reply changed")
             return
         except socket.timeout:
             continue
@@ -180,9 +181,9 @@ def udp_case(args, target, waterwall, reference):
         deadline = time.monotonic() + 5
         for index, (request_size, reply_size) in enumerate(zip(request_sizes, reply_sizes)):
             request, reply = payload(request_size, index + 1), payload(reply_size, index + 101)
-            assert client.send(request) == request_size
+            require(client.send(request) == request_size)
             origin = receive_udp(target, request, deadline, "UDP request")
-            assert target.sendto(reply, origin) == reply_size
+            require(target.sendto(reply, origin) == reply_size)
             receive_udp(client, reply, deadline, "UDP reply")
             print(f"UDP: {request_size}-byte request / {reply_size}-byte reply passed", flush=True)
 
@@ -213,9 +214,9 @@ def run(args):
                 waterwall.check_running("completed interoperability workload")
                 reference.check_running("completed interoperability workload")
                 waterwall.send_signal(signal.SIGTERM)
-                assert waterwall.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall orderly shutdown failed"
+                require(waterwall.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall orderly shutdown failed")
                 reference.send_signal(signal.SIGTERM)
-                assert reference.wait(timeout=5) == 0, "sing-box orderly shutdown failed"
+                require(reference.wait(timeout=5) == 0, "sing-box orderly shutdown failed")
     print(f"{args.proxy} WaterWall {args.role} / sing-box 1.12.0 / {args.network} passed", flush=True)
 
 

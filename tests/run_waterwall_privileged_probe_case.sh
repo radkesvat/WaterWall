@@ -16,8 +16,11 @@ if [[ $# -lt 4 ]]; then
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/support/shell/runner.lib.sh"
+ww_test_require_private_netns
 case_dir=$(realpath "$2")
 python_path=$4
+ww_test_require_python_assertions "$python_path"
 config_tun_names=()
 
 skip() {

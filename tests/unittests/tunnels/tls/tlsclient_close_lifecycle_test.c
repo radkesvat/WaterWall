@@ -3,18 +3,11 @@
  * behavior: normal upstream and downstream finishes remain directional and payload-free, fatal close
  * finishes upstream before downstream, line death during the first fatal finish suppresses the second
  * finish, and handshake-takeover release remains payload-free.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testUpstreamFinishIsDirectional, testDownstreamFinishIsDirectional,
  * testFatalCloseFinishesUpstreamThenDownstream, testFatalCloseStopsWhenFirstFinishKillsLine,
  * testHandshakeTakeoverFinishStaysPayloadFree, testRetainedDrainStateIsDestroyedOnFinish,
  * testPausedShapedFinishIsSynchronous, testTakeoverAccumulatorSplitsAndCoalescesRecords; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: TlsClient real flight ended in a partial record header; TlsClient real
- * flight ended in a partial record body; TlsClient lifecycle event overflow; TlsClient owner received
- * duplicate completion
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_close_lifecycle_unit
  * Organization: Directional close, real TLS record boundaries and pending-plaintext release share one
  * BoringSSL peer/context and reentrant neighbor fixture. BIO representation tests are already separate

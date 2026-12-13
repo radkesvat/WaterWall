@@ -2,13 +2,7 @@
  * Covers: Verifies the bundled nghttp2 can consume one contiguous HTTP/2 input buffer larger than 32 KiB
  * while preserving DATA callbacks. The Waterwall HTTP tunnels still feed nghttp2 in smaller slices
  * defensively.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: append_wire
- * Checks: Assertion labels include: realloc failed while collecting nghttp2 output; client settings submit
- * failed; request submit failed; client mem_send failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.nghttp2_large_recv_unit
  */
 #include <nghttp2/nghttp2.h>

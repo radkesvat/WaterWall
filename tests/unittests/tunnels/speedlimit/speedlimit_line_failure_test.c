@@ -1,16 +1,8 @@
 /*
- * Covers: speedlimit line failure; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: speedlimit line failure.
  * Cases: caseFirstUpstreamScheduleFails, caseFirstDownstreamScheduleFails,
  * caseRescheduleAfterPartialSliceFails, caseFinalResumeTickFails, caseResumeScheduleFails,
  * caseFailureWithSharedCredit
- * Checks: Assertion labels include: the sibling line did not reach the next tunnel; the sibling line was
- * closed even though its timers were fine; the sibling line state was not zeroed; the failing line did
- * not close upstream first, downstream second
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.speedlimit_line_failure_unit
  */
 /*

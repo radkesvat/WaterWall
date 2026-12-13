@@ -1,13 +1,6 @@
 /*
- * Covers: tlsclient fragment; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tlsclient fragment.
  * Cases: openLine
- * Checks: Assertion labels include: helper lost the configured next link; child destroyed twice; owned
- * fragment helper leaked; TlsClient/helper destroyed borrowed line
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_fragment_unit
  */
 #include "StreamFragmenter/structure.h"

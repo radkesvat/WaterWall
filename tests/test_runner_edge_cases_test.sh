@@ -1,21 +1,33 @@
 #!/usr/bin/env bash
 
-# Covers: credential precedence, fake TERM-ignoring probe deadlines, success/failure/skip
-# retention and expected-failure cleanup. Setup: private synthetic cases and subprocesses; no
-# shipped runtime fixture. CTest: waterwall.test_runner_edge_cases.
-
-
-# Regression coverage for private-run fixture precedence, probe deadlines and
-# artifact retention, enclosing expected-failure verdicts and setup failures.
+# waterwall.test_runner_edge_cases uses synthetic children to exercise report
+# verdicts, shutdown, deadlines and private artifact ownership without a runtime.
 
 set -euo pipefail
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
 
 case "${WATERWALL_RUNNER_EDGE_CHILD:-}" in
   speedtest)
-    [[ "$(<server.crt)" == "$EXPECTED_SPEEDTEST_CERT" ]]
-    [[ "$(<server.key)" == "$EXPECTED_SPEEDTEST_KEY" ]]
+    [[ ../_shared -ef "$EXPECTED_SPEEDTEST_SHARED" ]]
+    cmp server.crt ../_shared/server.crt
+    cmp server.key ../_shared/server.key
+    printf '%s\n' "$SPEED_OUTPUT"
     exit 0
+    ;;
+  packet)
+    printf '%s\n' "$PACKET_REPORT" >packet-counter-report.txt
+    exit 0
+    ;;
+  shutdown)
+    mkdir log
+    if [[ $SHUTDOWN_RESULT == overdue ]]; then sleep 0.5; fi
+    echo "TesterClient: all 4 worker lines completed successfully" >log/network.log
+    case "$SHUTDOWN_RESULT" in
+      delayed) exec sleep 0.6 ;;
+      overdue) exec sleep 0.8 ;;
+      stuck) exec sleep 30 ;;
+      *) exit "$SHUTDOWN_RESULT" ;;
+    esac
     ;;
   probe)
     trap '' TERM
@@ -27,8 +39,8 @@ case "${WATERWALL_RUNNER_EDGE_CHILD:-}" in
     ;;
 esac
 
-if [[ $# -ne 5 ]]; then
-  echo "usage: $0 <case-runner> <speedtest-runner> <probe-runner> <packet-runner> <case-run-dir-helper>" >&2
+if [[ $# -lt 5 || $# -gt 6 ]]; then
+  echo "usage: $0 <case-runner> <speedtest-runner> <probe-runner> <packet-runner> <case-run-dir-helper> [python3]" >&2
   exit 2
 fi
 
@@ -37,6 +49,7 @@ speedtest_runner=$2
 probe_runner=$3
 packet_runner=$4
 case_run_dir_helper=$5
+python_path=${6:-python3}
 script_path=$(realpath "$0")
 test_root=$(mktemp -d "${TMPDIR:-/tmp}/waterwall-runner-edge-test-XXXXXX")
 echo "Run artifacts: $test_root" >&2
@@ -55,34 +68,105 @@ speedtest_dir="$fixture_tests_dir/speedtests/tls_case"
 shared_dir="$fixture_tests_dir/speedtests/_shared"
 mkdir -p "$case_dir" "$speedtest_dir" "$shared_dir"
 
-printf '%s\n' '# unused by the fake probe process' >"$case_dir/probe.py"
+cat >"$case_dir/probe.py" <<'PY'
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+PY
 printf '%s\n' 'stale certificate' >"$speedtest_dir/server.crt"
 printf '%s\n' 'stale key' >"$speedtest_dir/server.key"
 printf '%s\n' 'canonical certificate' >"$shared_dir/server.crt"
 printf '%s\n' 'canonical key' >"$shared_dir/server.key"
 
+check_runner() {
+  local name=$1 expected=$2 status=0
+  shift 2
+  TMPDIR="$test_root" "$@" >"$test_root/$name.log" 2>&1 || status=$?
+  if [[ $status -ne $expected ]]; then
+    echo "$name returned $status instead of $expected." >&2
+    cat "$test_root/$name.log" >&2
+    exit 1
+  fi
+}
+
+for result in 0 143 stuck; do
+  expected=$result
+  timeout=5
+  if [[ $result == stuck ]]; then
+    expected=124
+    timeout=1
+  fi
+  WATERWALL_RUNNER_EDGE_CHILD=shutdown SHUTDOWN_RESULT=$result WATERWALL_TEST_REQUIRE_NATURAL_EXIT=1 \
+    check_runner "shutdown-$result" "$expected" bash "$case_runner" "$script_path" "$case_dir" "$timeout"
+done
+# Cross a wall-clock second during a valid shutdown. An integer SECONDS
+# deadline can expire less than half a second into this one-second allowance.
+"$python_path" -c 'import time; time.sleep((0.7 - time.time()) % 1)'
+WATERWALL_RUNNER_EDGE_CHILD=shutdown SHUTDOWN_RESULT=delayed WATERWALL_TEST_REQUIRE_NATURAL_EXIT=1 \
+  check_runner shutdown-delayed 0 bash "$case_runner" "$script_path" "$case_dir" 1
+# Neither phase takes a full second alone. The marker must not reset the clock.
+WATERWALL_RUNNER_EDGE_CHILD=shutdown SHUTDOWN_RESULT=overdue WATERWALL_TEST_REQUIRE_NATURAL_EXIT=1 \
+  check_runner shutdown-overdue 124 bash "$case_runner" "$script_path" "$case_dir" 1
+WATERWALL_RUNNER_EDGE_CHILD=shutdown SHUTDOWN_RESULT=143 WATERWALL_TEST_REQUIRE_NATURAL_EXIT=0 \
+  check_runner ordinary-transfer 0 bash "$case_runner" "$script_path" "$case_dir" 5
+
+cat >"$speedtest_dir/config.json" <<'JSON'
+{"nodes":[{"type":"SpeedTestClient","settings":{"json-summary":true,"direction":"bidirectional","verify-payload":true}}]}
+JSON
+summary='SpeedTestClient: json-summary {"success":true,"streams":1,"failed":0,"sent_bytes":8,"received_bytes":8,"lost_packets":0,"validation_errors":0,"verification_enabled":true}'
 speedtest_tmp="$test_root/speedtest-tmp"
 mkdir -p "$speedtest_tmp"
+export EXPECTED_SPEEDTEST_SHARED="$shared_dir"
 WATERWALL_TEST_KEEP_RUN_DIR='' \
   WATERWALL_RUNNER_EDGE_CHILD=speedtest \
-  EXPECTED_SPEEDTEST_CERT='canonical certificate' \
-  EXPECTED_SPEEDTEST_KEY='canonical key' \
+  SPEED_OUTPUT="$summary" \
   TMPDIR="$speedtest_tmp" \
-  bash "$speedtest_runner" "$script_path" "$speedtest_dir" 5
+  bash "$speedtest_runner" "$script_path" "$speedtest_dir" 5 "$python_path"
 
+[[ "$(<"$speedtest_dir/server.crt")" == 'stale certificate' && "$(<"$speedtest_dir/server.key")" == 'stale key' ]]
 if compgen -G "$speedtest_tmp/waterwall-case-*" >/dev/null; then
   echo "Speedtest runner leaked its private run directory." >&2
   exit 1
 fi
 
+loss="${summary/lost_packets\":0/lost_packets\":1}"
+for bad in '' "$summary"$'\n'"$summary" "$loss" "${summary/streams\":1/streams\":2}" \
+    "${summary/verification_enabled\":true/verification_enabled\":false}" \
+    "${summary/received_bytes\":8/received_bytes\":0}"; do
+  WATERWALL_RUNNER_EDGE_CHILD=speedtest SPEED_OUTPUT="$bad" \
+    check_runner bad-speed 1 bash "$speedtest_runner" "$script_path" "$speedtest_dir" 5 "$python_path"
+done
+WATERWALL_RUNNER_EDGE_CHILD=speedtest SPEED_OUTPUT="$loss" \
+  check_runner udp-loss 0 bash "$speedtest_runner" "$script_path" "$speedtest_dir" 5 "$python_path" --allow-packet-loss
+
+cat >"$case_dir/expected-report.txt" <<'REPORT'
+received-total-packets: 6
+198.51.100.0 | total | 6 | 6 | 0
+| [####]
+REPORT
+packet=$'received-total-packets: 6\n198.51.100.0 | total | 6 | 6 | 0 | 0.00% | [####]'
+WATERWALL_RUNNER_EDGE_CHILD=packet PACKET_REPORT="$packet" \
+  check_runner good-packet 0 bash "$packet_runner" "$script_path" "$case_dir" 5 "$python_path"
+for bad in "${packet/packets: 6/packets: 60}" "${packet/| 0 |/| 01 |}"; do
+  WATERWALL_RUNNER_EDGE_CHILD=packet PACKET_REPORT="$bad" \
+    check_runner bad-packet 1 bash "$packet_runner" "$script_path" "$case_dir" 5 "$python_path"
+done
+
 probe_tmp="$test_root/probe-tmp"
 mkdir -p "$probe_tmp"
+if TMPDIR="$probe_tmp" PYTHONOPTIMIZE=1 bash "$probe_runner" "$script_path" "$case_dir" 1 "$python_path" \
+    >"$test_root/optimized.log" 2>&1 || compgen -G "$probe_tmp/waterwall-case-*" >/dev/null; then
+  echo "Probe runner did not reject optimized Python before setup." >&2
+  exit 1
+fi
+
 set +e
 probe_output=$(
   WATERWALL_TEST_KEEP_RUN_DIR='' \
     WATERWALL_RUNNER_EDGE_CHILD=probe \
     TMPDIR="$probe_tmp" \
-    bash "$probe_runner" "$script_path" "$case_dir" 1 "$script_path" 2>&1
+    bash "$probe_runner" "$script_path" "$case_dir" 1 "$python_path" 2>&1
 )
 probe_status=$?
 set -e
@@ -131,7 +215,7 @@ assert_setup_failure_is_retained \
   bash "$speedtest_runner" "$script_path" "$speedtest_dir" 1
 assert_setup_failure_is_retained \
   "Probe runner" "$test_root/probe-setup-tmp" \
-  bash "$probe_runner" "$script_path" "$case_dir" 1 "$script_path"
+  bash "$probe_runner" "$script_path" "$case_dir" 1 "$python_path"
 assert_setup_failure_is_retained \
   "Packet-analysis runner" "$test_root/packet-setup-tmp" \
   bash "$packet_runner" "$script_path" "$case_dir" 1

@@ -1,15 +1,8 @@
 /*
- * Covers: line user identifier; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: line user identifier.
  * Cases: testUserHandle, testAnonymousUserHandlesRemainInvalid, testUserHandleStoresPassedIdentifier,
  * testLineUserRecording, testLineUserCopy, testLineCredentialOnlyRecordingAndCopy,
  * testStackedRawCredentialsRemainAddressable, testCredentialCopyFailureTerminates
- * Checks: Assertion labels include: NULL handle did not authenticate line; NULL handle did not increment
- * line user count; NULL handle did not store a handle marker; NULL handle stored a valid user handle
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.line_user_identifier_unit
  */
 #include "wwapi.h"

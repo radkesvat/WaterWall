@@ -1,18 +1,11 @@
 /*
  * Covers: streamtopackets ownership; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseStartupAdmissionIsCheckedForEveryWorker, caseDestroyAcceptsAnEmptyRegistry,
  * caseDestroyRejectsResidualBorrowedRegistryLine, caseCandidateIsNotSelectable,
  * caseFirstValidLineEstablishesTheSource, caseSameSourceLinesJoinOneGeneration,
  * caseSelectionIsStableSymmetricAndPauseAware, caseMembershipChangeRemapsOnlyAffectedFlows; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: StreamToPackets did not propagate the startup admission failure;
- * StreamToPackets propagated the wrong startup status; StreamToPackets reported failure after admitting
- * every packet Init; StreamToPackets did not admit exactly one packet Init per worker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.streamtopackets_ownership_unit
  * Organization: Source admission, generation replacement and rendezvous selection use one registry
  * fixture with controlled worker-message settlement. Selection and eviction cases check the same

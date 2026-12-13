@@ -1,11 +1,5 @@
 /*
- * Covers: lwip shutdown; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Checks: Assertion labels include: retained pbuf freed on foreign worker; retained pbuf released before
- * detached-message teardown; owner engine unavailable; UDP setup failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: lwip shutdown.
  * CTest: waterwall.lwip_shutdown_unit
  */
 #include "engine_runtime.h"

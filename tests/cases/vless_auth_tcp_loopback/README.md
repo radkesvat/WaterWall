@@ -1,9 +1,6 @@
 # Vless auth tcp loopback
 
-
-Exercises the vless auth tcp loopback scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `auth-client`: `AuthenticationClient` → `auth-db`
 - `auth-db`: `AuthenticationServer` (terminal or independently bound endpoint)
@@ -16,18 +13,10 @@ Configured nodes and onward edges (`next`; listeners/connectors form the OS tran
 - `target-listener`: `TcpListener` → `tester-server`
 - `tester-server`: `TesterServer` (terminal or independently bound endpoint)
 
-CTest selections and overrides:
+## [Tester roundtrip](../../README.md#runner-verdicts)
 
-- `waterwall.vless_auth_tcp_loopback` — default runner settings.
+- `waterwall.vless_auth_tcp_loopback`
 
-Prerequisites: The production build and Linux user/network namespace support. Loopback endpoints live inside the namespace harness.
-
-Success: TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
-
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.vless_auth_tcp_loopback$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
-
-Contract exercised: Verifies `VlessServer(auth-client-node-name=...)` converts the wire UUID to the canonical UUID password string,
+This case verifies `VlessServer(auth-client-node-name=...)` converts the wire UUID to the canonical UUID password string,
   authenticates through `AuthenticationClient -> AuthenticationServer`, inserts its internal `UserController`, and
   completes a VLESS TCP request.

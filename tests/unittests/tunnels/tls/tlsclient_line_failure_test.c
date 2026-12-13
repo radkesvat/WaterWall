@@ -1,14 +1,6 @@
 /*
- * Covers: tlsclient line failure; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tlsclient line failure.
  * Cases: caseRealLineInitFails, caseClientHelloHelperFails, caseInnerClientHelloFailureReleasesRuntimeBios
- * Checks: Assertion labels include: the failing line did not close exactly the previous side; the next
- * tunnel received Finish it never opened; the previous side was not finished exactly once; the failing
- * TlsClient line state was not zeroed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_line_failure_unit
  */
 /*

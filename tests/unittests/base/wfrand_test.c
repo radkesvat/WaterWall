@@ -1,15 +1,8 @@
 /*
- * Covers: wfrand; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: wfrand.
  * Cases: caseSecureRandomProvider, caseRfc8439BlockKnownAnswer, caseContinuousStreamAcrossMixedCalls,
  * caseBoundaryReadsAndSentinels, caseCounterExhaustionRenewsNonce, caseMultiThreadIndependentStreams,
  * caseCleanupClearsState, casePosixForkInvalidatesStream; the driver lists the remaining cases
- * Checks: Assertion labels include: zero-sized secure random request failed; secure random accepted a NULL
- * destination; secure random worked before global initialization; fast random global initialization
- * succeeded without an OS random provider
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wfrand_unit
  */
 #include "crypto/impl_software/private/chacha20_stream.h"

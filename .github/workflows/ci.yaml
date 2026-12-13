@@ -2,7 +2,7 @@ name: CI
 
 
 permissions:
-  contents: write
+  contents: read
 
 
 on:
@@ -14,10 +14,15 @@ on:
         description: Run speed and stress workloads, including the TUN TCP benchmark
         type: boolean
         default: false
+      live_network:
+        description: Monitor the live Reality endpoint after deterministic checks
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  # A newer push must not interrupt tagging or draft uploads.
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref_name != github.event.repository.default_branch }}
 
 env:
   cpm-path: .cpm
@@ -59,7 +64,15 @@ jobs:
       - name: Run focused TSAN units
         env:
           TSAN_OPTIONS: halt_on_error=1
-        run: ctest --preset linux-tsan-unit --output-on-failure
+        run: python3 tests/ci_ctest.py tsan -- ctest --preset linux-tsan-unit
+
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-linux-tsan-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload native test failure diagnostics
         if: failure()
@@ -100,14 +113,20 @@ jobs:
         run: >
           cmake --build build/windows-iocp-unit --config Release --parallel
           --target waterwall_platform_unit_tests
-      - name: Run required portable Windows contracts
+      - name: Run complete Windows platform unit lane and require portable contracts
         run: >
-          ctest --test-dir build/windows-iocp-unit -C Release --no-tests=error --output-on-failure
-          -R '^waterwall\.(idle_table_contract_unit|system_memory_snapshot_unit|muxserver_admission_limit_unit|muxclient_cid_index_unit)$'
-      - name: Run complete Windows platform unit lane
-        run: >
-          ctest --test-dir build/windows-iocp-unit -C Release --no-tests=error --output-on-failure
-          -L unit -LE source-policy
+          python tests/ci_ctest.py platform --require
+          idle_table_contract_unit system_memory_snapshot_unit muxserver_admission_limit_unit
+          muxclient_cid_index_unit unit_release_no_lto_policy
+          -- ctest --test-dir build/windows-iocp-unit -C Release -L unit -LE source-policy
+
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-windows-shutdown-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload native test failure diagnostics
         if: failure()
@@ -287,32 +306,7 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }}
 
       - name: Prepare artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          artifact_dir="${{ github.workspace }}/artifacts/${{ matrix.preset }}"
-          build_dir="${{ github.workspace }}/build/${{ matrix.preset }}"
-          rm -rf "$artifact_dir"
-          mkdir -p "$artifact_dir"
-
-          shopt -s nullglob
-          product_dirs=( "$build_dir"/Release-* )
-          if [ "${#product_dirs[@]}" -eq 0 ]; then
-            echo "No Xcode Release-* output directory found under $build_dir"
-            if [ -d "$build_dir" ]; then
-              find "$build_dir" -maxdepth 3 -print
-            fi
-            exit 1
-          fi
-
-          for product_dir in "${product_dirs[@]}"; do
-            cp "$product_dir/Waterwall.app/Waterwall" "$artifact_dir/Waterwall"
-          done
-
-          if [ ! -f "$artifact_dir/Waterwall" ]; then
-            echo "No Waterwall executable copied into $artifact_dir"
-            exit 1
-          fi
+        run: python3 tests/stage_ios_artifact.py build/${{ matrix.preset }} artifacts/${{ matrix.preset }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -324,6 +318,9 @@ jobs:
         run: ccache -sv
 
   linux:
+    # Each matrix member configures the same project version at this commit.
+    outputs:
+      version: ${{ steps.configure.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -388,9 +385,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             "clang-${LLVM_VERSION}" "llvm-${LLVM_VERSION}" "lld-${LLVM_VERSION}"
 
-      - name: Install WireGuard kernel peer test dependency
+      - name: Install support and privileged test tools
         if: matrix.preset == 'linux-gcc-x64'
-        run: sudo apt-get install -y --no-install-recommends wireguard-tools
+        run: sudo apt-get install -y --no-install-recommends gdb ethtool iptables wireguard-tools
 
       - name: Install TUN TCP benchmark dependency
         if: matrix.preset == 'linux-gcc-x64' && inputs.extended_tests
@@ -405,6 +402,7 @@ jobs:
         run: ccache --zero-stats
 
       - name: Configure CMake
+        id: configure
         shell: bash
         env:
           CLANG_VERSION: ${{ matrix.clang_version }}
@@ -416,14 +414,18 @@ jobs:
           cmake --preset ${{ matrix.preset }} "${compiler_options[@]}" \
           -DWW_PACK_RUNTIME=${{ matrix.pack_runtime }} \
           -DBUILD_TESTING=ON \
+          -DWW_BUILD_LOAD_TESTS=${{ matrix.preset == 'linux-gcc-x64' && 'ON' || 'OFF' }} \
           -DWATERWALL_ENABLE_TUN_TCP_SPEEDTEST=${{ matrix.preset == 'linux-gcc-x64' && inputs.extended_tests && 'ON' || 'OFF' }} \
           -DCPM_SOURCE_CACHE="${{ env.cpm-path }}"
+          echo "version=$(cat build/${{ matrix.preset }}/ww/cmake/version.txt)" >> "$GITHUB_OUTPUT"
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
       - name: Check Linux runtime dependencies
+        # The GCC x64 job runs this check once in the support lane.
+        if: matrix.preset != 'linux-gcc-x64'
         run: >
-          ctest --test-dir build/${{ matrix.preset }} -C Release
-          -R '^waterwall\.linux_runtime_dependencies$' --output-on-failure --no-tests=error
+          python3 tests/ci_ctest.py dependencies --only linux_runtime_dependencies
+          -- ctest --test-dir build/${{ matrix.preset }} -C Release
       - name: Allow parallel splice inventories
         if: matrix.preset == 'linux-gcc-x64'
         run: |
@@ -432,38 +434,55 @@ jobs:
           # plus one inventory of headroom for other pipes owned by the runner.
           pipe_pages=$((65 * 512 * 1024 * 1024 / $(getconf PAGESIZE)))
           sudo sysctl -w fs.pipe-user-pages-soft="$pipe_pages"
-      - name: Network namespace preflight
-        if: matrix.preset == 'linux-gcc-x64'
-        run: bash tests/run_test_lane.sh preflight build/${{ matrix.preset }}
       - name: Support tests
         if: matrix.preset == 'linux-gcc-x64'
-        run: bash tests/run_test_lane.sh support build/${{ matrix.preset }} Release --no-tests=error
+        run: >
+          python3 tests/ci_ctest.py support --require linux_runtime_dependencies
+          -- bash tests/run_test_lane.sh support build/${{ matrix.preset }} Release
+      - name: Build test-only load fixture and provision reference peers
+        if: matrix.preset == 'linux-gcc-x64'
+        run: >
+          cmake --build --preset ${{ matrix.preset }} --config Release
+          --target WaterwallLoadTest waterwall_vmess_reference
       - name: Deterministic functional integration tests
         if: matrix.preset == 'linux-gcc-x64'
-        run: |
-          cmake --build --preset ${{ matrix.preset }} --config Release --target waterwall_vmess_reference
-          bash tests/run_test_lane.sh functional build/${{ matrix.preset }} Release --no-tests=error
-      - name: External network integration tests
-        if: matrix.preset == 'linux-gcc-x64'
-        run: bash tests/run_test_lane.sh external build/${{ matrix.preset }} Release --no-tests=error
+        run: >
+          python3 tests/ci_ctest.py functional --require tls_roundtrip wireguard_tcpcarrier_cookie_roundtrip
+          -- bash tests/run_test_lane.sh functional build/${{ matrix.preset }} Release
       - name: Speed tests
         if: matrix.preset == 'linux-gcc-x64' && inputs.extended_tests
-        run: bash tests/run_test_lane.sh speed build/${{ matrix.preset }} Release --no-tests=error -LE privileged
+        run: >
+          python3 tests/ci_ctest.py speed
+          -- bash tests/run_test_lane.sh speed build/${{ matrix.preset }} Release -LE privileged
       - name: Stress tests
         if: matrix.preset == 'linux-gcc-x64' && inputs.extended_tests
-        run: bash tests/run_test_lane.sh stress build/${{ matrix.preset }} Release --no-tests=error
-      - name: Privileged network namespace preflight
-        if: matrix.preset == 'linux-gcc-x64'
-        run: sudo -E bash tests/run_test_lane.sh preflight build/${{ matrix.preset }}
+        run: >
+          python3 tests/ci_ctest.py stress
+          -- bash tests/run_test_lane.sh stress build/${{ matrix.preset }} Release
       - name: Privileged integration tests
         if: matrix.preset == 'linux-gcc-x64'
-        run: sudo -E bash tests/run_test_lane.sh privileged build/${{ matrix.preset }} Release --no-tests=error
+        run: >
+          sudo -E python3 tests/ci_ctest.py privileged
+          -- bash tests/run_test_lane.sh privileged build/${{ matrix.preset }} Release
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
           name: Waterwall-${{ matrix.preset }}
           path: ${{ github.workspace }}/build/${{ matrix.preset }}/Release/Waterwall
           if-no-files-found: error
+      - name: Monitor external network
+        if: matrix.preset == 'linux-gcc-x64' && inputs.live_network
+        run: >
+          python3 tests/ci_ctest.py external --require reality_google_roundtrip
+          -- bash tests/run_test_lane.sh external build/${{ matrix.preset }} Release
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.preset }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
+
       - name: Show ccache statistics
         run: ccache -sv
 
@@ -503,7 +522,26 @@ jobs:
       - name: Build Unit Tests
         run: cmake --build --preset ${{ matrix.preset }} -j8
       - name: Run Unit Tests
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+        env:
+          WATERWALL_CI_PREBUILT_DIR: ${{ github.workspace }}/build/linux-unit-tests
+        run: >
+          python3 tests/ci_ctest.py native
+          -- ctest --preset ${{ matrix.preset }} -E '^waterwall\.tun_linux_steering_kernel$'
+      - name: Check optional kernel steering on the disposable runner
+        if: matrix.preset == 'linux-unit-release'
+        env:
+          WATERWALL_CI_PREBUILT_DIR: ${{ github.workspace }}/build/linux-unit-tests
+        run: >
+          sudo -E python3 tests/ci_ctest.py kernel
+          -- ctest --test-dir build/linux-unit-tests -C Release -R '^waterwall\.tun_linux_steering_kernel$'
+
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.preset }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload native test failure diagnostics
         if: failure()
@@ -528,10 +566,13 @@ jobs:
             sanitizer: false
           - preset: linux-openssl-crypto
             sanitizer: false
+            provider_cases: openssl_partial_init_failure_unit
           - preset: linux-combined-crypto
             sanitizer: false
+            provider_cases: openssl_partial_init_failure_unit tlsserver_alpn_unit
           - preset: linux-software-crypto-tls
             sanitizer: false
+            provider_cases: openssl_partial_init_failure_unit tlsserver_alpn_unit
           - preset: linux-software-crypto-sanitize
             sanitizer: true
     name: ${{ matrix.preset }}
@@ -583,18 +624,33 @@ jobs:
       - name: Run backend unit verification
         if: matrix.sanitizer == false
         run: >
-          ctest --preset ${{ matrix.preset }}-unit --no-tests=error --output-on-failure
-          -R '^waterwall\.(aes256gcm_unit|crypto_primitives_unit|users_runtime_migration_unit|global_crypto_startup_failure_unit|openssl_partial_init_failure_unit|wireguard_crypto_failure_unit|encryptionclient_crypto_failure_unit|encryptionserver_crypto_failure_unit|tlsserver_alpn_unit|reality_config_unit|reality_v2_unit|reality_close_lifecycle_unit)$'
+          python3 tests/ci_ctest.py backend-units --only
+          aes256gcm_unit crypto_primitives_unit users_runtime_migration_unit global_crypto_startup_failure_unit
+          wireguard_crypto_failure_unit encryptionclient_crypto_failure_unit encryptionserver_crypto_failure_unit
+          reality_config_unit reality_v2_unit reality_close_lifecycle_unit ${{ matrix.provider_cases }}
+          -- ctest --preset ${{ matrix.preset }}-unit
       - name: Run backend integration verification
         if: matrix.sanitizer == false
         run: >
-          ctest --preset ${{ matrix.preset }} --no-tests=error --output-on-failure
-          -R '^waterwall\.(encryption_roundtrip|encryption_small_frame_roundtrip|wireguard_udpstateless_packet_roundtrip)$'
+          python3 tests/ci_ctest.py backend-integration --only
+          encryption_roundtrip encryption_small_frame_roundtrip wireguard_udpconnector_packet_roundtrip
+          -- ctest --preset ${{ matrix.preset }}
       - name: Run ASan and UBSan crypto tests
         if: matrix.sanitizer == true
         run: >
-          ctest --preset ${{ matrix.preset }}-unit --no-tests=error --output-on-failure
-          -R '^waterwall\.(aes256gcm_unit|crypto_primitives_unit|vlessserver_fallback_finish_lifetime_unit|trojanserver_fallback_finish_lifetime_unit|tlsserver_fallback_finish_lifetime_unit|muxserver_vless_fallback_finish_unit)$'
+          python3 tests/ci_ctest.py asan-ubsan --only
+          aes256gcm_unit crypto_primitives_unit vlessserver_fallback_finish_lifetime_unit
+          trojanserver_fallback_finish_lifetime_unit tlsserver_fallback_finish_lifetime_unit
+          muxserver_vless_fallback_finish_unit
+          -- ctest --preset ${{ matrix.preset }}-unit
+
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.preset }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload native test failure diagnostics
         if: failure()
@@ -660,15 +716,20 @@ jobs:
           cmake --build build/macos-unit-tests --config Release --parallel
           --target waterwall_platform_unit_tests
 
-      - name: Run required portable macOS contracts
+      - name: Run complete macOS platform unit lane and require portable contracts
         run: >
-          ctest --test-dir build/macos-unit-tests -C Release --no-tests=error --output-on-failure
-          -R '^waterwall\.(idle_table_contract_unit|system_memory_snapshot_unit|muxserver_admission_limit_unit|muxclient_cid_index_unit)$'
+          python3 tests/ci_ctest.py platform --require
+          idle_table_contract_unit system_memory_snapshot_unit muxserver_admission_limit_unit
+          muxclient_cid_index_unit unit_release_no_lto_policy
+          -- ctest --test-dir build/macos-unit-tests -C Release -L unit -LE source-policy
 
-      - name: Run complete macOS platform unit lane
-        run: >
-          ctest --test-dir build/macos-unit-tests -C Release --no-tests=error --output-on-failure
-          -L unit -LE source-policy
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-macos-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload native test failure diagnostics
         if: failure()
@@ -863,9 +924,9 @@ jobs:
           {
             cmake --preset native &&
             cmake --build --preset native-debug --parallel 8 &&
-            ctest --preset native-debug --no-tests=error --output-on-failure &&
+            python ../../../tests/ci_ctest.py bootstrap-debug --require windows_packed_fixture -- ctest --preset native-debug &&
             cmake --build --preset native-release --parallel 8 &&
-            ctest --preset native-release --no-tests=error --output-on-failure &&
+            python ../../../tests/ci_ctest.py bootstrap-release --require windows_packed_fixture -- ctest --preset native-release &&
             python ../../../tests/packed_build_target_test.py --build-dir ../../../build/windows-launcher-native --config Debug --windows &&
             python ../../../tests/packed_build_target_test.py --build-dir ../../../build/windows-launcher-native --config Release --windows
           } 2>&1 | tee ../../../build/ci-diagnostics/bootstrap.log
@@ -877,8 +938,8 @@ jobs:
           WW_WINDOWS_TEST_DIAGNOSTICS: ${{ github.workspace }}/build/ci-diagnostics/packed-application
           WW_WINDOWS_TEST_DEBUGGER: gdb
         run: >
-          ctest --test-dir build/${{ matrix.preset }} -C Release --no-tests=error --output-on-failure
-          -R '^waterwall.windows_packed_application$'
+          python tests/ci_ctest.py packed --only windows_packed_application
+          -- ctest --test-dir build/${{ matrix.preset }} -C Release
 
       - name: Replay failed application with GDB
         if: ${{ failure() && steps.packed_application.outcome == 'failure' }}
@@ -941,6 +1002,14 @@ jobs:
             build/ci-diagnostics/
           if-no-files-found: warn
 
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.name }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
+
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
@@ -1001,8 +1070,8 @@ jobs:
       - name: Validate packed application
         if: matrix.pack_runtime == 'ON'
         run: >
-          ctest --test-dir build/${{ matrix.preset }} -C Release --no-tests=error --output-on-failure
-          -R '^waterwall.windows_packed_application$'
+          python tests/ci_ctest.py packed --only windows_packed_application
+          -- ctest --test-dir build/${{ matrix.preset }} -C Release
 
       - name: Configure MSVC for packed bootstrap
         if: matrix.preset != 'windows-arm64'
@@ -1022,7 +1091,7 @@ jobs:
         run: |
           cmake --build --preset native-debug --parallel 8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --preset native-debug --no-tests=error --output-on-failure
+          python ../../../tests/ci_ctest.py bootstrap-debug --require windows_packed_fixture -- ctest --preset native-debug
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../../../tests/packed_build_target_test.py --build-dir ../../../build/windows-launcher-native --config Debug --windows
       - name: Check Release bootstrap
@@ -1031,9 +1100,17 @@ jobs:
         run: |
           cmake --build --preset native-release --parallel 8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --preset native-release --no-tests=error --output-on-failure
+          python ../../../tests/ci_ctest.py bootstrap-release --require windows_packed_fixture -- ctest --preset native-release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ../../../tests/packed_build_target_test.py --build-dir ../../../build/windows-launcher-native --config Release --windows
+
+      - name: Upload CTest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.preset }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: ignore
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -1045,66 +1122,77 @@ jobs:
       - name: Show ccache statistics
         run: ccache -sv
 
-
-
   release:
-      needs:
-        # - android
-        # - bsd
-        # - ios
-        - linux
-        - macos
-        - msys2
-        - windows
+    if: success() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs:
+      - linux-tsan
+      - windows-shutdown
+      - unit-tests
+      - crypto-backends
+      - android
+      - bsd
+      - ios
+      - linux
+      - macos
+      - msys2
+      - windows
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      runs-on: ubuntu-latest
-      steps:
-        - uses: actions/checkout@v5
-
-        - name: Configure CMake
-          run: |
-            cmake -B build
-
-        - name: Download artifacts
-          uses: actions/download-artifact@v7
-          with:
-            pattern: Waterwall-*
-            path: downloaded_artifacts
-
-        - name: Extract version
-          run: |
-            VERSION=$(cat build/ww/cmake/version.txt)
-            echo "Project version: $VERSION"
-            echo "VERSION=$VERSION" >> $GITHUB_ENV
-
-
-        - name: Check if tag exists
-          id: check_tag
-          run: |
-            git fetch --tags
-            if git rev-parse "v${{ env.VERSION }}" >/dev/null 2>&1; then
-              echo "exists=true" >> $GITHUB_OUTPUT
-            else
-              echo "exists=false" >> $GITHUB_OUTPUT
+      - name: Choose new version or resume this commit's release
+        id: version
+        env:
+          VERSION: ${{ needs.linux.outputs.version }}
+        run: |
+          tag="v${VERSION:?Missing configured project version}"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "$tag already belongs to an earlier commit."
+              exit 0
             fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-        - name: Create Git Tag
-          if: steps.check_tag.outputs.exists == 'false'
-          run: |
+      - name: Download products
+        if: steps.version.outputs.tag != ''
+        uses: actions/download-artifact@v7
+        with:
+          pattern: Waterwall-*
+          path: downloaded_artifacts
+
+      - name: Verify the complete product set and prepare all archives
+        if: steps.version.outputs.tag != ''
+        run: python3 tests/package_release_artifacts.py downloaded_artifacts zipped_artifacts
+
+      - name: Tag, upload to a draft and publish
+        if: steps.version.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag -a "v${{ env.VERSION }}" -m "Release v${{ env.VERSION }}"
-            git push origin "v${{ env.VERSION }}"
-
-        - name: Zip release files
-          if: steps.check_tag.outputs.exists == 'false'
-          run: python3 tests/package_release_artifacts.py downloaded_artifacts zipped_artifacts
-
-
-        - name: Create GitHub Release
-          if: steps.check_tag.outputs.exists == 'false'
-          uses: softprops/action-gh-release@v3
-          with:
-            tag_name: v${{ env.VERSION }}
-            files: |
-              zipped_artifacts/*.zip
+            git tag -a "$TAG" "$GITHUB_SHA" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then
+              echo "$TAG is already published."
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --draft --title "$TAG" --notes "WaterWall $TAG"
+          fi
+          gh release upload "$TAG" zipped_artifacts/*.zip --clobber
+          release_url=$(gh release view "$TAG" --json apiUrl --jq '.apiUrl')
+          # --clobber only replaces matching files. Check the entire draft, including assets from prior attempts.
+          gh api "$release_url/assets" --paginate --jq '.[] | @json' \
+            | python3 tests/check_release_assets.py zipped_artifacts
+          gh api --method PATCH "$release_url" -F draft=false --silent

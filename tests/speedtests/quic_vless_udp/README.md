@@ -24,15 +24,14 @@ the aggregate measured bytes times eight divided by three seconds. There is no
 portable minimum throughput or performance comparison gate.
 
 ```bash
-WATERWALL_TEST_KEEP_RUN_DIR=1 ctest --test-dir build/linux -C Release -V \
+WATERWALL_TEST_KEEP_RUN_DIR=1 ctest --test-dir build/linux -C Release --no-tests=error -V \
   -R '^waterwall\.quic_speedtest_vless_udp$'
 ```
 
 The retained private directory contains generated settings, complete runtime
 logs and `throughput.json`. Failure retains artifacts automatically; success
 requires the environment override above. The ordinary speed runner can also use
-this directory, but the Python integration driver additionally checks the
-aggregate report and prints the calculated rates.
+this directory, and the Python integration driver also prints the calculated rates.
 
 ## Focused tuning comparison
 

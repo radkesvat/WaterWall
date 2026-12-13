@@ -1,11 +1,5 @@
 /*
- * Covers: ipv4 packet view; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: valid TCP packet was rejected; TCP offsets are incorrect; TCP transport
- * fields are incorrect; non-fragment IPv4 flags were not preserved; exact parse accepted trailing bytes
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: ipv4 packet view.
  * CTest: waterwall.ipv4_packet_view_unit
  */
 #include "ipv4_packet_view.h"

@@ -6,15 +6,9 @@
  * retaining the configured cipher ordering and matching Chrome's GREASE/ML-DSA signature offer.
  * Fresh default ClientHellos are also compared completely to the stored AES-hardware Chrome capture,
  * normalizing random fields, interior extension permutation, and the pinned ECH GREASE payload-size variants.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testDefaultOrder, testConfiguredOrder, testEmptyListDisablesAlpn, testInvalidListsAreRejected,
  * testTotalWireLengthBounds, testConfiguredSniLengthBounds, testConfiguredClientHelloFramingBounds,
  * testGeneratedLargeClientHelloIsComplete; the driver lists the remaining cases
- * Checks: Assertion labels include: ordinary TlsClient Init emitted more than one initial-flight buffer;
- * default ALPN parsing failed; default ALPN order changed; configured ALPN parsing failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_alpn_unit
  */
 #include "TlsClient/structure.h"

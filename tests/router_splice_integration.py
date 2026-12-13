@@ -20,6 +20,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -75,20 +76,20 @@ def run(binary, mode, enabled):
                     def peer():
                         with peers[port].accept()[0] as conn:
                             conn.settimeout(15)
-                            assert exact(conn, len(request)) == request, "initial replay changed bytes"
+                            require(exact(conn, len(request)) == request, "initial replay changed bytes")
                             conn.sendall(b"ready")
-                            assert exact(conn, len(data)) == data, "opaque upload changed bytes"
+                            require(exact(conn, len(data)) == data, "opaque upload changed bytes")
                             conn.sendall(data[::-1])
-                            assert conn.recv(1) == b"", "unexpected trailing bytes"
+                            require(conn.recv(1) == b"", "unexpected trailing bytes")
 
                     with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                         client.settimeout(15)
                         task = executor.submit(peer)
                         client.sendall(request)
-                        assert exact(client, 5) == b"ready"
+                        require(exact(client, 5) == b"ready")
                         boundary = len((root / "splice.log").read_text())
                         client.sendall(data)
-                        assert exact(client, len(data)) == data[::-1], "opaque download changed bytes"
+                        require(exact(client, len(data)) == data[::-1], "opaque download changed bytes")
                         client.shutdown(socket.SHUT_RDWR)
                         task.result(timeout=20)
                     calls = list(successful_calls((root / "splice.log").read_text()[boundary:]))
@@ -100,7 +101,7 @@ def run(binary, mode, enabled):
                     else:
                         assert not calls, "splice occurred with misc.splice disabled"
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown")
 
 
 if __name__ == "__main__":

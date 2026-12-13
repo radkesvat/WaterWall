@@ -29,6 +29,9 @@ python_path=$4
 source "$(dirname "$(realpath "$0")")/case_run_dir.lib.sh"
 source "$(dirname "$(realpath "$0")")/support/shell/runner.lib.sh"
 
+# Check before launching the runtime, including probes without shared imports.
+ww_test_require_python_assertions "$python_path"
+
 trap 'status=$?; remove_case_run_dir "$status"; exit "$status"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

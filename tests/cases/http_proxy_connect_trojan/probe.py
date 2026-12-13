@@ -11,6 +11,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
 from wwtest.fixtures.http_proxy import header
 from wwtest.sockets import exact
 
@@ -43,9 +44,9 @@ with socket.socket() as listener:
         origin, _ = listener.accept()
         with origin:
             origin.settimeout(3)
-            assert exact(origin, len(payload)) == payload
+            require(exact(origin, len(payload)) == payload)
             reply = b"origin payload"
             origin.sendall(reply)
-            assert exact(client, len(reply)) == reply
+            require(exact(client, len(reply)) == reply)
 
 print("HTTP CONNECT admitted a Trojan stream before its handshake")

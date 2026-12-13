@@ -1,13 +1,6 @@
 /*
- * Covers: lwip checksum backend; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: lwip checksum backend.
  * Cases: testCarrySpans, testSpans, testChains, testProtocols, testTrustedProtocols
- * Checks: Assertion labels include: carry vector oracle; carry vector copy bytes; carry vector source
- * changed; empty raw sum
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.lwip_checksum_backend_unit; waterwall.lwip_checksum_variants_unit
  */
 #include "devices/tun/tun_linux_offload.h"

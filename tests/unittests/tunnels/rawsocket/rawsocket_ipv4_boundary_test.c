@@ -1,13 +1,5 @@
 /*
- * Covers: rawsocket ipv4 boundary; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Checks: Assertion labels include: RawSocket did not recycle invalid output exactly once; RawSocket did
- * not recycle a refused valid output once; RawSocket did not recycle invalid ingress exactly once;
- * RawSocket forwarded ingress with wrong ownership
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: rawsocket ipv4 boundary.
  * CTest: waterwall.rawsocket_ipv4_boundary_unit
  */
 #include "devices/capture/capture_private.h"

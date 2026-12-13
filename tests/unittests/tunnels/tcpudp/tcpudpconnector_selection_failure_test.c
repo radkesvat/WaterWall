@@ -1,13 +1,6 @@
 /*
  * Covers: tcpudpconnector selection failure; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Checks: Assertion labels include: the rejected line did not close exactly the previous side; the TCP
- * connector branch was initialized for a rejected line; the UDP connector branch was initialized for a
- * rejected line; the rejected line state was not zeroed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tcpudpconnector_selection_failure_unit
  */
 /*

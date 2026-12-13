@@ -1,14 +1,7 @@
 /*
  * Covers: muxserver admission concurrency; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runAggregateCase
- * Checks: Assertion labels include: race parent Est reached the wrong previous tunnel or worker; race
- * rejection reached the wrong previous tunnel; race rejection ran outside its parent owner worker; race
- * rejection emitted the wrong frame length
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxserver_admission_concurrency_unit
  */
 #include "MuxServer/structure.h"

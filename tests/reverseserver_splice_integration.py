@@ -17,6 +17,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -80,17 +81,17 @@ def run(binary, workers, enabled):
                         peer.settimeout(15)
                         peer.sendall(handshake)
                         activation(peer)
-                        assert exact(peer, 11) == b"local-first", "waiting replay changed bytes"
+                        require(exact(peer, 11) == b"local-first", "waiting replay changed bytes")
                         peer.sendall(b"ready")
-                        assert exact(client, 5) == b"ready", "pair activation stalled"
+                        require(exact(client, 5) == b"ready", "pair activation stalled")
                         boundary = len((root / "splice.log").read_text())
                         data = bytes(range(256)) * 4096
                         client.sendall(data)
-                        assert exact(peer, len(data)) == data, "opaque user-to-peer data changed"
+                        require(exact(peer, len(data)) == data, "opaque user-to-peer data changed")
                         peer.sendall(data[::-1])
-                        assert exact(client, len(data)) == data[::-1], "opaque peer-to-user data changed"
+                        require(exact(client, len(data)) == data[::-1], "opaque peer-to-user data changed")
                         client.shutdown(socket.SHUT_RDWR)
-                        assert peer.recv(1) == b"", "unexpected trailing bytes"
+                        require(peer.recv(1) == b"", "unexpected trailing bytes")
                 # A silent user pairs in either arrival order. Consecutive
                 # accepts also exercise the idle-peer notification across WIDs.
                 for user_first in (False, True):
@@ -106,9 +107,9 @@ def run(binary, workers, enabled):
                                 peer.sendall(handshake)
                             activation(peer)
                             peer.sendall(b"SSH-2.0-test\r\n")
-                            assert exact(user, 14) == b"SSH-2.0-test\r\n", "silent user missed greeting"
+                            require(exact(user, 14) == b"SSH-2.0-test\r\n", "silent user missed greeting")
                             user.shutdown(socket.SHUT_RDWR)
-                            assert peer.recv(1) == b"", "activation emitted more than once"
+                            require(peer.recv(1) == b"", "activation emitted more than once")
                 # Keep an unpaired source paused with unread socket input during owner drain.
                 old_log_length = len((root / "stdout.log").read_text())
                 with socket.create_connection(("127.0.0.1", 27982), timeout=5) as waiting:
@@ -116,7 +117,7 @@ def run(binary, workers, enabled):
                     deadline = time.monotonic() + 10
                     wait_user_accept(old_log_length, deadline)
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean reverse shutdown"
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean reverse shutdown")
                 calls = list(successful_calls((root / "splice.log").read_text()[boundary:]))
                 outputs = [call for call in calls if re.match(
                     r"splice\(\d+<pipe:\[\d+\]>, NULL, \d+<TCP:", call)]

@@ -1,13 +1,7 @@
 /*
  * Covers: windows console shutdown; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: runSecondEventChild, runLateEntryChild, runFirstEventCase, runSecondEventCase, runLateEntryCase
- * Checks: Assertion labels include: Ctrl+C was not handled; Ctrl+C did not publish a durable shutdown
- * request; Ctrl+C did not preserve the signal request origin; Ctrl+C published the wrong exit status
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.windows_console_shutdown_unit
  */
 #include "wevent.h"

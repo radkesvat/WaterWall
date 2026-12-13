@@ -1,15 +1,9 @@
 /*
- * Covers: softiplimiter; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: softiplimiter.
  * Cases: testVlessExtraction, testTrojanExtraction, testAdmissionSameIpRefs,
  * testAdmissionRejectsNewIpAtLimit, testStaleRowsArePrunedBeforeReject,
  * testPayloadCheckClosesWhenRowMissing, testTouchRefreshKeepsRowAlive,
  * testExpiredLineCannotReleaseReplacement, testExpiredLineCannotTouchReplacement
- * Checks: Assertion labels include: vless: expected full UUID extraction; vless: wrong UUID hash; vless:
- * short UUID should wait; vless: invalid version should reject
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.softiplimiter_unit
  */
 #include "SoftIpLimiter/structure.h"

@@ -1,17 +1,10 @@
 /*
  * Covers: testerserver orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseIncompleteFinishDestroysLineState, casePacketRequestMismatch,
  * caseStatelessPacketRequestMismatch, casePacketResponseScheduleRefusalKeepsStateForWorkerStop,
  * caseBorrowedResponseScheduleRefusalFinishesOwner, caseBorrowedDelayedSplitRefusalFinishesOwner,
  * caseStreamRequestMismatch, caseRefusedHandoffAborts; the driver lists the remaining cases
- * Checks: Assertion labels include: the payload generator must never return NULL; a failed verdict must not
- * answer the peer; a failed verdict must not forward upstream; a failed verdict must not queue a
- * response
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.testerserver_orderly_shutdown_test_unit
  */
 /*

@@ -1,12 +1,5 @@
 /*
- * Covers: reality config; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: crypto global initialization failed; one-byte Reality credentials were
- * rejected; maximum Reality credentials were rejected at one iteration; maximum Reality credentials were
- * rejected at multiple iterations
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: reality config.
  * CTest: waterwall.reality_config_unit
  */
 #include "RealityCommon/reality_v2.h"

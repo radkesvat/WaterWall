@@ -19,6 +19,7 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support/python")))
+from wwtest import require
 from wwtest.sockets import exact
 
 
@@ -46,9 +47,9 @@ class Session:
             self.control.connect((HOST, PORTS[protocol]))
             if protocol == "socks5":
                 self.control.sendall(b"\x05\x01\x02")
-                assert exact(self.control, 2) == b"\x05\x02", "SOCKS authentication method refused"
+                require(exact(self.control, 2) == b"\x05\x02", "SOCKS authentication method refused")
                 self.control.sendall(b"\x01\x01u\x01p")
-                assert exact(self.control, 2) == b"\x01\x00", "SOCKS credentials refused"
+                require(exact(self.control, 2) == b"\x01\x00", "SOCKS credentials refused")
                 self.control.sendall(b"\x05\x03\x00\x01" + bytes(6))
                 reply = exact(self.control, 10)
                 assert reply[:8] == b"\x05\x00\x00\x01" + socket.inet_aton(HOST), "bad dynamic UDP endpoint"
@@ -79,24 +80,24 @@ class Session:
 
     def receive(self, expected):
         if self.protocol == "socks5":
-            assert self.udp.recv(65535) == b"\x00\x00\x00" + ADDRESS + expected, "SOCKS UDP reply changed"
+            require(self.udp.recv(65535) == b"\x00\x00\x00" + ADDRESS + expected, "SOCKS UDP reply changed")
         elif self.protocol == "trojan":
-            assert exact(self.control, 7) == ADDRESS, "Trojan UDP reply target changed"
+            require(exact(self.control, 7) == ADDRESS, "Trojan UDP reply target changed")
             length = int.from_bytes(exact(self.control, 2), "big")
-            assert exact(self.control, 2) == b"\r\n", "Trojan UDP reply delimiter changed"
-            assert exact(self.control, length) == expected, "Trojan UDP reply changed"
+            require(exact(self.control, 2) == b"\r\n", "Trojan UDP reply delimiter changed")
+            require(exact(self.control, length) == expected, "Trojan UDP reply changed")
         else:
             if not self.response_received:
-                assert exact(self.control, 2) == b"\x00\x00", "VLESS response missing"
+                require(exact(self.control, 2) == b"\x00\x00", "VLESS response missing")
                 self.response_received = True
             length = int.from_bytes(exact(self.control, 2), "big")
-            assert exact(self.control, length) == expected, "VLESS UDP reply changed"
+            require(exact(self.control, length) == expected, "VLESS UDP reply changed")
 
     def finish(self):
         # Observe the carrier owner closing after our EOF before testing the
         # surviving reservation. A local close alone could race the next attempt.
         self.control.shutdown(socket.SHUT_WR)
-        assert self.control.recv(1) == b"", f"{self.protocol}: carrier did not settle after EOF"
+        require(self.control.recv(1) == b"", f"{self.protocol}: carrier did not settle after EOF")
         self.close()
 
     def close(self):

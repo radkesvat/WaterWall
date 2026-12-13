@@ -1,18 +1,11 @@
 /*
  * Covers: owned line finish muxserver; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseInternalOwnerFinishKillsChildOnly, caseParentFinishKillsOwnedChildren,
  * caseParentBufferLimitClosesActualLargestQueue,
  * caseParentBufferLimitCanBeDisabled, casePeerCloseWaitsForOwnedChildResume,
  * caseParentLossRegistersAndDrainsOwnedChild, caseParentLossRetainsPausedEmptyOwnedChild; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: a received downstream Finish must not be reflected upstream; a received
- * downstream Finish must not answer upstream; the mux Close frame must be written to the parent line;
- * closing one child must not finish the parent connection
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.owned_line_finish_muxserver_unit
  */
 /*

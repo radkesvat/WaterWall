@@ -1,16 +1,9 @@
 /*
- * Covers: ipmanipulator egress; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: ipmanipulator egress.
  * Cases: testAddressTranslationAcrossEndpoints, testPendingRequestsAndDuplicateDirections,
  * testEgressOrderAndDownstreamRoundTrip, testDownstreamResumeAfterSmuggleFinDoesNotRepeatRestoration,
  * testAlreadyMappedEgressUnwraps, testTuplePreservingHelperEgress, testPortghostSegmentation,
  * testTrailerBoundaryAndExactFitGrowth; the driver lists the remaining cases
- * Checks: Assertion labels include: captured packet array overflow; TCP test packet is too small; UDP test
- * packet is too small; IPv4 header checksum is invalid
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_egress_unit
  * Organization: Translation, segmentation and restoration use the same packet builder and endpoint
  * capture oracle. Separate sources cover delayed ECH/SNI and SmuggleFin state machines.

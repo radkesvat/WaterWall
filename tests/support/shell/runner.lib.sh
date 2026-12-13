@@ -2,6 +2,22 @@
 # Shared mechanics only. Callers keep traps, enclosing statuses, readiness,
 # deadlines and roundtrip/probe/packet/speed/expected-failure verdicts explicit.
 # Log path arguments are expanded by the caller, preserving selection/order.
+
+# Call before any network setup or cleanup trap. The wrapper captures its own
+# namespace because a mapped user may be unable to inspect the host's PID 1.
+ww_test_require_private_netns() {
+  local parent=${WATERWALL_TEST_PARENT_NETNS:-} current
+  if ! current=$(readlink /proc/self/ns/net) ||
+     [[ ! $parent =~ ^net:\[[0-9]+\]$ || -z $current || $current == "$parent" ]]; then
+    echo "error: this fixture requires a private network namespace" >&2
+    return 1
+  fi
+}
+
+ww_test_require_python_assertions() {
+  "$1" -c 'if not __debug__: raise SystemExit("test requires Python assertions enabled")'
+}
+
 ww_test_dump_logs() {
   local path
   for path in "$@"; do

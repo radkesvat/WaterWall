@@ -1,15 +1,9 @@
 /*
- * Covers: iocp native; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: iocp native.
  * Cases: testDirectStreamWriteAdmission, testDirectDatagramWriteAdmission,
  * testCrossLoopNestedWriteAdmission, testAcceptedCrossLoopWriteCallbackAuthority,
  * testCrossLoopCloseSettlement, testNestedCrossLoopCloseUsesOwnerThread, testEchoRoundTrip,
  * testCloseListenerFromAccept; the driver lists the remaining cases
- * Checks: Assertion labels include: getsockname on listener failed; client socket() failed; client
- * connect() failed; test payload exceeds the large-buffer capacity
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.iocp_native
  * Organization: Accept, connect, read, write and close cases exercise one IOCP backend with shared
  * completion/fault seams. Splitting those operations would separate the cross-operation lifetime checks

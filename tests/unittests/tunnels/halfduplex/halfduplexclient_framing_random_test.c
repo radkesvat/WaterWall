@@ -1,14 +1,8 @@
 /*
  * Covers: halfduplexclient framing random; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseOrdinaryHeadroom, caseOnePairConsumesExactlyTwoSecureWords,
  * caseSeparatePairsUseIndependentCSPRNGIds, caseRepresentations; shared and distinct branch targets.
- * Checks: Assertion labels include: HalfDuplexClient used the wrong framing target; HalfDuplexClient framed
- * an unknown child line; combined intro must be ordinary; output lost onward padding
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.halfduplexclient_framing_random_unit; waterwall.halfduplexclient_no_splice_unit
  */
 #include "HalfDuplexClient/structure.h"

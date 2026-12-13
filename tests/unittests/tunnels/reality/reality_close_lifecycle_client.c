@@ -19,11 +19,6 @@
  * testClientConfirmEstAndFlushOrdering, testClientNestedAckIsDeferredDuringCoverConsume,
  * testClientFailedAckDelegatesOriginalCoverRecord, testClientRequestedKeyUpdateResponsePrecedesConfirm;
  * the driver lists the remaining cases
- * Checks: Assertion labels include: client lifecycle event overflow; client delivered the wrong application
- * payload; client handoff lifecycle emitted invalid control semantics; Reality early-data FIFO changed
- * or reordered plaintext
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reality_close_lifecycle_unit
  * Organization: The client handshake, authorization and terminal callbacks share one synchronous
  * neighbor/line fixture. The opposite side uses a separate translation unit, preserving its structure

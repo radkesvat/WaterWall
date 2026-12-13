@@ -1,14 +1,7 @@
 /*
  * Covers: device checksum validity; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: buildTcp, buildUdp, onesComplement
- * Checks: Assertion labels include: a byte-valid TCP packet did not prove its checksums; a corrupt TCP
- * checksum was advertised as valid; a corrupt IPv4 header checksum was advertised as valid; a byte-valid
- * UDP packet did not prove its checksums
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.device_checksum_validity_unit
  */
 /*

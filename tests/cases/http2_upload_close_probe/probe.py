@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, exact
 
 
@@ -90,7 +91,7 @@ def begin(listener, port=APPLICATION_PORT, websocket=False, tls_context=None):
         if tls_context is not None:
             peer = tls_context.wrap_socket(peer, server_side=True)
             assert peer.selected_alpn_protocol() == "h2"
-        assert exact(peer, len(PREFACE)) == PREFACE
+        require(exact(peer, len(PREFACE)) == PREFACE)
         settings = struct.pack("!HI", 4, RECEIVE_WINDOW)
         if websocket:
             settings += struct.pack("!HI", 8, 1)  # SETTINGS_ENABLE_CONNECT_PROTOCOL.
@@ -179,7 +180,7 @@ def run_complete_upload(listener, tls_context=None):
                      + frame(0, 1, stream, b"response after application close"))
         barrier(peer, stream, received, b"response")
         finish_upload(peer, stream, received)
-        assert peer.recv(1) == b"", "missing TCP EOF after upload END_STREAM"
+        require(peer.recv(1) == b"", "missing TCP EOF after upload END_STREAM")
     print("blocked upload, late response, and response END_STREAM: passed", flush=True)
 
 
@@ -225,7 +226,7 @@ def run_close_before_upgrade(listener):
         peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
                      b"Connection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
                      + frame(4, 0, 0, struct.pack("!HI", 4, 262144)))
-        assert exact(peer, len(PREFACE)) == PREFACE
+        require(exact(peer, len(PREFACE)) == PREFACE)
         # The initial connection window holds the upload open until we acknowledge
         # the client's SETTINGS. The final credit follows the ACK on the same socket.
         kind, flags, sid, _ = receive_frame(peer)
@@ -244,7 +245,7 @@ def run_close_before_upgrade(listener):
                 received.extend(payload)
                 ended = bool(flags & 1)
         assert received == BODY, f"pre-handshake upload changed: {len(received)} bytes"
-        assert peer.recv(1) == b"", "missing EOF after upgraded upload completed"
+        require(peer.recv(1) == b"", "missing EOF after upgraded upload completed")
     print("application close before h2c handshake: exact upload and END_STREAM", flush=True)
 
 
@@ -264,7 +265,7 @@ def run_close_before_websocket_handshake(listener):
             kind, flags, payload = read_upload_frame(peer, stream, wire)
             if kind == 0 and flags & 1:
                 break
-        assert peer.recv(1) == b"", "missing EOF after WebSocket upload completed"
+        require(peer.recv(1) == b"", "missing EOF after WebSocket upload completed")
 
     # Decode independently of WaterWall's WebSocket helper. Binary frames must
     # precede one close frame and all client payloads must carry the RFC mask.
@@ -333,7 +334,7 @@ def run_timeout(listener, active):
 
 def expect_eof(peer, message, timeout=2):
     peer.settimeout(timeout)
-    assert peer.recv(1) == b"", message
+    require(peer.recv(1) == b"", message)
 
 
 def run_reset(listener, application_closed):
@@ -374,10 +375,10 @@ def receive_pair_upload(listener):
     service, _ = listener.accept()
     with service:
         service.settimeout(10)
-        assert exact(service, len(PAIR_BODY) - 1, max_chunk=65536) == memoryview(PAIR_BODY)[:-1]
+        require(exact(service, len(PAIR_BODY) - 1, max_chunk=65536) == memoryview(PAIR_BODY)[:-1])
         service.sendall(BULK_RECEIPT)
-        assert exact(service, 1) == PAIR_BODY[-1:]
-        assert service.recv(1) == b"", "production pair did not deliver EOF after upload"
+        require(exact(service, 1) == PAIR_BODY[-1:])
+        require(service.recv(1) == b"", "production pair did not deliver EOF after upload")
 
 
 def run_production_pair():
@@ -387,7 +388,7 @@ def run_production_pair():
             receipt = executor.submit(receive_pair_upload, listener)
             with connect_application(PAIR_APPLICATION_PORT) as application:
                 application.sendall(memoryview(PAIR_BODY)[:-1])
-                assert exact(application, len(BULK_RECEIPT)) == BULK_RECEIPT, "missing bulk upload receipt"
+                require(exact(application, len(BULK_RECEIPT)) == BULK_RECEIPT, "missing bulk upload receipt")
                 application.sendall(PAIR_BODY[-1:])
             receipt.result(timeout=15)
     print("production HttpClient/HttpServer pair: exact 4 MiB upload and EOF", flush=True)

@@ -1,13 +1,7 @@
 /*
- * Covers: tun linux dns; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: tun linux dns.
  * Cases: testRoundtrip, testFailedApply, testRestoreRetry, testForeignChange, testUnavailableBaseline,
  * testIdentityAndReadFailure, testInterveningChangeAndNoop
- * Checks: Assertion labels include: unexpected interface mutation; reply serialization; a(sb); bad setter
- * count
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_linux_dns_unit
  */
 /* Real Linux DNS configuration with inert command and interface-index seams. */

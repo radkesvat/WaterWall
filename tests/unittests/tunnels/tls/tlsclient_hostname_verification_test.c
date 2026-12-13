@@ -1,16 +1,8 @@
 /*
  * Covers: TlsClient hostname and certificate-chain verification in TLS 1.2 and TLS 1.3, including the
  * explicit verify=false opt-out and TAI intermediate elision without extending root trust.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testMatchingHostnameSucceeds, testMismatchedHostnameFails,
  * testVerificationDisabledAllowsMismatch, testUntrustedCertificateFails, testTrustAnchorIntermediateElision
- * Checks: Assertion labels include: TlsClient rejected a trusted certificate with a matching DNS SAN;
- * matching TlsClient certificate verification did not return X509_V_OK; TlsClient accepted a trusted
- * certificate for an unrelated hostname; TlsClient hostname mismatch did not return
- * X509_V_ERR_HOSTNAME_MISMATCH
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_hostname_verification_unit
  */
 #include "TlsClient/structure.h"

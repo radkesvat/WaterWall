@@ -1,16 +1,10 @@
 /*
  * Covers: udpconnector socket pool; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testCase1_DifferentPeersShareSocket, testCase2_SamePeerCollidesToNewSocket,
  * testCase3_DomainAndLiteralCollision, testCase4_FamilyAndScopeIsolation,
  * testCase5_HashCollisionSeamRouting, testCase6_WorkerAndConnectorPoolIsolation,
  * testCase7_ReverseOrderReplies, testCase8_UnknownPeerDropped; the driver lists the remaining cases
- * Checks: Assertion labels include: closing sibling reached wioWriteDatagram (or rerouted its input); UDP
- * Pause preceded FIFO/latch publication; fixed bindings must be set; sockets must be shared
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udpconnector_socket_pool_unit
  * Organization: Collision, DNS, retirement and packet-mode cases share the socket binding table, real
  * datagram sockets and retirement observers. Sibling reentry and capacity checks depend on that shared

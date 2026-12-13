@@ -1,13 +1,6 @@
 /*
- * Covers: udp datagram write; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: udp datagram write.
  * Cases: runUdpChecks, runTcpChecks
- * Checks: Assertion labels include: probe payload too large; unexpected recvfrom error; dropped datagram
- * must not enter the write queue; dropped datagram must not register WW_WRITE
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udp_datagram_write_no_splice_unit; waterwall.udp_datagram_write_unit
  */
 #include "fixtures/splice_inventory.h"

@@ -1,15 +1,9 @@
 /*
  * Covers: socks5server dynamic provider; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testUdpAssociateSuccessFlow, testUdpClientDynamicLineValidation,
  * testValidUdpClientAssociationOnNonzeroWorker, testUdpAssociateRejectsForeignPeerHint,
  * testWrongWorkerCallbacksAbortBeforeLineStateAccess, testUdpReplyReentry
- * Checks: Assertion labels include: UDP reply preceded phase/handle/latch publication; method reply not
- * received; method reply buffer is null; version mismatch in method reply
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socks5server_dynamic_provider_unit
  */
 #include "Socks5Server/internal.h"

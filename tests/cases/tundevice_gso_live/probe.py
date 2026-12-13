@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
+from wwtest.linux_commands import require_private_network
 from wwtest.process import kill_and_reap
 
 
@@ -245,7 +247,7 @@ def collect_tcp_segments(capture, injector, payload, port, sequence, identificat
     record = tcp_record(payload, port, sequence, identification, tcp_options=tcp_options, ip_options=ip_options,
                         final_destination=final_destination, gso_size=gso_size, deferred=True, flags=flags,
                         urgent_pointer=urgent_pointer, gso_type=gso_type, tos=tos)
-    assert injector.write(record) == len(record)
+    require(injector.write(record) == len(record))
 
     def identify(packet):
         ip_length = parse_ipv4(packet)
@@ -277,7 +279,7 @@ def collect_tcp_segments(capture, injector, payload, port, sequence, identificat
 
 def collect_ordinary(capture, injector, record, identification, protocol, expected_body=None, source_port=None,
                      expect_udp_zero=False):
-    assert injector.write(record) == len(record)
+    require(injector.write(record) == len(record))
 
     def identify(packet):
         ip_length = parse_ipv4(packet)
@@ -638,6 +640,7 @@ def probe_mode(peer, mode, result_path):
 
 
 def main(mode, result_path):
+    require_private_network()
     with PeerNamespace() as peer:
         probe_mode(peer, mode, result_path)
 

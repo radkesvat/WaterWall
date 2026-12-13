@@ -1,15 +1,9 @@
 /*
- * Covers: quiescence gate; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: quiescence gate.
  * Cases: testDeliver, testGateOpenEnterAndClose, testCloseWaitsForLastLeave,
  * testCloseWinsBeforeEnterCas, testDelayedEnterAcrossReopenObservesNewPublication,
  * testOpenPublishesAndCloseReclaimsProtectedWork, testSaturationFailsClosed,
  * testSameGateSelfCloseIsDebugContractFailure; the driver lists the remaining cases
- * Checks: Assertion labels include: pre-CAS hook received the wrong gate; a new gate was active; enter
- * succeeded on a closed gate; opening a closed gate failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.quiescence_gate_unit
  */
 #include "quiescence_gate.h"

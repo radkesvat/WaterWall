@@ -1,13 +1,6 @@
 /*
  * Covers: capture windows checksum; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: capture_windows_checksum_test; WinDivert IPv4 checksum provenance
- * ignored its independent flag; WinDivert TCP checksum provenance ignored its independent flag;
- * WinDivert UDP checksum provenance ignored its independent flag
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.capture_windows_checksum_unit
  */
 #include "wwapi.h"

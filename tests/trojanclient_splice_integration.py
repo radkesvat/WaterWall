@@ -18,6 +18,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.trace import positive_splice_counts
@@ -107,48 +108,48 @@ def run(binary, udp, enabled, timeout=None, nested=False, waiting=False):
                             # A maximum deadline must remain cancellable, without
                             # holding a dead connection until that deadline.
                             process.send_signal(signal.SIGTERM)
-                            assert process.wait(timeout=10) == 128 + signal.SIGTERM
-                            assert waiting_peer.recv(1) == b"", "shutdown emitted an idle header"
+                            require(process.wait(timeout=10) == 128 + signal.SIGTERM)
+                            require(waiting_peer.recv(1) == b"", "shutdown emitted an idle header")
                         return
 
                     def peer():
                         with listener.accept()[0] as conn:
                             conn.settimeout(15)
-                            assert exact(conn, len(request)) == request, "request encoding/command changed"
+                            require(exact(conn, len(request)) == request, "request encoding/command changed")
                             if udp:
                                 for index, payload in enumerate(payloads):
                                     wire = udp_frame(payload)
-                                    assert exact(conn, len(wire)) == wire, "UDP framing or boundary changed"
+                                    require(exact(conn, len(wire)) == wire, "UDP framing or boundary changed")
                                     conn.sendall(wire[:1])
                                     conn.sendall(wire[1:])
                                 # Send coalesced frames, including an empty one.
                                 conn.sendall(udp_frame(b"one") + udp_frame(b"") + udp_frame(b"three"))
-                                assert conn.recv(1) == b"", "unexpected carrier bytes during shutdown"
+                                require(conn.recv(1) == b"", "unexpected carrier bytes during shutdown")
                             else:
-                                assert exact(conn, len(early)) == early, "first TCP payload changed"
+                                require(exact(conn, len(early)) == early, "first TCP payload changed")
                                 conn.sendall(b"server-first")
-                                assert exact(conn, len(data)) == data, "upstream TCP bytes changed"
+                                require(exact(conn, len(data)) == data, "upstream TCP bytes changed")
                                 conn.sendall(data[::-1])
-                                assert conn.recv(1) == b"", "unexpected trailing TCP bytes"
+                                require(conn.recv(1) == b"", "unexpected trailing TCP bytes")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                         result = executor.submit(peer)
                         if udp:
                             for index, payload in enumerate(payloads):
-                                assert client.send(payload) == len(payload)
-                                assert client.recv(9000) == payload, "UDP payload/empty datagram changed"
+                                require(client.send(payload) == len(payload))
+                                require(client.recv(9000) == payload, "UDP payload/empty datagram changed")
                                 if index == 0:
                                     trace_boundary = len((root / "splice.log").read_text())
-                            assert [client.recv(9000) for _ in range(3)] == [b"one", b"", b"three"]
+                            require([client.recv(9000) for _ in range(3)] == [b"one", b"", b"three"])
                             # The association is still live: shutdown must drain its owned carrier.
                             process.send_signal(signal.SIGTERM)
-                            assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean UDP shutdown"
+                            require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean UDP shutdown")
                         else:
                             client.sendall(early)
-                            assert exact(client, 12) == b"server-first", "request waited for application data"
+                            require(exact(client, 12) == b"server-first", "request waited for application data")
                             trace_boundary = len((root / "splice.log").read_text())
                             client.sendall(data)
-                            assert exact(client, len(data)) == data[::-1], "downstream TCP bytes changed"
+                            require(exact(client, len(data)) == data[::-1], "downstream TCP bytes changed")
                             client.shutdown(socket.SHUT_RDWR)
                         result.result(timeout=20)
                 if not udp:
@@ -157,14 +158,14 @@ def run(binary, udp, enabled, timeout=None, nested=False, waiting=False):
                     with socket.create_connection(("127.0.0.1", 27951), timeout=15) as first_client:
                         with listener.accept()[0] as first_peer:
                             first_peer.settimeout(15)
-                            assert exact(first_peer, len(request)) == request
+                            require(exact(first_peer, len(request)) == request)
                             first_peer.sendall(b"server-first")
-                            assert exact(first_client, 12) == b"server-first"
+                            require(exact(first_client, 12) == b"server-first")
                             first_client.shutdown(socket.SHUT_RDWR)
-                            assert first_peer.recv(1) == b""
+                            require(first_peer.recv(1) == b"")
                 if process.poll() is None:
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown"
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown")
                 trace = (root / "splice.log").read_text()[trace_boundary:]
                 successful = positive_splice_counts(trace)
                 assert bool(successful) == enabled, f"later traffic splice evidence disagrees with enabled={enabled}"

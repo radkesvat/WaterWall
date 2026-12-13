@@ -5,12 +5,9 @@ Every Category-D site is identified by (relative source path, exact function nam
 line number: line proximity let a neighbouring abort satisfy a candidate whose own abort had been
 deleted.
 
-Function bodies are extracted with a small lexical C scanner (standard library only) that blanks
-comments, string literals and character literals before any call is counted, so none of the
-following can satisfy a candidate:
-
-    abortProgramNow(0);     abortProgramNow(code);     // abortProgramNow(1);
-"abortProgramNow(1)";     void abortProgramNow(int);
+Check the diagnostic operation and terminal call together in masked C source.
+Changing message text is harmless. Actual write-through and process exit are
+covered by native fixtures.
 
 Usage:     python3 tests/tunnels_abort_policy_test.py [--mutation-test|-m] CTest:
 waterwall.tunnels_abort_policy_test."""
@@ -22,7 +19,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.source_policy import mask_source, find_function_definitions, line_of, _call_re, _CALL_PATTERNS, analyze, resolve_function, count_calls
+from wwtest.source_policy import _call_re, _CALL_PATTERNS, analyze, count_calls, line_of, resolve_function
 
 # Root repository directory
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -38,11 +35,12 @@ EXPECTED_TOTAL_ABORTS = 197
 
 _ABORT_ANY_RE = _call_re("abortProgramNow")
 _ABORT_HARD_RE = re.compile(r"\babortProgramNow\s*\(\s*1\s*\)\s*;")
-_TERMINATE_RE = _call_re("terminateProgram")
-_REQUEST_SHUTDOWN_RE = _call_re("requestProgramShutdown")
-
-
-
+# Require a standalone diagnostic in the same block. Some guards also
+# stop at a Debug assertion before reaching their Release fallback.
+_DIAGNOSTIC_RE = re.compile(
+    r"(?<=[{};:])\s*(LOGF|printError)\s*\([^;{}]*\)\s*;\s*"
+    r"(?:assert\s*\(\s*false\s*\)\s*;\s*)?"
+)
 
 # ---------------------------------------------------------------------------
 # Manifest
@@ -52,320 +50,205 @@ _REQUEST_SHUTDOWN_RE = _call_re("requestProgramShutdown")
 #   (relative path,
 #    exact function name,
 #    number of abortProgramNow(1) calls expected in that function,
-#    stable diagnostic anchors identifying the intended invariant branches,
+#    diagnostic operation,
 #    short classification description)
 #
 # Candidates that share one function are aggregated into a single entry, so the
 # expected count is the authority on how many aborts that function must keep.
+# Low-level guards marked printError flush stderr directly. This list covers
+# only sites where reporting is safe. Never require runtime logging from a
+# signal handler, allocator failure, corrupt logger or abortProgramNow itself.
 
 MANIFEST = [
-    ("tunnels/Internals/WireGuardCommon/src/input.c", "wireguardCommonDecrypt", 1,
-     ("WireGuard: best-fit decryption buffer has",), "runtime decryption buffer geometry invariant"),
-    ("tunnels/WireGuardClient/downstream/fin.c", "wireguardclientTunnelDownStreamFinish", 1,
-     ("WireGuardClient: Finish reached a normal line outside its carrier inventory",), "owned carrier inventory invariant"),
-    ("tunnels/WireGuardClient/upstream/fin.c", "wireguardclientTunnelUpStreamFinish", 1,
-     ("WireGuardClient: unexpected Finish on packet input",), "persistent packet line invariant"),
-    ("tunnels/WireGuardServer/common/bindings.c", "wireguardserverCreateBinding", 1,
-     ("WireGuardServer: binding epoch exhausted",), "non-reusable authorization epoch invariant"),
-    ("tunnels/WireGuardServer/downstream/fin.c", "wireguardserverTunnelDownStreamFinish", 1,
-     ("WireGuardServer: unexpected Finish on inner packet line",), "persistent packet line invariant"),
-    ("tunnels/AuthenticationClient/common/table.c", "installStaging", 2,
-     ("AuthenticationClient: installed account generation exhausted", "AuthenticationClient: invalid runtime migration state"),
+    ("tunnels/Internals/WireGuardCommon/src/input.c", "wireguardCommonDecrypt", 1, "LOGF",
+     "runtime decryption buffer geometry invariant"),
+    ("tunnels/WireGuardClient/downstream/fin.c", "wireguardclientTunnelDownStreamFinish", 1, "LOGF",
+     "owned carrier inventory invariant"),
+    ("tunnels/WireGuardClient/upstream/fin.c", "wireguardclientTunnelUpStreamFinish", 1, "LOGF",
+     "persistent packet line invariant"),
+    ("tunnels/WireGuardServer/common/bindings.c", "wireguardserverCreateBinding", 1, "LOGF",
+     "non-reusable authorization epoch invariant"),
+    ("tunnels/WireGuardServer/downstream/fin.c", "wireguardserverTunnelDownStreamFinish", 1, "LOGF",
+     "persistent packet line invariant"),
+    ("tunnels/AuthenticationClient/common/table.c", "installStaging", 2, "LOGF",
      "installed authorization generation and runtime migration invariants"),
-    ("ww/net/adapter.c", "disabledPayloadRoutine", 1,
-     ("Illegal call to payload routine on Adapter",),
+    ("ww/net/adapter.c", "disabledPayloadRoutine", 1, "LOGF",
      "shared adapter edge guard: impossible payload callback"),
-    ("ww/net/adapter.c", "disabledRoutine", 1,
-     ("Illegal call to routine on Adapter",),
+    ("ww/net/adapter.c", "disabledRoutine", 1, "LOGF",
      "shared adapter edge guard: impossible non-payload callback"),
-    ("ww/net/adapter.c", "adapterCreate", 1,
-     ("adapterCreate received invalid edge value",),
+    ("ww/net/adapter.c", "adapterCreate", 1, "LOGF",
      "shared adapter edge guard: invalid edge classification"),
-    ("tunnels/AuthenticationClient/upstream/init.c", "authenticationclientTunnelUpStreamInit", 1,
-     ("AuthenticationClient: UpStreamInit is disabled; this node owns its control line",),
+    ("tunnels/AuthenticationClient/upstream/init.c", "authenticationclientTunnelUpStreamInit", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationClient upstream/init.c"),
-    ("tunnels/AuthenticationClient/upstream/payload.c", "authenticationclientTunnelUpStreamPayload", 1,
-     ("AuthenticationClient: UpStreamPayload is disabled",),
+    ("tunnels/AuthenticationClient/upstream/payload.c", "authenticationclientTunnelUpStreamPayload", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationClient upstream/payload.c"),
-    ("tunnels/AuthenticationClient/upstream/pause.c", "authenticationclientTunnelUpStreamPause", 1,
-     ("AuthenticationClient: UpStreamPause is disabled",),
+    ("tunnels/AuthenticationClient/upstream/pause.c", "authenticationclientTunnelUpStreamPause", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationClient upstream/pause.c"),
-    ("tunnels/AuthenticationClient/upstream/resume.c", "authenticationclientTunnelUpStreamResume", 1,
-     ("AuthenticationClient: UpStreamResume is disabled",),
+    ("tunnels/AuthenticationClient/upstream/resume.c", "authenticationclientTunnelUpStreamResume", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationClient upstream/resume.c"),
-    ("tunnels/AuthenticationClient/upstream/fin.c", "authenticationclientTunnelUpStreamFinish", 1,
-     ("AuthenticationClient: UpStreamFinish is disabled",),
+    ("tunnels/AuthenticationClient/upstream/fin.c", "authenticationclientTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationClient upstream/fin.c"),
-    ("tunnels/AuthenticationServer/downstream/est.c", "authenticationserverTunnelDownStreamEst", 1,
-     ("AuthenticationServer: DownStreamEst is disabled",),
+    ("tunnels/AuthenticationServer/downstream/est.c", "authenticationserverTunnelDownStreamEst", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationServer downstream/est.c"),
-    ("tunnels/AuthenticationServer/downstream/payload.c", "authenticationserverTunnelDownStreamPayload", 1,
-     ("AuthenticationServer: DownStreamPayload is disabled",),
+    ("tunnels/AuthenticationServer/downstream/payload.c", "authenticationserverTunnelDownStreamPayload", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationServer downstream/payload.c"),
-    ("tunnels/AuthenticationServer/downstream/pause.c", "authenticationserverTunnelDownStreamPause", 1,
-     ("AuthenticationServer: DownStreamPause is disabled",),
+    ("tunnels/AuthenticationServer/downstream/pause.c", "authenticationserverTunnelDownStreamPause", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationServer downstream/pause.c"),
-    ("tunnels/AuthenticationServer/downstream/resume.c", "authenticationserverTunnelDownStreamResume", 1,
-     ("AuthenticationServer: DownStreamResume is disabled",),
+    ("tunnels/AuthenticationServer/downstream/resume.c", "authenticationserverTunnelDownStreamResume", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationServer downstream/resume.c"),
-    ("tunnels/AuthenticationServer/downstream/fin.c", "authenticationserverTunnelDownStreamFinish", 1,
-     ("AuthenticationServer: DownStreamFinish is disabled",),
+    ("tunnels/AuthenticationServer/downstream/fin.c", "authenticationserverTunnelDownStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: AuthenticationServer downstream/fin.c"),
-    ("tunnels/PacketSplitStream/upstream/fin.c", "packetsplitstreamTunnelUpStreamFinish", 1,
-     ("packetsplitstreamTunnelUpStreamFinish is not supposed to be called",),
+    ("tunnels/PacketSplitStream/upstream/fin.c", "packetsplitstreamTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: PacketSplitStream upstream/fin.c"),
-    ("tunnels/PacketSplitStream/downstream/fin.c", "packetsplitstreamTunnelDownStreamFinish", 1,
-     ("packetsplitstreamTunnelDownStreamFinish is not supposed to be called",),
+    ("tunnels/PacketSplitStream/downstream/fin.c", "packetsplitstreamTunnelDownStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: PacketSplitStream downstream/fin.c"),
-    ("tunnels/PacketsToConnection/upstream/fin.c", "ptcTunnelUpStreamFinish", 1,
-     ("PacketsToConnection: unexpected upstream Finish on the packet line",),
+    ("tunnels/PacketsToConnection/upstream/fin.c", "ptcTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: PacketsToConnection upstream/fin.c"),
-    ("tunnels/PacketsToConnection/upstream/pause.c", "ptcTunnelUpStreamPause", 1,
-     ("PacketsToConnection: unexpected upstream Pause on the packet line",),
+    ("tunnels/PacketsToConnection/upstream/pause.c", "ptcTunnelUpStreamPause", 1, "LOGF",
      "impossible flow-callback stub: PacketsToConnection upstream/pause.c"),
-    ("tunnels/PacketsToConnection/upstream/resume.c", "ptcTunnelUpStreamResume", 1,
-     ("PacketsToConnection: unexpected upstream Resume on the packet line",),
+    ("tunnels/PacketsToConnection/upstream/resume.c", "ptcTunnelUpStreamResume", 1, "LOGF",
      "impossible flow-callback stub: PacketsToConnection upstream/resume.c"),
-    ("tunnels/PacketsToStream/upstream/fin.c", "packetstostreamTunnelUpStreamFinish", 1,
-     ("PacketsToStream: not supposed to receive upstream fin",),
+    ("tunnels/PacketsToStream/upstream/fin.c", "packetstostreamTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: PacketsToStream upstream/fin.c"),
-    ("tunnels/ReverseClient/upstream/init.c", "reverseclientTunnelUpStreamInit", 1,
-     ("ReverseClient: UpStream Init is disabled",),
+    ("tunnels/ReverseClient/upstream/init.c", "reverseclientTunnelUpStreamInit", 1, "LOGF",
      "impossible flow-callback stub: ReverseClient upstream/init.c"),
-    ("tunnels/ReverseServer/downstream/est.c", "reverseserverTunnelDownStreamEst", 1,
-     ("ReverseServer: Downstream Est is disabled",),
+    ("tunnels/ReverseServer/downstream/est.c", "reverseserverTunnelDownStreamEst", 1, "LOGF",
      "impossible flow-callback stub: ReverseServer downstream/est.c"),
-    ("tunnels/Socks5Server/upstream/est.c", "socks5serverTunnelUpStreamEst", 1,
-     ("Socks5Server: UpStreamEst is disabled",),
+    ("tunnels/Socks5Server/upstream/est.c", "socks5serverTunnelUpStreamEst", 1, "LOGF",
      "impossible flow-callback stub: Socks5Server upstream/est.c"),
-    ("tunnels/SpeedTestClient/upstream/init.c", "speedtestclientTunnelUpStreamInit", 1,
-     ("SpeedTestClient: upstream Init is disabled",),
+    ("tunnels/SpeedTestClient/upstream/init.c", "speedtestclientTunnelUpStreamInit", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestClient upstream/init.c"),
-    ("tunnels/SpeedTestClient/upstream/payload.c", "speedtestclientTunnelUpStreamPayload", 1,
-     ("SpeedTestClient: upstream Payload is disabled",),
+    ("tunnels/SpeedTestClient/upstream/payload.c", "speedtestclientTunnelUpStreamPayload", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestClient upstream/payload.c"),
-    ("tunnels/SpeedTestClient/upstream/pause.c", "speedtestclientTunnelUpStreamPause", 1,
-     ("SpeedTestClient: upstream Pause is disabled",),
+    ("tunnels/SpeedTestClient/upstream/pause.c", "speedtestclientTunnelUpStreamPause", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestClient upstream/pause.c"),
-    ("tunnels/SpeedTestClient/upstream/resume.c", "speedtestclientTunnelUpStreamResume", 1,
-     ("SpeedTestClient: upstream Resume is disabled",),
+    ("tunnels/SpeedTestClient/upstream/resume.c", "speedtestclientTunnelUpStreamResume", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestClient upstream/resume.c"),
-    ("tunnels/SpeedTestClient/upstream/fin.c", "speedtestclientTunnelUpStreamFinish", 1,
-     ("SpeedTestClient: upstream Finish is disabled",),
+    ("tunnels/SpeedTestClient/upstream/fin.c", "speedtestclientTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestClient upstream/fin.c"),
-    ("tunnels/SpeedTestServer/downstream/est.c", "speedtestserverTunnelDownStreamEst", 1,
-     ("SpeedTestServer: downstream Est is disabled",),
+    ("tunnels/SpeedTestServer/downstream/est.c", "speedtestserverTunnelDownStreamEst", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestServer downstream/est.c"),
-    ("tunnels/SpeedTestServer/downstream/payload.c", "speedtestserverTunnelDownStreamPayload", 1,
-     ("SpeedTestServer: downstream Payload is disabled",),
+    ("tunnels/SpeedTestServer/downstream/payload.c", "speedtestserverTunnelDownStreamPayload", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestServer downstream/payload.c"),
-    ("tunnels/SpeedTestServer/downstream/pause.c", "speedtestserverTunnelDownStreamPause", 1,
-     ("SpeedTestServer: downstream Pause is disabled",),
+    ("tunnels/SpeedTestServer/downstream/pause.c", "speedtestserverTunnelDownStreamPause", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestServer downstream/pause.c"),
-    ("tunnels/SpeedTestServer/downstream/resume.c", "speedtestserverTunnelDownStreamResume", 1,
-     ("SpeedTestServer: downstream Resume is disabled",),
+    ("tunnels/SpeedTestServer/downstream/resume.c", "speedtestserverTunnelDownStreamResume", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestServer downstream/resume.c"),
-    ("tunnels/SpeedTestServer/downstream/fin.c", "speedtestserverTunnelDownStreamFinish", 1,
-     ("SpeedTestServer: downstream Finish is disabled",),
+    ("tunnels/SpeedTestServer/downstream/fin.c", "speedtestserverTunnelDownStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: SpeedTestServer downstream/fin.c"),
-    ("tunnels/StreamToPackets/downstream/fin.c", "streamtopacketsTunnelDownStreamFinish", 1,
-     ("StreamToPackets: not supposed to receive downstream fin",),
+    ("tunnels/StreamToPackets/downstream/fin.c", "streamtopacketsTunnelDownStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: StreamToPackets downstream/fin.c"),
-    ("tunnels/TesterClient/downstream/init.c", "testerclientTunnelDownStreamInit", 1,
-     ("TesterClient: downStreamInit disabled",),
+    ("tunnels/TesterClient/downstream/init.c", "testerclientTunnelDownStreamInit", 1, "LOGF",
      "impossible flow-callback stub: TesterClient downstream/init.c"),
-    ("tunnels/TesterClient/upstream/init.c", "testerclientTunnelUpStreamInit", 1,
-     ("TesterClient: upStreamInit disabled",),
+    ("tunnels/TesterClient/upstream/init.c", "testerclientTunnelUpStreamInit", 1, "LOGF",
      "impossible flow-callback stub: TesterClient upstream/init.c"),
-    ("tunnels/TesterClient/upstream/payload.c", "testerclientTunnelUpStreamPayload", 1,
-     ("TesterClient: upStreamPayload disabled",),
+    ("tunnels/TesterClient/upstream/payload.c", "testerclientTunnelUpStreamPayload", 1, "LOGF",
      "impossible flow-callback stub: TesterClient upstream/payload.c"),
-    ("tunnels/TesterClient/upstream/pause.c", "testerclientTunnelUpStreamPause", 1,
-     ("TesterClient: upStreamPause disabled",),
+    ("tunnels/TesterClient/upstream/pause.c", "testerclientTunnelUpStreamPause", 1, "LOGF",
      "impossible flow-callback stub: TesterClient upstream/pause.c"),
-    ("tunnels/TesterClient/upstream/resume.c", "testerclientTunnelUpStreamResume", 1,
-     ("TesterClient: upStreamResume disabled",),
+    ("tunnels/TesterClient/upstream/resume.c", "testerclientTunnelUpStreamResume", 1, "LOGF",
      "impossible flow-callback stub: TesterClient upstream/resume.c"),
-    ("tunnels/TesterClient/upstream/fin.c", "testerclientTunnelUpStreamFinish", 1,
-     ("TesterClient: upStreamFinish disabled",),
+    ("tunnels/TesterClient/upstream/fin.c", "testerclientTunnelUpStreamFinish", 1, "LOGF",
      "impossible flow-callback stub: TesterClient upstream/fin.c"),
-    ("tunnels/UdpListener/downstream/init.c", "udplistenerTunnelDownStreamInit", 1,
-     ("UdpListener: DownStream Init is disabled",),
+    ("tunnels/UdpListener/downstream/init.c", "udplistenerTunnelDownStreamInit", 1, "LOGF",
      "impossible flow-callback stub: UdpListener downstream/init.c"),
-    ("tunnels/IpManipulator/upstream/init.c", "ipmanipulatorUpStreamInit", 1,
-     ("IpManipulator: next packet line died during upstream init",),
+    ("tunnels/IpManipulator/upstream/init.c", "ipmanipulatorUpStreamInit", 1, "LOGF",
      "runtime flow-callback invariant: IpManipulator upstream init packet line died"),
-    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorUpstreamFinish", 1,
-     ("%s: unexpected upstream Finish on worker packet line %d",),
+    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorUpstreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: packet lifecycle anchor upstream fin worker packet line"),
-    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorDownstreamFinish", 1,
-     ("%s: unexpected downstream Finish on worker packet line %d",),
+    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorDownstreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: packet lifecycle anchor downstream fin worker packet line"),
-    ("tunnels/ReverseClient/common/helpers.c", "reverseclientClosePair", 1,
-     ("ReverseClient: failed to detach an owned pair from the idle table",),
+    ("tunnels/ReverseClient/common/helpers.c", "reverseclientClosePair", 1, "LOGF",
      "runtime flow-callback invariant: ReverseClient pair idle-table detachment"),
-    ("tunnels/ReverseClient/downstream/payload.c", "reverseclientTunnelDownStreamPayload", 1,
-     ("ReverseClient: failed to remove an idle pair while activating it",),
+    ("tunnels/ReverseClient/downstream/payload.c", "reverseclientTunnelDownStreamPayload", 1, "LOGF",
      "runtime flow-callback invariant: ReverseClient downstream payload remove starved table"),
-    ("tunnels/HalfDuplexServer/common/close.c", "waitingUpload", 1,
-     ("HalfDuplexServer: waiting upload missing from its rendezvous table",),
+    ("tunnels/HalfDuplexServer/common/close.c", "waitingUpload", 1, "LOGF",
      "runtime flow-callback invariant: HalfDuplexServer upload map membership"),
-    ("tunnels/HalfDuplexServer/upstream/fin.c", "halfduplexserverTunnelUpStreamFinish", 2,
-     ("HalfDuplexServer: Thread safety is done incorrectly",
-      "HalfDuplexServer: Unexpected"),
+    ("tunnels/HalfDuplexServer/upstream/fin.c", "halfduplexserverTunnelUpStreamFinish", 2, "LOGF",
      "runtime flow-callback invariant: HalfDuplexServer finish download map membership and state"),
-    ("tunnels/HalfDuplexServer/upstream/payload.c", "checkWaitingLimit", 1,
-     ("HalfDuplexServer: Thread safety is done incorrectly",),
+    ("tunnels/HalfDuplexServer/upstream/payload.c", "checkWaitingLimit", 1, "LOGF",
      "runtime flow-callback invariant: HalfDuplexServer payload map membership"),
-    ("tunnels/TcpConnector/upstream/fin.c", "tcpconnectorTunnelUpStreamFinish", 2,
-     ("TcpConnector: upstream finish reached an unavailable TCP socket",
-      "TcpConnector: failed to remove idle item for FD:%x"),
+    ("tunnels/TcpConnector/upstream/fin.c", "tcpconnectorTunnelUpStreamFinish", 2, "LOGF",
      "runtime flow-callback invariant: TcpConnector upstream fin socket liveness and idle-table removal"),
-    ("tunnels/TcpConnector/upstream/init.c", "tcpconnectorTunnelUpStreamInit", 1,
-     ("TcpConnector: prepared connection settings are missing",),
+    ("tunnels/TcpConnector/upstream/init.c", "tcpconnectorTunnelUpStreamInit", 1, "LOGF",
      "runtime flow-callback invariant: TcpConnector upstream init missing prepared connection settings"),
-    ("tunnels/TcpConnector/upstream/payload.c", "handleQueueOverflow", 1,
-     ("TcpConnector: failed to remove idle item for FD:%x",),
+    ("tunnels/TcpConnector/upstream/payload.c", "handleQueueOverflow", 1, "LOGF",
      "runtime flow-callback invariant: TcpConnector upstream payload remove idle table"),
-    ("tunnels/TcpListener/downstream/fin.c", "tcplistenerTunnelDownStreamFinish", 1,
-     ("TcpListener: failed to remove idle item for FD:%x",),
+    ("tunnels/TcpListener/downstream/fin.c", "tcplistenerTunnelDownStreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: TcpListener downstream fin remove idle table"),
-    ("tunnels/TcpListener/downstream/payload.c", "handleQueueOverflow", 1,
-     ("TcpListener: failed to remove idle item for FD:%x",),
+    ("tunnels/TcpListener/downstream/payload.c", "handleQueueOverflow", 1, "LOGF",
      "runtime flow-callback invariant: TcpListener downstream payload remove idle table"),
-    ("tunnels/TlsClient/upstream/init.c", "tlsclientTunnelUpStreamInit", 1,
-     ("TlsClient: unreachable",),
+    ("tunnels/TlsClient/upstream/init.c", "tlsclientTunnelUpStreamInit", 1, "LOGF",
      "runtime flow-callback invariant: TlsClient upstream init unreachable branch"),
-    ("tunnels/UdpConnector/upstream/init.c", "udpconnectorTunnelUpStreamInit", 2,
-     ("UdpConnector: worker packet line reached an L4-only node",
-      "UdpConnector: internal DomainResolver prepare state is missing"),
+    ("tunnels/UdpConnector/upstream/init.c", "udpconnectorTunnelUpStreamInit", 2, "LOGF",
      "runtime flow-callback invariants: UdpConnector rejects worker packet lines and requires its domain resolver"),
-    ("tunnels/UdpListener/downstream/fin.c", "udplistenerTunnelDownStreamFinish", 3,
-     ("UdpListener: downstream Finish reached a line absent from the dynamic endpoint inventory",
-      "UdpListener: downstream Finish reached a line absent from the idle inventory",
-      "UdpListener: Failed to remove idle item for UDP listener on FD:%x"),
+    ("tunnels/UdpListener/downstream/fin.c", "udplistenerTunnelDownStreamFinish", 3, "LOGF",
      "runtime flow-callback invariants: UdpListener downstream Finish requires dynamic endpoint ownership or idle inventory membership and removal"),
-    ("tunnels/template/instance/chain.c", "templateTunnelOnChain", 1,
-     ("This Function is disabled, using the default Tunnel instead",),
+    ("tunnels/template/instance/chain.c", "templateTunnelOnChain", 1, "LOGF",
      "disabled lifecycle callback stub: template onChain"),
-    ("tunnels/AuthenticationClient/common/control_line.c", "authenticationclientOpenControlLine", 1,
-     ("AuthenticationClient: control line must be opened on worker 0",),
+    ("tunnels/AuthenticationClient/common/control_line.c", "authenticationclientOpenControlLine", 1, "LOGF",
      "helper/line-state invariant: AuthClient protocol worker not 0"),
-    ("tunnels/AuthenticationClient/common/users_api.c", "authenticationclientAssertProfileEmpty", 1,
-     ("AuthenticationClient: %s received a non-empty user profile output; clear it before reuse",),
+    ("tunnels/AuthenticationClient/common/users_api.c", "authenticationclientAssertProfileEmpty", 1, "LOGF",
      "helper/line-state invariant: AuthClient users_api profile contract"),
-    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickFlushQueuedPackets", 1,
-     ("IpManipulator: worker packet line died while replaying smuggle-fin queued packets",),
+    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickFlushQueuedPackets", 1, "LOGF",
      "helper/line-state invariant: IpManipulator trick packet line died 1"),
-    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickUpStreamPayload", 1,
-     ("IpManipulator: worker packet line died during smuggle-fin send",),
+    ("tunnels/IpManipulator/common/tricks/smugglefin/trick.c", "smugglefintrickUpStreamPayload", 1, "LOGF",
      "helper/line-state invariant: IpManipulator trick packet line died 2"),
-    ("tunnels/Internals/MuxCommon/src/mux_child_flow.c", "muxHoldRemove", 1,
-     ("Mux: local hold count underflow",),
+    ("tunnels/Internals/MuxCommon/src/mux_child_flow.c", "muxHoldRemove", 1, "LOGF",
      "shared helper invariant: Mux local hold registry count integrity"),
-    ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy", 11,
-     ("MuxClient: destroying state with a pending child notification",
-      "MuxClient: destroying state with local source holds still linked",
-      "MuxClient: destroying a published owned parent",
-      "MuxClient: Trying to destroy parent line state with %u children still attached",
-      "MuxClient: Trying to destroy parent line state with child links still present",
-      "MuxClient: Trying to destroy parent line state with retained child-queue budget usage",
-      "MuxClient: Trying to destroy parent line state with a nonempty or absent CID index",
-      "MuxClient: Trying to destroy child line state while still linked to parent",
-      "MuxClient: Trying to destroy child line state while still linked to siblings",
-      "MuxClient: child line state unexpectedly owns parent-only state",
-      "MuxClient: Trying to destroy child line state with %zu retained queue charge"),
+    ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy", 11, "LOGF",
      "helper/line-state invariant: MuxClient line-state link and queue-charge integrity"),
-    ("tunnels/MuxServer/common/line_state.c", "muxserverLinestateDestroy", 11,
-     ("MuxServer: destroying state with local source holds still linked",
-      "MuxServer: Trying to destroy parent line state with %u children still attached",
-      "MuxServer: Trying to destroy parent line state with child links still present",
-      "MuxServer: Trying to destroy parent line state with retained child queues",
-      "MuxServer: Trying to destroy parent line state with a nonempty or absent CID index",
-      "MuxServer: Trying to destroy child line state while still linked to parent",
-      "MuxServer: Trying to destroy child line state while still linked to siblings",
-      "MuxServer: Trying to destroy child line state while still registered as detached",
-      "MuxServer: child line state unexpectedly owns parent-only state",
-      "MuxServer: Trying to destroy child line state with retained queued data",
-      "MuxServer: child idle item was absent during line-state destruction"),
+    ("tunnels/MuxServer/common/line_state.c", "muxserverLinestateDestroy", 11, "LOGF",
      "helper/line-state invariant: MuxServer line-state link, registry and queue-charge integrity"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorGetSingleProtocolNumber", 1,
-     ("PacketGenerator: internal error, invalid single-protocol mode %u",),
+    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorGetSingleProtocolNumber", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers default enum"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorResolveSourceAddress", 1,
-     ("PacketGenerator: internal error, source index %llu is out of range",),
+    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorResolveSourceAddress", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers computed index range"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorSendReadyPackets", 1,
-     ("PacketGenerator: worker packet line died during payload send",),
+    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorSendReadyPackets", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers packet line died 1"),
-    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorStartWorker", 1,
-     ("PacketGenerator: worker %u packet line is not available",),
+    ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorStartWorker", 1, "LOGF",
      "helper/line-state invariant: PacketGenerator helpers packet line died 2"),
-    ("tunnels/PacketsToConnection/common/netif.c", "ptcEmitPacketBufferAdmitted", 1,
-     ("PacketsToConnection: packet line died during runtime, packet tunnel contract was violated",),
+    ("tunnels/PacketsToConnection/common/netif.c", "ptcEmitPacketBufferAdmitted", 1, "LOGF",
      "helper/line-state invariant: PacketsToConn admitted packet publication line died"),
-    ("tunnels/SoftIpLimiter/common/helpers.c", "softiplimiterTableAdmit", 1,
-     ("SoftIpLimiter: admission generation exhausted",),
+    ("tunnels/SoftIpLimiter/common/helpers.c", "softiplimiterTableAdmit", 1, "LOGF",
      "runtime identity invariant: expired admission generations must never be reused"),
-    ("tunnels/TcpConnector/common/helpers.c", "tcpconnectorOnClose", 1,
-     ("TcpConnector: failed to remove idle item for FD:%x",),
+    ("tunnels/TcpConnector/common/helpers.c", "tcpconnectorOnClose", 1, "LOGF",
      "helper/line-state invariant: TcpConnector helpers remove idle table"),
-    ("tunnels/TcpConnector/common/line_state.c", "tcpconnectorLinestateDestroy", 1,
-     ("TcpConnector: idle item still exists for FD:%x",),
+    ("tunnels/TcpConnector/common/line_state.c", "tcpconnectorLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: TcpConnector line_state live idle entry"),
-    ("tunnels/TcpListener/common/helpers.c", "onClose", 1,
-     ("TcpListener: failed to remove idle item for FD:%x",),
+    ("tunnels/TcpListener/common/helpers.c", "onClose", 1, "LOGF",
      "helper/line-state invariant: TcpListener helpers remove idle table"),
-    ("tunnels/TcpListener/common/line_state.c", "tcplistenerLinestateDestroy", 1,
-     ("TcpListener: idle item still exists for FD:%x",),
+    ("tunnels/TcpListener/common/line_state.c", "tcplistenerLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: TcpListener line_state live idle entry"),
-    ("tunnels/TcpUdpConnector/common/helpers.c", "tcpudpconnectorGetSelectedUpStreamTunnel", 1,
-     ("TcpUdpConnector: upstream callback received before init selected a connector",),
+    ("tunnels/TcpUdpConnector/common/helpers.c", "tcpudpconnectorGetSelectedUpStreamTunnel", 1, "LOGF",
      "helper/line-state invariant: TcpUdpConnector helpers internal connector"),
-    ("tunnels/TcpUdpListener/common/helpers.c", "tcpudplistenerSelectDownStreamTunnel", 1,
-     ("TcpUdpListener: expected an exact TCP or UDP source protocol on the accepted line",),
+    ("tunnels/TcpUdpListener/common/helpers.c", "tcpudplistenerSelectDownStreamTunnel", 1, "LOGF",
      "helper/line-state invariant: TcpUdpListener helpers protocol flags"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask", 2,
-     ("TesterServer: packet line died during packet-mode response send",
-      "TesterServer: large buffer pool reports zero writable payload capacity"),
+    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask", 2, "LOGF",
      "helper/line-state invariant: TesterServer helpers packet line died and zero writable capacity"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorRemoveLineIdle", 1,
-     ("UdpConnector: failed to remove idle item for line",),
+    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorRemoveLineIdle", 1, "LOGF",
      "helper/line-state invariant: UdpConnector socket pool remove idle table"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorBindingMapErase", 1,
-     ("UdpConnector: peer-binding map disagrees with published binding ownership",),
+    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorBindingMapErase", 1, "LOGF",
      "helper/line-state invariant: UdpConnector binding map publication agreement"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorOnSocketClose", 2,
-     ("UdpConnector: closing socket retained an invalid active binding",
-      "UdpConnector: closing socket retained binding-map entries after line drain"),
+    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorOnSocketClose", 2, "LOGF",
      "helper/line-state invariant: UdpConnector closing socket binding ownership"),
-    ("tunnels/UdpConnector/common/line_state.c", "udpconnectorLinestateDestroy", 1,
-     ("UdpConnector: line state still owns an idle item or peer binding during destruction",),
+    ("tunnels/UdpConnector/common/line_state.c", "udpconnectorLinestateDestroy", 1, "LOGF",
      "helper/line-state invariant: UdpConnector line_state retained published ownership"),
-    ("tunnels/UdpConnector/instance/stop.c", "udpconnectorTunnelOnWorkerStop", 1,
-     ("UdpConnector: worker drain left active socket bindings on worker %u",),
+    ("tunnels/UdpConnector/instance/stop.c", "udpconnectorTunnelOnWorkerStop", 1, "LOGF",
      "shutdown invariant: UdpConnector worker drain must settle every socket binding"),
-    ("tunnels/UdpConnector/instance/destroy.c", "udpconnectorTunnelDestroy", 1,
-     ("UdpConnector: destroy reached undrained worker resources for worker %u",),
+    ("tunnels/UdpConnector/instance/destroy.c", "udpconnectorTunnelDestroy", 1, "LOGF",
      "shutdown invariant: UdpConnector destroy requires empty worker-local pools"),
-    ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartOnWorker0", 1,
-     ("AuthenticationClient: startup control task ran on worker %u",),
+    ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartOnWorker0", 1, "LOGF",
      "worker-task invariant: AuthClient start worker 0"),
-    ("tunnels/TesterClient/instance/start.c", "testerclientStartLine", 1,
-     ("TesterClient: packet line died during packet-mode init",),
+    ("tunnels/TesterClient/instance/start.c", "testerclientStartLine", 1, "LOGF",
      "worker-task invariant: TesterClient start packet line died"),
-    ("tunnels/Internals/KcpCommon/src/session.c", "sendRecord", 1,
-     ("Kcp: KCP refused a validated record (length %d, result %d)",),
+    ("tunnels/Internals/KcpCommon/src/session.c", "sendRecord", 1, "LOGF",
      "session output invariant: KCP refused a validated record"),
-    ("tunnels/Internals/KcpCommon/src/session.c", "kcpSessionCreate", 1,
-     ("Kcp: KCP rejected validated packet geometry",),
+    ("tunnels/Internals/KcpCommon/src/session.c", "kcpSessionCreate", 1, "LOGF",
      "session initialization invariant: Kcp impossible KCP geometry rejection"),
-    ("tunnels/Router/common/geoip.c", "routerGeoipLookupCountry", 1,
-     ("Router: GeoIP rule evaluated without an open MaxMind database",),
+    ("tunnels/Router/common/geoip.c", "routerGeoipLookupCountry", 1, "LOGF",
      "per-request evaluation invariant: Router GeoIP database was never opened"),
-    ("tunnels/Internals/DomainResolver/instance/api.c", "domainresolverTunnelSetPrepareHook", 3,
-     ("DomainResolver: prepare hook must be configured before chaining",
-      "DomainResolver: prepare hook line state is too large"),
+    ("tunnels/Internals/DomainResolver/instance/api.c", "domainresolverTunnelSetPrepareHook", 3, "LOGF",
      "internal API / unsafe destruction: DomainResolver prepare-hook order and line-state arithmetic"),
     # ------------------------------------------------------------------
     # Tester internal invariants. A failed integrity test is a runtime verdict
@@ -375,193 +258,121 @@ MANIFEST = [
     # persistent worker packet line are all broken internal state. They must
     # hard-abort and must never reach the orderly verdict helper.
     # ------------------------------------------------------------------
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload", 4,
-     ("TesterClient: packet-mode payload generation attempted to split a packet chunk",
-      "TesterClient: packet-mode requires enough small-buffer capacity for the maximum packet length",
-      "TesterClient: stream-mode payload generation exceeded large buffer size",
-      "TesterClient: packet-ipv4 chunk size is smaller than the configured packet headers"),
+    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload", 4, "LOGF",
      "tester invariant: TesterClient impossible payload-generator states"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientRequestSendTask", 1,
-     ("TesterClient: large buffer pool reports zero writable payload capacity",),
+    ("tunnels/TesterClient/common/helpers.c", "testerclientRequestSendTask", 1, "LOGF",
      "tester invariant: TesterClient zero writable large-buffer capacity"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCloseCompletedStreamTask", 1,
-     ("TesterClient: scheduled close before response verification completed",),
+    ("tunnels/TesterClient/common/helpers.c", "testerclientCloseCompletedStreamTask", 1, "LOGF",
      "tester invariant: TesterClient close scheduled before verification"),
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless", 1,
-     ("TesterClient: packet-mode stateless response count reached completion with missing chunks",),
+    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless", 1, "LOGF",
      "tester invariant: TesterClient stateless response count/mask disagreement"),
-    ("tunnels/TesterClient/downstream/fin.c", "testerclientTunnelDownStreamFinish", 1,
-     ("TesterClient: packet-mode received unexpected finish on worker packet line",),
+    ("tunnels/TesterClient/downstream/fin.c", "testerclientTunnelDownStreamFinish", 1, "LOGF",
      "tester invariant: TesterClient Finish on a persistent packet line"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload", 4,
-     ("TesterServer: packet-mode payload generation attempted to split a packet chunk",
-      "TesterServer: packet-mode response exceeded small buffer size",
-      "TesterServer: stream-mode payload generation exceeded large buffer size",
-      "TesterServer: packet-ipv4 chunk size is smaller than the configured packet headers"),
+    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload", 4, "LOGF",
      "tester invariant: TesterServer impossible payload-generator states"),
-    ("tunnels/TesterServer/upstream/fin.c", "testerserverTunnelUpStreamFinish", 1,
-     ("TesterServer: packet-mode received unexpected finish on worker packet line",),
+    ("tunnels/TesterServer/upstream/fin.c", "testerserverTunnelUpStreamFinish", 1, "LOGF",
      "tester invariant: TesterServer Finish on a persistent packet line"),
-    ("tunnels/TesterServer/downstream/fin.c", "testerserverTunnelDownStreamFinish", 2,
-     ("TesterServer: packet-mode received unexpected downstream finish on worker packet line",
-      "TesterServer: downStreamFinish disabled"),
+    ("tunnels/TesterServer/downstream/fin.c", "testerserverTunnelDownStreamFinish", 2, "LOGF",
      "tester invariant: TesterServer packet-line Finish and disabled stream-mode callback"),
     # ------------------------------------------------------------------
     # Worker-dispatch packet-line invariant outside tunnels/. A persistent
     # worker packet line is process-lifetime state, so its death during chain
     # initialization invalidates the assumptions orderly teardown relies on.
     # ------------------------------------------------------------------
-    ("ww/managers/node_manager.c", "nodemanagerInitializeLineOnTargetWorker", 1,
-     ("NodeManager: node startup failure: line initialization failed for node (\\\"%s\\\") on worker %d",),
+    ("ww/managers/node_manager.c", "nodemanagerInitializeLineOnTargetWorker", 1, "LOGF",
      "worker-task invariant: NodeManager persistent packet line died during chain init"),
     # ------------------------------------------------------------------
     # Cleanup-run Category-D classifications. These branches either prevent
     # an immediate invalid dereference/rewire or reject a lifetime violation
     # that would leave shared runtime state unsafe to continue using.
     # ------------------------------------------------------------------
-    ("tunnels/EncryptionClient/common/helpers.c", "encryptionclientCloseLineBidirectional", 1,
-     ("EncryptionClient: attempted to close an already-destroyed line",),
+    ("tunnels/EncryptionClient/common/helpers.c", "encryptionclientCloseLineBidirectional", 1, "LOGF",
      "runtime line-lifetime invariant: EncryptionClient close after logical death"),
-    ("tunnels/EncryptionServer/common/helpers.c", "encryptionserverCloseLineBidirectional", 1,
-     ("EncryptionServer: attempted to close an already-destroyed line",),
+    ("tunnels/EncryptionServer/common/helpers.c", "encryptionserverCloseLineBidirectional", 1, "LOGF",
      "runtime line-lifetime invariant: EncryptionServer close after logical death"),
-    ("tunnels/IpManipulator/common/flow_table.c", "flowtableAbortStructuralCorruption", 1,
-     ("IpManipulator: flow table structural corruption: %s",),
+    ("tunnels/IpManipulator/common/flow_table.c", "flowtableAbortStructuralCorruption", 1, "LOGF",
      "runtime table invariant: IpManipulator heap or bucket corruption before unsafe mutation"),
-    ("tunnels/MuxClient/common/helpers.c", "muxclientLeaveConnection", 3,
-     ("MuxClient: attempted to unlink a child without a live parent link",
-      "MuxClient: child CID index disagrees with ownership list",
-      "MuxClient: parent child-count underflow"),
+    ("tunnels/MuxClient/common/helpers.c", "muxclientLeaveConnection", 3, "LOGF",
      "runtime link invariant: MuxClient child unlink would rewire invalid state"),
-    ("tunnels/MuxServer/common/helpers.c", "muxserverLeaveConnection", 3,
-     ("MuxServer: attempted to unlink a child without a live parent link",
-      "MuxServer: child CID index disagrees with ownership list",
-      "MuxServer: parent child-count underflow"),
+    ("tunnels/MuxServer/common/helpers.c", "muxserverLeaveConnection", 3, "LOGF",
      "runtime link invariant: MuxServer child unlink would rewire invalid state"),
-    ("tunnels/ConnectionToPackets/downstream/payload.c", "ctpTunnelDownStreamPayload", 1,
-     ("ConnectionToPackets: downstream Payload arrived on a normal line",),
+    ("tunnels/ConnectionToPackets/downstream/payload.c", "ctpTunnelDownStreamPayload", 1, "LOGF",
      "runtime packet-line invariant: packet input must use the chain-owned packet line"),
-    ("tunnels/PacketsToConnection/common/line_lifecycle.c", "ptcOwnedLineRegister", 1,
-     ("PacketsToConnection: invalid owned-line registration state",),
+    ("tunnels/PacketsToConnection/common/line_lifecycle.c", "ptcOwnedLineRegister", 1, "LOGF",
      "runtime ownership invariant: PacketsToConnection registration would index or relink invalid storage"),
-    ("tunnels/PacketsToConnection/common/line_lifecycle.c", "ptcOwnedLineUnregister", 2,
-     ("PacketsToConnection: attempted to unregister a line absent from the owned-line registry",
-      "PacketsToConnection: invalid owned-line registry state during unregister"),
+    ("tunnels/PacketsToConnection/common/line_lifecycle.c", "ptcOwnedLineUnregister", 2, "LOGF",
      "runtime ownership invariant: PacketsToConnection unregister would corrupt the owned-line registry"),
-    ("tunnels/TcpConnector/upstream/payload.c", "tcpconnectorTunnelUpStreamPayload", 1,
-     ("TcpConnector: upstream payload reached an unavailable TCP socket",),
+    ("tunnels/TcpConnector/upstream/payload.c", "tcpconnectorTunnelUpStreamPayload", 1, "LOGF",
      "runtime flow-callback invariant: TcpConnector upstream payload socket liveness"),
-    ("tunnels/TesterServer/downstream/est.c", "testerserverTunnelDownStreamEst", 1,
-     ("TesterServer: downStreamEst disabled",),
+    ("tunnels/TesterServer/downstream/est.c", "testerserverTunnelDownStreamEst", 1, "LOGF",
      "impossible flow-callback stub: TesterServer downstream est in stream mode"),
-    ("tunnels/TesterServer/downstream/init.c", "testerserverTunnelDownStreamInit", 1,
-     ("TesterServer: downStreamInit disabled",),
+    ("tunnels/TesterServer/downstream/init.c", "testerserverTunnelDownStreamInit", 1, "LOGF",
      "impossible flow-callback stub: TesterServer downstream init in stream mode"),
-    ("tunnels/TesterServer/downstream/pause.c", "testerserverTunnelDownStreamPause", 1,
-     ("TesterServer: downStreamPause disabled",),
+    ("tunnels/TesterServer/downstream/pause.c", "testerserverTunnelDownStreamPause", 1, "LOGF",
      "impossible flow-callback stub: TesterServer downstream pause in stream mode"),
-    ("tunnels/TesterServer/downstream/payload.c", "testerserverTunnelDownStreamPayloadAfterAffinity", 1,
-     ("TesterServer: downStreamPayload disabled",),
+    ("tunnels/TesterServer/downstream/payload.c", "testerserverTunnelDownStreamPayloadAfterAffinity", 1, "LOGF",
      "impossible flow-callback stub: TesterServer downstream payload in stream mode"),
-    ("tunnels/TesterServer/downstream/resume.c", "testerserverTunnelDownStreamResume", 1,
-     ("TesterServer: downStreamResume disabled",),
+    ("tunnels/TesterServer/downstream/resume.c", "testerserverTunnelDownStreamResume", 1, "LOGF",
      "impossible flow-callback stub: TesterServer downstream resume in stream mode"),
-    ("ww/base/quiescence_gate.c", "quiescenceGateAbortUnderflow", 1,
-     ("quiescenceGateLeave: gate state count underflow",),
+    ("ww/base/quiescence_gate.c", "quiescenceGateAbortUnderflow", 1, "LOGF",
      "runtime reference invariant: quiescence-gate leave underflow"),
-    ("ww/base/widle_table.c", "idletableReleaseMessageRef", 1,
-     ("IdleTable: posted-message counter underflow during message release",),
+    ("ww/base/widle_table.c", "idletableReleaseMessageRef", 1, "LOGF",
      "runtime reference invariant: idle-table posted-message underflow"),
-    ("ww/bufio/buffer_stream.c", "bufferstreamCopyBytesAt", 2,
-     ("BufferStream: invalid byte-copy range (offset=%zu, length=%zu)",
-      "BufferStream: size accounting is inconsistent while copying %zu byte(s) at offset %zu"),
+    ("ww/bufio/buffer_stream.c", "bufferstreamCopyBytesAt", 2, "printError",
      "runtime buffer invariant: BufferStream invalid copy range or inconsistent segment accounting"),
-    ("ww/bufio/master_pool.h", "masterpoolRecordCheckout", 1,
-     ("masterpoolRecordCheckout: checkout counter overflow",),
+    ("ww/bufio/master_pool.h", "masterpoolRecordCheckout", 1, "printError",
      "runtime allocator invariant: master-pool checkout counter overflow"),
-    ("ww/bufio/master_pool.h", "masterpoolRecordReturn", 1,
-     ("masterpoolRecordReturn: return counter underflow",),
+    ("ww/bufio/master_pool.h", "masterpoolRecordReturn", 1, "printError",
      "runtime allocator invariant: master-pool return counter underflow"),
-    ("ww/devices/device_frag_affinity.c", "deviceFragOfferLocked", 1,
-     ("Device fragment assembly: best-fit allocation geometry changed",),
+    ("ww/devices/device_frag_affinity.c", "deviceFragOfferLocked", 1, "LOGF",
      "runtime allocator invariant: queried and acquired fragment storage geometry differ"),
-    ("ww/devices/device_reader_session.c", "deviceReaderSessionUnref", 1,
-     ("deviceReaderSessionUnref: reader session refcount underflow",),
+    ("ww/devices/device_reader_session.c", "deviceReaderSessionUnref", 1, "LOGF",
      "runtime reference invariant: device reader session underflow"),
-    ("ww/devices/device_writer_channel.c", "deviceWriterChannelClose", 1,
-     ("deviceWriterChannelClose: invalid generation or writer channel already closed",),
+    ("ww/devices/device_writer_channel.c", "deviceWriterChannelClose", 1, "LOGF",
      "runtime ownership invariant: device writer channel generation close"),
-    ("ww/instance/worker_messages.c", "sendWorkerMessageForceQueueTransactional", 1,
-     ("sendWorkerMessageForceQueueTransactional: queued message mismatch during refusal rollback",),
+    ("ww/instance/worker_messages.c", "sendWorkerMessageForceQueueTransactional", 1, "LOGF",
      "runtime queue invariant: transactional worker-message rollback identity"),
-    ("ww/instance/worker_messages.c", "runTimedTask", 1,
-     ("runTimedTask: worker message queue detached during deadline completion",),
+    ("ww/instance/worker_messages.c", "runTimedTask", 1, "LOGF",
      "runtime queue invariant: timed worker-message owner detachment"),
-    ("ww/managers/signal_manager.c", "windowsHandlerGateLeave", 1,
-     ("windowsHandlerGateLeave: Windows control-handler gate count underflow",),
+    ("ww/managers/signal_manager.c", "windowsHandlerGateLeave", 1, "printError",
      "runtime reference invariant: Windows control-handler gate underflow"),
-    ("ww/managers/socket_manager.c", "socketManagerBuildOwnedChainCommand", 1,
-     ("socketManagerBuildOwnedChainCommand: invalid iptables chain action %u",),
+    ("ww/managers/socket_manager.c", "socketManagerBuildOwnedChainCommand", 1, "LOGF",
      "internal command invariant: socket-manager owned-chain action enum"),
-    ("ww/managers/socket_manager.c", "publishEndpoint", 1,
-     ("SocketManager: reserved listener endpoint publication failed",),
+    ("ww/managers/socket_manager.c", "publishEndpoint", 1, "LOGF",
      "runtime ownership invariant: pre-reserved endpoint publication cannot fail"),
-    ("ww/lwip/engine_runtime.c", "wwLwipRuntimeDestroyWorker", 1,
-     ("lwIP engine teardown preceded owner timer quiescence",),
+    ("ww/lwip/engine_runtime.c", "wwLwipRuntimeDestroyWorker", 1, "LOGF",
      "shutdown teardown invariant: engine release requires detached owner timer roots"),
-    ("ww/lwip/engine_runtime.c", "wwLwipRuntimeFinalize", 1,
-     ("lwIP shared finalization preceded worker engine teardown",),
+    ("ww/lwip/engine_runtime.c", "wwLwipRuntimeFinalize", 1, "LOGF",
      "shutdown teardown invariant: shared storage must outlive every worker engine"),
-    ("ww/net/address_context.h", "addresscontextToSockAddr", 2,
-     ("addresscontextToSockAddr: address context cannot be converted to sockaddr",
-      "addresscontextToSockAddr: invalid IP address type %u"),
+    ("ww/net/address_context.h", "addresscontextToSockAddr", 2, "printError",
      "runtime address invariant: sockaddr conversion would otherwise use invalid address state"),
-    ("ww/net/line.c", "lineUnref", 2,
-     ("lineUnref: line reference count underflow",
-      "lineUnref: line reclaimed while still logically alive"),
+    ("ww/net/line.c", "lineUnref", 2, "LOGF",
      "runtime line-lifetime invariant: reference underflow or live final release"),
-    ("ww/net/line.h", "lineRef", 2,
-     ("lineRef: attempted to reference a dead line",
-      "lineRef: attempted to reference a dead line or line reference count overflow"),
+    ("ww/net/line.h", "lineRef", 2, "printError",
      "runtime line-lifetime invariant: reference after logical death, zero references, or reference overflow"),
-    ("ww/net/line.h", "lineDestroy", 1,
-     ("lineDestroy: duplicate line destruction or line is not alive",),
+    ("ww/net/line.h", "lineDestroy", 1, "printError",
      "runtime line-lifetime invariant: duplicate logical destruction"),
-    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorPublish", 3,
-     ("%s: invalid packet-lifecycle anchor publication",
-      "%s: packet line was already dead during runtime",
-      "%s: packet line died during runtime"),
+    ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorPublish", 3, "LOGF",
      "runtime packet-line invariant: lifecycle-anchor publication must keep the worker packet line alive"),
-    ("ww/net/pipe_tunnel.c", "lineRefForce", 1,
-     ("PipeTunnel: forced physical reference is dead or overflowed",),
+    ("ww/net/pipe_tunnel.c", "lineRefForce", 1, "LOGF",
      "runtime line-lifetime invariant: PipeTunnel forced physical reference from zero or overflow"),
-    ("ww/net/pipe_tunnel.c", "pipePairRef", 1,
-     ("PipeTunnel: pair reference count is dead or overflowed (%u)",),
+    ("ww/net/pipe_tunnel.c", "pipePairRef", 1, "LOGF",
      "runtime reference invariant: PipeTunnel pair reference is dead or overflowed"),
-    ("ww/net/pipe_tunnel.c", "pipePairUnref", 2,
-     ("PipeTunnel: pair reference count underflow",
-      "PipeTunnel: final pair release occurred while still registered or attached"),
+    ("ww/net/pipe_tunnel.c", "pipePairUnref", 2, "LOGF",
      "runtime ownership invariant: PipeTunnel pair underflow or final release while attached"),
-    ("ww/net/pipe_tunnel.c", "pipePairMaybeUnregister", 1,
-     ("PipeTunnel: pair registry head mismatch during unregister",),
+    ("ww/net/pipe_tunnel.c", "pipePairMaybeUnregister", 1, "LOGF",
      "runtime list invariant: PipeTunnel pair registry head mismatch"),
-    ("ww/net/pipe_tunnel.c", "pipePairDetach", 1,
-     ("PipeTunnel: detach received an unrelated line",),
+    ("ww/net/pipe_tunnel.c", "pipePairDetach", 1, "LOGF",
      "runtime ownership invariant: PipeTunnel detach received an unrelated line"),
-    ("ww/net/pipe_tunnel.c", "pipeSend", 1,
-     ("PipeTunnel: pipeSend message kind %d has no callback",),
+    ("ww/net/pipe_tunnel.c", "pipeSend", 1, "LOGF",
      "runtime dispatch invariant: PipeTunnel message kind has no callback"),
-    ("ww/net/pipe_tunnel.c", "pipetunnelDefaultDownStreamInit", 1,
-     ("PipeTunnel: downStreamInit is disabled",),
+    ("ww/net/pipe_tunnel.c", "pipetunnelDefaultDownStreamInit", 1, "LOGF",
      "impossible flow-callback stub: PipeTunnel downstream init"),
-    ("ww/net/pipe_tunnel.c", "pipetunnelDestroy", 1,
-     ("PipeTunnel: destroyed while active pairs remain in registry",),
+    ("ww/net/pipe_tunnel.c", "pipetunnelDestroy", 1, "LOGF",
      "runtime ownership invariant: PipeTunnel destroy with live pairs"),
-    ("ww/net/tunnel.h", "tunnelGetCorrectAlignedStateSize", 1,
-     ("tunnelGetCorrectAlignedStateSize: tunnel state size %u alignment overflow",),
+    ("ww/net/tunnel.h", "tunnelGetCorrectAlignedStateSize", 1, "printError",
      "runtime geometry invariant: tunnel-state alignment overflow"),
-    ("ww/net/tunnel.h", "tunnelGetCorrectAlignedLineStateSize", 1,
-     ("tunnelGetCorrectAlignedLineStateSize: line state size %zu alignment overflow",),
+    ("ww/net/tunnel.h", "tunnelGetCorrectAlignedLineStateSize", 1, "printError",
      "runtime geometry invariant: line-state alignment overflow"),
 ]
 
@@ -579,7 +390,7 @@ MANIFEST = [
 EXCLUSIONS = [
     ("tunnels/PacketsToConnection/upstream/payload.c", "ptcTunnelUpStreamPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("PacketsToConnection: dropping unsupported IPv4 fragments",),
+     (),
      "unsupported external fragments are bounded input drops"),
     # Leave delegates its fatal branch to a cold helper, keeping logger selection
     # out of the public header. Pin both the helper's abort above and this call.
@@ -590,15 +401,15 @@ EXCLUSIONS = [
      "runtime reference invariant: quiescence-gate leave delegates fatal underflow"),
     ("tunnels/TesterClient/common/helpers.c", "testerclientFail",
      {"terminateProgram": 0, "abortProgramNow": 1, "requestProgramShutdown": 1},
-     ("TesterClient: worker %u failed: %s",),
+     (),
      "orderly runtime shutdown request from an arbitrary worker"),
     ("tunnels/TesterServer/common/helpers.c", "testerserverFail",
      {"terminateProgram": 0, "abortProgramNow": 1, "requestProgramShutdown": 1},
-     ("TesterServer: worker %u failed: %s",),
+     (),
      "orderly runtime shutdown request from an arbitrary worker"),
     ("tunnels/TesterClient/common/helpers.c", "testerclientRequestSuccessfulShutdown",
      {"terminateProgram": 0, "abortProgramNow": 1, "requestProgramShutdown": 1},
-     ("TesterClient: all %u worker lines completed successfully",),
+     (),
      "Category-A successful completion, isolated from every invariant abort"),
     # ------------------------------------------------------------------
     # Category-C: one line or one request failed. These functions must not
@@ -622,7 +433,7 @@ EXCLUSIONS = [
      "Category-C: MuxClient payload entry delegates local child closure"),
     ("tunnels/MuxClient/reactive/send.c", "muxclientSubmitChildPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("MuxClient: cid %u payload of %u bytes cannot be encoded into MUX frames, closing this child",),
+     (),
      "Category-C: oversized valid MuxClient payload closes one child only"),
     ("tunnels/MuxServer/downstream/payload.c", "muxserverTunnelDownStreamPayload",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
@@ -630,15 +441,15 @@ EXCLUSIONS = [
      "Category-C: MuxServer payload entry delegates local child closure"),
     ("tunnels/MuxServer/reactive/send.c", "muxserverReactiveSend",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("MuxServer: cid %u payload of %u bytes cannot be encoded into MUX frames, closing this child",),
+     (),
      "Category-C: oversized valid MuxServer payload closes one child only"),
     ("tunnels/TlsClient/common/line_state.c", "tlsclientLinestateInitializeWithShaping",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("Failed to allocate TlsClient BoringSSL line state",),
+     (),
      "Category-C: TlsClient per-line BoringSSL allocation failure closes one line"),
     ("tunnels/TlsServer/common/helpers.c", "tlsserverArmHandshakeDeadline",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("TlsServer: failed to create the TLS handshake deadline timer for this line",),
+     (),
      "Category-C: TlsServer per-line timer allocation failure closes one line"),
     ("ww/net/traffic_shaper.c", "trafficshaperSchedule",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
@@ -659,12 +470,11 @@ EXCLUSIONS = [
      "Category-C: TcpUdpConnector rejects one line instead of terminating"),
     ("tunnels/Router/common/geoip.c", "routerGeoipReadIsoCode",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("Router: MaxMind lookup failed at %s.iso_code: %s",
-      "Router: MaxMind %s.iso_code is not a two-letter string"),
+     (),
      "Category-C: Router MaxMind read errors propagate as evaluation failures"),
     ("tunnels/Router/common/geosite_db.c", "geositeRegexPatternsMatch",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     (r'Router: GeoSite regex matcher failed at runtime for list \"%s\" (STC cregex error %d)',),
+     (),
      "Category-C: peer-reachable regex failure must never be a process-kill primitive"),
 ]
 
@@ -732,7 +542,7 @@ def verify_policy(source_overrides=None):
         )
 
     seen_keys = set()
-    for rel_path, function, expected, anchors, description in MANIFEST:
+    for rel_path, function, expected, diagnostic, description in MANIFEST:
         key = (rel_path, function)
         if key in seen_keys:
             errors.append("Duplicate manifest entry for %s::%s" % (rel_path, function))
@@ -753,11 +563,11 @@ def verify_policy(source_overrides=None):
 
         masked, _ = analyze(content)
         body_masked = masked[span[0]:span[1]]
-        body_source = content[span[0]:span[1]]
         body_line = line_of(content, span[0])
 
         total_aborts = len(_ABORT_ANY_RE.findall(body_masked))
-        hard_aborts = len(_ABORT_HARD_RE.findall(body_masked))
+        aborts = list(_ABORT_HARD_RE.finditer(body_masked))
+        hard_aborts = len(aborts)
 
         if hard_aborts != expected:
             errors.append(
@@ -789,11 +599,13 @@ def verify_policy(source_overrides=None):
                 % (description, rel_path, function, body_line, requested, expected_request)
             )
 
-        for anchor in anchors:
-            if anchor not in body_source:
+        reported = {match.end() for match in _DIAGNOSTIC_RE.finditer(body_masked)
+                    if match.group(1) == diagnostic}
+        for abort in aborts:
+            if abort.start() not in reported:
                 errors.append(
-                    "[%s] %s::%s (line %d) lost the invariant diagnostic %r"
-                    % (description, rel_path, function, body_line, anchor)
+                    "[%s] %s::%s (line %d) needs %s() before abortProgramNow(1)"
+                    % (description, rel_path, function, line_of(content, span[0] + abort.start()), diagnostic)
                 )
 
     for rel_path, function, expected_calls, anchors, reason in EXCLUSIONS:
@@ -808,7 +620,7 @@ def verify_policy(source_overrides=None):
             continue
 
         masked, _ = analyze(content)
-        body_source = content[span[0]:span[1]]
+        body_masked = masked[span[0]:span[1]]
         body_line = line_of(content, span[0])
 
         for call_name, expected_count in sorted(expected_calls.items()):
@@ -820,9 +632,9 @@ def verify_policy(source_overrides=None):
                 )
 
         for anchor in anchors:
-            if anchor not in body_source:
+            if anchor not in body_masked:
                 errors.append(
-                    "[%s] %s::%s (line %d) lost the diagnostic %r"
+                    "[%s] %s::%s (line %d) lost the local failure step %r"
                     % (label, rel_path, function, body_line, anchor)
                 )
 
@@ -878,6 +690,21 @@ def run_mutation_tests():
     print("Running mutation tests on the policy checker...")
     runner = MutationRunner()
 
+    # A wording-only edit must survive. Losing write-through before an
+    # immediate exit must fail even when the old text remains in the source.
+    path = "ww/net/adapter.c"
+    content = read_source(path, None)
+    masked, definitions = analyze(content)
+    span = definitions["disabledPayloadRoutine"][0]
+    start = _DIAGNOSTIC_RE.search(masked, *span).start(1)
+    end = masked.index(";", start) + 1
+    prefix, call, suffix = content[:start], content[start:end], content[end:]
+    errors, _, _ = verify_policy({path: prefix + 'LOGF("different wording");' + suffix})
+    if errors:
+        raise AssertionError("diagnostic wording changed the verdict: %s" % errors)
+    runner.expect_failure("commented diagnostic", path, prefix + "/*" + call + "*/" + suffix)
+    runner.expect_failure("downgraded diagnostic", path, prefix + call.replace("LOGF", "LOGE", 1) + suffix)
+
     replacements = [
         ("terminateProgram", "terminateProgram(1);"),
         ("requestProgramShutdown", "requestProgramShutdown(1);"),
@@ -889,7 +716,7 @@ def run_mutation_tests():
 
     covered_regressions = set()
 
-    for rel_path, function, expected, _anchors, _description in MANIFEST:
+    for rel_path, function, expected, _diagnostic, _description in MANIFEST:
         content = read_source(rel_path, None)
         spans = abort_call_spans(content, function)
         if len(spans) != expected:
@@ -903,6 +730,12 @@ def run_mutation_tests():
         for index in range(expected):
             label = "%s::%s remove abort #%d" % (rel_path, function, index + 1)
             runner.expect_failure(label, rel_path, mutate_abort(content, function, index, ""))
+            if rel_path.startswith("tunnels/Tester"):
+                verdict = "testerserverFail" if "TesterServer" in rel_path else "testerclientFail"
+                runner.expect_failure(
+                    "%s::%s reached the orderly verdict before abort #%d" % (rel_path, function, index + 1),
+                    rel_path, mutate_abort(content, function, index, verdict + '(t, l, "x"); abortProgramNow(1);')
+                )
 
         # 3 - 6: lookalikes must never satisfy a candidate.
         for name, replacement in replacements:

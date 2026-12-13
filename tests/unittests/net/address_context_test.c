@@ -1,15 +1,9 @@
 /*
- * Covers: address context; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: address context.
  * Cases: testIpv4Address, testSockaddrIpv4HashIgnoresUnrelatedBytes,
  * testSockaddrIpv6HashUsesOnlyEndpointFields, testDynamicDomainCopyKeepsMetadata,
  * testConstantDomainCopyKeepsMetadata, testIpCopyKeepsMetadata, testResetClearsOptionalFlags,
  * testIndependentRoutingMetadata; the driver lists the remaining cases
- * Checks: Assertion labels include: copied domain is NULL; copied domain length changed; copied domain
- * bytes changed; copied port changed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.address_context_unit
  */
 #include "address_context.h"

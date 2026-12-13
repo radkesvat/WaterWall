@@ -10,6 +10,9 @@ import os
 import socket
 import subprocess
 
+if not __debug__:
+    raise RuntimeError("Run VMess reference checks with Python assertions enabled")
+
 VERSIONS = {"v2ray": "5.53.0", "xray": "25.6.8", "sing-box": "1.12.0"}
 
 

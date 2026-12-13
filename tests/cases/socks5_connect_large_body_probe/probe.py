@@ -13,6 +13,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[2] / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import exact as read_exact
 
 HOST = "127.0.0.1"
@@ -43,7 +44,7 @@ def negotiate(auth):
         try:
             sock.connect((HOST, 24801 if auth else 24800))
             sock.sendall(bytes([5, 1, 2 if auth else 0]))
-            assert exact(sock, 2) == bytes([5, 2 if auth else 0])
+            require(exact(sock, 2) == bytes([5, 2 if auth else 0]))
             if auth:
                 sock.sendall(b"\x01\x01u\x01p")
                 if exact(sock, 2) != b"\x01\x00":
@@ -74,8 +75,8 @@ with socket.socket() as listener:
                 else:
                     client.sendall(request[:5])
                     client.sendall(request[5:] + BODY)
-                assert exact(client, 10) == CONNECT_SUCCESS
-                assert exact(client, len(BODY)) == BODY
+                require(exact(client, 10) == CONNECT_SUCCESS)
+                require(exact(client, len(BODY)) == BODY)
     thread.join(5)
     assert not thread.is_alive()
 
@@ -87,6 +88,6 @@ with socket.socket() as refused:
     for auth in (False, True):
         with negotiate(auth) as client:
             client.sendall(request)
-            assert exact(client, 10) == CONNECT_SUCCESS
-            assert client.recv(1) == b"", "refused dial did not close the stream after success"
+            require(exact(client, 10) == CONNECT_SUCCESS)
+            require(client.recv(1) == b"", "refused dial did not close the stream after success")
 print("SOCKS CONNECT large-body and refused-dial probe passed in both auth modes")

@@ -1,16 +1,10 @@
 /*
  * Covers: ipmanipulator flow table; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testForwardAndReverseResolveOneRecord, testDuplicateCanonicalReservationIsRejected,
  * testBucketCollisionsDoNotAlias, testLimitIsExactAndAdmissionFailsOpen, testExpiryIsBoundedAndOrdered,
  * testTouchReordersTheExpiryIndex, testReserveReclaimsExpiredBeforeFailing,
  * testShardLimitsPartitionTheConfiguredLimitExactly; the driver lists the remaining cases
- * Checks: Assertion labels include: destructor did not receive the registered context; destructor received
- * a NULL record; flow-table record storage is misaligned; shard heap count and active count diverged
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_flow_table_unit
  */
 /*

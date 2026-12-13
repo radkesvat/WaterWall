@@ -28,7 +28,8 @@ def main():
             try:
                 for _ in range(3):
                     data, peer = server.recvfrom(65535)
-                    assert data == payload, "backend received a fragment or corrupted datagram"
+                    if data != payload:
+                        raise AssertionError("backend received a fragment or corrupted datagram")
                     server.sendto(data, peer)
             except Exception as exc:
                 errors.append(exc)
@@ -44,10 +45,12 @@ def main():
                 client.connect(("10.253.80.2", 24370))
                 for _ in range(3):
                     client.send(payload)
-                    assert client.recv(65535) == payload, "whole-datagram roundtrip changed payload"
+                    if client.recv(65535) != payload:
+                        raise AssertionError("whole-datagram roundtrip changed payload")
         finally:
             worker.join(timeout=9)
-        assert not worker.is_alive(), "echo did not finish"
+        if worker.is_alive():
+            raise AssertionError("echo did not finish")
         if errors:
             raise errors[0]
 

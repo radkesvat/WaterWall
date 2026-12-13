@@ -1,14 +1,8 @@
 /*
  * Covers: http proxy client lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: configuration, startup, combinedPressure, connectParserRetirement, framing, reentry, directBuffers,
  * ordinaryReadPreferences, limitsAndTimers; remaining scenario calls are explicit in main
- * Checks: Assertion labels include: CONNECT retained borrowed parsed header pointers; CONNECT retained a
- * field pointer; CONNECT parsing retirement canceled the idle/drain timer; real pipe write
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.http_proxy_client_dns_unit; waterwall.http_proxy_client_lifecycle_unit;
  * waterwall.http_proxy_client_no_splice_unit
  */

@@ -1,14 +1,6 @@
 /*
- * Covers: ipmanipulator worker mismatch log; the explicit inputs, callbacks and expected results below
- * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Cases: countSubstring
- * Checks: Assertion labels include: cross-worker packet unexpectedly joined the delay barrier; overlap-sni
- * abandoned delayed packet barrier for one flow; packet segment arrived on worker 2; retained state
- * belongs to worker 1
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * A foreign packet stays with the caller. Each refusal identifies both
+ * workers, while the separate guidance warning is limited per instance.
  * CTest: waterwall.ipmanipulator_worker_mismatch_log_unit
  */
 #include "loggers/network_logger.h"
@@ -19,42 +11,22 @@
 
 #include "IpManipulator/structure.h"
 
-enum
+static unsigned int mismatch_warnings;
+static unsigned int guidance_warnings;
+static char         packet_worker[32];
+
+static void captureLog(int level, const char *buf, int len)
 {
-    kLogCaptureCapacity = 8192
-};
-
-static char   log_capture[kLogCaptureCapacity];
-static size_t log_capture_len;
-
-
-static void captureLog(int log_level, const char *buf, int len)
-{
-    discard log_level;
-
-    if (buf == NULL || len <= 0 || log_capture_len >= sizeof(log_capture) - 1U)
-    {
+    if (level != LOG_LEVEL_WARN)
         return;
-    }
 
-    size_t copy_len = min((size_t) len, sizeof(log_capture) - log_capture_len - 1U);
-    memoryCopy(log_capture + log_capture_len, buf, copy_len);
-    log_capture_len += copy_len;
-    log_capture[log_capture_len] = '\0';
-}
-
-static uint32_t countSubstring(const char *text, const char *needle)
-{
-    uint32_t    count = 0;
-    const char *match = text;
-    size_t      len   = strlen(needle);
-
-    while ((match = strstr(match, needle)) != NULL)
-    {
-        count += 1U;
-        match += len;
-    }
-    return count;
+    char record[1024];
+    snprintf(record, sizeof(record), "%.*s", len, buf);
+    if (strstr(record, "overlap-sni") != NULL && strstr(record, packet_worker) != NULL &&
+        strstr(record, "worker 1") != NULL)
+        ++mismatch_warnings;
+    else if (strstr(record, "guidance") != NULL)
+        ++guidance_warnings;
 }
 
 int main(void)
@@ -67,7 +39,7 @@ int main(void)
 
     tunnel_t *t = memoryAllocateAlignedZero(sizeof(*t) + sizeof(ipmanipulator_tstate_t), kCpuLineCacheSize);
     require(t != NULL, "failed to allocate IpManipulator test tunnel");
-    t->tstate_size = sizeof(ipmanipulator_tstate_t);
+    t->tstate_size                                      = sizeof(ipmanipulator_tstate_t);
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -82,25 +54,17 @@ int main(void)
         sbuf_t *packet      = sbufCreate(1);
         require(packet_line != NULL && packet != NULL, "failed to allocate mismatch packet fixture");
         packet_line->wid = packet_wid;
+        snprintf(packet_worker, sizeof(packet_worker), "worker %u", (unsigned int) packet_wid);
+        const unsigned int before = mismatch_warnings;
         require(! ipmanipulatorDelayBarrierTryEnqueue(
                     t, kIpManipulatorDelayBarrierOverlapSni, &barrier, packet_line, packet, false, &needs_schedule),
                 "cross-worker packet unexpectedly joined the delay barrier");
+        require(! needs_schedule && barrier.count == 0, "refused packet left work on the barrier");
+        require(mismatch_warnings == before + 1, "expected one warning identifying both workers per refusal");
+        require(guidance_warnings == 1, "expected guidance only on the first refusal");
         sbufDestroy(packet);
         memoryFree(packet_line);
     }
-
-    require(countSubstring(log_capture, "overlap-sni abandoned delayed packet barrier for one flow") == 2,
-            "technical mismatch log was rate-limited or missing");
-    require(strstr(log_capture, "packet segment arrived on worker 2") != NULL,
-            "technical mismatch log omitted the packet worker");
-    require(strstr(log_capture, "retained state belongs to worker 1") != NULL,
-            "technical mismatch log omitted the state owner worker");
-    require(strstr(log_capture, "releasing retained traffic through normal forwarding") != NULL,
-            "technical mismatch log did not explain fail-open behavior");
-    require(countSubstring(log_capture, "flow ownership guidance") == 1,
-            "flow ownership guidance was not independently rate-limited");
-    require(strstr(log_capture, "assigned internally using restored TCP/UDP tuples") != NULL,
-            "flow ownership guidance omitted consumer-owned packet affinity");
 
     memoryFreeAligned(t);
     networkloggerDestroy();

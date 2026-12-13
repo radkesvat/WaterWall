@@ -30,9 +30,10 @@ def kdf(key, *path):
     return function(key)
 
 
-assert kdf(b"Demo Key for KDF Value Test", b"Demo Path for KDF Value Test",
-           b"Demo Path for KDF Value Test2", b"Demo Path for KDF Value Test3").hex() == (
-    "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892")
+known_answer = kdf(b"Demo Key for KDF Value Test", b"Demo Path for KDF Value Test",
+                   b"Demo Path for KDF Value Test2", b"Demo Path for KDF Value Test3").hex()
+if known_answer != "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892":
+    raise AssertionError("The VMess vector generator failed its reference KDF check")
 
 
 def fnv(data):

@@ -1,13 +1,7 @@
 /*
- * Covers: tun windows dns; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: tun windows dns.
  * Cases: testSuccessAndSharedBudget, testCancellationAndCleanup, testFailureBoundaries,
  * testPendingOwnership, testShutdownClosesAdmission
- * Checks: Assertion labels include: unexpected process handle; System32 buffer too small; Windows buffer
- * too small; unbounded helper launch count
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_windows_dns_unit
  */
 /* Exercise the actual synchronous helper with a deterministic Win32 process

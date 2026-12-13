@@ -1,5 +1,5 @@
-# ENet units are pure C: no socket, worker runtime or wall clock. The driver
-# tests run over the in-memory link in tests/unittests/tunnels/enet/enet_sim.h.
+# The pure C driver tests use the in-memory link in enet_sim.h. Only socket
+# interop needs a real UDP peer and an isolated network namespace.
 if(TARGET EnetCommon)
   waterwall_add_native_executable(enet_platform_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/enet/enet_platform_test.c
@@ -26,14 +26,12 @@ if(TARGET EnetCommon)
     "unit;tunnels;enet;driver;throughput")
   # The archive check needs plain object code; the unit tree builds without IPO.
   if(CMAKE_NM AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_dependencies(waterwall_unit_tests EnetCommon)
-    add_test(NAME waterwall.enet_no_os_socket_symbols
-      COMMAND "${CMAKE_COMMAND}"
-        "-DNM=${CMAKE_NM}"
-        "-DENET_ARCHIVE=$<TARGET_FILE:EnetCommon>"
-        -P "${CMAKE_SOURCE_DIR}/tests/enet_no_os_socket_symbols.cmake")
-    set_tests_properties(waterwall.enet_no_os_socket_symbols PROPERTIES
-      TIMEOUT 30 LABELS "unit;policy;build;linking;enet")
+    waterwall_register_native_test(waterwall.enet_no_os_socket_symbols EnetCommon
+      "unit;policy;build;linking;enet" AGGREGATE waterwall_unit_tests
+      TIMEOUT 30 EXECUTABLE "${CMAKE_COMMAND}"
+      ARGUMENTS "-DNM=${CMAKE_NM}"
+        "-DENET_ARCHIVE=$<TARGET_FILE_DIR:EnetCommon>/$<TARGET_FILE_NAME:EnetCommon>"
+        -P "${WATERWALL_TEST_SOURCE_ROOT}/enet_no_os_socket_symbols.cmake")
   endif()
 endif()
 
@@ -74,7 +72,8 @@ if(TARGET EnetTunnelCommon)
       LIBRARIES EnetTunnelCommon ww
       DEFINITIONS ENET_STOCK_PEER="$<TARGET_FILE:enet_stock_peer>")
     add_dependencies(enet_socket_interop_test enet_stock_peer)
-    add_waterwall_unit_test(waterwall.enet_socket_interop_unit enet_socket_interop_test
-      "unit;tunnels;enet;session;interop" 60)
+    waterwall_register_native_test(waterwall.enet_socket_interop_unit enet_socket_interop_test
+      "unit;tunnels;enet;session;interop"
+      TIMEOUT 60 AGGREGATE waterwall_unit_tests NETWORK_NAMESPACE)
   endif()
 endif()

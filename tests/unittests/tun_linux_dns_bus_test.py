@@ -13,6 +13,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parents[1] / "support" / "python")))
+from wwtest import require
 from wwtest.run_directory import RunDirectory
 from wwtest.process import kill_and_reap
 
@@ -123,7 +124,7 @@ def main():
         timeout_id = GLib.timeout_add_seconds(30, timeout)
         try:
             loop.run()
-            assert child.wait(timeout=5) == 0, "real command fixture failed"
+            require(child.wait(timeout=5) == 0, "real command fixture failed")
             assert link.writes == 4, "expected two setup and two scoped restoration operations"
             def dns_values(values):
                 return [(int(family), bytes(address), int(port), str(server))

@@ -1,13 +1,7 @@
 /*
- * Covers: router splice; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: router splice.
  * Cases: testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
  * testBorrowedFinish, testStartupOverflow, testExplicitNextTarget, testClose, testLargeCompleteHeader, testCapabilities
- * Checks: Assertion labels include: initialized the wrong route; payload reached the wrong route/direction;
- * incorrect payload representation; opaque forwarding replaced the buffer
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.router_splice_unit
  */
 #include "Router/interface.h"

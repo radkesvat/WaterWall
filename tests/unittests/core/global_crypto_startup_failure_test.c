@@ -1,14 +1,7 @@
 /*
  * Covers: global crypto startup failure; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runStartupFailure
- * Checks: Assertion labels include: injected crypto initialization failure unexpectedly succeeded; crypto
- * initialization failure retained partial global state; crypto initialization failure returned the wrong
- * process status
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.global_crypto_startup_failure_unit
  */
 #include "private/crypto_config.h"

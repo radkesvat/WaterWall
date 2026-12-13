@@ -1,4 +1,30 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
+# Fault injection requires actual linker relocations for the process and
+# buffer wrappers. Compile the relevant helpers and tunnel sources directly
+# into each fixture. Separate executables also isolate private structure.h files.
+
+set(WATERWALL_LINE_FAILURE_WW_SOURCES
+  ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_reader.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/splice_frame_reader.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/splice_stream.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/splice_buffer.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_budget.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c
+  ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_stream.c
+)
+
+set(WATERWALL_LINE_FAILURE_WRAPS
+  "-Wl,--wrap=abortProgramNow"
+  "-Wl,--wrap=requestProgramShutdown"
+  "-Wl,--wrap=bufferpoolGetLargeBuffer"
+  "-Wl,--wrap=bufferpoolTryGetBestFit"
+  "-Wl,--wrap=bufferpoolGetBestFit"
+  "-Wl,--wrap=bufferpoolGetSpliceBuffer"
+  "-Wl,--wrap=bufferpoolGetMediumBuffer"
+  "-Wl,--wrap=bufferpoolGetSmallBuffer"
+  "-Wl,--wrap=bufferpoolReuseBuffer"
+  "-Wl,--wrap=sbufDestroy"
+)
+
 function(waterwall_line_failure_test_use_tunnel test_target tunnel_target)
   get_target_property(tunnel_dir "${tunnel_target}" SOURCE_DIR)
   get_target_property(tunnel_srcs "${tunnel_target}" SOURCES)
@@ -38,6 +64,3 @@ function(waterwall_line_failure_test_use_tunnel test_target tunnel_target)
     endif()
   endforeach()
 endfunction()
-
-# Focused packet-bridge coverage for user-visible classification, checksum,
-# lifetime, and adapter-boundary contracts.

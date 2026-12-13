@@ -1,17 +1,11 @@
 /*
  * Covers: ipmanipulator smugglefin pause; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testUnrelatedFlowPasses, testPauseTimeoutReleasesFlow,
  * testQueuedPacketsRetainIndependentChecksumIntent, testQueueCapForcesRelease,
  * testCrossWorkerEchoReleasesOwnerFlow, testCrossWorkerReversePacketQueuesOnOwner,
  * testCrossWorkerCompositionRestoresProtocolAndPortghostOnce,
  * testStaleCrossWorkerHandoffFailsOpenAfterSmuggleFin; the driver lists the remaining cases
- * Checks: Assertion labels include: timed-message capture overflow; immediate-message capture overflow;
- * upstream replay capture overflow; upstream sink left a requested TCP checksum empty
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_smugglefin_pause_unit
  * Organization: Pause, owner-worker handoff and slot reuse share one paused-flow fixture and controlled
  * message/timer seams. The cases compare packet/refcount settlement across that flow lifecycle.

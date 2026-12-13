@@ -1,15 +1,9 @@
 /*
  * Covers: TunDevice owner selection, startup, and policy cleanup. The explicit inputs and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testRouteInventory, testUncertainRouteAddIsNotDeleted, testExistingRouteIsNotDeleted,
  * testUncertainDeletesDoNotBlockOtherRetries, testUncertainRouteDeleteIsNotRetried, testDnsInventory,
  * testUnownedDnsIsNotReverted, testOwnerCleanup; the driver lists the remaining cases
- * Checks: Assertion labels include: unexpected route; unexpected route add; expected two resolvers; bad
- * cleanup failure
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tundevice_policy_cleanup_unit
  */
 /* Exercise actual tunnel policy/start/stop code with inert device operations. */

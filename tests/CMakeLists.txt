@@ -4,6 +4,9 @@ find_program(BASH_EXECUTABLE bash REQUIRED)
 find_program(PYTHON3_EXECUTABLE python3 REQUIRED)
 
 set(WATERWALL_TEST_TARGET "Waterwall")
+if(TARGET WaterwallLoadTest)
+  set(WATERWALL_LOAD_TEST_TARGET WaterwallLoadTest)
+endif()
 
 option(
   WATERWALL_ENABLE_PRIVILEGED_INTEGRATION_TESTS
@@ -52,6 +55,10 @@ file(GENERATE
 )
 
 if(WW_BUILD_UNIT_TESTS)
+  if(ENABLE_TSAN)
+    # The two real-chain TSan fixtures also require the instrumented application.
+    add_custom_target(waterwall_tsan_tests DEPENDS ${WATERWALL_TEST_TARGET})
+  endif()
   add_subdirectory(unittests EXCLUDE_FROM_ALL)
 
   set(waterwall_unit_lto_artifacts "")
@@ -82,22 +89,26 @@ if(WW_BUILD_UNIT_TESTS)
 endif()
 add_subdirectory(benchmarks)
 
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/support.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/api.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/stream-codecs.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/quic.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/enet.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/gns.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/rtmp.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/socks.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/trojan-vless.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/vmess.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/http-framing.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/connection-stripe.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/mux.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/packet-bridges.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/ping.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/reverse.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/wireguard-packets.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/speed.cmake")
-include("${CMAKE_SOURCE_DIR}/tests/cmake/integration/http-proxy.cmake")
+# Each fragment owns a family of cases. Keep registration explicit and put
+# the public lane targets here so their dependencies are visible together.
+foreach(family IN ITEMS
+    support core api devices dns enet gns halfduplex http-framing http-proxy
+    kcp mux packet-bridges ping preconnect quic reverse routing rtmp socks
+    stream-codecs tls-reality trojan-vless vmess wireguard-packets
+    connection-stripe speed)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/integration/${family}.cmake")
+endforeach()
+
+function(waterwall_add_lane_target target lane)
+  add_custom_target(${target}
+    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_test_lane.sh"
+            "${lane}" "${CMAKE_BINARY_DIR}" "$<CONFIG>"
+    DEPENDS ${WATERWALL_TEST_TARGET} ${ARGN}
+    USES_TERMINAL VERBATIM)
+endfunction()
+
+waterwall_add_lane_target(check_waterwall_tests all ${WATERWALL_LOAD_TEST_TARGET})
+waterwall_add_lane_target(check_waterwall_integration_tests functional ${WATERWALL_LOAD_TEST_TARGET})
+waterwall_add_lane_target(check_waterwall_external_integration_tests external)
+waterwall_add_lane_target(check_waterwall_speedtests speed)
+waterwall_add_lane_target(check_waterwall_support_tests support)

@@ -1,14 +1,7 @@
 /*
  * Covers: softiplimiter est ordering; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testInitialOrder, testReentryLimit, testStartupPressure
- * Checks: Assertion labels include: SoftIpLimiter table initialization; SoftIpLimiter lost or duplicated
- * synchronous Est; SoftIpLimiter sent initial data after Est close; SoftIpLimiter nested Est input
- * overtook original identity replay
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.softiplimiter_est_ordering_unit
  */
 #include "SoftIpLimiter/structure.h"

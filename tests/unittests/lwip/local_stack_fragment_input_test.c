@@ -1,13 +1,7 @@
 /*
  * Covers: local stack fragment input; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: checkInput
- * Checks: Assertion labels include: logger creation failed; internal logger creation failed; lwIP random
- * runtime initialization failed; buffer pool creation failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.connectiontopackets_fragment_input_unit;
  * waterwall.packetstoconnection_fragment_input_unit
  */

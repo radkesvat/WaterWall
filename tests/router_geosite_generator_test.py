@@ -22,7 +22,8 @@ GENERATOR_PATH = (
     / "tunnels/Router/geosite_ww_style_generator/generate.py"
 )
 SPEC = importlib.util.spec_from_file_location("router_geosite_generator", GENERATOR_PATH)
-assert SPEC is not None and SPEC.loader is not None
+if SPEC is None or SPEC.loader is None:
+    raise ImportError(f"Unable to load GeoSite generator at {GENERATOR_PATH}")
 generator = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = generator
 SPEC.loader.exec_module(generator)

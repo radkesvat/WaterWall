@@ -1,13 +1,118 @@
 /*
- * Exercise the real HttpClient and HttpServer constructors and rollback paths.
+ * Exercise HttpCommon limits once and the enabled HTTP constructors and rollback paths.
  * Cover response methods, split roles, status codes and client port bounds.
  * Wire and handshake bytes are covered by the separate transport fixtures.
  * CTest: waterwall.http_settings_unit
  */
+#include "wwapi.h"
+
+#include "HttpCommon/h2_config.h"
+#include "HttpCommon/settings.h"
+#ifdef WW_TEST_HTTP_CLIENT
 #include "HttpClient/interface.h"
+#endif
+#ifdef WW_TEST_HTTP_SERVER
 #include "HttpServer/interface.h"
+#endif
 
 #include "test_assert.h"
+
+/* Keep the grammar and boundary matrix here. The production probes exercise
+ * the JSON loader, both nodes' wiring and their setting-specific rejections. */
+static void checkCommonLimits(void)
+{
+    /* Different defaults expose a swapped or ignored window argument. */
+    enum
+    {
+        kStream     = 1048576,
+        kConnection = 4194304
+    };
+    static const struct
+    {
+        const char *json;
+        uint32_t    drain, data, stream;
+        int32_t     connection;
+    } accepted[] = {
+        {"{}", 30000, 16777216, kStream, kConnection},
+        {"{\"close-drain-timeout-ms\":1,\"http2-data-limit\":2097152,\"http2-stream-window\":65535,"
+         "\"http2-connection-window\":65535}",
+         1,
+         2097152,
+         65535,
+         65535},
+        {"{\"close-drain-timeout-ms\":86400000,\"http2-data-limit\":2147483647,\"http2-stream-window\":2147483647,"
+         "\"http2-connection-window\":2147483647}",
+         86400000,
+         INT32_MAX,
+         INT32_MAX,
+         INT32_MAX},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(accepted); ++i)
+    {
+        testCaseSet(accepted[i].json);
+        cJSON *settings = cJSON_Parse(accepted[i].json);
+        TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
+        uint32_t    drain;
+        h2_limits_t h2;
+        TEST_REQUIRE(TEST_FAILURE_EXIT, httpParseDrainTimeout(settings, "HTTP", &drain), "invalid drain timeout");
+        TEST_REQUIRE(
+            TEST_FAILURE_EXIT, h2ParseLimits(settings, "HTTP", &h2, kStream, kConnection), "invalid HTTP/2 limits");
+        TEST_EQUAL_UINT(TEST_FAILURE_EXIT, drain, accepted[i].drain, "drain timeout");
+        TEST_EQUAL_UINT(TEST_FAILURE_EXIT, h2.data_limit, accepted[i].data, "data limit");
+        TEST_EQUAL_UINT(TEST_FAILURE_EXIT, h2.stream_window, accepted[i].stream, "stream window");
+        TEST_EQUAL_INT(TEST_FAILURE_EXIT, h2.connection_window, accepted[i].connection, "connection window");
+        cJSON_Delete(settings);
+    }
+
+    static const char *const rejected[] = {
+        "{\"close-drain-timeout-ms\":null}",
+        "{\"close-drain-timeout-ms\":false}",
+        "{\"close-drain-timeout-ms\":true}",
+        "{\"close-drain-timeout-ms\":\"1000\"}",
+        "{\"close-drain-timeout-ms\":[]}",
+        "{\"close-drain-timeout-ms\":{}}",
+        "{\"close-drain-timeout-ms\":0}",
+        "{\"close-drain-timeout-ms\":-1}",
+        "{\"close-drain-timeout-ms\":1.5}",
+        "{\"close-drain-timeout-ms\":86400001}",
+        "{\"close-drain-timeout-ms\":1e20}",
+        "{\"http2-data-limit\":null}",
+        "{\"http2-data-limit\":true}",
+        "{\"http2-data-limit\":\"16777216\"}",
+        "{\"http2-data-limit\":2097151}",
+        "{\"http2-data-limit\":2097152.5}",
+        "{\"http2-data-limit\":2147483648}",
+        "{\"http2-stream-window\":null}",
+        "{\"http2-stream-window\":true}",
+        "{\"http2-stream-window\":\"65535\"}",
+        "{\"http2-stream-window\":65534}",
+        "{\"http2-stream-window\":65535.5}",
+        "{\"http2-stream-window\":2147483648}",
+        "{\"http2-connection-window\":null}",
+        "{\"http2-connection-window\":true}",
+        "{\"http2-connection-window\":\"65535\"}",
+        "{\"http2-connection-window\":65534}",
+        "{\"http2-connection-window\":65535.5}",
+        "{\"http2-connection-window\":2147483648}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(rejected); ++i)
+    {
+        testCaseSet(rejected[i]);
+        cJSON *settings = cJSON_Parse(rejected[i]);
+        TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
+        uint32_t    drain;
+        h2_limits_t h2;
+        if (cJSON_HasObjectItem(settings, "close-drain-timeout-ms"))
+            TEST_REQUIRE(TEST_FAILURE_EXIT,
+                         ! httpParseDrainTimeout(settings, "HTTP", &drain),
+                         "accepted malformed drain timeout");
+        else
+            TEST_REQUIRE(TEST_FAILURE_EXIT,
+                         ! h2ParseLimits(settings, "HTTP", &h2, kStream, kConnection),
+                         "accepted malformed HTTP/2 limit");
+        cJSON_Delete(settings);
+    }
+}
 
 static void checkSettings(node_t *node, const char *json, bool valid)
 {
@@ -50,9 +155,9 @@ static void checkMethods(node_t *node)
 
 int main(void)
 {
-    node_t client = nodeHttpClientGet();
+    checkCommonLimits();
+#ifdef WW_TEST_HTTP_SERVER
     node_t server = nodeHttpServerGet();
-    checkMethods(&client);
     checkMethods(&server);
 
     checkSettings(&server, "{\"status\":100}", false);
@@ -69,6 +174,11 @@ int main(void)
     checkSettings(&server, "{\"status\":200,\"status\\u0000extra\":204}", false);
     checkSettings(&server, "{\"websocket\":true,\"status\":101}", true);
 
+    memoryFree(server.type);
+#endif
+#ifdef WW_TEST_HTTP_CLIENT
+    node_t client = nodeHttpClientGet();
+    checkMethods(&client);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":0}", false);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":1}", true);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":65535}", true);
@@ -78,6 +188,6 @@ int main(void)
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":443,\"port\\u0000extra\":0}", false);
 
     memoryFree(client.type);
-    memoryFree(server.type);
+#endif
     return 0;
 }

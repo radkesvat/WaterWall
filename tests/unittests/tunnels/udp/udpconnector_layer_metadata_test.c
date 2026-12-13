@@ -1,14 +1,7 @@
 /*
  * Covers: udpconnector layer metadata; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testDirectPacketGeneratorPlacementIsRejected, testPacketsToStreamPlacementIsAccepted
- * Checks: Assertion labels include: UdpConnector does not advertise Layer 4; UdpConnector does not require
- * a Layer-4 previous node; UdpConnector unexpectedly permits a following node; PacketGenerator ->
- * UdpConnector unexpectedly solved without a packet/stream bridge
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udpconnector_layer_metadata_unit
  */
 /*

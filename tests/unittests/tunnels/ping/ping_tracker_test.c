@@ -1,14 +1,7 @@
 /*
- * Covers: ping tracker; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: ping tracker.
  * Cases: testConstructionFailureCleanup, testBoundedReplacementAndSequenceReuse,
  * testCrossThreadRecordConsumeStress
- * Checks: Assertion labels include: tracker accepted first-mutex construction failure; first-mutex failure
- * acquired a synchronization resource; first-mutex failure destroyed an uninitialized synchronization
- * resource; tracker accepted second-mutex construction failure
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ping_tracker_unit
  */
 #include "PingCommon/ping_wire.h"

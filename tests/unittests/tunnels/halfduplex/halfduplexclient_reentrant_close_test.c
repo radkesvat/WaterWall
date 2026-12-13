@@ -1,15 +1,8 @@
 /*
  * Covers: halfduplexclient reentrant close; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseSynchronousSiblingCloseSurvivesReentrantMainFinish, runRuntimeCase,
  * caseUploadFinishKeepsResponse; runtime cases use both shared and distinct branch targets.
- * Checks: Assertion labels include: HalfDuplexClient finished an unexpected sibling; re-entrant main Finish
- * left HalfDuplexClient state alive; synchronous sibling close did not propagate exactly once; outer
- * frame re-finished the re-entrantly closed main line
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.halfduplexclient_reentrant_close_unit
  */
 /* Synchronous sibling close may re-entrantly finish the borrowed main line. */

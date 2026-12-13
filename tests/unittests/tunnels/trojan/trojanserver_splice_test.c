@@ -1,78 +1,17 @@
-/*
- * Covers: trojanserver splice; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testServerSettings, testControllerChainRefusal, testLocalUsers, testUdpSourceIdentity, testRequests,
- * testAuthentication, testReentrancy, testUdpFrames, testUdpPressure; the driver lists the remaining
- * cases
- * Checks: Assertion labels include: inventory exhaustion; server destroyed borrowed client; exact
- * reentry retention budget rejected; reentry retention overflow accepted
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
- * CTest: waterwall.trojanserver_no_splice_unit; waterwall.trojanserver_splice_unit
- * Organization: Ordinary, prefix and pipe inputs reuse this side's protocol fixture, allocation/queue
- * fault seams and buffer-read/ownership oracle. The opposite side is compiled separately; the no-splice
- * variant runs the same named case list.
+/* The previous mock owns the inbound line. The server owns its UDP backends.
+ * Keep client, backend and fallback Finish checks separate during reentrant delivery.
+ * The no-splice target exercises ordinary fallback without the pipe wrappers.
+ * CTest: waterwall.trojanserver_splice_unit and waterwall.trojanserver_no_splice_unit
  */
 #include "AuthenticationClient/interface.h"
 #include "TrojanServer/interface.h"
 #include "TrojanServer/internal.h"
+
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
+#include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
 
-#if WW_HAVE_SPLICE
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
-static bool     fail_queue;
-static bool                         pressure, immediate_pressure;
-static unsigned                     moves, pressure_refusals;
 static test_splice_inventory_hold_t held_pipes;
-static size_t   reads;
-bool            __real_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool            __wrap_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool            __wrap_bufferqueueTryPushBack(buffer_queue_t *q, sbuf_t **n)
-{
-    if (fail_queue)
-    {
-        fail_queue = false;
-        return false;
-    }
-    return __real_bufferqueueTryPushBack(q, n);
-}
-#if WW_HAVE_SPLICE
-ssize_t __real_splice(int, off_t *, int, off_t *, size_t, unsigned);
-ssize_t __wrap_splice(int, off_t *, int, off_t *, size_t, unsigned);
-ssize_t __wrap_splice(int in, off_t *oi, int out, off_t *oo, size_t count, unsigned flags)
-{
-    /* Inject destination-pipe pressure, not refusal by the discard sink. */
-    if ((pressure || immediate_pressure) && fcntl(out, F_GETPIPE_SZ) < 0)
-        return __real_splice(in, oi, out, oo, count, flags);
-    if (immediate_pressure)
-    {
-        ++pressure_refusals;
-        errno = EAGAIN;
-        return -1;
-    }
-    if (pressure && moves++ != 0)
-    {
-        errno = EAGAIN;
-        return -1;
-    }
-    return __real_splice(in, oi, out, oo, pressure ? min(count, (size_t) 17) : count, flags);
-}
-ssize_t __real_read(int, void *, size_t);
-ssize_t __wrap_read(int, void *, size_t);
-ssize_t __wrap_read(int fd, void *out, size_t count)
-{
-    ssize_t n = __real_read(fd, out, count);
-    if (n > 0)
-        reads += (size_t) n;
-    return n;
-}
-#endif
 
 static bool     count_domain_allocations;
 static unsigned domain_allocations;
@@ -366,14 +305,14 @@ static void capture(tunnel_t *t, line_t *l, sbuf_t *b)
         }
         boundary = 3;
     }
-    f.parser_reads += reads;
-    reads         = 0;
+    f.parser_reads += splice_faults.reads;
+    splice_faults.reads = 0;
     f.last        = b;
     f.last_splice = sbufIsSplice(b);
     f.headroom    = (uint16_t) sbufGetHeadroom(b);
     twfRequire(*length + n <= sizeof(f.up), "capture overflow");
     sbufReadRangeToMemory(b, out + *length, n);
-    reads = 0;
+    splice_faults.reads = 0;
     *length += n;
     lineReuseBuffer(l, b);
     act(boundary, l);
@@ -485,9 +424,8 @@ static void onInit(tunnel_t *t, line_t *l)
 static void beginWithSettings(bool fallback, bool database, uint32_t pool, const char *settings)
 {
     memoryZero(&f, sizeof(f));
-    fail_queue = pressure = immediate_pressure = false;
-    moves = pressure_refusals = auth_calls               = 0;
-    reads                                                = 0;
+    memoryZero(&splice_faults, sizeof(splice_faults));
+    auth_calls     = 0;
     auth_available = auth_match = true;
     fallbackFinishResetScheduledTask();
     twfWorkerEnvSetupWithBufferSizes(&f.env, pool, 512, 320, 8192, pool);
@@ -1317,8 +1255,8 @@ static void testFallback(void)
                    "fallback jitter changed");
         if (fault == 1)
             held_pipes = testSpliceInventoryHoldAvailable(getCurrentWorkerBufferPool());
-        pressure           = fault == 2;
-        immediate_pressure = fault == 3;
+        splice_faults.pressure           = fault == 2;
+        splice_faults.immediate_pressure = fault == 3;
         fallbackFinishDriveDelayedTask();
         twfRequire(f.calls_fallback == 1 && f.replay_len == 6144, "fallback batch not delivered once");
         for (size_t i = 0; i < f.replay_len; ++i)
@@ -1450,7 +1388,7 @@ static void testLimitsAndFailures(void)
     begin(false, false, 128);
     uint32_t n = request(data, 0, false);
     sbuf_t  *b = bytes(data, n, true, 320);
-    fail_queue = true;
+    splice_faults.fail_queue = true;
     tunnelUpStreamPayload(f.t, f.line, b);
     twfRequire(! lineIsAlive(f.line), "initial queue refusal survived");
     end();
@@ -1735,8 +1673,8 @@ static void testPipeFallbackAndPadding(void)
             {
                 if (fault == 1)
                     held_pipes = testSpliceInventoryHoldAvailable(getCurrentWorkerBufferPool());
-                pressure           = fault == 2;
-                immediate_pressure = fault == 3;
+                splice_faults.pressure           = fault == 2;
+                splice_faults.immediate_pressure = fault == 3;
             }
             tunnelUpStreamPayload(f.t, f.line, part);
             off += count;
@@ -1748,9 +1686,10 @@ static void testPipeFallbackAndPadding(void)
         if (fault == 1)
             twfRequire(held_pipes.count != 0 && ! f.last_splice, "inventory exhaustion not exercised");
         if (fault == 2)
-            twfRequire(moves >= 2 && ! f.last_splice, "partial transfer refusal not exercised");
+            twfRequire(splice_faults.moves >= 2 && ! f.last_splice, "partial transfer refusal not exercised");
         if (fault == 3)
-            twfRequire(pressure_refusals != 0 && ! f.last_splice, "immediate transfer pressure not exercised");
+            twfRequire(splice_faults.pressure_refusals != 0 && ! f.last_splice,
+                       "immediate transfer pressure not exercised");
 #endif
         end();
     }
@@ -1796,13 +1735,13 @@ static void testReplyFormsAndRefusal(void)
     startUdp();
     datagram(1001, "A", 1, true);
     sbuf_t *reply = bytes(body, sizeof(body), true, 0);
-    pressure      = true;
-    moves         = 0;
+    splice_faults.pressure = true;
+    splice_faults.moves    = 0;
     tunnelDownStreamPayload(f.t, f.remotes[0], reply);
     twfRequire(f.down_len == sizeof(body) + 11 && memcmp(f.down + 11, body, sizeof(body)) == 0,
                "partial reply-pipe transfer lost bytes");
 #if WW_HAVE_SPLICE
-    twfRequire(moves >= 2 && ! f.last_splice, "reply pressure fallback not exercised");
+    twfRequire(splice_faults.moves >= 2 && ! f.last_splice, "reply pressure fallback not exercised");
 #endif
     end();
 }

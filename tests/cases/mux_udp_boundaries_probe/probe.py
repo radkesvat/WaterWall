@@ -5,6 +5,9 @@ import contextlib
 import socket
 import time
 
+if not __debug__:
+    raise RuntimeError("Run the Mux probe with Python assertions enabled")
+
 
 INGRESS = ("127.0.0.1", 26790)
 CARRIER = ("127.0.0.1", 26791)
@@ -60,7 +63,8 @@ def main() -> None:
             assert peer not in peers, "different MUX children shared an ambiguous UDP reply endpoint"
             peers[peer] = index
             service.sendto(response(actual), peer)
-            assert client.recvfrom(65535)[0] == response(first), "initial reply changed"
+            reply, _ = client.recvfrom(65535)
+            assert reply == response(first), "initial reply changed"
 
         payloads = [
             [b"first", b"A\x00B", bytes(range(256)) * 200, b"client-zero-tail", b"last"],

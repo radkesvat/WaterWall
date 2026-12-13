@@ -1,18 +1,11 @@
 /*
  * Covers: udplistener dynamic endpoint; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testDynamicEndpointOpenActivateClose, testDynamicEndpointNonzeroOwnerWorker,
  * testDynamicEndpointAdmissionShutdown, testDynamicEndpointFailedActivationReclaimsPreparedEndpoint,
  * testDynamicEndpointOpenRollbackFailures, testDynamicEndpointInitCanCloseItselfReentrantly,
  * testDynamicEndpointIngressPinningPauseAndFinish, testDynamicEndpointWorkerShutdownDrainsLiveLine; the
  * driver lists the remaining cases
- * Checks: Assertion labels include: UdpListener finished an unexpected dynamic endpoint line; UdpListener
- * delivered payload on an unexpected dynamic endpoint line; provider instance is null; provider.open is
- * null
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udplistener_dynamic_endpoint_unit
  * Organization: Endpoint preparation, activation, ingress and shutdown use one provider/owner fixture.
  * Failure and reentry cases check the same endpoint-to-line ownership transition.

@@ -1,15 +1,9 @@
 /*
- * Covers: log rate limiter; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: log rate limiter.
  * Cases: testAggregateWindow, testAggregateWindowsStayIndependent, testFlushDrainsAndRearms,
  * testClockRollbackRearmsWindow, testCountersSaturate, testImmediateAggregateWindows,
  * testImmediateLimitersStayIndependent, testImmediateRollbackAndFlush, testImmediateCountersSaturate,
  * testAtomicGate
- * Checks: Assertion labels include: first event emitted a report; first event did not increment total;
- * first event did not increment pending; event inside window emitted a report
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.log_rate_limiter_unit
  */
 #include "loggers/log_rate_limiter.h"

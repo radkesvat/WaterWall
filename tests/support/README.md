@@ -77,6 +77,9 @@ HalfDuplex and UDP splice fixtures; `lwip/` owns raw-stack runtime setup.
 the checked worker registry needed by small component tests. Each header documents
 which wrapper symbols and teardown it requires. Shared mechanics belong here;
 family-specific parser state and expected callback sequences stay with the suite.
+The proxy splice fixtures share allocation and syscall fault injection under
+`c/fixtures/protocols/`. Keep framing and callback expectations with the
+protocol under test.
 
 The [worker suite driver](../unittests/net/worker/worker_context_helpers_test.c)
 uses a suite-local runtime fixture and separate accessor, message, pipe,
@@ -86,6 +89,10 @@ close admission. Final accessor death checks run after shared shutdown. This
 fixture is not a replacement for the smaller shared helpers.
 
 ## Python helpers
+
+Run with Python assertions enabled. Importing `wwtest` rejects optimized
+execution. Use `wwtest.require` for checks that must always run, and keep
+reads, writes, waits and cleanup outside assertion expressions.
 
 Before importing, set `sys.dont_write_bytecode = True` and insert
 `Path(__file__).resolve().parent / "support" / "python"` into `sys.path` for an
@@ -113,6 +120,17 @@ Consumers import helpers directly from support; CLI entry paths stay stable.
   group quiescence precedes log/trace consumption and directory deletion.
 - `wwtest.config.core_config`: common four-logger settings. Callers retain their
   own node topology, misc/DNS values, config writes and scenario overrides.
+- `wwtest.startup.check_startup` checks a live worker-start checkpoint followed
+  by a controlled stop, or an expected refusal before that checkpoint. The
+  caller supplies inputs, deadlines and expected cause. Check actual readiness
+  with an exchange and verify rollback in a lifecycle fixture.
+- `wwtest.linux_commands.require_private_network()` checks the parent namespace
+  marker before any network mutation, including installing cleanup handlers.
+- `wwtest.fixtures.stream_close` shares the upload and response exchanges for
+  ENet, GNS and KCP. Each case selects the direction and endpoint.
+- `wwtest.speedtest.client_summary` checks one aggregate against the configured
+  mode, streams and measured traffic. Keep workload-specific loss allowances
+  at the call site.
 - `wwtest.process.run_logged`: bounded `subprocess.run` with numbered command and
   complete captured-output receipts under the caller's private CWD. It does not
   dump environments or stdin. Existing Windows failure/replay receipts stay local.
@@ -177,6 +195,8 @@ its target includes the C++ header compile check. The nonterminating check mode
 verifies that the caller can continue and retain its chosen status.
 `waterwall.python_test_support`
 checks socket/trace semantics and artifact/process failure cleanup in the support
-lane. Shared-fixture changes require full native Debug/Release suites; utility
-provider changes require production support and functional lanes. Cross-builds
-prove compilation/linking, not native platform execution.
+lane. Select the affected consumers and failure paths using the
+[Part 6 coverage rules](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx#choosing-validation-and-regression-coverage).
+Reserve full local suites for a requested run or a concrete risk that spans
+the suite and cannot be covered by focused cases. Record cross-builds
+separately from execution on the target platform.

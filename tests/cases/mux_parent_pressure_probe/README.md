@@ -21,7 +21,9 @@ A child receive-limit close or parent output refusal fails the test.
 Build `build/linux/Release/Waterwall` first. The Linux namespace wrapper needs
 `unshare`, `ip`, `ss`, namespace privileges and Python 3. Run from the repository
 root. The four registered stress cases run serially for about seven seconds
-each, with splice enabled and disabled.
+each, with splice enabled and disabled. All four use a private namespace even
+when `WATERWALL_ENABLE_INTEGRATION_TEST_NETNS=OFF` because the probe can apply
+netem to loopback.
 
 ```bash
 bash tests/run_test_lane.sh stress build/linux Release --no-tests=error \

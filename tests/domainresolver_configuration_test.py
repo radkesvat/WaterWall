@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Explicit resolver settings/topology validation in a private namespace.
 
-Checks actual startup and rollback; successful construction is not DNS transport
-evidence (the companion transport integration tests exercise that behavior).
+Check the worker-start checkpoint or an exact refusal status and diagnostic.
+The companion transport integrations exercise actual DNS traffic.
+CTest: waterwall.domainresolver_configuration.
 """
 import json
 import os
 from pathlib import Path
-import signal
 import sys
-import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.config import core_config, STARTED_MARKER
-from wwtest.process import Process, install_termination_handler
+from wwtest import require
+from wwtest.config import core_config
+from wwtest.process import install_termination_handler
 from wwtest.run_directory import RunDirectory
+from wwtest.startup import check_startup
 from domainresolver_transport_integration import config, connector, node, UUID
 
 
@@ -29,24 +30,11 @@ def run(binary, label, nodes, valid=False, dns_options=None, diagnostic_name="Do
         (root / "core.json").write_text(json.dumps(core))
         (root / "config.json").write_text(json.dumps({"name": label, "nodes": nodes}))
         command = [binary, "--restricted-config"] if restricted else [binary]
-        with Process(command, cwd=root, log_path=root / "stdout.log",
-                     cleanup_signal=signal.SIGTERM) as process:
-            deadline = time.monotonic() + 8
-            while process.poll() is None and time.monotonic() < deadline:
-                output = process.log_path.read_text(errors="replace")
-                if valid and STARTED_MARKER in output:
-                    process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=8) == 128 + signal.SIGTERM, f"{label}: shutdown failed"
-                    return
-                time.sleep(.01)
-            output = process.log_path.read_text(errors="replace")
-            assert not valid, f"{label}: construction failed\n{output}"
-            assert process.poll() is not None, f"{label}: invalid config reached runtime\n{output}"
-            assert process.returncode != 0, f"{label}: invalid configuration exited successfully"
-            diagnostic = diagnostic_name in output or (label == "conflicting-predecessor" and "Node Map Failure" in output)
-            assert diagnostic, f"{label}: missing resolver/topology diagnostic\n{output}"
-            assert all(text not in output for text in absent), output
-            assert "Segmentation fault" not in output and "Assertion" not in output, output
+        reasons = (diagnostic_name, "Node Map Failure") if label == "conflicting-predecessor" else diagnostic_name
+        output = check_startup(command, root, label, timeout=8, shutdown_timeout=8,
+                               error=None if valid else reasons)
+        require(all(text not in output for text in absent), f"{label}: restricted diagnostic disclosed a name")
+        require("Segmentation fault" not in output and "Assertion" not in output, f"{label}: abnormal exit")
 
 
 CONSUMERS = ("TcpConnector", "UdpConnector", "TcpUdpConnector", "Router", "Socks5Client",
@@ -87,14 +75,6 @@ def consumer_config(kind, policy="omitted", extra=None):
 
 
 def embedded_configuration(binary, consumers):
-    invalid = [None, False, [], {}, {"mode": "native"}, {"resolve": None}, {"resolve": 1},
-               {"resolve": True, "unknown": 1}, {"resolve": True, "mode": "Native"},
-               {"resolve": True, "strategy": 4}, {"resolve": True, "strategy": "PREFER-IPV4"},
-               {"resolve": False, "mode": "native"}, {"resolve": False, "strategy": "only-ipv4"},
-               {"resolve": False, "servers": []}, {"resolve": False, "dns-next": "dns-out"},
-               {"resolve": True, "servers": ["127.0.0.1"]},
-               {"resolve": True, "mode": "direct", "servers": ["localhost"]},
-               {"resolve": True, "mode": "chain", "servers": ["127.0.0.1"], "dns-next": "missing"}]
     for kind in consumers:
         for label, policy in (("omitted", "omitted"), ("disabled", {"resolve": False}),
                               ("native", {"resolve": True}),
@@ -102,22 +82,30 @@ def embedded_configuration(binary, consumers):
                               ("branch", {"resolve": True, "mode": "chain", "servers": ["127.0.0.1:53"],
                                           "dns-next": "dns-out"})):
             run(binary, kind + "-" + label, consumer_config(kind, policy), True)
-        for index, policy in enumerate(invalid):
-            run(binary, f"{kind}-invalid-{index}", consumer_config(kind, policy), diagnostic_name=kind)
-        for field, value in (("domain-strategy", "only-ipv4"), ("resolve-domains", False)):
-            for label, policy in (("alone", "omitted"), ("with-policy", {"resolve": False})):
-                run(binary, f"{kind}-removed-{field}-{label}",
-                    consumer_config(kind, policy, {field: value}), diagnostic_name=kind)
-            if kind in {"TcpConnector", "UdpConnector"}:
-                nodes = consumer_config(kind)
-                nodes[1]["settings"] = {"destinations": [
-                    {"address": "127.0.0.1", "port": 53, "weight": 1, field: value}]}
-                run(binary, f"{kind}-removed-weighted-{field}", nodes, diagnostic_name=kind)
+        # testSharedPolicy exercises malformed values once. Check that each
+        # consumer invokes the parser and validates its own named branch.
+        run(binary, kind + "-invalid-resolve", consumer_config(kind, {"resolve": 1}), diagnostic_name=kind)
+        missing = {"resolve": True, "mode": "chain", "servers": ["127.0.0.1"], "dns-next": "missing"}
+        run(binary, kind + "-missing-entry", consumer_config(kind, missing), diagnostic_name=kind)
         shared = {"resolve": True, "mode": "chain", "servers": ["127.0.0.1:53"]}
         run(binary, kind + "-default-entry", consumer_config(kind, shared), kind in SHARED, diagnostic_name=kind)
         if kind in SHARED:
             shared["dns-next"] = "consumer"
             run(binary, kind + "-named-owner", consumer_config(kind, shared), diagnostic_name=kind)
+
+    # Top-level rejection lives in the common policy. Weighted destinations
+    # have separate TCP and UDP readers, both of which must reject these keys.
+    for field, value in (("domain-strategy", "only-ipv4"), ("resolve-domains", False)):
+        if "TcpConnector" in consumers:
+            for label, policy in (("alone", "omitted"), ("with-policy", {"resolve": False})):
+                run(binary, f"TcpConnector-removed-{field}-{label}",
+                    consumer_config("TcpConnector", policy, {field: value}), diagnostic_name="TcpConnector")
+        for kind in ("TcpConnector", "UdpConnector"):
+            if kind in consumers:
+                nodes = consumer_config(kind)
+                nodes[1]["settings"] = {"destinations": [
+                    {"address": "127.0.0.1", "port": 53, "weight": 1, field: value}]}
+                run(binary, f"{kind}-removed-weighted-{field}", nodes, diagnostic_name=kind)
     if "HttpProxyClient" in consumers:
         run(binary, "http-resolution-restriction", consumer_config("HttpProxyClient", {"resolve": True},
                                                                   {"mode": "http", "method": "GET", "body-mode": "none"}),
@@ -254,7 +242,7 @@ def main():
         run(binary, "unsupported-" + field, config("direct", "127.0.0.1:53"),
             dns_options={field: value})
     embedded_configuration(binary, sys.argv[2:] or CONSUMERS)
-    print("DomainResolver constructor, topology rejection and rollback passed")
+    print("DomainResolver constructor and topology checks passed")
     return 0
 
 

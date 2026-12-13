@@ -2,16 +2,10 @@
  * Covers: Verifies the root-level `IpOverrider` `chance` and `only120` gates control the complete
  * source/destination rewrite action in both directions, including the exact 120-byte boundary, unchanged
  * forwarding, and round-robin cursor behavior when either gate rejects a packet.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testChanceZeroSkipsEntireNodeAction, testChanceGateStateIsIndependentPerWorkerAndDirection,
  * testCleanTcpRewriteComposition, testCleanUdpRewriteAndZeroChecksum,
  * testExistingFullRecalculationRequestPreserved, testOnly120GatesEntireNodeAction,
  * testUnchangedAddressHandling, testRejectionAndMalformedPackets, invalid constructor settings
- * Checks: Assertion labels include: IPv4 TCP test packet is shorter than headers; IPv4 UDP test packet is
- * shorter than headers; root-level chance=0 was not parsed; root-level only120=false was not parsed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipoverrider_node_gate_unit
  */
 #include "IpOverrider/structure.h"

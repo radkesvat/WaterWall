@@ -1,7 +1,5 @@
 /*
- * Covers: wproc deadline; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: wproc deadline.
  * Cases: testDirectArgvSuccessCapturesStdout, testClosedStdinAndStdoutStillCapturesStdout,
  * testSilentBlockingToolTimesOut, testClosedStdoutThenBlockStillTimesOut,
  * testPartialOutputThenBlockTimesOut, testSigtermIgnoringToolIsEscalatedToSigkill,
@@ -9,11 +7,6 @@
  * testProgressContinuesDuringFailureCleanup,
  * testShellDescendantLosesWholeProcessGroup, testShellCommandSucceedsWithoutTrailingNewline; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: a clean direct-argv command must succeed; a clean command must record a
- * zero exit code; a clean command must have clean status flags; a clean command must hand back an owned
- * output buffer
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wproc_deadline_unit
  */
 // Focused coverage for the generic deadline-aware command supervisor in

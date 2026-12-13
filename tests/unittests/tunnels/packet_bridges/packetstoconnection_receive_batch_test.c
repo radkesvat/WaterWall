@@ -1,17 +1,10 @@
 /*
  * Covers: packetstoconnection receive batch; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseBatchAndPause, caseDeferredReceiveCreditAcks, caseReentryAndFin, caseCloseDuringDelivery,
  * caseBoundAndCancellation,
  * caseRefusalThenRetry, caseReusePadding, caseReuseFallback, caseReuseRefusal; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: RX wrapping lost its owner engine; RX wrapping overwrote an unclaimed
- * packet; receive scheduling installed an owner-unsafe cancellation callback; receive task queue
- * overflow; complete wide receive-credit window advertisements after deferred delivery and Resume
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packetstoconnection_receive_batch_unit
  */
 /* PTC receive staging stays owned by the line until deferred delivery. */

@@ -41,6 +41,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -60,7 +61,7 @@ def read_chunked(sock, size):
         count = int(line[:-2], 16)
         assert count and count <= size - len(data), "unexpected request chunk"
         data += exact(sock, count)
-        assert exact(sock, 2) == b"\r\n", "missing immediate chunk suffix"
+        require(exact(sock, 2) == b"\r\n", "missing immediate chunk suffix")
     return bytes(data)
 
 
@@ -163,7 +164,7 @@ def run(binary, mode, enabled, auth):
 
                     if dynamic_dns:
                         client.sendall(b"CONNECT origin.example:27972 HTTP/1.1\r\nHost: origin.example:27972\r\n\r\n")
-                        assert header(client).startswith(b"HTTP/1.1 200 ")
+                        require(header(client).startswith(b"HTTP/1.1 200 "))
 
                     def peer():
                         with backend.accept()[0] as conn:
@@ -198,7 +199,7 @@ def run(binary, mode, enabled, auth):
                                              (f"{5 + len(data):x}\r\n".encode() if mode == "response_chunked" else b"") + b"ready")
                             # The application's receipt of the marker proves that the
                             # response header/chunk size has left the client's parser.
-                            assert staged.wait(10), "response header did not progress"
+                            require(staged.wait(10), "response header did not progress")
                             if not interop or connect:
                                 uploaded = read_chunked(conn, len(data)) if chunked else exact(conn, len(data))
                                 assert uploaded == data, "upload framing/content changed"
@@ -208,11 +209,11 @@ def run(binary, mode, enabled, auth):
                             if mode == "response_eof":
                                 conn.shutdown(socket.SHUT_WR)
                             if connect:
-                                assert conn.recv(1) == b"", "extra CONNECT bytes"
+                                require(conn.recv(1) == b"", "extra CONNECT bytes")
                             else:
                                 # The finite response closes the exchange even though
                                 # this peer otherwise keeps its write direction open.
-                                assert conn.recv(1) == b"", "extra request after response completion"
+                                require(conn.recv(1) == b"", "extra request after response completion")
 
                     with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client, staged.set):
                         client.settimeout(15)
@@ -222,18 +223,18 @@ def run(binary, mode, enabled, auth):
                             # response. Send the body first, but keep chunked upload
                             # open: no WaterWall half-close or terminal chunk needed.
                             client.sendall(data)
-                        assert exact(client, 5) == b"ready", "immediate headers or early response stalled"
+                        require(exact(client, 5) == b"ready", "immediate headers or early response stalled")
                         staged.set()
                         if not interop or connect:
                             client.sendall(data)
-                        assert exact(client, len(data)) == data[::-1], "decoded response changed"
+                        require(exact(client, len(data)) == data[::-1], "decoded response changed")
                         if connect:
                             client.shutdown(socket.SHUT_RDWR)
                         else:
-                            assert client.recv(1) == b"", "finite response did not close"
+                            require(client.recv(1) == b"", "finite response did not close")
                         future.result(timeout=15)
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown"
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown")
                     trace = (root / "splice.log").read_text()
                     if local_dns:
                         # The shared decoder recognizes IPv4 loopback endpoints;
@@ -290,7 +291,7 @@ def pending_shutdown(binary):
                         query, _ = dns.recvfrom(4096)
                         assert b"pending" in query, "unexpected DNS request"
                         process.send_signal(signal.SIGTERM)
-                        assert process.wait(timeout=10) == 128 + signal.SIGTERM, "pending DNS shutdown failed"
+                        require(process.wait(timeout=10) == 128 + signal.SIGTERM, "pending DNS shutdown failed")
                         try:
                             conn, _ = backend.accept()
                         except socket.timeout:

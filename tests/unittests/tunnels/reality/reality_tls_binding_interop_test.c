@@ -1,13 +1,6 @@
 /*
  * Covers: reality tls binding interop; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: real server flight must start with an unprotected handshake record;
- * real TLS flight rejected pre-profile partial envelope; real TLS flight failed after incremental
- * profile installation; pre-profile transition changed real TLS sequence or nonce evidence
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reality_tls_binding_interop_unit
  */
 #include "RealityServer/structure.h"

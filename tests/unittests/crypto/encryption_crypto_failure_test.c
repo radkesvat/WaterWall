@@ -1,14 +1,7 @@
 /*
  * Covers: encryption crypto failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: isAllZero
- * Checks: Assertion labels include: crypto global initialization failed; Encryption failure shim was not
- * exercised; Encryption forwarded plaintext after decrypt failure; Encryption decrypt failure did not
- * close both directions
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.encryptionclient_crypto_failure_unit; waterwall.encryptionserver_crypto_failure_unit
  */
 #if defined(TEST_ENCRYPTION_CLIENT)

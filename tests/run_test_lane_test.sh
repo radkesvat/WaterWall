@@ -93,7 +93,14 @@ echo "host-serial" > "${test_dir_host}/waterwall_test_network_mode.txt"
 out_preflight=$("${runner_script}" preflight "${test_dir_host}")
 echo "${out_preflight}" | grep -q "Preflight skipped"
 
-# 3b. functional in host-serial runs with --parallel 1
+# 3b. Host-serial mode cannot start the privileged lane, even with extra filters.
+: > "${MOCK_LOG}"
+if "${runner_script}" privileged "${test_dir_host}" Release -R tun >/dev/null 2>&1 || [[ -s "$MOCK_LOG" ]]; then
+  echo "FAIL: host-serial mode admitted privileged tests" >&2
+  exit 1
+fi
+
+# Functional in host-serial runs with --parallel 1.
 : > "${MOCK_LOG}"
 "${runner_script}" functional "${test_dir_host}" >/dev/null
 grep -q -- "--parallel 1" "${MOCK_LOG}"
@@ -158,6 +165,10 @@ grep -q -- "--parallel 1 -L stress" "${MOCK_LOG}"
 "${runner_script}" all "${test_dir_host}" >/dev/null
 if [[ $(wc -l < "${MOCK_LOG}") -ne 3 ]]; then
   echo "FAIL: all lane did not invoke exactly three CTest stages" >&2
+  exit 1
+fi
+if [[ $(grep -c -- '--no-tests=error' "$MOCK_LOG") -ne 3 ]]; then
+  echo "FAIL: every routine stage must reject an empty selection" >&2
   exit 1
 fi
 grep -q -- "-L policy|test-harness -LE integration" "${MOCK_LOG}"

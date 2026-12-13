@@ -1,4 +1,18 @@
-# Explicit integration registrations; preserve namespace and family variants.
+# StreamToPackets chooses a return carrier per inner flow by rendezvous hashing,
+# so adding or removing a stream line remaps some flows to a different carrier and
+# a packet may overtake one already in flight on the old carrier. That is a
+# documented property of the node, and the tester pair is a strictly ordered
+# integrity checker, so every bridge case has to keep one of the two out of play:
+#
+#   - the three multi-chunk cases below run on one worker (workers.txt), which
+#     gives them one stream line and no membership change to reorder around;
+#   - the multi-worker case keeps four workers for the affinity contract and uses
+#     chunk-count 1, so each worker exchanges a single packet and has no ordering
+#     of its own to violate.
+#
+# Cross-worker ownership and per-flow selection are covered precisely and
+# deterministically by streamtopackets_ownership_test and
+# packetstostream_bridge_affinity_test.
 add_waterwall_integration_test(waterwall.packets_stream_bridge_roundtrip packets_stream_bridge_roundtrip)
 add_waterwall_integration_test(waterwall.packets_stream_bridge_hard_validation_roundtrip packets_stream_bridge_hard_validation_roundtrip)
 add_waterwall_integration_test(waterwall.packets_stream_bridge_hard_validation_udp_roundtrip packets_stream_bridge_hard_validation_udp_roundtrip)
@@ -17,6 +31,39 @@ endif()
 # Unsupported fragments are bounded drops; both input directions and cleanup
 # are covered by the local_stack_fragment_input native fixtures.
 add_waterwall_integration_test(waterwall.ping_server_packets_to_connection_alignment_roundtrip ping_server_packets_to_connection_alignment_roundtrip)
+
+add_waterwall_expected_failure_integration_test(
+  waterwall.node_layer_tundevice_tcpconnector_conflict
+  node_layer_tundevice_tcpconnector_conflict
+  "requires same layer on both sides, but sides resolved to incompatible domains"
+)
+add_waterwall_expected_failure_integration_test(
+  waterwall.node_layer_bridge_l3_l4_conflict
+  node_layer_bridge_l3_l4_conflict
+  "registered layer relation between node"
+)
+add_waterwall_expected_failure_integration_test(
+  waterwall.bridge_self_pair_rejected
+  bridge_self_pair_rejected
+  "Bridge: pair node \"bridge-a\" must name a distinct Bridge node"
+)
+add_waterwall_expected_failure_integration_test(
+  waterwall.bridge_nonbridge_pair_rejected
+  bridge_nonbridge_pair_rejected
+  "Bridge: pair node \"dropper\" must name a distinct Bridge node"
+)
+add_waterwall_expected_failure_integration_test(
+  waterwall.bridge_nonreciprocal_pair_rejected
+  bridge_nonreciprocal_pair_rejected
+  "Bridge: pair configuration for node \"bridge-a\" is not reciprocal"
+)
+add_waterwall_expected_failure_integration_test(
+  waterwall.udpstatelesssocket_removed
+  udpstatelesssocket_removed
+  "node creation failure: library \"UdpStatelessSocket\""
+)
+
+add_waterwall_integration_test(waterwall.udp_over_tcp_roundtrip udp_over_tcp_roundtrip)
 add_waterwall_integration_test(waterwall.tcpudp_listener_connector_tcp_sandwich_roundtrip tcpudp_listener_connector_tcp_sandwich_roundtrip)
 add_waterwall_integration_test(waterwall.tcpudp_listener_connector_udp_sandwich_roundtrip tcpudp_listener_connector_udp_sandwich_roundtrip)
 if(INCLUDE_TESTER_CLIENT AND INCLUDE_TESTER_SERVER AND INCLUDE_TCP_LISTENER AND INCLUDE_UDP_LISTENER
@@ -27,47 +74,7 @@ if(INCLUDE_TESTER_CLIENT AND INCLUDE_TESTER_SERVER AND INCLUDE_TCP_LISTENER AND 
   endif()
   add_waterwall_integration_test(waterwall.tcpudp_udp_over_tcp_large_udp_roundtrip tcpudp_udp_over_tcp_large_udp_roundtrip)
 endif()
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TCP_LISTENER AND INCLUDE_HEADER_SERVER
-   AND INCLUDE_KEEPALIVE_SERVER AND INCLUDE_TCPCONNECTOR)
-  add_waterwall_isolated_test(waterwall.live_transport_refusal_log
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" runtime-refusal-log)
-  set_tests_properties(waterwall.live_transport_refusal_log PROPERTIES TIMEOUT 30)
-  add_waterwall_test_labels(waterwall.live_transport_refusal_log "integration" "tunnels" "routing")
-endif()
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TCP_LISTENER AND INCLUDE_HEADER_SERVER
-   AND INCLUDE_TCP_UDP_CONNECTOR)
-  add_waterwall_isolated_test(waterwall.l4_payload_header_direct_connector
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" header-direct)
-  set_tests_properties(waterwall.l4_payload_header_direct_connector PROPERTIES TIMEOUT 30)
-  add_waterwall_test_labels(waterwall.l4_payload_header_direct_connector "integration" "tunnels" "routing")
-endif()
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TCP_LISTENER AND INCLUDE_HEADER_SERVER
-   AND INCLUDE_UDP_OVER_TCP_SERVER AND INCLUDE_UDP_CONNECTOR)
-  add_waterwall_isolated_test(waterwall.l4_payload_header_stream
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" header-stream)
-  set_tests_properties(waterwall.l4_payload_header_stream PROPERTIES TIMEOUT 30)
-  add_waterwall_test_labels(waterwall.l4_payload_header_stream "integration" "tunnels" "framing")
-endif()
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TESTER_CLIENT AND INCLUDE_PACKETS_TO_STREAM AND INCLUDE_LOGGER_TUNNEL
-   AND INCLUDE_TCP_LISTENER AND INCLUDE_UDP_LISTENER AND INCLUDE_TCPCONNECTOR AND INCLUDE_UDP_CONNECTOR
-   AND INCLUDE_TCP_UDP_CONNECTOR)
-  add_waterwall_isolated_test(waterwall.l4_payload_dispatch_topology
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" dispatch)
-  set_tests_properties(waterwall.l4_payload_dispatch_topology PROPERTIES TIMEOUT 30)
-  add_waterwall_test_labels(waterwall.l4_payload_dispatch_topology "integration" "tunnels" "configuration" "routing")
-endif()
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TCP_UDP_LISTENER AND INCLUDE_TCP_UDP_CONNECTOR AND INCLUDE_ROUTER
-   AND INCLUDE_TCPCONNECTOR AND INCLUDE_UDP_CONNECTOR AND INCLUDE_TESTER_CLIENT AND INCLUDE_PACKETS_TO_STREAM)
-  add_waterwall_isolated_test(waterwall.l4_payload_routing_topology
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" routing)
-  set_tests_properties(waterwall.l4_payload_routing_topology PROPERTIES TIMEOUT 90)
-  add_waterwall_test_labels(waterwall.l4_payload_routing_topology "integration" "tunnels" "configuration" "routing")
-endif()
+
 if(LINUX AND NOT CMAKE_CROSSCOMPILING AND TARGET UdpOverTcpClient AND TARGET UdpOverTcpServer
    AND TARGET UdpListener AND TARGET UdpConnector AND TARGET TcpListener AND TARGET TcpConnector)
   foreach(splice_mode IN ITEMS true false)
@@ -95,136 +102,28 @@ if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_UDP_LISTENER AND INCLUDE_UDP_C
     add_waterwall_test_labels(waterwall.udp_listener_mapped_destination_rule "integration" "tunnels" "routing")
   endif()
 endif()
-add_waterwall_privileged_probe_integration_test(waterwall.socket_manager_tcp_wildcard_specific_tun socket_manager_tcp_wildcard_specific_tun 15)
-add_waterwall_privileged_probe_integration_test(waterwall.socket_manager_udp_wildcard_specific_tun socket_manager_udp_wildcard_specific_tun 15)
-add_waterwall_privileged_probe_integration_test(waterwall.socket_manager_tcp_range_socket_wildcard_specific_tun socket_manager_tcp_range_socket_wildcard_specific_tun 15)
-add_waterwall_privileged_probe_integration_test(waterwall.socket_manager_udp_range_socket_wildcard_specific_tun socket_manager_udp_range_socket_wildcard_specific_tun 15)
-add_waterwall_iptables_recovery_integration_test(waterwall.socket_manager_iptables_crash_recovery)
 
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND TARGET TcpListener AND TARGET TcpConnector
-   AND TARGET UdpListener AND TARGET UdpConnector)
-  foreach(protocol IN ITEMS tcp udp)
-    # Always isolate: this case creates veth interfaces and nested client namespaces.
-    add_test(NAME waterwall.socket_manager_${protocol}_interface_scope
-      COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-        "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/socket_manager_interface_scope_integration.py"
-        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "${protocol}")
-    set_tests_properties(waterwall.socket_manager_${protocol}_interface_scope PROPERTIES
-      TIMEOUT 60 LABELS "integration;linux;socket-manager;network-isolated")
-  endforeach()
-endif()
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_ping_roundtrip packet_analysis_ping_roundtrip)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_ping6_roundtrip packet_analysis_ping6_roundtrip)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_ping6_ipv6_in_ipv4_roundtrip packet_analysis_ping6_ipv6_in_ipv4_roundtrip)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_disturber_loss packet_analysis_disturber_loss)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_receiver_head_bridge packet_analysis_receiver_head_bridge)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_all_protocols packet_analysis_all_protocols)
+add_waterwall_packet_analysis_test(waterwall.packet_analysis_unexpected_protocol packet_analysis_unexpected_protocol)
 
-if(LINUX AND WATERWALL_ENABLE_PRIVILEGED_INTEGRATION_TESTS)
-  if(TARGET RawSocket AND TARGET FakeTcpHeaderClient AND TARGET FakeTcpHeaderServer AND TARGET IpOverrider
-     AND TARGET TunDevice)
-    add_test(NAME waterwall.fake_tcp_header_mixed_packet_roundtrip
-      COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-        "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_mixed_packet_integration.py"
-        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>")
-    set_tests_properties(waterwall.fake_tcp_header_mixed_packet_roundtrip PROPERTIES
-      TIMEOUT 90 LABELS "integration;linux;privileged;tun;capture;fake-tcp;network-isolated")
-    if(TARGET EncryptionClient AND TARGET EncryptionServer)
-      add_test(NAME waterwall.fake_tcp_header_encrypted_mixed_packet_roundtrip
-        COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-          "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_mixed_packet_integration.py"
-          "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --encrypted)
-      set_tests_properties(waterwall.fake_tcp_header_encrypted_mixed_packet_roundtrip PROPERTIES
-        TIMEOUT 90 LABELS "integration;linux;privileged;tun;capture;fake-tcp;encryption;network-isolated")
-    endif()
-  endif()
-  if(TARGET RawSocket AND TARGET FakeTcpHeaderClient AND TARGET FakeTcpHeaderServer AND TARGET IpOverrider
-     AND TARGET ConnectionToPackets AND TARGET PacketsToConnection
-     AND TARGET UdpListener AND TARGET UdpConnector)
-    add_test(NAME waterwall.fake_tcp_header_raw_roundtrip
-      COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-        "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_raw_integration.py"
-        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>")
-    set_tests_properties(waterwall.fake_tcp_header_raw_roundtrip PROPERTIES
-      TIMEOUT 90 LABELS "integration;linux;privileged;capture;fake-tcp;network-isolated")
-    if(TARGET EncryptionClient AND TARGET EncryptionServer)
-      add_test(NAME waterwall.fake_tcp_header_encrypted_raw_roundtrip
-        COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-          "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_raw_integration.py"
-          "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --encrypted)
-      set_tests_properties(waterwall.fake_tcp_header_encrypted_raw_roundtrip PROPERTIES
-        TIMEOUT 90 LABELS "integration;linux;privileged;capture;fake-tcp;encryption;network-isolated")
-    endif()
-    if(TARGET TcpListener AND TARGET TcpConnector)
-      add_test(NAME waterwall.fake_tcp_header_raw_tcp_roundtrip
-        COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-          "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_raw_integration.py"
-          "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --tcp)
-      set_tests_properties(waterwall.fake_tcp_header_raw_tcp_roundtrip PROPERTIES
-        TIMEOUT 90 LABELS "integration;linux;privileged;capture;fake-tcp;tcp;network-isolated")
-    endif()
-    add_test(NAME waterwall.fake_tcp_header_raw_multiqueue_roundtrip
-      COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-        "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_raw_integration.py"
-        "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --multi-queue)
-    set_tests_properties(waterwall.fake_tcp_header_raw_multiqueue_roundtrip PROPERTIES
-      TIMEOUT 90 LABELS "integration;linux;privileged;capture;fake-tcp;network-isolated")
-    if(TARGET TunDevice)
-      add_test(NAME waterwall.fake_tcp_header_tun_roundtrip
-        COMMAND "${BASH_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-          "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/fake_tcp_header_raw_integration.py"
-          "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --tun)
-      set_tests_properties(waterwall.fake_tcp_header_tun_roundtrip PROPERTIES
-        TIMEOUT 90 LABELS "integration;linux;privileged;tun;capture;fake-tcp;network-isolated")
-    endif()
-  endif()
-  # This test mutates firewall rules, so always isolate it even when ordinary
-  # integration tests have explicitly selected host-serial mode.
-  add_test(
-    NAME waterwall.capture_linux_notrack
-    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_in_network_namespace.sh"
-      "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/capture_linux_notrack_integration.py"
-      "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>"
-  )
-  set_tests_properties(waterwall.capture_linux_notrack PROPERTIES
-    TIMEOUT 60
-    LABELS "integration;linux;privileged;capture;nfqueue;network-isolated"
-  )
-  add_test(
-    NAME waterwall.capture_linux_protocols_bypass
-    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_in_network_namespace.sh"
-      "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/capture_linux_notrack_integration.py"
-      "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --exclude-protocols
-  )
-  set_tests_properties(waterwall.capture_linux_protocols_bypass PROPERTIES
-    TIMEOUT 60
-    LABELS "integration;linux;privileged;capture;nfqueue;conntrack;network-isolated"
-  )
-  if(TARGET RawSocket AND TARGET Ping6Server AND TARGET PacketsToStream AND TARGET TcpConnector)
-    foreach(queue_mode IN ITEMS multi single)
-      add_test(
-        NAME waterwall.capture_linux_queues_${queue_mode}
-        COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_in_network_namespace.sh"
-          "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/capture_linux_notrack_integration.py"
-          "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" --queue-mode ${queue_mode}
-      )
-      set_tests_properties(waterwall.capture_linux_queues_${queue_mode} PROPERTIES
-        TIMEOUT 180
-        LABELS "integration;linux;privileged;capture;nfqueue;multiqueue;network-isolated"
-      )
-    endforeach()
-  endif()
-  add_test(
-    NAME waterwall.raw_linux_notrack
-    COMMAND "${BASH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_in_network_namespace.sh"
-      "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/raw_linux_notrack_integration.py"
-      "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>"
-  )
-  set_tests_properties(waterwall.raw_linux_notrack PROPERTIES
-    TIMEOUT 60
-    LABELS "integration;linux;privileged;raw;conntrack;network-isolated"
-  )
-endif()
-
-if(LINUX AND NOT CMAKE_CROSSCOMPILING AND INCLUDE_TCP_LISTENER AND INCLUDE_TCPCONNECTOR AND INCLUDE_UDP_CONNECTOR
-   AND INCLUDE_ROUTER AND INCLUDE_HTTP_PROXY_SERVER)
-  add_waterwall_isolated_test(waterwall.l4_payload_routing_context
-    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/l4_payload_topology_test.py"
-    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" routing-context)
-  set_tests_properties(waterwall.l4_payload_routing_context PROPERTIES TIMEOUT 90)
-  add_waterwall_test_labels(waterwall.l4_payload_routing_context "integration" "tunnels" "configuration" "routing")
-endif()
+add_waterwall_integration_test(
+  waterwall.ipmanipulator_tcp_custom_protocol_roundtrip
+  ipmanipulator_tcp_custom_protocol_roundtrip
+)
+add_waterwall_integration_test(
+  waterwall.ipmanipulator_udp_custom_protocol_roundtrip
+  ipmanipulator_udp_custom_protocol_roundtrip
+)
+add_waterwall_integration_test(
+  waterwall.ipmanipulator_tcp_custom_protocol_transport_roundtrip
+  ipmanipulator_tcp_custom_protocol_transport_roundtrip
+)
+add_waterwall_integration_test(
+  waterwall.ipmanipulator_tcp_custom_protocol_transport_bridge_roundtrip
+  ipmanipulator_tcp_custom_protocol_transport_bridge_roundtrip
+)

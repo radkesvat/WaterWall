@@ -1,13 +1,6 @@
 /*
  * Covers: domainresolver line layout; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Checks: Assertion labels include: user destroy hook received the wrong embedded state; embedded user
- * state was not rounded to 32 bytes; embedded user state has the wrong offset; resolver reservation
- * differs from embedded layout
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.domainresolver_line_layout_unit
  */
 #include "DomainResolver/structure.h"

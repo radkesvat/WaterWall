@@ -1,14 +1,8 @@
 /*
  * Covers: Verifies generic `wcrypto` BLAKE2s, X25519, ChaCha20-Poly1305, and XChaCha20-Poly1305 vectors.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: test_secure_zero, test_secure_equal, test_status_strings, test_global_lifecycle,
  * test_hash_vectors, test_hash_contract, test_software_md5, test_blake2s_unkeyed; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: secure zero left nonzero data; secure equal rejected identical data;
- * secure equal missed first-byte difference; secure equal missed middle-byte difference
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.crypto_primitives_unit
  * Organization: All vectors use the selected backend and the same global crypto lifecycle. Keeping one
  * driver preserves initialization/cleanup while individual algorithm cases remain named.

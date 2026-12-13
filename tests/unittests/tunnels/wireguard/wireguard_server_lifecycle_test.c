@@ -35,6 +35,24 @@ static void *cancelHeldRetirement(void *argument)
     return NULL;
 }
 
+static void caseMissingAuthority(void)
+{
+    testCaseSet("WireGuardServer connection mode requires a named authority");
+    wg_server_fixture_t f;
+    wgServerFixtureBase(&f, 1);
+    twfRequire(wgServerFixtureConstruct(&f, "") != NULL, "valid connection-mode control was rejected");
+    f.server->onDestroy(f.server, wwLifecycleStartupRollback());
+    f.server = f.server_node.instance = NULL;
+    f.state                           = NULL;
+
+    cJSON_DeleteItemFromObjectCaseSensitive(f.server_node.node_settings_json, "auth-client-node-name");
+    twfRequire(f.server_node.createHandle(&f.server_node) == NULL, "server accepted a missing authority");
+    twfRequire(wg_destroyed_server == 2 && wg_destroyed_ptc == 1 && wg_destroyed_binder == 1 &&
+                   wg_destroyed_controller == 1,
+               "missing authority did not roll back before constructing the connection pipeline");
+    wgServerFixtureClose(&f, wwLifecycleStartupRollback());
+}
+
 static void casePartialConstruction(wid_t workers, const char *settings)
 {
     testCaseSet("WireGuardServer partial helper construction rollback");
@@ -270,6 +288,7 @@ static void caseRetirementShutdown(wid_t workers, bool completion_pending)
 
 int main(void)
 {
+    caseMissingAuthority();
     caseCarrierAdmissionAndDetach();
     for (wid_t workers = 1; workers <= 4; workers += 3)
     {

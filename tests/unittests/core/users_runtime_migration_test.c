@@ -1,17 +1,10 @@
 /*
- * Covers: users runtime migration; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: users runtime migration.
  * Cases: testDuplicateCredentialLogsOmitCredentials, testCryptoFailureDoesNotPublishCredentials,
  * testIdentifierLookupAndJsonRoundTrip, testSHA224LookupAndHashAlignment,
  * testJsonFeedRejectsDuplicateKeysWithoutTerminating, testUUIDCredentialLookupAndDerivation,
  * testUUIDLookupUpdatesOnPasswordChange, testWireGuardPublicKeyLookupAndDerivation; the driver lists the
  * remaining cases
- * Checks: Assertion labels include: duplicate-log JSON feed unexpectedly worked; duplicate SHA-224 lookup
- * key; log-second; duplicate SHA-224 diagnostic exposed the plaintext password
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.users_runtime_migration_unit
  * Organization: Credential changes, runtime-state migration and JSON round trips use one users table and
  * the same lock/statistics observations; the driver names the independent resettable cases.

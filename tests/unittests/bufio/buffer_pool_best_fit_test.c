@@ -1,14 +1,7 @@
 /*
- * Covers: buffer pool best fit; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: buffer pool best fit.
  * Cases: testBestFitQuery, testMediumPoolGeometry, testIndependentSizing, testLowProfilePoolWidths,
  * testWorkerCacheRetention, testDevicePoolGeometry, testMasterPoolNonAllocatingCheckout
- * Checks: Assertion labels include: best-fit query rejected valid geometry; best-fit query changed pool
- * caches; best-fit query selected the wrong geometry; query test pool construction failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.buffer_pool_best_fit_unit
  */
 #include "buffer_pool_internal.h"

@@ -24,6 +24,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -99,12 +100,12 @@ def service(connection, identifiers):
         assert identifier in identifiers, f"unexpected application session {identifier}"
         connection.sendall(b"ready" + marker)
         expected = body(identifier)
-        assert exact(connection, len(expected)) == expected, f"session {identifier}: upload corrupted or crossed"
+        require(exact(connection, len(expected)) == expected, f"session {identifier}: upload corrupted or crossed")
         fragmented_send(connection, expected[::-1] + marker, 8191)
         if identifier % CONNECTIONS == 0:
-            assert exact(connection, 8) == b"finished", "client completion marker changed"
+            require(exact(connection, 8) == b"finished", "client completion marker changed")
             connection.sendall(b"ack")
-            assert connection.recv(1) == b"", "backend did not observe client-first EOF"
+            require(connection.recv(1) == b"", "backend did not observe client-first EOF")
         # Other sessions close immediately after queuing their whole response.
         return identifier
 
@@ -114,17 +115,17 @@ def application(connection, identifier):
         connection.settimeout(15)
         marker = identifier.to_bytes(4, "big")
         fragmented_send(connection, marker, 1)
-        assert exact(connection, 9) == b"ready" + marker, "response reached the wrong paired application"
+        require(exact(connection, 9) == b"ready" + marker, "response reached the wrong paired application")
         payload = body(identifier)
         fragmented_send(connection, payload, 10007)
-        assert exact(connection, len(payload) + 4) == payload[::-1] + marker, \
-            f"session {identifier}: download corrupted, truncated or crossed"
+        require(exact(connection, len(payload) + 4) == payload[::-1] + marker,
+                f"session {identifier}: download corrupted, truncated or crossed")
         if identifier % CONNECTIONS == 0:
             connection.sendall(b"finished")
-            assert exact(connection, 3) == b"ack", "client completion acknowledgement changed"
+            require(exact(connection, 3) == b"ack", "client completion acknowledgement changed")
             connection.shutdown(socket.SHUT_RDWR)
         else:
-            assert connection.recv(1) == b"", "complete response was not followed by server-first EOF"
+            require(connection.recv(1) == b"", "complete response was not followed by server-first EOF")
 
 
 def connect(process):
@@ -152,8 +153,8 @@ def run(binary, carrier, upload):
                                     for _ in identifiers]
                         for task in applications:
                             task.result(timeout=20)
-                        assert {task.result(timeout=20) for task in services} == identifiers, \
-                            "backend sessions were duplicated or missing"
+                        require({task.result(timeout=20) for task in services} == identifiers,
+                                "backend sessions were duplicated or missing")
                     process.check_running("paired HalfDuplex runtime failed after session retirement")
 
                 # Leave an established pair alive when the runtime drains owners.
@@ -162,13 +163,13 @@ def run(binary, carrier, upload):
                     client.sendall(b"live")
                     with backend.accept()[0] as peer:
                         peer.settimeout(10)
-                        assert exact(peer, 4) == b"live"
+                        require(exact(peer, 4) == b"live")
                         peer.sendall(b"ready")
-                        assert exact(client, 5) == b"ready"
+                        require(exact(client, 5) == b"ready")
                         process.send_signal(signal.SIGTERM)
-                        assert process.wait(timeout=10) == 128 + signal.SIGTERM, "paired runtime shutdown failed"
-                        assert client.recv(1) == b"", "application owner survived shutdown"
-                        assert peer.recv(1) == b"", "backend owner survived shutdown"
+                        require(process.wait(timeout=10) == 128 + signal.SIGTERM, "paired runtime shutdown failed")
+                        require(client.recv(1) == b"", "application owner survived shutdown")
+                        require(peer.recv(1) == b"", "backend owner survived shutdown")
     print(f"HalfDuplex pair {carrier}, {upload} upload: concurrent binary streams, both EOF directions and shutdown passed")
 
 

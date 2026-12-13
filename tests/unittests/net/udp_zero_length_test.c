@@ -1,13 +1,6 @@
 /*
- * Covers: udp zero length; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: udp zero length.
  * Cases: queueDatagram, receiveQueued, sendDatagram, checkFirstDatagram (Linux)
- * Checks: Assertion labels include: received too many UDP callbacks; UDP datagram was truncated or
- * combined; UDP read selected the wrong buffer tier; UDP read lost its ordinary representation or
- * required padding
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.udp_zero_length_unit
  */
 #include "wevent.h"

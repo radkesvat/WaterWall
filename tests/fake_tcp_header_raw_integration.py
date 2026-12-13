@@ -31,7 +31,8 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.linux_commands import command, iptables
+from wwtest import require
+from wwtest.linux_commands import command, iptables, require_private_network
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
 
@@ -270,9 +271,10 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 with accepted:
                     accepted.settimeout(5)
                     ordinary.sendall(b"ordinary-tcp-request")
-                    assert receive_exact(accepted, 20) == b"ordinary-tcp-request", "filter captured unselected TCP"
+                    require(receive_exact(accepted, 20) == b"ordinary-tcp-request", "filter captured unselected TCP")
                     accepted.sendall(b"ordinary-tcp-reply")
-                    assert receive_exact(ordinary, 18) == b"ordinary-tcp-reply", "filter captured unselected TCP reply"
+                    require(receive_exact(ordinary, 18) == b"ordinary-tcp-reply",
+                            "filter captured unselected TCP reply")
 
         # Protocol 17 must reach ordinary host UDP sockets on each receive side.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_backend:
@@ -282,7 +284,7 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ordinary:
                     ordinary.bind((address, 0))
                     ordinary.sendto(b"unrelated-udp", udp_backend.getsockname())
-                    assert udp_backend.recv(65535) == b"unrelated-udp", "allowlist captured ordinary UDP"
+                    require(udp_backend.recv(65535) == b"unrelated-udp", "allowlist captured ordinary UDP")
 
         # A selected source IP and protocol must reach the decoder even with
         # different TCP ports. Its explicit port rejection proves broad capture
@@ -366,9 +368,10 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 assert carrier[:fake_length] == expected_fake, "encryption changed the visible fake TCP template"
                 ranges = sequence_ranges.setdefault((source, client_side), {})
                 entry = (len(body), packet)
-                assert ranges.setdefault(sequence, entry) == entry, "encrypted carriers reused a sequence range"
+                require(ranges.setdefault(sequence, entry) == entry, "encrypted carriers reused a sequence range")
                 nonce_key = (source, body[:24])
-                assert encrypted_nonces.setdefault(nonce_key, body) == body, "nonce reused for different encrypted data"
+                require(encrypted_nonces.setdefault(nonce_key, body) == body,
+                        "nonce reused for different encrypted data")
                 encrypted_packets[source].add(packet)
                 observed_client_ports.add(client_side)
                 return
@@ -385,8 +388,8 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 assert forward, "reply arrived without its native request tuple"
                 user_ports[native_client] = current_user
             user = user_ports[native_client]
-            assert association_ports.setdefault(user, native_client) == native_client, \
-                "one application association changed its native source port"
+            require(association_ports.setdefault(user, native_client) == native_client,
+                    "one application association changed its native source port")
             if tun:
                 assert native_client == chosen_ports[user], "TUN source tuple changed"
             addresses = native_ips if forward else native_ips[::-1]
@@ -407,7 +410,7 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
             expected_port = client_port + flow_index(reconstructed, client_port_count)
             assert client_side == expected_port, "carrier port does not follow the native flow mapping"
             key = (source, native_client)
-            assert observed_mapping.setdefault(key, client_side) == client_side, "carrier flow mapping changed"
+            require(observed_mapping.setdefault(key, client_side) == client_side, "carrier flow mapping changed")
             observed_client_ports.add(client_side)
 
             # Independently serialize the configured fake header. Comparing its
@@ -422,10 +425,10 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 # reservations across workers; validate each counter separately.
                 ranges = acknowledgment_ranges.setdefault((source, client_side), {})
                 entry = (1, packet)
-                assert ranges.setdefault(acknowledgment, entry) == entry, "different packets reused a fake ACK"
+                require(ranges.setdefault(acknowledgment, entry) == entry, "different packets reused a fake ACK")
             elif multi_queue:
-                assert fixed_acknowledgments.setdefault(source, acknowledgment) == acknowledgment, \
-                    "random fake acknowledgment changed within its configured node scope"
+                require(fixed_acknowledgments.setdefault(source, acknowledgment) == acknowledgment,
+                        "random fake acknowledgment changed within its configured node scope")
             # random_packet permits repeated values, including zero; native
             # units check its random draws. Verify the actual ACK's checksum
             # contribution here without a probabilistic uniqueness assertion.
@@ -437,7 +440,7 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 ranges = sequence_ranges.setdefault((source, client_side), {})
                 control_span = bool(fake_flags & 0x02) + bool(fake_flags & 0x01)
                 entry = (len(carrier) - fake_length + control_span, packet)
-                assert ranges.setdefault(sequence, entry) == entry, "different packets reused a fake sequence range"
+                require(ranges.setdefault(sequence, entry) == entry, "different packets reused a fake sequence range")
             expected_fake = bytearray(struct.pack("!HHIIBBHHH", *ports, sequence, acknowledgment,
                                                  0x60, fake_flags, 65535, 0, 0) + FAKE_OPTIONS)
             struct.pack_into("!H", expected_fake, 16, checksum(pseudo + expected_fake + bytes((protocol,)) + native))
@@ -451,13 +454,13 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 sequence = struct.unpack_from("!I", native, 4)[0]
                 if flags & 0x02:
                     origin = (sequence + 1) & 0xFFFFFFFF
-                    assert tcp_origins.setdefault((source, user), origin) == origin, "native SYN sequence changed"
+                    require(tcp_origins.setdefault((source, user), origin) == origin, "native SYN sequence changed")
                 payload = native[native_length:]
                 if payload:
                     assert (source, user) in tcp_origins, "native data arrived without its handshake"
                     offset = (sequence - tcp_origins[(source, user)]) & 0xFFFFFFFF
                     segments = tcp_segments.setdefault((source, user), {})
-                    assert segments.setdefault(offset, payload) == payload, "native retransmission changed bytes"
+                    require(segments.setdefault(offset, payload) == payload, "native retransmission changed bytes")
             else:
                 assert struct.unpack_from("!H", native, 4)[0] == len(native)
                 payload = native[8:]
@@ -511,9 +514,9 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 reply = bytes(value ^ 0xa5 for value in payload)
                 if tcp:
                     application.sendall(payload)
-                    assert receive_exact(accepted, length) == payload, "server changed native TCP request bytes"
+                    require(receive_exact(accepted, length) == payload, "server changed native TCP request bytes")
                     accepted.sendall(reply)
-                    assert receive_exact(application, length) == reply, "client changed native TCP reply bytes"
+                    require(receive_exact(application, length) == reply, "client changed native TCP reply bytes")
                     sent.extend(payload)
                     received.extend(reply)
                 else:
@@ -589,8 +592,8 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
                 expected_initial = (12345 if source == "192.0.2.10" else 67890) if tcp else None
                 initial = check_sequence_ranges(ranges, key, expected_initial)
                 if multi_queue and not tcp:
-                    assert node_starts.setdefault(source, initial) == initial, \
-                        "random_node did not use the same starting sequence for every client port"
+                    require(node_starts.setdefault(source, initial) == initial,
+                            "random_node did not use the same starting sequence for every client port")
 
         if encrypted:
             # Corrupt only the authentication tag, preserving the encrypted
@@ -616,17 +619,18 @@ def run(binary, directory, tun, multi_queue, tcp, encrypted=False):
             actual, peer = backend.recvfrom(65535)
             assert actual == b"valid-after-authentication-failure", "authentication drop broke later packet delivery"
             backend.sendto(b"still-alive", peer)
-            assert application.recvfrom(65535)[0] == b"still-alive", "authentication drop closed the packet line"
+            require(application.recvfrom(65535)[0] == b"still-alive", "authentication drop closed the packet line")
 
         for process in reversed(processes):
             process.terminate()
-            assert process.wait(timeout=15) in (0, 143), "peer failed orderly shutdown"
-        assert "WWCAP" not in iptables("-S", "INPUT"), "capture rules survived shutdown"
-        assert "WWCAP" not in iptables("-t", "raw", "-S"), "capture rules or private chains survived shutdown"
-        assert "WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT")
+            require(process.wait(timeout=15) in (0, 143), "peer failed orderly shutdown")
+        require("WWCAP" not in iptables("-S", "INPUT"), "capture rules survived shutdown")
+        require("WWCAP" not in iptables("-t", "raw", "-S"), "capture rules or private chains survived shutdown")
+        require("WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT"))
 
 
 def main():
+    require_private_network()
     binary = str(Path(sys.argv[1]).resolve())
     options = sys.argv[2:]
     assert set(options) <= {"--tun", "--multi-queue", "--tcp", "--encrypted"}, f"unknown options {options}"

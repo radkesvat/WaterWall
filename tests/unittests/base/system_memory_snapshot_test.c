@@ -1,14 +1,6 @@
 /*
- * Covers: system memory snapshot; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: system memory snapshot.
  * Cases: testSnapshotTupleInvariants
- * Checks: Assertion labels include: valid split pressure/headroom tuple was rejected; split
- * pressure/headroom tuple was finalized incorrectly; headroom greater than diagnostic remaining bytes
- * was accepted; zero headroom without a 100 percent diagnostic level was accepted
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.system_memory_snapshot_unit
  */
 #include "global_state.h"

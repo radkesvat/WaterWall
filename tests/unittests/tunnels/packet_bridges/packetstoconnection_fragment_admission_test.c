@@ -1,13 +1,7 @@
 /*
  * Covers: packetstoconnection fragment admission; the explicit inputs, callbacks and expected results
  * below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
  * Cases: testStorage, testInvalidCopyLength
- * Checks: Assertion labels include: stack payload not aligned; storage boundary lost engine context;
- * refusal leaked or delivered; packet not retained by stack
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packetstoconnection_fragment_admission_unit
  */
 #include "PacketsToConnection/structure.h"

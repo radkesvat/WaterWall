@@ -17,10 +17,11 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import STARTED_MARKER, core_config
 from wwtest.fixtures.socket_manager import (MarkerServers, TcpMarkerServer, UdpMarkerServer,
                                            expect_tcp_marker, expect_udp_marker)
-from wwtest.linux_commands import command
+from wwtest.linux_commands import command, require_private_network
 from wwtest.process import Process, install_termination_handler, stop_process
 from wwtest.run_directory import RunDirectory
 
@@ -30,6 +31,7 @@ ADDRESSES = ("10.254.230.1", "10.254.230.5")
 
 @contextlib.contextmanager
 def ingress_interfaces():
+    require_private_network()
     peers = []
     try:
         for index in range(2):
@@ -39,7 +41,7 @@ def ingress_interfaces():
             # Wait for unshare to enter its namespace before moving the veth.
             deadline = time.monotonic() + 3
             while os.readlink(f"/proc/{peer.pid}/ns/net") == os.readlink("/proc/self/ns/net"):
-                assert peer.poll() is None and time.monotonic() < deadline, "client namespace did not start"
+                require(peer.poll() is None and time.monotonic() < deadline, "client namespace did not start")
                 time.sleep(0.01)
             inside, outside = f"wwin{index}", f"wwpeer{index}"
             command("ip", "link", "add", inside, "type", "veth", "peer", "name", outside)
@@ -61,9 +63,6 @@ def ingress_interfaces():
 
 
 def run(binary, protocol):
-    parent_netns = os.environ.get("WATERWALL_TEST_PARENT_NETNS")
-    assert parent_netns and os.readlink("/proc/self/ns/net") != parent_netns, \
-        "run this case through run_in_network_namespace.sh"
     server_type = TcpMarkerServer if protocol == "tcp" else UdpMarkerServer
     markers = [f"{protocol}-interface-{index}\n".encode() for index in range(2)]
     with ingress_interfaces() as peers, MarkerServers(*[
@@ -100,7 +99,7 @@ def run(binary, protocol):
                             except subprocess.CalledProcessError as error:
                                 raise AssertionError(error.output.strip()) from error
                         runtime.send_signal(signal.SIGTERM)
-                        assert runtime.wait(timeout=5) == 128 + signal.SIGTERM, "unclean listener shutdown"
+                        require(runtime.wait(timeout=5) == 128 + signal.SIGTERM, "unclean listener shutdown")
                 print(f"{protocol}: order={'reverse' if reverse else 'forward'}, balance={balanced} passed")
 
 

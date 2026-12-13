@@ -1,13 +1,7 @@
 /*
  * Covers: streamfragmenter tls hello; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: configuration, parserAndRewrite
- * Checks: Assertion labels include: invalid setting accepted; :4294967295}; valid framing rejected;
- * cross-record handshake header
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.streamfragmenter_tls_hello_unit
  */
 #include "StreamFragmenter/structure.h"

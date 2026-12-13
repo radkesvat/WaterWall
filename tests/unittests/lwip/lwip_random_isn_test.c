@@ -1,13 +1,6 @@
 /*
- * Covers: lwip random isn; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: lwip random isn.
  * Cases: caseLwipRandUsesCachedFastStream, caseTcpIsnCanonicalVectors, caseTcpIsnInputsAndClockAreBound
- * Checks: Assertion labels include: LWIP_RAND did not consume the next fastRand32 word; LWIP_RAND depended
- * on the destroyed operating-system provider; IPv4 tuple serialization was not the canonical 37-byte
- * encoding; fixed IPv4 TCP ISN vector mismatch
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.lwip_random_isn_unit
  */
 #include "fixtures/lwip/lwip_test_runtime.h"

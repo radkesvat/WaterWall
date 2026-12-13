@@ -47,6 +47,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -138,7 +139,7 @@ class CarrierRelay:
                     (gate["mode"] == "close" and member["index"] == 1))
                 if hold:
                     gate["held"].set()
-                    assert gate["release"].wait(10), "another lane never overtook the held DATA frame"
+                    require(gate["release"].wait(10), "another lane never overtook the held DATA frame")
                     if self.stop.is_set():
                         return
                 target.sendall(header + payload)
@@ -273,20 +274,20 @@ def exchange(connection, identifier, *, server, close=True):
             assert received == expected, f"session {identifier}: {'upload' if server else 'download'} corrupted"
             send.result(timeout=15)
         if server:
-            assert exact(connection, 4) == b"done", "client completion marker changed"
+            require(exact(connection, 4) == b"done", "client completion marker changed")
             connection.sendall(b"done")
             if close and identifier == 0:
-                assert connection.recv(1) == b"", "backend did not observe client-first EOF"
+                require(connection.recv(1) == b"", "backend did not observe client-first EOF")
             # When close is requested, other backends finish after their last response bytes.
         else:
             connection.sendall(b"done")
-            assert exact(connection, 4) == b"done", "server completion marker changed"
+            require(exact(connection, 4) == b"done", "server completion marker changed")
             if not close:
                 return
             if identifier == 0:
                 connection.shutdown(socket.SHUT_RDWR)
             else:
-                assert connection.recv(1) == b"", "response was not followed by server-first EOF"
+                require(connection.recv(1) == b"", "response was not followed by server-first EOF")
 
 
 def connect(process):
@@ -302,7 +303,7 @@ def open_session(process, backend, sockets, identifier):
     # No application byte has been written: introductions must open the backend.
     greeting = GREETING + identifier.to_bytes(4, "big")
     peer.sendall(greeting)
-    assert exact(client, len(greeting)) == greeting, "server-first greeting was lost or crossed sessions"
+    require(exact(client, len(greeting)) == greeting, "server-first greeting was lost or crossed sessions")
     return client, peer
 
 
@@ -314,26 +315,26 @@ def open_mux_child(process, backend, sockets, identifier):
     client.sendall(opening)
     peer = sockets.enter_context(backend.accept()[0])
     peer.settimeout(15)
-    assert exact(peer, len(opening)) == opening, "MUX child opening reached the wrong service connection"
+    require(exact(peer, len(opening)) == opening, "MUX child opening reached the wrong service connection")
     greeting = GREETING + identifier.to_bytes(4, "big")
     peer.sendall(greeting)
-    assert exact(client, len(greeting)) == greeting, "MUX child reply reached the wrong application"
+    require(exact(client, len(greeting)) == greeting, "MUX child reply reached the wrong application")
     return client, peer
 
 
 def assert_no_extra_backend(backend):
-    assert not select.select([backend], [], [], 0.05)[0], "unexpected extra service connection"
+    require(not select.select([backend], [], [], 0.05)[0], "unexpected extra service connection")
 
 
 def shutdown_active(process, client, peer):
     client.sendall(b"live")
-    assert exact(peer, 4) == b"live"
+    require(exact(peer, 4) == b"live")
     peer.sendall(b"ready")
-    assert exact(client, 5) == b"ready"
+    require(exact(client, 5) == b"ready")
     process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "stripe runtime shutdown failed"
-    assert client.recv(1) == b"", "application owner survived shutdown"
-    assert peer.recv(1) == b"", "backend owner survived shutdown"
+    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "stripe runtime shutdown failed")
+    require(client.recv(1) == b"", "application owner survived shutdown")
+    require(peer.recv(1) == b"", "backend owner survived shutdown")
 
 
 def relay_close(process, backend, relay, number, direction):
@@ -345,8 +346,8 @@ def relay_close(process, backend, relay, number, direction):
         payload = body(number, direction, 100 * 1024)
         source.sendall(payload)
         source.shutdown(socket.SHUT_RDWR)
-        assert exact(target, len(payload)) == payload, "CLOSE overtaking DATA truncated the stream"
-        assert target.recv(1) == b"", "final offset was not followed by EOF"
+        require(exact(target, len(payload)) == payload, "CLOSE overtaking DATA truncated the stream")
+        require(target.recv(1) == b"", "final offset was not followed by EOF")
         relay.assert_exercised()
         process.check_running("stripe runtime failed while draining CLOSE")
         assert_no_extra_backend(backend)
@@ -359,7 +360,7 @@ def relay_failure(process, backend, relay, number):
         relay.drop_member(session)
         for connection in (client, peer):
             try:
-                assert connection.recv(1) == b"", "losing one carrier left the application alive"
+                require(connection.recv(1) == b"", "losing one carrier left the application alive")
             except ConnectionResetError:
                 pass
         process.check_running("one failed stripe session terminated the runtime")
@@ -377,7 +378,7 @@ def setup_expiry(process, backend):
                                 timeout=3) as connection:
             connection.settimeout(3)
             connection.sendall(introduction)
-            assert connection.recv(1) == b"", "incomplete stripe setup did not expire"
+            require(connection.recv(1) == b"", "incomplete stripe setup did not expire")
         process.check_running("expiring incomplete stripe setup terminated the runtime")
         assert_no_extra_backend(backend)
 
@@ -429,7 +430,7 @@ def run_setup_expiry(binary, *, enabled, trace):
             with Process(runtime_command(binary, root, trace), cwd=root, log_path=root / "stdout.log") as process:
                 setup_expiry(process, backend)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "stripe expiry runtime shutdown failed"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "stripe expiry runtime shutdown failed")
     print("ConnectionStripe TCP: incomplete introduction and incomplete group expiry passed")
 
 
@@ -456,14 +457,14 @@ def run_mux(binary, carrier, *, enabled=True, trace=False):
 
                 # Full close in each direction must finish only that Mux child.
                 children[0][0].shutdown(socket.SHUT_RDWR)
-                assert children[0][1].recv(1) == b"", "client child close did not reach its service"
+                require(children[0][1].recv(1) == b"", "client child close did not reach its service")
                 children[1][1].shutdown(socket.SHUT_RDWR)
-                assert children[1][0].recv(1) == b"", "service child close did not reach its application"
+                require(children[1][0].recv(1) == b"", "service child close did not reach its application")
                 survivor, service = children[2]
                 survivor.sendall(b"sibling-survived")
-                assert exact(service, 16) == b"sibling-survived", "closing a child interrupted its sibling"
+                require(exact(service, 16) == b"sibling-survived", "closing a child interrupted its sibling")
                 service.sendall(b"reply-survived")
-                assert exact(survivor, 14) == b"reply-survived", "closing a child interrupted reverse traffic"
+                require(exact(survivor, 14) == b"reply-survived", "closing a child interrupted reverse traffic")
 
                 later = open_mux_child(process, backend, sockets, SESSIONS)
                 jobs = []
@@ -481,7 +482,7 @@ def run_mux(binary, carrier, *, enabled=True, trace=False):
                 relay.assert_exercised()
                 assert_no_extra_backend(backend)
                 shutdown_active(process, survivor, service)
-                assert later[0].recv(1) == b"" and later[1].recv(1) == b"", "a Mux child survived shutdown"
+                require(later[0].recv(1) == b"" and later[1].recv(1) == b"", "a Mux child survived shutdown")
         if trace:
             check_trace(root, boundary, enabled=enabled)
     print(f"ConnectionStripe Mux {carrier}: shared eight-carrier group, full-duplex children, independent close, reuse and shutdown passed")

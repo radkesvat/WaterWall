@@ -29,6 +29,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -73,23 +74,23 @@ def run(binary, enabled, mode, wait_for_est=False):
                 def peer():
                     with backend.accept()[0] as conn:
                         conn.settimeout(15)
-                        assert exact(conn, 8) == b"abcdefgh"
+                        require(exact(conn, 8) == b"abcdefgh")
                         conn.sendall(b"ready")
-                        assert exact(conn, len(data)) == data
+                        require(exact(conn, len(data)) == data)
                         conn.sendall(data[::-1])
-                        assert conn.recv(1) == b""
+                        require(conn.recv(1) == b"")
 
                 with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                     client.settimeout(15)
                     task = executor.submit(peer)
                     client.sendall(b"abcdefgh")
-                    assert exact(client, 5) == b"ready"
+                    require(exact(client, 5) == b"ready")
                     client.sendall(data)
-                    assert exact(client, len(data)) == data[::-1]
+                    require(exact(client, len(data)) == data[::-1])
                     client.shutdown(socket.SHUT_RDWR)
                     task.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM)
                 calls = list(successful_calls((root / "splice.log").read_text()))
                 outputs = [call for call in calls if call.startswith("splice(") and
                            "<pipe:" in call.split(", NULL, ")[0] and "<TCP:" in call.split(", NULL, ")[1]]
@@ -157,11 +158,11 @@ def run_tls(binary, enabled, mode):
                                 else:
                                     raise AssertionError("assembly timer emitted before deadline")
                                 process.send_signal(signal.SIGTERM)
-                                assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                                require(process.wait(timeout=10) == 128 + signal.SIGTERM)
                                 peer.settimeout(3)
-                                assert peer.recv(1) == b"", "assembly timer survived shutdown"
+                                require(peer.recv(1) == b"", "assembly timer survived shutdown")
                             else:
-                                assert exact(peer, len(prefix)) == prefix, "deadline replay changed prefix"
+                                require(exact(peer, len(prefix)) == prefix, "deadline replay changed prefix")
                     else:
                         def echo():
                             with backend.accept()[0] as raw:
@@ -169,18 +170,18 @@ def run_tls(binary, enabled, mode):
                                 hello = inspect_client_hello(raw, [100, 50])
                                 assert len(hello) > 150
                                 with server.wrap_socket(raw, server_side=True) as peer:
-                                    assert exact(peer, len(data)) == data
+                                    require(exact(peer, len(data)) == data)
                                     peer.sendall(data[::-1])
 
                         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                             task = executor.submit(echo)
                             with client_context.wrap_socket(client, server_hostname="tls.integration.test") as secure:
                                 secure.sendall(data)
-                                assert exact(secure, len(data)) == data[::-1]
+                                require(exact(secure, len(data)) == data[::-1])
                             task.result(timeout=20)
                 if process.poll() is None:
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM)
 
 
 if __name__ == "__main__":

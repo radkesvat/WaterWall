@@ -1,13 +1,7 @@
 /*
  * Covers: http proxy server lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: runSuite
- * Checks: Assertion labels include: trailer ownership ledger full; header freed before owner detachment;
- * saved header was not wiped before free; saved header freed twice
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.http_proxy_server_lifecycle_unit
  * Organization: CONNECT, HTTP forwarding, fallback, bypass and timeout cases share one server/client fixture,
  * controlled loop time and byte/line-lifetime observers. Parser-only cases already have separate parser

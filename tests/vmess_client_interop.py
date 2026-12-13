@@ -29,6 +29,7 @@ sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
 from vmess_reference import command as reference_command, environment as reference_environment, validate_reference, write_reference, packetaddr_payload_size
 from vmess_reference import check_udp_size_probe, receive_udp_size_probe
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.process import Process, close_on_error, install_termination_handler
 from wwtest.run_directory import RunDirectory
@@ -216,7 +217,7 @@ class Backend:
         return peer
 
     def assert_uncontacted(self):
-        assert not select.select(self.sockets, [], [], 0.3)[0], "rejected UUID/account contacted target"
+        require(not select.select(self.sockets, [], [], 0.3)[0], "rejected UUID/account contacted target")
 
     def __exit__(self, *_):
         for sock in self.sockets:
@@ -302,7 +303,7 @@ def application(process, args, port=APP_PORT):
         return sock, None
     try:
         sock.sendall(b"\x05\x01\x00")
-        assert exact(sock, 2) == b"\x05\x00", "SOCKS negotiation failed"
+        require(exact(sock, 2) == b"\x05\x00", "SOCKS negotiation failed")
         address = target_address(args)
         if args.target == "domain":
             encoded = address.encode("ascii")
@@ -329,14 +330,14 @@ def application(process, args, port=APP_PORT):
 
 def expect_eof(sock):
     try:
-        assert sock.recv(1) == b"", "closed/rejected connection delivered application bytes"
+        require(sock.recv(1) == b"", "closed/rejected connection delivered application bytes")
     except ConnectionResetError:
         pass
 
 
 def stop_waterwall(process):
     process.send_signal(signal.SIGTERM)
-    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall orderly shutdown failed"
+    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "WaterWall orderly shutdown failed")
 
 
 def admin(root, node_name, arguments, *, stdin=None):
@@ -356,9 +357,9 @@ def rotate(root, args, waterwall, backend):
 
     with application(waterwall, args)[0] as old, backend.accept() as target:
         old.sendall(b"before-rotation")
-        assert exact(target, 15) == b"before-rotation"
+        require(exact(target, 15) == b"before-rotation")
         target.sendall(b"accepted")
-        assert exact(old, 8) == b"accepted"
+        require(exact(old, 8) == b"accepted")
     current = admin(root, "auth-db", ["users", "get", "2001"])
     updated = admin(root, "auth-db", ["users", "change-password", "2001", "--if-match", current["edit_token"],
                                      "--password-stdin"], stdin=ROTATED_UUID.encode())
@@ -380,9 +381,9 @@ def rotate(root, args, waterwall, backend):
     backend.assert_uncontacted()
     with application(waterwall, args, NEW_PORT)[0] as new, backend.accept() as target:
         new.sendall(b"after-rotation")
-        assert exact(target, 14) == b"after-rotation"
+        require(exact(target, 14) == b"after-rotation")
         target.sendall(b"accepted-new")
-        assert exact(new, 12) == b"accepted-new"
+        require(exact(new, 12) == b"accepted-new")
         stop_waterwall(waterwall)
         expect_eof(new)
         expect_eof(target)
@@ -419,7 +420,7 @@ def tcp_case(root, args, waterwall, backend):
                 if args.scenario == "tamper":
                     expect_eof(peer)
                     return
-                assert exact(peer, len(payload)) == payload, "upstream TCP bytes changed"
+                require(exact(peer, len(payload)) == payload, "upstream TCP bytes changed")
                 peer.sendall(payload[::-1])
                 expect_eof(peer)
 
@@ -428,10 +429,10 @@ def tcp_case(root, args, waterwall, backend):
             if args.scenario in ("early_close", "tamper"):
                 expect_eof(client)
             else:
-                assert exact(client, len(greeting)) == greeting, "server-first bootstrap changed bytes"
+                require(exact(client, len(greeting)) == greeting, "server-first bootstrap changed bytes")
                 for offset in range(0, len(payload), 7919):
                     client.sendall(payload[offset:offset + 7919])
-                assert exact(client, len(payload)) == payload[::-1], "downstream TCP bytes changed"
+                require(exact(client, len(payload)) == payload[::-1], "downstream TCP bytes changed")
                 if args.scenario == "stats":
                     stats_case(args)
             stop_waterwall(waterwall)
@@ -494,7 +495,7 @@ def long_case(args, client, waterwall, backend):
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             for ordinal in range(count):
                 payload = ordinal.to_bytes(4, "big")
-                assert exact(peer, 4) == payload, f"long input changed at record {ordinal}"
+                require(exact(peer, 4) == payload, f"long input changed at record {ordinal}")
                 peer.sendall(payload)
             expect_eof(peer)
 
@@ -503,7 +504,7 @@ def long_case(args, client, waterwall, backend):
         for ordinal in range(count):
             payload = ordinal.to_bytes(4, "big")
             client.sendall(payload)
-            assert exact(client, 4) == payload, f"long reply changed at record {ordinal}"
+            require(exact(client, 4) == payload, f"long reply changed at record {ordinal}")
             now = time.monotonic()
             assert now < deadline, ("long session exceeded its fixed 65-second workload deadline "
                                     f"after {ordinal + 1}/{count} completed exchanges in {now - started:.3f}s")

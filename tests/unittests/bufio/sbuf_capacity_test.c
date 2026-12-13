@@ -1,14 +1,8 @@
 /*
- * Covers: sbuf capacity; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: sbuf capacity.
  * Cases: testAllocationPageTouches, testRoundsUpToCacheLines,
  * testPaddingIsAlignedAndAdded, testSpliceCapacityAndPadding, testUnrepresentableRequestsAreRejected,
  * testFullAllocationMustFitInSizeT, testGenericPoolItemSize; the driver lists the remaining cases
- * Checks: Assertion labels include: a zero-capacity request was rejected; a one-byte request was
- * rejected; a sub-line request was rejected
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.sbuf_capacity_unit
  */
 // Boundary coverage for the sbuf_t capacity domain.

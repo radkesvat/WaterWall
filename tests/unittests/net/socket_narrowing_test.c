@@ -1,13 +1,6 @@
 /*
- * Covers: socket narrowing; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: socket narrowing.
  * Cases: test_socketToFd, test_wio_get_bounds
- * Checks: Assertion labels include: socketToFd(INVALID_SOCKET) must return -1; socketToFd(INVALID_SOCKET)
- * must preserve last-error; socketToFd(0x80000100) must return -1; socketToFd(0x80000100) must set
- * WSAEMFILE
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socket_narrowing_unit
  */
 #include "wevent.h"

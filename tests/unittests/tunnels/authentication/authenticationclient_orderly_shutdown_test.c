@@ -1,16 +1,9 @@
 /*
  * Covers: authenticationclient orderly shutdown; the explicit inputs, callbacks and expected results
  * below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseHealthyTimersAreArmed, caseSyncTimerFailure, caseReconnectTimerFailure,
  * caseRefusedHandoffAborts, casePingTimerFailureStopsStartup,
  * caseWorkerStopClosesPublishedControlLineExactlyOnce
- * Checks: Assertion labels include: a healthy sync timer must report success; a healthy sync timer must be
- * published; a healthy reconnect must arm its timer; a failed sync timer must report shutdown-requested
- * to its caller
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.authenticationclient_orderly_shutdown_test_unit
  */
 /*

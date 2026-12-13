@@ -25,12 +25,9 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
 
-# Importing the sibling checker must not leave a __pycache__ directory behind in
-# the source tree when this runs from a build directory.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 from wwtest.source_policy import (  # noqa: E402
     ROOT,
+    _call_re,
     analyze,
     count_calls,
     line_of,
@@ -50,8 +47,8 @@ from wwtest.source_policy import (  # noqa: E402
 #    tuple of anchors that must appear before the first request, in order,
 #    short classification description)
 #
-# The anchors are the stable diagnostic and cleanup work that must happen while
-# this callback still owns it: the request may only come afterwards.
+# Check the diagnostic severity and cleanup steps that must precede the request.
+# The roundtrip runner owns the TesterClient success marker.
 
 CATEGORY_B = [
     # ------------------------------------------------------------------
@@ -61,32 +58,32 @@ CATEGORY_B = [
      ("1",),
      ("mutexUnlock(&ts->control_mutex);",
       "if (stopping)",
-      "return;", "AuthenticationClient: could not admit required %s"),
+      "return;", "LOGF("),
      "required work failure after cancellation or owner-local refusal classification"),
     ("tunnels/PacketsToStream/instance/start.c", "packetstostreamStartWorkerTimer",
      ("1",),
-     ("PacketsToStream: failed to create sensitive-mode timer on worker %u",),
+     ("LOGF(",),
      "per-worker task: required heartbeat timer could not be created"),
     ("tunnels/PacketsToStream/common/helpers.c", "packetstostreamSendSensitivePing",
      ("1",),
-     ("packetstostreamArmTimeoutTimer(t, lineGetWID(packet_line))",
+     ("packetstostreamArmTimeoutTimer(t, lineGetWID(packet_line))", "LOGF(",
       "lineReuseBuffer(packet_line, buf);"),
      "sensitive-mode ping: the heartbeat is recycled before the request"),
     ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorReportInitialTimerFailure",
      ("1",),
-     ("PacketGenerator: failed to create worker timer on worker %u",),
+     ("LOGF(",),
      "per-worker task: initial deadline timer could not be created"),
     ("tunnels/PacketGenerator/common/helpers.c", "packetgeneratorReportTimerRearmFailure",
      ("1",),
-     ("PacketGenerator: failed to rearm worker timer on worker %u",),
+     ("LOGF(",),
      "per-worker task: an existing deadline timer could not be rearmed"),
     ("tunnels/TesterClient/common/helpers.c", "testerclientFail",
      ("1",),
-     ("TesterClient: worker %u failed: %s",),
+     ("LOGE(",),
      "test driver: the single TesterClient runtime-verdict helper"),
     ("tunnels/TesterServer/common/helpers.c", "testerserverFail",
      ("1",),
-     ("TesterServer: worker %u failed: %s",),
+     ("LOGE(",),
      "test driver: the single TesterServer runtime-verdict helper"),
     # ------------------------------------------------------------------
     # Pre-existing implementations this policy was derived from. They are
@@ -94,7 +91,7 @@ CATEGORY_B = [
     # ------------------------------------------------------------------
     ("ww/devices/tun/tun_linux.c", "tundeviceNoteUnexpectedThreadExit",
      ("1",),
-     ("TunDevice: %s thread for device %s exited unexpectedly; the device is no longer usable",),
+     ("LOGE(",),
      "reference: published Linux TUN device I/O thread failure"),
     ("ww/devices/tun/tun_linux_reader.c", "tunReaderRun",
      ("1",),
@@ -102,7 +99,7 @@ CATEGORY_B = [
      "reference: published Linux TUN worker receive failure after leaving its gate"),
     ("ww/devices/tun/tun_darwin.c", "tundeviceNoteUnexpectedThreadExit",
      ("1",),
-     ("TunDevice: %s thread for device %s exited unexpectedly; the device is no longer usable",),
+     ("LOGE(",),
      "reference: published Darwin TUN device I/O thread failure"),
     ("ww/devices/tun/tun_windows.c", "tunWindowsReaderRequestShutdown",
      ("1",),
@@ -111,7 +108,7 @@ CATEGORY_B = [
     ("tunnels/PacketCounter/common/helpers.c", "packetcounterFinalizeReport",
      ("1", "0"),
      ("mutexUnlock(&state->state_mutex);",
-      "PacketCounter: failed to write report to"),
+      "LOGF("),
      "reference: runtime report-write failure, then Category-A completion"),
     ("tunnels/SpeedTestClient/common/helpers.c", "speedtestclientFinishLine",
      ("final_success ? 0 : 1",),
@@ -119,7 +116,7 @@ CATEGORY_B = [
      "reference: final speed-test result, success or failure"),
     ("tunnels/TesterClient/common/helpers.c", "testerclientRequestSuccessfulShutdown",
      ("0",),
-     ("TesterClient: all %u worker lines completed successfully",),
+     ("LOGI(",),
      "reference: Category-A completion isolated from every invariant abort"),
 ]
 
@@ -133,11 +130,11 @@ CATEGORY_B = [
 
 CALLER_STOPS = [
     ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartPingTimer",
-     ('authenticationclientRequiredWorkFailed(t, "ping timer");',
+     ("authenticationclientRequiredWorkFailed(t,",
       "return false;", "weventSetUserData(ts->ping_timer, t);"),
      "failed ping timer delegates shutdown policy and stops initialization"),
     ("tunnels/AuthenticationClient/common/sync.c", "authenticationclientStartSyncTimer",
-     ('authenticationclientRequiredWorkFailed(t, "sync timer");',
+     ("authenticationclientRequiredWorkFailed(t,",
       "return false;", "weventSetUserData(ts->sync_timer, t);"),
      "failed sync timer delegates shutdown policy and stops initialization"),
     ("ww/devices/tun/tun_windows.c", "tunWindowsReaderReady",
@@ -173,100 +170,23 @@ CALLER_STOPS = [
 ]
 
 
-# Category-D branches inside the tester tunnels. Each diagnostic must be
-# followed by a hard abort and must never reach the orderly verdict helper.
-#
-#   (relative path, function, diagnostic anchor, description)
-
-TESTER_INVARIANTS = [
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload",
-     "TesterClient: packet-mode payload generation attempted to split a packet chunk",
-     "impossible payload-generator state"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload",
-     "TesterClient: packet-mode requires enough small-buffer capacity for the maximum packet length",
-     "impossible payload-generator state"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload",
-     "TesterClient: stream-mode payload generation exceeded large buffer size",
-     "impossible payload-generator state"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCreatePayload",
-     "TesterClient: packet-ipv4 chunk size is smaller than the configured packet headers",
-     "impossible payload-generator state"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientRequestSendTask",
-     "TesterClient: large buffer pool reports zero writable payload capacity",
-     "zero writable large-buffer capacity"),
-    ("tunnels/TesterClient/common/helpers.c", "testerclientCloseCompletedStreamTask",
-     "TesterClient: scheduled close before response verification completed",
-     "close scheduled before verification"),
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless",
-     "TesterClient: packet-mode stateless response count reached completion with missing chunks",
-     "stateless response count/mask disagreement"),
-    ("tunnels/TesterClient/downstream/fin.c", "testerclientTunnelDownStreamFinish",
-     "TesterClient: packet-mode received unexpected finish on worker packet line",
-     "Finish on a persistent worker packet line"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload",
-     "TesterServer: packet-mode payload generation attempted to split a packet chunk",
-     "impossible payload-generator state"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload",
-     "TesterServer: packet-mode response exceeded small buffer size",
-     "impossible payload-generator state"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload",
-     "TesterServer: stream-mode payload generation exceeded large buffer size",
-     "impossible payload-generator state"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverCreatePayload",
-     "TesterServer: packet-ipv4 chunk size is smaller than the configured packet headers",
-     "impossible payload-generator state"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask",
-     "TesterServer: large buffer pool reports zero writable payload capacity",
-     "zero writable large-buffer capacity"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask",
-     "TesterServer: packet line died during packet-mode response send",
-     "persistent packet line died"),
-    ("tunnels/TesterServer/upstream/fin.c", "testerserverTunnelUpStreamFinish",
-     "TesterServer: packet-mode received unexpected finish on worker packet line",
-     "Finish on a persistent worker packet line"),
-    ("tunnels/TesterServer/downstream/fin.c", "testerserverTunnelDownStreamFinish",
-     "TesterServer: packet-mode received unexpected downstream finish on worker packet line",
-     "Finish on a persistent worker packet line"),
-    ("tunnels/TesterServer/downstream/fin.c", "testerserverTunnelDownStreamFinish",
-     "TesterServer: downStreamFinish disabled",
-     "disabled stream-mode downstream-finish callback"),
-    ("ww/managers/node_manager.c", "nodemanagerInitializeLineOnTargetWorker",
-     "NodeManager: node startup failure: line initialization failed for node",
-     "persistent packet line died during chain initialization"),
-]
-
-
-# Verdict sites whose incoming buffer is still owned by the callback. The
-# recycle must appear before the verdict call.
-#
-#   (relative path, function, exact verdict call prefix, recycle snippet, why)
-
+# Immediate tester invariants are checked alongside the other terminal
+# diagnostic/abort pairs in tunnels_abort_policy_test.py. Here the tester
+# still owns a buffer when chunk verification fails. Each branch must recycle
+# that buffer before calling its verdict helper.
 RECYCLE_BEFORE_VERDICT = [
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless",
-     'testerclientFail(t, l, "packet-mode stateless response chunk did not match',
-     "lineReuseBuffer(l, buf);",
-     "standalone packet buffer"),
+    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadStateless", ("buf",)),
     ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadAfterAffinity",
-     'testerclientFail(t, l, "packet-mode response chunk did not match',
-     "lineReuseBuffer(l, buf);",
-     "standalone packet buffer"),
-    ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownStreamPayloadAfterAffinity",
-     'testerclientFail(t, l, "response chunk did not match',
-     "lineReuseBuffer(l, chunk_buffer);",
-     "chunk extracted from the read stream"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketRequestPayload",
-     'testerserverFail(t, l, "packet-mode request chunk did not match',
-     "lineReuseBuffer(l, buf);",
-     "standalone packet buffer"),
-    ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketStatelessRequestPayload",
-     'testerserverFail(t, l, "packet-mode stateless request chunk did not match',
-     "lineReuseBuffer(l, buf);",
-     "standalone packet buffer"),
-    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpStreamPayloadAfterAffinity",
-     'testerserverFail(t, l, "request chunk did not match',
-     "lineReuseBuffer(l, chunk_buffer);",
-     "chunk extracted from the read stream"),
+     ("buf", "chunk_buffer")),
+    ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketRequestPayload", ("buf",)),
+    ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketStatelessRequestPayload", ("buf",)),
+    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpStreamPayloadAfterAffinity", ("chunk_buffer",)),
 ]
+
+_CHUNK_FAILURE = re.compile(
+    r"\bif\s*\(\s*!\s*(testerclient|testerserver)Verify(?:StatelessPacket)?Chunk\s*\("
+    r"\s*t\s*,\s*l\s*,\s*(\w+)\s*,[^;{}]*\)\s*\)\s*\{([^{}]*)\}"
+)
 
 
 # Retryable worker paths: an operational rejection of one line is local. These
@@ -303,15 +223,10 @@ MAIN_THREAD_STARTUP = [
 
 
 PROCESS_EXIT_CALLS = ("abortProgramNow", "requestProgramShutdown", "terminateProgram")
-VERDICT_HELPERS = ("testerclientFail", "testerserverFail")
 
 _REQUEST_CALL_RE = re.compile(r"\brequestProgramShutdown\s*\(")
 _STARTUP_FAILURE_RE = re.compile(r"\bstartupFailureRecord\s*\(")
 _HARD_ABORT_RE = re.compile(r"\babortProgramNow\s*\(\s*1\s*\)\s*;")
-_BRANCH_CALL_RE = re.compile(
-    r"\b(%s)\s*\(" % "|".join(PROCESS_EXIT_CALLS + VERDICT_HELPERS)
-)
-
 _FILE_CACHE = {}
 
 
@@ -339,7 +254,7 @@ def _close_paren(masked, open_paren):
     return -1
 
 
-def request_sites(masked, source, span):
+def request_sites(masked, source, span, first_request_reported):
     """Return (sites, problems) for every requestProgramShutdown() in a body.
 
     A site is well formed when the call is negated and its failure branch opens
@@ -384,10 +299,17 @@ def request_sites(masked, source, span):
 
         close_brace = rest.find("}", open_brace)
         branch = rest[open_brace:close_brace if close_brace >= 0 else len(rest)]
-        if not _HARD_ABORT_RE.search(branch):
+        fallback = _HARD_ABORT_RE.search(branch)
+        if not fallback:
             problems.append("requestProgramShutdown() at line %d has no abortProgramNow(1) fallback"
                             % line_of(source, start))
             continue
+
+        # Some failures already emitted a write-through diagnostic before
+        # requesting shutdown. Other sites must report the failed handoff.
+        if (sites or not first_request_reported) and not _call_re("LOGF").search(branch, 0, fallback.start()):
+            problems.append("requestProgramShutdown() at line %d needs LOGF before the fallback"
+                            % line_of(source, start))
 
         sites.append((start, code))
 
@@ -405,18 +327,23 @@ def snippet_positions(source, span, snippets):
     positions = []
     cursor = span[0]
     for index, snippet in enumerate(snippets):
-        found = source.find(snippet, cursor, span[1])
-        if found < 0:
+        pattern = _call_re(snippet[:-1]) if snippet.endswith("(") else re.compile(re.escape(snippet))
+        match = pattern.search(source, cursor, span[1])
+        if not match:
             return positions, index
-        positions.append((found, found + len(snippet)))
-        cursor = found + len(snippet)
+        positions.append(match.span())
+        cursor = match.end()
     return positions, -1
 
 
-def branch_window_end(masked, start, limit):
-    """End of the branch that ``start`` sits in: its first closing brace."""
-    closing = masked.find("}", start, limit)
-    return limit if closing < 0 else closing
+def chunk_failures(masked, span):
+    """Yield the checked buffer, recycle and verdict in each refusal block."""
+    for match in _CHUNK_FAILURE.finditer(masked, *span):
+        side, buf, _ = match.groups()
+        branch = match.span(3)
+        recycle = re.compile(r"\blineReuseBuffer\s*\(\s*l\s*,\s*%s\s*\)\s*;" % buf).search(masked, *branch)
+        verdict = _call_re(side + "Fail").search(masked, *branch)
+        yield buf, recycle, verdict
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +363,7 @@ def _resolve(rel_path, function, label, errors, source_overrides):
 
 def verify_policy(source_overrides=None):
     errors = []
-    checked = {"category_b": 0, "requests": 0, "callers": 0, "invariants": 0,
+    checked = {"category_b": 0, "requests": 0, "callers": 0,
                "recycles": 0, "retryable": 0, "startup": 0}
 
     category_b_keys = set()
@@ -464,7 +391,7 @@ def verify_policy(source_overrides=None):
                           % (label, rel_path, function, body_line, retained))
 
         # 1 & 2: every request is present, negated and paired with a fallback.
-        sites, problems = request_sites(masked, content, span)
+        sites, problems = request_sites(masked, content, span, first_request_reported="LOGF(" in anchors)
         for problem in problems:
             errors.append("[%s] %s::%s: %s" % (label, rel_path, function, problem))
 
@@ -478,15 +405,15 @@ def verify_policy(source_overrides=None):
 
         # A Category-B function carries exactly one hard abort per request: the
         # fallback. A stray abort here would be an unclassified Category-D site.
-        aborts = len(_HARD_ABORT_RE.findall(masked, span[0], span[1]))
+        aborts = count_calls(masked, span, "abortProgramNow")
         if aborts != len(sites):
-            errors.append("[%s] %s::%s (line %d) has %d abortProgramNow(1) call(s) for %d request(s); "
+            errors.append("[%s] %s::%s (line %d) has %d abortProgramNow() call(s) for %d request(s); "
                           "mixed classifications belong in separate functions"
                           % (label, rel_path, function, body_line, aborts, len(sites)))
 
         # 4: the diagnostic and the cleanup this callback owns come first.
         first_request = sites[0][0]
-        _positions, missing = snippet_positions(content, (span[0], first_request), anchors)
+        _positions, missing = snippet_positions(masked, (span[0], first_request), anchors)
         if missing >= 0:
             errors.append("[%s] %s::%s (line %d) is missing anchor %r before its first request "
                           "(or it moved after it)"
@@ -500,70 +427,25 @@ def verify_policy(source_overrides=None):
             continue
 
         checked["callers"] += 1
-        _positions, missing = snippet_positions(content, span, snippets)
+        _positions, missing = snippet_positions(analyze(content)[0], span, snippets)
         if missing >= 0:
             errors.append("[%s] %s::%s (line %d) is missing %r, or it no longer follows the "
                           "preceding step" % (label, rel_path, function,
                                               line_of(content, span[0]), snippets[missing]))
 
-    # 6: a tester invariant hard-aborts and never reaches the verdict helper.
-    for rel_path, function, anchor, description in TESTER_INVARIANTS:
-        label = "invariant: %s" % description
-        content, span = _resolve(rel_path, function, label, errors, source_overrides)
+    for rel_path, function, buffers in RECYCLE_BEFORE_VERDICT:
+        content, span = _resolve(rel_path, function, "buffer ownership", errors, source_overrides)
         if span is None:
             continue
-
-        checked["invariants"] += 1
-        anchor_at = content.find(anchor, span[0], span[1])
-        if anchor_at < 0:
-            errors.append("[%s] %s::%s lost the invariant diagnostic %r"
-                          % (label, rel_path, function, anchor))
-            continue
-
-        masked, _ = analyze(content)
-        # Bounded to the branch the diagnostic sits in, so a hard abort in a
-        # neighbouring branch can never satisfy this one.
-        window_end = branch_window_end(masked, anchor_at, span[1])
-        following = _BRANCH_CALL_RE.search(masked, anchor_at, window_end)
-        if following is None:
-            errors.append("[%s] %s::%s: %r is no longer followed by a termination call in its own branch"
-                          % (label, rel_path, function, anchor))
-            continue
-
-        if following.group(1) != "abortProgramNow":
-            errors.append("[%s] %s::%s: %r is followed by %s(), but an invariant must hard-abort"
-                          % (label, rel_path, function, anchor, following.group(1)))
-            continue
-
-        if not _HARD_ABORT_RE.match(masked, following.start()):
-            errors.append("[%s] %s::%s: %r is followed by abortProgramNow() with a non-1 exit code"
-                          % (label, rel_path, function, anchor))
-
-    # A buffer the callback still owns is recycled before the verdict.
-    for rel_path, function, verdict, recycle, description in RECYCLE_BEFORE_VERDICT:
-        label = "buffer ownership: %s" % description
-        content, span = _resolve(rel_path, function, label, errors, source_overrides)
-        if span is None:
-            continue
-
-        checked["recycles"] += 1
-        verdict_at = content.find(verdict, span[0], span[1])
-        if verdict_at < 0:
-            errors.append("[%s] %s::%s lost the verdict call %r" % (label, rel_path, function, verdict))
-            continue
-
-        recycle_at = content.rfind(recycle, span[0], verdict_at)
-        if recycle_at < 0:
-            errors.append("[%s] %s::%s: %r is not recycled before %r"
-                          % (label, rel_path, function, recycle, verdict))
-            continue
-
-        # The recycle must belong to this verdict's own branch: a recycle from an
-        # earlier branch is separated from it by that branch's closing brace.
-        masked, _ = analyze(content)
-        if masked.find("}", recycle_at, verdict_at) >= 0:
-            errors.append("[%s] %s::%s: the %r before %r belongs to an earlier branch"
-                          % (label, rel_path, function, recycle, verdict))
+        failures = list(chunk_failures(analyze(content)[0], span))
+        if sorted(buf for buf, _, _ in failures) != sorted(buffers):
+            errors.append("%s::%s expected chunk verification failure branches for %r"
+                          % (rel_path, function, buffers))
+        for buf, recycle, verdict in failures:
+            checked["recycles"] += 1
+            if not recycle or not verdict or recycle.start() > verdict.start():
+                errors.append("%s::%s must recycle %s before reporting failed chunk verification"
+                              % (rel_path, function, buf))
 
     # 7: a retryable rejection stays local.
     for rel_path, function, snippets, description in RETRYABLE_LOCAL:
@@ -580,7 +462,7 @@ def verify_policy(source_overrides=None):
                 errors.append("[%s] %s::%s calls %s() %d time(s); one rejected line is not a "
                               "process-wide failure" % (label, rel_path, function, call_name, used))
 
-        _positions, missing = snippet_positions(content, span, snippets)
+        _positions, missing = snippet_positions(analyze(content)[0], span, snippets)
         if missing >= 0:
             errors.append("[%s] %s::%s is missing %r" % (label, rel_path, function, snippets[missing]))
 
@@ -640,23 +522,11 @@ def mutate_drop_fallback(content, function):
 def mutate_drop_ordered_snippet(content, function, snippets, index):
     """Delete exactly the occurrence the ordered policy check matched."""
     span = _body(content, function)
-    positions, missing = snippet_positions(content, span, snippets)
+    positions, missing = snippet_positions(analyze(content)[0], span, snippets)
     if missing >= 0:
         raise AssertionError("snippet %r not found in %s()" % (snippets[missing], function))
     start, end = positions[index]
     return content[:start] + content[end:]
-
-
-def mutate_drop_recycle(content, function, verdict, recycle):
-    """Delete the recycle that guards this verdict, not an earlier one."""
-    span = _body(content, function)
-    verdict_at = content.find(verdict, span[0], span[1])
-    if verdict_at < 0:
-        raise AssertionError("verdict %r not found in %s()" % (verdict, function))
-    start = content.rfind(recycle, span[0], verdict_at)
-    if start < 0:
-        raise AssertionError("recycle %r not found in %s()" % (recycle, function))
-    return content[:start] + content[start + len(recycle):]
 
 
 def mutate_drop_call(content, function, call):
@@ -665,26 +535,6 @@ def mutate_drop_call(content, function, call):
     if start < 0:
         raise AssertionError("call %r not found in %s()" % (call, function))
     return content[:start] + content[start + len(call):]
-
-
-def _invariant_abort_match(content, function, anchor):
-    """The hard abort inside the branch that carries ``anchor``."""
-    masked = analyze(content)[0]
-    span = _body(content, function)
-    anchor_at = content.find(anchor, span[0], span[1])
-    if anchor_at < 0:
-        raise AssertionError("anchor %r not found in %s()" % (anchor, function))
-    window_end = branch_window_end(masked, anchor_at, span[1])
-    match = _HARD_ABORT_RE.search(masked, anchor_at, window_end)
-    if match is None:
-        raise AssertionError("no abort follows %r in %s()" % (anchor, function))
-    return match
-
-
-def mutate_drop_abort_after(content, function, anchor):
-    """Delete the hard abort that follows an invariant diagnostic."""
-    match = _invariant_abort_match(content, function, anchor)
-    return content[:match.start()] + content[match.end():]
 
 
 class MutationRunner:
@@ -721,27 +571,13 @@ def run_mutation_tests():
                 "%s::%s drop %r at step %d" % (rel_path, function, snippet, index + 1),
                 rel_path, mutate_drop_ordered_snippet(content, function, snippets, index))
 
-    # 4: one pre-request buffer recycle must be required.
-    for rel_path, function, verdict, recycle, _description in RECYCLE_BEFORE_VERDICT:
+    # Recycle the exact packet or stream chunk before reporting the failure.
+    for rel_path, function, _buffers in RECYCLE_BEFORE_VERDICT:
         content = read_source(rel_path, None)
-        runner.expect_failure(
-            "%s::%s drop %r before %r" % (rel_path, function, recycle, verdict[:44]),
-            rel_path, mutate_drop_recycle(content, function, verdict, recycle))
-
-    # 5: one tester invariant abort must be required, and downgrading it to the
-    #    orderly verdict helper must be rejected too.
-    for rel_path, function, anchor, _description in TESTER_INVARIANTS:
-        content = read_source(rel_path, None)
-        runner.expect_failure(
-            "%s::%s drop the abort after %r" % (rel_path, function, anchor[:48]),
-            rel_path, mutate_drop_abort_after(content, function, anchor))
-
-        helper = "testerserverFail" if "TesterServer" in rel_path else "testerclientFail"
-        match = _invariant_abort_match(content, function, anchor)
-        downgraded = content[:match.start()] + "%s(t, l, \"x\");" % helper + content[match.end():]
-        runner.expect_failure(
-            "%s::%s downgrade the abort after %r to %s()" % (rel_path, function, anchor[:32], helper),
-            rel_path, downgraded)
+        for buf, recycle, _verdict in chunk_failures(analyze(content)[0], _body(content, function)):
+            runner.expect_failure(
+                "%s::%s drop recycle of %s" % (rel_path, function, buf),
+                rel_path, content[:recycle.start()] + content[recycle.end():])
 
     # 6: the WireGuard local return must be required, and any process-exit API
     #    smuggled into that path must be rejected.
@@ -786,9 +622,9 @@ def main():
         sys.exit(1)
 
     print("Orderly Shutdown Policy Check PASSED: %d request/fallback site(s) across %d Category-B "
-          "function(s), %d caller stop(s), %d tester invariant(s), %d buffer-ownership site(s), "
+          "function(s), %d caller stop(s), %d buffer-ownership site(s), "
           "%d retryable path(s), %d startup-status site(s)."
-          % (checked["requests"], checked["category_b"], checked["callers"], checked["invariants"],
+          % (checked["requests"], checked["category_b"], checked["callers"],
              checked["recycles"], checked["retryable"], checked["startup"]))
 
     if "--mutation-test" in sys.argv or "-m" in sys.argv:

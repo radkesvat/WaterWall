@@ -1,14 +1,8 @@
 /*
- * Covers: router geoip; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: router geoip.
  * Cases: testRouterStateOpen, testSourceGeoipMatchAndMiss, testDestinationIpv6Geoip,
  * testMixedNumericAndGeoipOrSemantics, testDomainDestinationDoesNotMatchGeoip, testInvalidGeoipTokens,
  * testNegatedTokenForms, testNegatedGeoipOutcomes, testGeoipRequiresDbPath
- * Checks: Assertion labels include: test JSON is not an object; source-ips parse failed; destination-ip
- * parse failed; 2.125.160.216
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.router_geoip_unit
  */
 #include "Router/structure.h"

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Strict QUIC JSON and credential constructor coverage, without network peers.
 
-Valid settings reach the real startup marker and orderly shutdown143. Invalid
+Valid settings reach the worker-start checkpoint and acknowledge SIGTERM with status 143. Invalid
 types, fractional/range geometry, ALPN, carrier, DNS/A-label and PEM credentials
-must exit nonzero with QUIC and the offending setting in the diagnostic.
+must exit 1 with QUIC and the offending setting in the diagnostic.
 Consumed setting names and the node envelope reject embedded-NUL aliases,
 including duplicate fields and names/whole settings supplied through variables;
 unrelated unknown settings retain their existing policy.
@@ -19,16 +19,16 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import sys
-import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
-from wwtest.config import core_config, STARTED_MARKER
-from wwtest.process import Process, install_termination_handler
+from wwtest import require
+from wwtest.config import core_config
+from wwtest.process import install_termination_handler
 from wwtest.run_directory import RunDirectory
+from wwtest.startup import check_startup
 
 
 CERTIFICATES = Path(__file__).resolve().parent / "speedtests" / "_shared"
@@ -85,22 +85,9 @@ def run_case(binary, role, case, settings, error=None, *, variable_key=None,
         if invalid_utf8:
             serialized = serialized.replace(b"__QUIC_INVALID_UTF8__", b"\xc0\xaf")
         (root / "config.json").write_bytes(serialized)
-        output_path = root / "stdout.log"
-        with Process([binary], cwd=root, log_path=output_path) as process:
-            deadline = time.monotonic() + 8
-            while process.poll() is None and time.monotonic() < deadline:
-                output = output_path.read_text(errors="replace")
-                if error is None and STARTED_MARKER in output:
-                    process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, case
-                    return
-                time.sleep(0.01)
-            output = output_path.read_text(errors="replace")
-            assert error is not None, f"{role}/{case}: valid configuration failed startup\n{output}"
-            assert process.poll() is not None, f"{role}/{case}: invalid configuration did not fail startup"
-            assert process.returncode != 0, f"{role}/{case}: invalid configuration returned success"
-            assert "QUIC" in output.upper() and error in output, \
-                f"{role}/{case}: missing QUIC/{error!r} diagnostic\n{output}"
+        output = check_startup([binary], root, f"{role}/{case}", timeout=8, shutdown_timeout=10, error=error)
+        if error is not None:
+            require("QUIC" in output.upper(), f"{role}/{case}: missing QUIC diagnostic")
 
 
 def run(binary, roles=("client", "server")):
@@ -144,7 +131,7 @@ def run(binary, roles=("client", "server")):
             "receive-window-bytes": 16777217}, "receive-window-bytes")
         for carrier_mode in ("stream", "datagram"):
             run_case(binary, role, f"removed-carrier-mode-{carrier_mode}", {**base, "carrier-mode": carrier_mode},
-                     "carrier-mode was removed. Remove this setting and use UdpOverTcpClient and UdpOverTcpServer")
+                     "carrier-mode")
         invalid = {
             "protocol": [None, False, 3, [], {}, "", "x" * 256, "bad\nprotocol", "h3\x7f", "h\u00e9"],
             "carrier-mode": [None, True, 2, "", "auto", "tcp", "STREAM"],

@@ -1,14 +1,7 @@
 /*
- * Covers: tlsserver sni fallback; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tlsserver sni fallback.
  * Cases: receiverPressureCase, compactTranscriptCase, reentrantInitCase, replayCase, tlsCase,
  * malformedCase, retryCase, transcriptLimitCase
- * Checks: Assertion labels include: payload drained before fallback Init returned; drain scheduled before
- * fallback Init returned; re-entrant Resume scheduled an Init-time drain; SSL contexts
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsserver_sni_fallback_unit
  */
 #include "TlsServer/structure.h"

@@ -1,14 +1,6 @@
 /*
- * Covers: tlsserver line failure; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: tlsserver line failure.
  * Cases: caseHandshakeDeadlineTimerFails, caseTlsAllocationFails, caseZeroTimeoutNeedsNoTimer
- * Checks: Assertion labels include: the failing line did not close exactly the previous side; the protected
- * branch received Init after the timer failure; the protected branch received Finish it never opened;
- * the previous side was not finished exactly once
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsserver_line_failure_unit
  */
 /*

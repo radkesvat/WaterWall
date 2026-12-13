@@ -4,16 +4,10 @@
  * scalar/batched nonblocking receive/verdict ownership across syscall refusal and interruption, and
  * validated kernel ENOENT replies to already settled verdicts (stale, not fatal),
  * including capped/uncapped error envelopes and malformed control messages.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testValidPayload, testExposePayloadView, testCaptureLengthDiscard,
  * testPayloadAbovePolicyDiscarded, testDuplicateAttributesRejected, testShortAttributesRejected,
  * testMalformedBoundsRejected, testCaptureLengthLessThanPayloadRejected; the driver lists the remaining
  * cases
- * Checks: Assertion labels include: builder overflow; valid payload was not accepted; valid payload did not
- * expose packet id; packet id byte order changed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.capture_linux_nfqueue_unit
  */
 #include "wwapi.h"

@@ -1,14 +1,7 @@
 /*
- * Covers: windows lifecycle; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: windows lifecycle.
  * Cases: testArguments, testController, testPresignaledStop, testWaiterAndJoin, testSetupFailure,
  * testInvalidHandles, testReadiness, testPublicationIntegration
- * Checks: Assertion labels include: destroy retained an event; valid lifecycle arguments rejected; optional
- * readiness became mandatory or retained stale state; malformed lifecycle arguments accepted
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.windows_lifecycle_unit
  */
 #include "wevent.h"

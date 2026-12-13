@@ -32,7 +32,7 @@ if(DEFINED UNIT_TEST_NETWORK_NAMESPACE_WRAPPER)
 endif()
 ww_native_run_execute(child "${UNIT_TEST_TIMEOUT}" ${unit_test_command} ${UNIT_TEST_ARGUMENTS})
 if(DEFINED UNIT_TEST_RESULT_FILE)
-  # Auxiliary Python callers use this receipt without buffering the artifact
+  # Auxiliary callers use this receipt without buffering the artifact
   # announcement. Their CTest process can still return the original skip code.
   file(WRITE "${UNIT_TEST_RESULT_FILE}" "${WW_RUN_CHILD_RESULT}\n")
 endif()

@@ -8,4 +8,4 @@ so the Router forwards it to TesterServer after sniffing.
 The case uses no sockets and runs inside the functional lane's network namespace.
 Success requires the tester's response verification marker and a successful runner
 verdict within ten seconds. Run
-`ctest --preset linux --output-on-failure -R '^waterwall\.tester_client_router_sniffing_direct$'`.
+`ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.tester_client_router_sniffing_direct$'`.

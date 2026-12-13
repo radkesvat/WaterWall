@@ -1,12 +1,5 @@
 /*
- * Covers: socks5client resources; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Checks: Assertion labels include: unused client role reserved storage; queue failure leaked ownership or
- * left flow alive; configured domain lengths preserve the 255-byte boundary without truncation
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers: socks5client resources.
  * CTest: waterwall.socks5client_resources_unit
  */
 #include "Socks5Client/interface.h"

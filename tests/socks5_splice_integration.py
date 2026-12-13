@@ -26,6 +26,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
 from wwtest.process import Process, close_on_error, install_termination_handler
@@ -50,9 +51,9 @@ def udp_roundtrip(backend, is_client, control, authenticated=False, bandwidth=Fa
                 application.sendto(payloads[0], (HOST, LISTEN_PORT))
                 with backend.accept()[0] as proxy:
                     proxy.settimeout(15)
-                    assert exact(proxy, 3) == b"\x05\x01\x00", "invalid UDP greeting"
+                    require(exact(proxy, 3) == b"\x05\x01\x00", "invalid UDP greeting")
                     proxy.sendall(b"\x05\x00")
-                    assert exact(proxy, 10) == b"\x05\x03\x00\x01" + bytes(6), "wrong ASSOCIATE command"
+                    require(exact(proxy, 10) == b"\x05\x03\x00\x01" + bytes(6), "wrong ASSOCIATE command")
                     proxy.sendall(b"\x05\x00\x00\x01" + socket.inet_aton(HOST) +
                                   (PEER_PORT + 1).to_bytes(2, "big"))
                     prefix = envelope + b"\x00\x50"
@@ -69,10 +70,10 @@ def udp_roundtrip(backend, is_client, control, authenticated=False, bandwidth=Fa
                 control.settimeout(15)
                 method = 2 if authenticated else 0
                 control.sendall(bytes([5, 1, method]))
-                assert exact(control, 2) == bytes([5, method]), "UDP authentication method rejected"
+                require(exact(control, 2) == bytes([5, method]), "UDP authentication method rejected")
                 if authenticated:
                     control.sendall(CREDENTIALS)
-                    assert exact(control, 2) == b"\x01\x00", "UDP authentication failed"
+                    require(exact(control, 2) == b"\x01\x00", "UDP authentication failed")
                 control.sendall(b"\x05\x03\x00\x01" + bytes(6))
                 reply = exact(control, 10)
                 assert reply[:8] == b"\x05\x00\x00\x01" + socket.inet_aton(HOST), "wrong UDP relay reply"
@@ -85,7 +86,7 @@ def udp_roundtrip(backend, is_client, control, authenticated=False, bandwidth=Fa
                     received, source = backend.recvfrom(65535)
                     assert received == payload, "UDP server decoded body changed"
                     backend.sendto(payload[::-1], source)
-                    assert application.recv(65535) == prefix + payload[::-1], "UDP server reply envelope changed"
+                    require(application.recv(65535) == prefix + payload[::-1], "UDP server reply envelope changed")
 
                 if bandwidth:
                     # 8192-byte packets exceed the 6554-byte ordinary burst. Send
@@ -201,8 +202,8 @@ def run(binary, side, enabled, authenticated, bandwidth=False):
                 if udp:
                     udp_roundtrip(backend, is_client, client, authenticated, bandwidth)
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean SOCKS UDP shutdown"
-                    assert "splice(" not in (root / "splice.log").read_text(), "UDP association attempted splice I/O"
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean SOCKS UDP shutdown")
+                    require("splice(" not in (root / "splice.log").read_text(), "UDP association attempted splice I/O")
                     return
 
                 def peer():
@@ -214,18 +215,18 @@ def run(binary, side, enabled, authenticated, bandwidth=False):
                             assert version == 5 and selected_method in methods, "invalid greeting"
                             conn.sendall(bytes([5, selected_method]))
                             if authenticated:
-                                assert exact(conn, len(CREDENTIALS)) == CREDENTIALS, "credentials changed"
+                                require(exact(conn, len(CREDENTIALS)) == CREDENTIALS, "credentials changed")
                                 conn.sendall(b"\x01\x00")
                             command = b"\x05\x01\x00\x01" + socket.inet_aton(HOST) + b"\x00\x50"
-                            assert exact(conn, len(command)) == command, "resolved CONNECT destination changed"
+                            require(exact(conn, len(command)) == command, "resolved CONNECT destination changed")
                             conn.sendall(REPLY + early_down)
-                        assert exact(conn, len(early_up)) == early_up, "early upload changed"
+                        require(exact(conn, len(early_up)) == early_up, "early upload changed")
                         if not is_client:
                             conn.sendall(early_down)
-                        assert staged.wait(15), "application did not complete setup"
-                        assert exact(conn, len(data)) == data, "opaque upload changed"
+                        require(staged.wait(15), "application did not complete setup")
+                        require(exact(conn, len(data)) == data, "opaque upload changed")
                         conn.sendall(data[::-1])
-                        assert conn.recv(1) == b"", "unexpected trailing bytes"
+                        require(conn.recv(1) == b"", "unexpected trailing bytes")
 
                 with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                     client.settimeout(15)
@@ -234,22 +235,22 @@ def run(binary, side, enabled, authenticated, bandwidth=False):
                         client.sendall(early_up)
                     else:
                         client.sendall(bytes([5, 1, selected_method]))
-                        assert exact(client, 2) == bytes([5, selected_method]), "wrong selected method"
+                        require(exact(client, 2) == bytes([5, selected_method]), "wrong selected method")
                         if authenticated:
                             client.sendall(CREDENTIALS)
-                            assert exact(client, 2) == b"\x01\x00", "authentication failed"
+                            require(exact(client, 2) == b"\x01\x00", "authentication failed")
                         command = b"\x05\x01\x00\x01" + socket.inet_aton(HOST) + PEER_PORT.to_bytes(2, "big")
                         client.sendall(command + early_up)
-                        assert exact(client, len(REPLY)) == REPLY, "wrong CONNECT reply"
-                    assert exact(client, len(early_down)) == early_down, "coalesced setup body changed"
+                        require(exact(client, len(REPLY)) == REPLY, "wrong CONNECT reply")
+                    require(exact(client, len(early_down)) == early_down, "coalesced setup body changed")
                     boundary = len((root / "splice.log").read_text())
                     staged.set()
                     client.sendall(data)
-                    assert exact(client, len(data)) == data[::-1], "opaque download changed"
+                    require(exact(client, len(data)) == data[::-1], "opaque download changed")
                     client.shutdown(socket.SHUT_RDWR)
                     future.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean SOCKS shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean SOCKS shutdown")
                 trace = (root / "splice.log").read_text()
                 calls = list(successful_calls(trace[boundary:] if enabled else trace))
                 outputs = [call for call in calls if re.match(

@@ -1,14 +1,6 @@
 /*
- * Covers: raw windows send policy; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: raw windows send policy.
  * Cases: testDocumentedPacketErrorsAreLocal, testPersistentAndUnknownErrorsAreTerminal
- * Checks: Assertion labels include: ERROR_DATA_NOT_ACCEPTED was not classified as a packet-local discard;
- * ERROR_HOST_UNREACHABLE was not classified as a packet-local discard; WinDivert's persistent
- * ERROR_RETRY compatibility failure was retried; ERROR_INVALID_HANDLE was not classified as terminal
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.raw_windows_send_policy_unit
  */
 #include "raw_windows_send_policy.h"

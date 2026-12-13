@@ -1,13 +1,6 @@
 /*
  * Covers: openssl partial init failure; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Checks: Assertion labels include: injected OpenSSL initialization failure was not propagated; OpenSSL
- * initialization failure injection was not reached; partial OpenSSL initialization did not invoke
- * runtime cleanup; failed OpenSSL initialization retained its initialized flag
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.openssl_partial_init_failure_unit
  */
 #include "openssl_instance.h"

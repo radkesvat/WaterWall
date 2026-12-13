@@ -1,14 +1,8 @@
 /*
  * Covers: wireguard transport buffer; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testShortCiphertextRejected, testKeepaliveSucceeds, testPlaintextRoundtrip,
  * testTamperedCiphertextRejected
- * Checks: Assertion labels include: short ciphertext was not rejected; keepalive packet decryption failed;
- * keepalive packet returned non-zero length; encryption failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wireguard_transport_buffer_unit
  */
 #include "WireGuardCommon/engine.h"

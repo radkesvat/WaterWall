@@ -1,12 +1,6 @@
 /*
  * Covers: httpserver base64 compat; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: compatible HTTP Base64URL input was rejected; compatible HTTP Base64URL
- * input decoded incorrectly; YQ; YQ==
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpserver_base64_compat_unit
  */
 #include "HttpServer/http_base64.h"

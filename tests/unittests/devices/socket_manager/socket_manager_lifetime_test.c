@@ -1,15 +1,7 @@
 /*
- * Covers: socket manager lifetime; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: socket manager lifetime.
  * Cases: registration and construction failures; endpoint sharing, registry growth,
  * setup failure, port collision diagnostics, retirement and delivery settlement.
- * Checks: Assertion labels include: manager mutex acquisition/destruction is unbalanced; real manager
- * create failed; successful create did not publish the singleton; successful create did not acquire
- * exactly one manager mutex
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socket_manager_lifetime_unit
  */
 #include "wwapi.h"

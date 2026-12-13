@@ -1,13 +1,7 @@
 /*
  * Covers: tcpconnector mux buffers; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testBuffers, testAddressSettings, testFreeBindBoundaries
- * Checks: Assertion labels include: incorrect connector send-buffer size; incorrect connector
- * receive-buffer size; incorrect destination send-buffer size; incorrect destination receive-buffer size
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tcpconnector_mux_buffers_unit
  */
 #include "TcpConnector/structure.h"

@@ -1,13 +1,7 @@
 /*
  * Covers: windows driver artifacts; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
  * Cases: testAdminRefusal
- * Checks: Assertion labels include: loader widened dependency search; Waterwall-drivers-; unloading an
- * unowned module; closing an unowned device handle
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.windows_driver_artifacts_unit
  */
 /* Native filesystem/ACL fixture. The embedded bytes and module/driver APIs are

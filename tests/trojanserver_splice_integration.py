@@ -21,6 +21,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import connect_when_ready
 from wwtest.config import core_config
 from wwtest.trace import positive_splice_counts
@@ -118,8 +119,8 @@ def run(binary, mode, enabled, fallback_delay=7):
                             response = (b"HTTP/1.1 200 OK\r\n"
                                         b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, CONNECT\r\n"
                                         b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-                            assert exact(client, len(response)) == response, "local fallback response lost"
-                            assert client.recv(1) == b"", "fallback did not finish after its response"
+                            require(exact(client, len(response)) == response, "local fallback response lost")
+                            require(client.recv(1) == b"", "fallback did not finish after its response")
                         elif udp:
                             client.sendall(header)
                             payloads = [b"", b"a", bytes(range(256)) * 32, b"last", b""]
@@ -129,12 +130,12 @@ def run(binary, mode, enabled, fallback_delay=7):
                                     received, origin = peer.recvfrom(9000)
                                     assert received == data, "UDP request boundary or empty datagram changed"
                                     peer.sendto(data[::-1], origin)
-                                    assert receive_frame(client) == (port, data[::-1]), "UDP reply framing changed"
+                                    require(receive_frame(client) == (port, data[::-1]), "UDP reply framing changed")
                             client.sendall(frame(27962, b"one") + frame(27963, b"two"))
                             for peer in (backend, second):
                                 data, origin = peer.recvfrom(9000)
                                 peer.sendto(data, origin)
-                            assert dict(receive_frame(client) for _ in range(2)) == {27962: b"one", 27963: b"two"}
+                            require(dict(receive_frame(client) for _ in range(2)) == {27962: b"one", 27963: b"two"})
                         else:
                             data = bytes(range(256)) * 4096
                             # Larger than an ordinary receive pool tier; each batch
@@ -145,22 +146,26 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 with backend.accept()[0] as conn:
                                     conn.settimeout(15)
                                     if fallback:
-                                        assert exact(conn, len(probe)) == probe, "fallback replay changed inspected bytes"
+                                        require(exact(conn, len(probe)) == probe,
+                                                "fallback replay changed inspected bytes")
                                     conn.sendall(b"server-first")
-                                    assert exact(conn, len(data)) == data, "upstream TCP body changed"
+                                    require(exact(conn, len(data)) == data, "upstream TCP body changed")
                                     conn.sendall(data[::-1])
-                                    assert conn.recv(1) == b"", "unexpected bytes during shutdown"
+                                    require(conn.recv(1) == b"", "unexpected bytes during shutdown")
 
                             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                                 result = executor.submit(peer)
                                 client.sendall(probe if fallback else header)
-                                assert exact(client, 12) == b"server-first"
+                                require(exact(client, 12) == b"server-first")
                                 if database:
                                     with socket.create_connection(("127.0.0.1", 27961), timeout=5) as rejected:
                                         rejected.settimeout(5)
                                         rejected.sendall(header)
-                                        assert rejected.recv(1) == b"", "UserController allowed a second active connection"
-                                    assert "UserController: rejected new connection: connection limit reached" in (root / "stdout.log").read_text(), "rejection did not reach UserController"
+                                        require(rejected.recv(1) == b"",
+                                                "UserController allowed a second active connection")
+                                    require("UserController: rejected new connection: connection limit reached"
+                                            in (root / "stdout.log").read_text(),
+                                            "rejection did not reach UserController")
                                 # Bound fallback delay batches without depending on
                                 # receive-pool geometry or socket segmentation.
                                 if fallback:
@@ -169,14 +174,14 @@ def run(binary, mode, enabled, fallback_delay=7):
                                         time.sleep(0.02)
                                 else:
                                     client.sendall(data)
-                                assert exact(client, len(data)) == data[::-1], "downstream TCP body changed"
+                                require(exact(client, len(data)) == data[::-1], "downstream TCP body changed")
                                 client.shutdown(socket.SHUT_RDWR)
                                 result.result(timeout=20)
                         # UDP keeps both backend lines live until the source owner drains them.
                         process.send_signal(signal.SIGTERM)
-                        assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean server shutdown"
+                        require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean server shutdown")
                         if udp:
-                            assert client.recv(1) == b"", "carrier survived server shutdown"
+                            require(client.recv(1) == b"", "carrier survived server shutdown")
                     trace = (root / "splice.log").read_text()
                     successful = positive_splice_counts(trace)
                     # HttpProxyServer materializes its local OPTIONS input on the splice-capable chain.

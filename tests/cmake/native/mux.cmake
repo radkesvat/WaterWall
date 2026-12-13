@@ -1,4 +1,11 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
+if(TARGET ww)
+  if(TARGET MuxCommon)
+    waterwall_add_native_executable(muxcommon_wire_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_wire_test.c)
+    target_link_libraries(muxcommon_wire_test PRIVATE MuxCommon ww)
+    add_waterwall_unit_test(waterwall.muxcommon_wire_unit muxcommon_wire_test "unit;mux;wire")
+  endif()
+endif()
+
 if(TARGET MuxCommon)
   waterwall_add_native_executable(muxcommon_credit_parent_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxcommon_credit_parent_test.c
@@ -39,9 +46,7 @@ foreach(mux_side Client Server)
       "-Wl,--wrap=sbufReadRangeToMemory"
       "-Wl,--wrap=sbufSpliceMaterializeToBuffer"
     )
-    target_link_libraries(${mux_test} PRIVATE ww)
-    add_dependencies(waterwall_unit_tests ${mux_test})
-
+    target_link_libraries(${mux_test} PRIVATE ww ww_test_support)
     add_waterwall_unit_test(
       waterwall.${mux_test}_unit
       ${mux_test}
@@ -56,9 +61,7 @@ if(TARGET MuxServer)
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxserver_admission_reentrancy_test MuxServer)
   target_link_options(muxserver_admission_reentrancy_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  target_link_libraries(muxserver_admission_reentrancy_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests muxserver_admission_reentrancy_test)
-
+  target_link_libraries(muxserver_admission_reentrancy_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.muxserver_admission_reentrancy_unit
     muxserver_admission_reentrancy_test
@@ -70,9 +73,7 @@ if(TARGET MuxServer)
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxserver_idle_lifecycle_test MuxServer)
   target_link_options(muxserver_idle_lifecycle_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=wtimerAdd")
-  target_link_libraries(muxserver_idle_lifecycle_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests muxserver_idle_lifecycle_test)
-
+  target_link_libraries(muxserver_idle_lifecycle_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.muxserver_idle_lifecycle_unit
     muxserver_idle_lifecycle_test
@@ -85,8 +86,6 @@ if(TARGET MuxServer)
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/include
   )
   target_link_libraries(muxserver_admission_concurrency_test PRIVATE MuxServer ww)
-  add_dependencies(waterwall_unit_tests muxserver_admission_concurrency_test)
-
   add_waterwall_unit_test(
     waterwall.muxserver_admission_concurrency_unit
     muxserver_admission_concurrency_test
@@ -100,9 +99,7 @@ if(TARGET MuxClient)
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/src/mux_wire.c)
   waterwall_line_failure_test_use_tunnel(muxclient_capacity_dispatch_test MuxClient)
   target_link_options(muxclient_capacity_dispatch_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=wtimerAdd")
-  target_link_libraries(muxclient_capacity_dispatch_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests muxclient_capacity_dispatch_test)
-
+  target_link_libraries(muxclient_capacity_dispatch_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.muxclient_capacity_dispatch_unit
     muxclient_capacity_dispatch_test
@@ -137,7 +134,6 @@ if(LINUX AND TARGET MuxClient AND TARGET TlsServer AND TARGET TlsRecordShapingCo
   target_link_libraries(muxclient_tlsserver_close_backpressure_test PRIVATE
     MuxClient TlsServer TlsRecordShapingCommon ww
   )
-  add_dependencies(waterwall_unit_tests muxclient_tlsserver_close_backpressure_test)
   add_waterwall_unit_test(
     waterwall.muxclient_tlsserver_close_backpressure_unit
     muxclient_tlsserver_close_backpressure_test
@@ -166,7 +162,6 @@ if(LINUX AND TARGET MuxServer AND TARGET TlsClient AND TARGET TlsRecordShapingCo
   target_link_libraries(muxserver_tlsclient_close_backpressure_test PRIVATE
     MuxServer TlsClient TlsRecordShapingCommon ww ssl crypto
   )
-  add_dependencies(waterwall_unit_tests muxserver_tlsclient_close_backpressure_test)
   add_waterwall_unit_test(
     waterwall.muxserver_tlsclient_close_backpressure_unit
     muxserver_tlsclient_close_backpressure_test
@@ -184,8 +179,7 @@ if(TARGET MuxClient AND TARGET UdpListener)
     ${CMAKE_SOURCE_DIR}/ww/managers
   )
   target_link_options(udplistener_mux_shutdown_order_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  target_link_libraries(udplistener_mux_shutdown_order_test PRIVATE UdpListener ww)
-  add_dependencies(waterwall_unit_tests udplistener_mux_shutdown_order_test)
+  target_link_libraries(udplistener_mux_shutdown_order_test PRIVATE UdpListener ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.udplistener_mux_shutdown_order_unit
     udplistener_mux_shutdown_order_test
@@ -201,8 +195,6 @@ if(TARGET MuxServer)
   waterwall_line_failure_test_use_tunnel(owned_line_finish_muxserver_test MuxServer)
   target_link_options(owned_line_finish_muxserver_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
   target_link_libraries(owned_line_finish_muxserver_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests owned_line_finish_muxserver_test)
-
   add_waterwall_unit_test(
     waterwall.owned_line_finish_muxserver_unit
     owned_line_finish_muxserver_test
@@ -210,48 +202,21 @@ if(TARGET MuxServer)
   )
 endif()
 
-# StreamToPackets active-source ownership and per-flow return-line selection.
-# Built like the line-failure tests so the buffer ledger and the worker
-# environment see the tunnel's own (never-IPO) translation units.
-if(TARGET StreamToPackets)
-  waterwall_add_native_executable(streamtopackets_ownership_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/streamtopackets_ownership_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-  waterwall_line_failure_test_use_tunnel(streamtopackets_ownership_test StreamToPackets)
-  # Eviction has to keep its "every old-source line is closed" promise even when a
-  # worker message cannot be posted, which only an injected rejection can reach.
-  target_link_options(streamtopackets_ownership_test PRIVATE
+if(LINUX AND TARGET MuxServer AND TARGET VlessServer)
+  waterwall_add_native_executable(muxserver_vless_fallback_finish_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/mux/muxserver_vless_fallback_finish_test.c)
+  target_include_directories(muxserver_vless_fallback_finish_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/tunnels/MuxServer/include
+    ${CMAKE_SOURCE_DIR}/tunnels/VlessServer/include
+    ${CMAKE_SOURCE_DIR}/tunnels/Internals/MuxCommon/include
+  )
+  target_link_options(muxserver_vless_fallback_finish_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
-    "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
-    "-Wl,--wrap=sendWorkerMessageForceQueueRetainOnRefusal"
+    "-Wl,--wrap=lineScheduleDelayedTask"
   )
-  target_link_libraries(streamtopackets_ownership_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests streamtopackets_ownership_test)
-
+  target_link_libraries(muxserver_vless_fallback_finish_test PRIVATE MuxServer VlessServer ww ww_test_support)
   add_waterwall_unit_test(
-    waterwall.streamtopackets_ownership_unit
-    streamtopackets_ownership_test
-    "unit;tunnels;streamtopackets;ownership;affinity;lifetime"
+    waterwall.muxserver_vless_fallback_finish_unit
+    muxserver_vless_fallback_finish_test
+    "unit;tunnels;muxserver;vlessserver;fallback;finish;lifetime;reentrant;ownership;sanitizer"
   )
 endif()
-
-# Cross-worker inner-flow affinity restoration in both stream/packet bridge
-# decoders. One executable per tunnel: several tunnels ship a structure.h and one
-# translation unit must only ever see the tunnel it is testing.
-if(TARGET PacketsToStream)
-  waterwall_add_native_executable(packetstostream_bridge_affinity_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/packet_bridges/packetstostream_bridge_affinity_test.c
-    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
-  waterwall_line_failure_test_use_tunnel(packetstostream_bridge_affinity_test PacketsToStream)
-  target_link_options(packetstostream_bridge_affinity_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
-  target_link_libraries(packetstostream_bridge_affinity_test PRIVATE ww)
-  add_dependencies(waterwall_unit_tests packetstostream_bridge_affinity_test)
-
-  add_waterwall_unit_test(
-    waterwall.packetstostream_bridge_affinity_unit
-    packetstostream_bridge_affinity_test
-    "unit;tunnels;packetstostream;affinity"
-  )
-endif()
-
-# Exercise the real SocketManager constructor/destructor on Linux as well as in
-# portable native builds. The production source is compiled directly so the
-# synchronization and staged-constructor seams cover the actual singleton.

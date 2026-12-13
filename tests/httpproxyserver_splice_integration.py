@@ -21,6 +21,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -115,26 +116,27 @@ def run(binary, mode, enabled):
                         with backend.accept()[0] as conn:
                             conn.settimeout(10)
                             if fallback:
-                                assert exact(conn, len(request)) == request, "fallback replay changed"
+                                require(exact(conn, len(request)) == request, "fallback replay changed")
                             conn.sendall(b"ready")
-                            assert exact(conn, len(data)) == data, "upstream opaque bytes changed"
+                            require(exact(conn, len(data)) == data, "upstream opaque bytes changed")
                             conn.sendall(data[::-1])
-                            assert conn.recv(1) == b"", "extra relay bytes"
+                            require(conn.recv(1) == b"", "extra relay bytes")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                         result = executor.submit(peer)
                         client.sendall(request)
                         if not fallback:
-                            assert header(client) == b"HTTP/1.1 200 Connection Established\r\n\r\n"
-                        assert exact(client, 5) == b"ready"
+                            require(header(client) == b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        require(exact(client, 5) == b"ready")
                         if tracked:
                             with socket.create_connection(("127.0.0.1", 27971), timeout=5) as rejected:
                                 rejected.settimeout(5)
                                 rejected.sendall(request)
-                                assert b"502" in header(rejected), "tracked helper did not reject second connection"
-                            assert "UserController: rejected new connection: connection limit reached" in (root / "stdout.log").read_text()
+                                require(b"502" in header(rejected), "tracked helper did not reject second connection")
+                            require("UserController: rejected new connection: connection limit reached"
+                                    in (root / "stdout.log").read_text())
                         client.sendall(data)
-                        assert exact(client, len(data)) == data[::-1], "downstream opaque bytes changed"
+                        require(exact(client, len(data)) == data[::-1], "downstream opaque bytes changed")
                         client.shutdown(socket.SHUT_RDWR)
                         result.result(timeout=15)
                 # Separate body deliveries exercise the listener's next receive
@@ -149,17 +151,17 @@ def run(binary, mode, enabled):
                         with backend.accept()[0] as conn:
                             conn.settimeout(10)
                             http_origin_port = conn.getpeername()[1]
-                            assert header(conn).startswith(b"POST /a HTTP/1.1\r\n")
+                            require(header(conn).startswith(b"POST /a HTTP/1.1\r\n"))
                             for part in (upload[:32768], upload[32768:]):
                                 http.sendall(part)
-                                assert exact(conn, len(part)) == part
+                                require(exact(conn, len(part)) == part)
                             conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n"
                                          b"4\r\ndone\r\n0\r\nX-End: yes\r\n\r\n")
                             response = header(http)
                             assert response.startswith(b"HTTP/1.0 200") and b"Transfer-Encoding" not in response
-                            assert exact(http, 4) == b"done" and http.recv(1) == b"", "dechunked HTTP integrity/close"
+                            require(exact(http, 4) == b"done" and http.recv(1) == b"", "dechunked HTTP integrity/close")
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean shutdown")
                 trace = (root / "splice.log").read_text()
                 if not fallback:
                     check_http_reads(trace, http_client_port, http_origin_port)

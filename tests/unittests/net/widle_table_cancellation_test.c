@@ -1,18 +1,11 @@
 /*
  * Covers: widle table cancellation; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: caseAcceptedCancellationRestoresForOwnerDrain,
  * caseImmediateForeignRefusalRestoresForOwnerDrain, caseDetachedPendingItemsAreFreedWithoutCallback,
  * caseStagingGrowthDeliversEveryItem, casePendingDeliveryRetainsHeapRestorationCapacity,
  * caseOwnerDrainDetachesPendingMessageItem, caseOtherOwnerDrainPreservesCancellationRestoration,
  * caseOtherOwnerDrainPreservesRefreshedDelivery; the driver lists the remaining cases
- * Checks: Assertion labels include: worker-message cleanup invoked a worker-affine idle callback; accepted
- * cancellation did not restore the attached idle item; owner drain did not invoke the restored item on
- * its target worker exactly once; foreign refusal invoked the target-worker callback inline
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.widle_table_cancellation_unit
  */
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"

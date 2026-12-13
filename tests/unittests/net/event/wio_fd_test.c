@@ -1,15 +1,8 @@
 /*
- * Covers: wio fd; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
+ * Covers: wio fd.
  * Cases: testOwnedDescriptor, testNoClose, testFileDescriptor, testPrimaryDescriptorZero,
  * testCloseCallback, testPendingDescriptorReuse, testPendingDetachRejected, testPipeDescriptorZero; the
  * driver lists the remaining cases
- * Checks: Assertion labels include: descriptor survived the final release; pool lost explicit splice
- * setting, including on unsupported builds; new WIO did not adopt its descriptor; pipe failure did not
- * propagate
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.wio_fd_no_splice_unit; waterwall.wio_fd_unit
  * Organization: Descriptor ownership, adaptive TCP receive tiers, private splice pipes, queue charges
  * and read/write mode changes share one event-loop fixture and the same syscall substitutions; each

@@ -6,13 +6,7 @@
  * ordering, injected encryption-failure cleanup and ordinary close-notify. Run these when updating
  * BoringSSL or its local output-buffer patch; the upgrade checklist is in [`tunnels/TlsClient/my
  * notes.txt`](../../../../tunnels/TlsClient/my%20notes.txt).
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseOutputReservation, caseOwnedBuffers, checkTailAppendBoundaries, caseBoundsAndReset, caseTlsRoundtrip
- * Checks: Assertion labels include: new record body is aligned; reservation does not publish bytes; commit
- * transfers the encryption destination with onward padding; new cancelable reservation
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tlsclient_buffer_bio_unit; waterwall.tlsserver_buffer_bio_unit
  */
 #include "TlsBufferBio/buffer_bio.h"

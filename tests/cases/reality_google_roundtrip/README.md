@@ -1,9 +1,6 @@
 # Reality google roundtrip
 
-
-Exercises the reality google roundtrip scenario with the topology in this directory.
-
-Configured nodes and onward edges (`next`; listeners/connectors form the OS transport boundaries):
+## Topology
 
 - `tester-client`: `TesterClient` → `reality-client`
 - `reality-client`: `RealityClient` → `tcp-connector`
@@ -13,19 +10,15 @@ Configured nodes and onward edges (`next`; listeners/connectors form the OS tran
 - `google-visitor`: `TcpConnector` (terminal or independently bound endpoint)
 - `tester-server`: `TesterServer` (terminal or independently bound endpoint)
 
-Scenario choices: `tester-client.allow-early-response=true`, `reality-client.sni="google.com"`, `tester-server.streaming-response=true`. These values define the workload/edge case and are not tuning advice.
+## Settings
 
-CTest selections and overrides:
+`tester-client.allow-early-response=true`, `reality-client.sni="google.com"`, `tester-server.streaming-response=true`.
 
-- `waterwall.reality_google_roundtrip` — default runner settings.
+## [Tester roundtrip](../../README.md#runner-verdicts)
 
-Prerequisites: The external lane and the configured external endpoint/credentials; endpoint availability is part of execution, not a loopback guarantee.
+- `waterwall.reality_google_roundtrip`
 
-Success: TesterClient must report that all worker lines completed successfully before the deadline. After that marker, the roundtrip runner accepts exit 0 or its expected SIGTERM status 143; early exit, a missing marker or another status fails.
+This live-network case runs in the external lane. Select the `live_network` input for a manual CI run. Endpoint availability affects the result.
 
-Discover properties with `ctest --preset linux -N -V -R '^waterwall\.reality_google_roundtrip$'`. Execute through the [lane wrapper](../../run_test_lane.sh) using the registered lane; privileged/external and speed cases keep their own prerequisites/serialization.
-
-Generated core settings, logs and mutable inputs belong to the private run directory. Failures/skips retain initialized artifacts; `WATERWALL_TEST_KEEP_RUN_DIR=1` also retains success. See the [test workflow](../../README.md).
-
-Contract exercised: Verifies `TesterClient -> RealityClient -> TcpConnector` and `TcpListener -> RealityServer -> TesterServer` across a
+This case verifies `TesterClient -> RealityClient -> TcpConnector` and `TcpListener -> RealityServer -> TesterServer` across a
   real TCP loopback hop while the Reality visitor branch handshakes with `google.com:443`.

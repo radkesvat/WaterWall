@@ -11,11 +11,6 @@
  * testCalendarRetentionAcrossDST, testFileErrorRateLimitAndRecovery,
  * testFullDeviceFlushAndClose, testShortWriteRecovery, testFatalFileErrorFallback,
  * testReturnedBuiltinCallback, testNestedWriteThrough
- * Checks: Assertion labels include: loggerWrite blocked on a log file that does not accept writes;
- * lines reached the file out of order; written plus dropped lines do not add up;
- * a FATAL line returned before it was in the file; a FATAL line waited for the file before the console;
- * a FATAL line was dropped because the queue was full;
- * a line was lost when the writer thread could not start
  * Limits: Linux only (POSIX FIFOs and linker wrappers for thread and clock calls). Does not measure disk throughput or
  * console output. The kStillBlockedMs waits can only make a case miss a regression on a very slow host, never fail a
  * correct build.

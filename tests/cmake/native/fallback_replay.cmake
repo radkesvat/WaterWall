@@ -9,7 +9,6 @@ if(LINUX AND TARGET FallbackReplay)
   target_link_options(fallback_replay_test PRIVATE
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=lineScheduleDelayedTask")
-  add_dependencies(waterwall_unit_tests fallback_replay_test)
   add_waterwall_unit_test(
     waterwall.fallback_replay_unit
     fallback_replay_test

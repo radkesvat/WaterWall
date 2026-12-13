@@ -1,15 +1,8 @@
 /*
  * Covers: httpclient chunked terminator; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes,
  * caseHeaderLimitExcludesDeliveredBody
- * Checks: Assertion labels include: HttpClient destroyed its state at HTTP body end; HttpClient completed a
- * partial trailer block; HttpClient did not forward exactly one body chunk; HttpClient forwarded the
- * wrong body length
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpclient_chunked_terminator_unit
  */
 /*

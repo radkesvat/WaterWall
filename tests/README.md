@@ -1,92 +1,89 @@
 # WaterWall tests
 
-CTest is the test selector. Native component fixtures, deterministic integration
-cases, policy/runner checks, external cases, privileged cases and serial speed
-workloads retain distinct execution requirements. The canonical lane policy,
-build commands and planning timings live in [Developer Guide Part 6](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx).
-
-The production `linux` tree keeps LTO enabled. Native units use the separate
-`linux-unit-tests` tree, with asserted Debug and optimized `NDEBUG` Release.
-Native fixtures can create runtime workers, substitute OS boundaries or fork
-children; they are not all small library-only tests.
-
-| Location | Responsibility |
-| --- | --- |
-| [unittests/](unittests/README.md) | Native sources organized by owning subsystem, immutable fixture inputs, and portable CMake execution entry points. |
-| [support/](support/README.md) | Opt-in C assertions/runtime fixtures, standard-library Python helpers and shell runner mechanics. |
-| [cmake/](cmake/README.md) | Shared registration functions and explicit native/integration family fragments. |
-| `cases/<name>/` | Immutable configurations and optional probes; each directory README owns its purpose, topology, variants, prerequisites and verdict. |
-| `speedtests/<name>/` | Fixed serial transfer workloads; local READMEs describe metrics and interpretation limits. |
-| [benchmarks/](benchmarks/README.md) | Explicitly built diagnostic benchmarks, excluded from ordinary CTest gates. |
-| `fixtures/` | Small runner regression inputs. |
+Start from the [regression policy](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx#regression-policy).
+Identify the failure an affected caller could observe. Reuse an existing check
+or extend the closest fixture. Run all focused cases covering the change,
+its callers and relevant failure paths.
 
 ## Run focused tests
 
-Run all focused tests that exercise the changed behavior, affected callers and
-relevant failure paths. Combine [native fixtures](unittests/README.md) and
-integration cases when the change affects both a component and how nodes work
-together. For example, the following selects the TLS roundtrip when that chain
-is affected.
+Use CTest from the repository root. Discover names with `-N`, then confirm
+the selected cases ran. `--no-tests=error` catches empty selections but
+cannot catch a missing member of a larger group.
+
+**Native fixtures** use a separate no-LTO build. CTest builds each selected
+target. Choose Debug for assertions, Release for optimized or `NDEBUG` behavior,
+and both when they cover distinct risks.
+
+```bash
+cmake --preset linux-unit-tests
+ctest --preset linux-unit-debug -N -R 'http.*chunk'
+ctest --preset linux-unit-debug --output-on-failure --no-tests=error \
+  -R '^waterwall\.(http_chunk_decoder|http(client|server)_chunked_terminator)_unit$'
+```
+
+**Linux integrations** use the production build. Deterministic cases need
+`unshare`, `ip` and private network namespaces with loopback. Keep namespace
+isolation enabled. Use Python without optimization flags or `PYTHONOPTIMIZE`.
 
 ```bash
 cmake --preset linux
 cmake --build --preset linux --config Release --target Waterwall -j8
+bash tests/run_test_lane.sh preflight build/linux Release
+ctest --preset linux -N -V -R '^waterwall\.tls_roundtrip$'
 ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.tls_roundtrip$'
 ```
 
-Use `ctest --preset linux -N -R 'tls'` to discover related cases. Run the
-selected set and stop when it passes and covers the affected paths. Expand locally
-when a specific risk needs additional coverage or the task requests a broader run.
-For lane commands and prerequisites, see [Developer Guide Part 6](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx#testing).
+For direct debugging use the [namespace wrapper](run_in_network_namespace.sh).
+Keep privileged work in disposable private namespaces. The full functional lane
+also needs the pinned peer tools and `WaterwallLoadTest` for forced-load WireGuard
+cases. The unfiltered `linux` preset includes privileged and live-network cases.
+Use [Part 6](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/part6-build-test-review.mdx#whole-production-lanes)
+for prerequisites and lane commands. To discover opt-in speed or stress cases,
+use `ctest --test-dir build/linux -C Release -N -V -L 'speedtest|stress'`.
 
-Linux CI runs the production lanes and complete Debug and Release native suites.
-Source-only policy checks run once per revision in production support. Short
-SpeedTestClient smoke cases run in the functional lane. Speed and stress workloads
-are opt-in through CI's manual `extended_tests` input.
+## Runner verdicts
 
-Choose the existing public runner that matches the verdict:
+| Runner | Required evidence |
+| --- | --- |
+| [Tester roundtrip](run_waterwall_case.sh) | All worker lines report success before the deadline, then exit 0 or the expected SIGTERM status 143. The [shutdown case](cases/shutdown_production_sequence/README.md) requires natural exit 0. |
+| [Expected failure](run_waterwall_expected_failure_case.sh) | The designated exit status and cause. Verify rollback and finalization separately in native fixtures. |
+| [Probe](run_waterwall_probe_case.sh) | The probe completes its exchange, the runtime stays alive until cleanup and exits with an accepted status. [Privileged probes](run_waterwall_privileged_probe_case.sh) also check prerequisites before setup. |
+| [Packet analysis](run_packet_analysis_case.sh) | Exit 0, expected report fields and table values, and no report on stdout. A partial histogram expectation checks only the specified columns. |
+| [SpeedTestClient](run_waterwall_speedtest.sh) | Exit 0 and one successful client summary with the configured stream count, verification mode and positive measured bytes in each enabled direction. Failed streams, validation errors and unexpected loss fail the case. The [UDP socket workload](speedtests/udp_over_tcp_udp_sandwich/README.md) reports loss separately. Throughput is diagnostic. |
 
-- `run_waterwall_case.sh`: built-in Tester roundtrip markers and accepted runtime exit.
-- `run_waterwall_expected_failure_case.sh`: the selected startup/runtime failure diagnostic and enclosing expected-failure verdict.
-- `run_waterwall_probe_case.sh`: an explicit Python/socket exchange and its own byte/order/exit checks.
-- `run_waterwall_privileged_probe_case.sh`: explicit privileged prerequisites before the probe.
-- `run_packet_analysis_case.sh`: the configured packet protocol/loss report.
-- `run_waterwall_speedtest.sh`: complete SpeedTestClient report and successful runtime completion.
+Short SpeedTestClient smoke checks run in the functional lane. Serial speed
+workloads and sustained stress probes are opt-in. The [CI guide](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/validation/test-infrastructure.mdx#ci-coverage)
+explains required jobs, manual selections and test reports.
 
-Use the namespace harness for deterministic cases, including direct debugging:
+## Troubleshooting
 
-```bash
-bash tests/run_in_network_namespace.sh \
-  bash tests/run_waterwall_case.sh \
-  "$PWD/build/linux/Release/Waterwall" "$PWD/tests/cases/tls_roundtrip" 60
-```
+- **Missing case** — Check the preset, build configuration, feature flags and
+  labels. A skip leaves the path unverified. For a cold native dependency,
+  prebuild the named target in the same tree. Keep manual builds out of a
+  tree while its test runner holds the lock.
+- **Failed run** — Inspect the printed directory. Native build and child
+  output are separate under `<build>/test-runs/<configuration>/<test-name>/`.
+  Shell cases copy inputs under `TMPDIR`. Keep source fixtures immutable.
+  Failures, timeouts, interruptions and initialized skips retain artifacts.
+  Success removes them by default, including accepted expected failures.
+  Set `WATERWALL_TEST_KEEP_RUN_DIR=1` to keep successes. Only
+  [clean generated outputs](cleanup_generated_outputs.sh) in idle trees.
+- **Unexpected process exit** — Use verbose CTest with
+  `WATERWALL_TEST_SHOW_STDOUT_ON_SUCCESS=1` for captured successful stdout.
+  The ordinary Tester runner allows 0.5 seconds for natural exit after
+  success. Override with `WATERWALL_TEST_SUCCESS_EXIT_GRACE_SECONDS=5`
+  for debugging.
 
-The roundtrip runner copies inputs privately, writes core settings, watches the
-existing tester marker, allows natural exit, then shuts down/reaps its child.
-Early exits, crashes, unexpected post-success status and deadlines fail. Its
-natural-exit grace defaults to 0.5 seconds;
-`WATERWALL_TEST_SUCCESS_EXIT_GRACE_SECONDS=5` is an explicit debugging override.
-`WATERWALL_TEST_SHOW_STDOUT_ON_SUCCESS=1` (also accepted through the existing
-runner aliases) prints captured successful stdout; use verbose CTest to see it.
+## Find or extend a fixture
 
-Native runs print their directory beneath
-`<build>/test-runs/<configuration>/<test-name>/<invocation>/` before building.
-Build and child output are separate. Cooperative build/run locking is per tree;
-focused CTest still auto-builds a missing or stale native target. Manual builds
-outside that coordination require an idle tree. Integration runs copy only the
-needed case/inputs beneath `TMPDIR`; shared source inputs stay immutable.
-Failures, interruptions, timeouts and initialized skips retain artifacts.
-Successful enclosing tests remove them unless `WATERWALL_TEST_KEEP_RUN_DIR=1`;
-an accepted expected failure is successful. Clean only idle generated outputs
-with [cleanup_generated_outputs.sh](cleanup_generated_outputs.sh).
-
-To add a test, choose the nearest actual contract fixture, then verify its
-ownership and oracle instead of copying a pattern blindly. Keep topology,
-stimulus, expectations and teardown visible. Put a short description beside the
-entry point and a README beside each runnable case/workload. Register it in the
-owning explicit [CMake fragment](cmake/README.md), preserving the appropriate
-namespace, prerequisites, labels, locks, timeout and feature variants. Add
-`workers.txt` only for a deliberate non-default worker count and explain it
-locally. `allow-early-response=true` and `streaming-response=true` are useful
-when the scenario must exercise bidirectional overlap. Keep JSON configuration
-valid and documentation outside JSON. Run the new registration by its CTest name.
+- [Native sources](unittests/README.md) map component and runtime checks to
+  their owners. [Shared support](support/README.md) supplies opt-in C fixtures,
+  Python helpers and shell mechanics.
+- Look under `cases/<name>/` or `speedtests/<name>/` for topology, stimulus,
+  verdict and unusual requirements. Keep JSON valid. Put a deliberate worker
+  override in `workers.txt` and explain it alongside the case. Record why settings
+  such as `allow-early-response` or `streaming-response` matter to the workload.
+- Use the owning [CMake fragment](cmake/README.md) to register a case explicitly.
+  Keep runner regression inputs under `fixtures/`. [Diagnostic benchmarks](benchmarks/README.md)
+  have separate targets and are excluded from ordinary CTest gates.

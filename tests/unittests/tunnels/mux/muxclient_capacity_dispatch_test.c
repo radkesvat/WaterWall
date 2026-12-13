@@ -1,15 +1,10 @@
 /*
  * Covers: MuxClient capacity dispatch, embedded worker state, monotonic rotation,
  * worker/instance isolation, and idle-table parent health.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseCounterParentRetiresOnlyOnNextSelection, caseTimerParentRetiresOnlyOnNextSelection,
  * caseHardCapIndependentOfMode, caseFixedParentsBalanceRejectAndReuse,
  * caseServerCloseTargetsOnlyIndexedChild, caseProductionHashDispatchAtScale, caseShutdownInventory,
  * caseInitClosesInventoriedParent; the driver lists the remaining cases
- * Checks: Assertion labels include: MuxClient teardown retained borrowed-child state; counter capacity
- * split children before exhaustion; counter parent retired before another selection was needed;
- * counter-exhausted parent was not retired on the next selection
  * Limits: Worker identities are simulated on one OS thread. Platform/feature
  * branches remain conditional; these fixtures establish no throughput behavior.
  * CTest: waterwall.muxclient_capacity_dispatch_unit

@@ -4,8 +4,6 @@
  * tracking. Cases: Scheduled reset, pending reset kept, self-rearm, self-reset then delete, other pending
  * different/same priority, multiple pending resets kept/cancelled, finite repetition, repeating self-rearm, infinite
  * repetition, owner-slot cancellation, allocation during cancellation, and shutdown/quiescence routes.
- * Checks: Assertion labels include: timer installation failed; timer lost pool provenance; reset must keep pending;
- * replacement timer must not reuse pending timer storage; quiescence recycled timers before owner drain.
  * Limits: Component fixtures do not establish
  * host-network or application-throughput behavior. CTest: waterwall.timer_reset_lifetime_unit
  */

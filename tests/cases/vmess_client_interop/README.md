@@ -18,7 +18,7 @@ Provision the reference before entering private namespaces:
 
 ```sh
 cmake --build --preset linux --target waterwall_vmess_reference
-ctest --preset linux -R '^waterwall\.vmess_client_' --output-on-failure
+ctest --preset linux -R '^waterwall\.vmess_client_' --output-on-failure --no-tests=error
 ```
 
 The reference setup reuses `tests/provision_vmess_reference.py`, with no network

@@ -68,24 +68,21 @@ set_target_properties(buffer_budget_test PROPERTIES DISABLE_PRECOMPILE_HEADERS O
 _waterwall_register_portable_contract(waterwall.buffer_budget_unit buffer_budget_test "unit;buffer;portable")
 
 waterwall_add_native_executable(atomic_u32_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/base/atomic_u32_test.c")
-target_link_libraries(atomic_u32_test PRIVATE ww ww_test_support)
+target_link_libraries(atomic_u32_test PRIVATE ww)
 set_target_properties(atomic_u32_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
 _waterwall_register_portable_contract(waterwall.atomic_u32_unit atomic_u32_test "unit;atomic;portable")
 
 waterwall_add_native_executable(timer_pool_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/net/timer_pool_test.c")
-  target_link_libraries(timer_pool_test PRIVATE ww_test_support)
 target_link_libraries(timer_pool_test PRIVATE ww)
 set_target_properties(timer_pool_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
 _waterwall_register_portable_contract(waterwall.timer_pool_unit timer_pool_test "unit;timer;pool;lifetime;portable")
 
 waterwall_add_native_executable(timer_reset_lifetime_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/net/event/timer_reset_lifetime_test.c")
-  target_link_libraries(timer_reset_lifetime_test PRIVATE ww_test_support)
 target_link_libraries(timer_reset_lifetime_test PRIVATE ww)
 set_target_properties(timer_reset_lifetime_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
 _waterwall_register_portable_contract(waterwall.timer_reset_lifetime_unit timer_reset_lifetime_test "unit;timer;event;lifetime;shutdown;portable")
 
 waterwall_add_native_executable(wloop_clock_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/net/event/wloop_clock_test.c")
-  target_link_libraries(wloop_clock_test PRIVATE ww_test_support)
 target_link_libraries(wloop_clock_test PRIVATE ww)
 set_target_properties(wloop_clock_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -98,7 +95,7 @@ _waterwall_register_portable_contract(waterwall.wloop_clock_unit wloop_clock_tes
 if(WIN32)
   waterwall_add_native_executable(atomic_u32_fallback_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/base/atomic_u32_test.c")
   target_compile_definitions(atomic_u32_fallback_test PRIVATE WW_HAVE_C11_ATOMICS=0)
-  target_link_libraries(atomic_u32_fallback_test PRIVATE ww ww_test_support)
+  target_link_libraries(atomic_u32_fallback_test PRIVATE ww)
   set_target_properties(atomic_u32_fallback_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
   _waterwall_register_portable_contract(
     waterwall.atomic_u32_fallback_unit atomic_u32_fallback_test "unit;atomic;windows")
@@ -137,7 +134,6 @@ if(TARGET HttpProxyServer AND NOT TARGET http_proxy_server_parser_test)
 endif()
 
 waterwall_add_native_executable(idle_table_contract_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/net/idle_table_contract_test.c")
-  target_link_libraries(idle_table_contract_test PRIVATE ww_test_support)
 target_link_libraries(idle_table_contract_test PRIVATE ww)
 _waterwall_register_portable_contract(
   waterwall.idle_table_contract_unit
@@ -146,7 +142,6 @@ _waterwall_register_portable_contract(
 )
 
 waterwall_add_native_executable(system_memory_snapshot_test SUPPORT EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/base/system_memory_snapshot_test.c")
-  target_link_libraries(system_memory_snapshot_test PRIVATE ww_test_support)
 target_link_libraries(system_memory_snapshot_test PRIVATE ww)
 _waterwall_register_portable_contract(
   waterwall.system_memory_snapshot_unit

@@ -1,17 +1,11 @@
 /*
  * Covers: ipmanipulator overlap hold; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testCompleteClientHelloPassesThroughImmediately,
  * testNonTlsFirstPayloadPassesThroughImmediately, testFragmentedClientHelloHoldAndCancellation,
  * testCrossWorkerCompletionFailsOpenOnOwnerWorkers, testHoldTimeoutForwardsSegmentUnchanged,
  * testDeadLineTimeoutRecycles, testStaleGenerationTimerIsIgnored, testDownstreamRstReleasesHeldSegment;
  * the driver lists the remaining cases
- * Checks: Assertion labels include: timed-message capture overflow; upstream packet capture overflow;
- * captured packet is too large; upstream packet was emitted on a non-owner worker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_overlap_hold_unit
  */
 #include "IpManipulator/structure.h"

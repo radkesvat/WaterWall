@@ -33,6 +33,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.run_directory import RunDirectory
@@ -183,12 +184,13 @@ def run(binary, mode, enabled):
                     with client, backend.accept()[0] as conn:
                         conn.settimeout(3)
                         client.settimeout(3)
-                        assert exact(conn, 5) == keepalive_frame(b"", 2), "missing watchdog ping"
-                        assert conn.recv(1) == b"", "missing pong did not close peer or emitted another ping"
-                        assert client.recv(1) == b"", "watchdog did not close application connection"
+                        require(exact(conn, 5) == keepalive_frame(b"", 2), "missing watchdog ping")
+                        require(conn.recv(1) == b"", "missing pong did not close peer or emitted another ping")
+                        require(client.recv(1) == b"", "watchdog did not close application connection")
                     process.send_signal(signal.SIGTERM)
-                    assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean watchdog shutdown"
-                    assert "KeepAliveClient: pong timed out" in (root / "stdout.log").read_text(), "missing timeout verdict"
+                    require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean watchdog shutdown")
+                    require("KeepAliveClient: pong timed out" in (root / "stdout.log").read_text(),
+                            "missing timeout verdict")
                     return
 
                 def peer():
@@ -196,20 +198,20 @@ def run(binary, mode, enabled):
                         conn.settimeout(15)
                         read = keepalive_exact if external_client else exact
                         if softiplimiter:
-                            assert exact(conn, len(prefix)) == prefix, "identity wire prefix changed"
-                        assert read(conn, len(early)) == early, "early upload changed"
+                            require(exact(conn, len(prefix)) == prefix, "identity wire prefix changed")
+                        require(read(conn, len(early)) == early, "early upload changed")
                         conn.sendall(keepalive_frame(early[::-1]) if external_client else early[::-1])
-                        assert read(conn, len(data)) == data, "framed upload changed"
+                        require(read(conn, len(data)) == data, "framed upload changed")
                         conn.sendall(keepalive_frames(data[::-1]) if external_client else data[::-1])
                         if watchdog:
                             for _ in range(3):
-                                assert exact(conn, 5) == keepalive_frame(b"", 2), "invalid watchdog ping"
+                                require(exact(conn, 5) == keepalive_frame(b"", 2), "invalid watchdog ping")
                                 conn.sendall(keepalive_frame(b"", 3))
                             conn.sendall(keepalive_frame(b"watchdog replies received"))
                         if external_client:
                             keepalive_eof(conn)
                         else:
-                            assert conn.recv(1) == b"", "unexpected trailing application bytes"
+                            require(conn.recv(1) == b"", "unexpected trailing application bytes")
 
                 with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                     client.settimeout(15)
@@ -218,15 +220,15 @@ def run(binary, mode, enabled):
                         client.sendall(prefix[:1])
                     client.sendall(keepalive_frame(early) if external_server else prefix[1:] + early)
                     read = keepalive_exact if external_server else exact
-                    assert read(client, len(early)) == early[::-1], "early download changed"
+                    require(read(client, len(early)) == early[::-1], "early download changed")
                     client.sendall(keepalive_frames(data) if external_server else data)
-                    assert read(client, len(data)) == data[::-1], "framed download changed"
+                    require(read(client, len(data)) == data[::-1], "framed download changed")
                     if watchdog:
-                        assert exact(client, 25) == b"watchdog replies received", "timely pong stopped watchdog pings"
+                        require(exact(client, 25) == b"watchdog replies received", "timely pong stopped watchdog pings")
                     client.shutdown(socket.SHUT_RDWR)
                     future.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean framed shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean framed shutdown")
                 calls = list(successful_calls((root / "splice.log").read_text()))
                 outputs = set()
                 for call in calls:

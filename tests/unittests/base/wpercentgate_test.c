@@ -1,13 +1,7 @@
 /*
- * Covers: wpercentgate; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: wpercentgate.
  * Cases: caseBoundaryPercentages, caseSeededDeterminismAndIndependence, caseKnownSequence,
  * caseRandomLikeRunsAndLongTermRate
- * Checks: Assertion labels include: zero-percent gate selected an event; hundred-percent gate rejected an
- * event; zero-percent gate advanced its stream; hundred-percent gate advanced its stream
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.percent_gate_unit
  */
 #include "wpercentgate.h"

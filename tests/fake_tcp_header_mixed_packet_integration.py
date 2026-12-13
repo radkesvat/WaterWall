@@ -24,7 +24,8 @@ sys.dont_write_bytecode = True
 from fake_tcp_header_raw_integration import (ENCRYPTION_OVERHEAD, ENCRYPTION_PASSWORD, FAKE_OPTIONS, NATIVE_MTU,
                                              check_sequence_ranges, checksum,
                                              flow_index, native_packet, receive_exact)
-from wwtest.linux_commands import command, iptables
+from wwtest import require
+from wwtest.linux_commands import command, iptables, require_private_network
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
 
@@ -105,9 +106,7 @@ def receive_raw(sock, protocol, source, destination):
 
 
 def run(binary, directory, encrypted=False):
-    parent_netns = os.environ.get("WATERWALL_TEST_PARENT_NETNS")
-    assert parent_netns and os.readlink("/proc/self/ns/net") != parent_netns, \
-        "mixed packet test requires the private network namespace wrapper"
+    require_private_network()
     with contextlib.ExitStack() as stack:
         for address in CARRIER:
             command("ip", "address", "add", address + "/32", "dev", "lo")
@@ -187,7 +186,7 @@ def run(binary, directory, encrypted=False):
                 assert carrier[:fake_length] == expected_fake, "encryption changed the visible fake TCP template"
                 ranges = sequence_ranges.setdefault((source, client_port), {})
                 entry = (len(body), packet)
-                assert ranges.setdefault(sequence, entry) == entry, "encrypted packets reused a sequence range"
+                require(ranges.setdefault(sequence, entry) == entry, "encrypted packets reused a sequence range")
                 assert b"opaque-request-" not in body and b"opaque-reply-" not in body, "native payload was not encrypted"
                 encrypted_packets[source].add(packet)
                 return
@@ -209,7 +208,7 @@ def run(binary, directory, encrypted=False):
             assert carrier[:fake_length] == expected_fake, "configured fake TCP header did not reach wire"
             ranges = sequence_ranges.setdefault((source, client_port), {})
             entry = (1 + len(native), packet)
-            assert ranges.setdefault(sequence, entry) == entry, "different packets reused a fake sequence range"
+            require(ranges.setdefault(sequence, entry) == entry, "different packets reused a fake sequence range")
             if protocol in (6, 17):
                 assert len(native) >= (20 if protocol == 6 else 8), "truncated native transport header"
                 length = len(native) if protocol == 6 else struct.unpack_from("!H", native, 4)[0]
@@ -228,13 +227,14 @@ def run(binary, directory, encrypted=False):
                     sequence = struct.unpack_from("!I", native, 4)[0]
                     if flags & 2:
                         origin = (sequence + 1) & 0xFFFFFFFF
-                        assert tcp_origins.setdefault(source, origin) == origin, "native TCP SYN changed"
+                        require(tcp_origins.setdefault(source, origin) == origin, "native TCP SYN changed")
                     payload = native[header_length:]
                     if payload:
                         assert source in tcp_origins, "native TCP data preceded its handshake"
                         offset = (sequence - tcp_origins[source]) & 0xFFFFFFFF
                         segments = tcp_segments.setdefault(source, {})
-                        assert segments.setdefault(offset, payload) == payload, "native retransmission changed payload"
+                        require(segments.setdefault(offset, payload) == payload,
+                                "native retransmission changed payload")
                     seen[(source, protocol)].add(native)
             elif protocol == 1:
                 assert len(native) >= 8 and checksum(native) == 0, "bad native ICMP checksum"
@@ -278,28 +278,29 @@ def run(binary, directory, encrypted=False):
             echo = bytearray(struct.pack("!BBHHH", 8, 0, 0, 0x4F57, sequence) + payload)
             struct.pack_into("!H", echo, 2, checksum(echo))
             icmp_client.sendto(echo, (CLIENT[1], 0))
-            assert receive_raw(icmp_server, 1, SERVER[1], SERVER[0]) == echo, "server ICMP bytes changed"
+            require(receive_raw(icmp_server, 1, SERVER[1], SERVER[0]) == echo, "server ICMP bytes changed")
             echo_reply = bytearray(echo)
             echo_reply[0] = 0
             echo_reply[2:4] = bytes(2)
             struct.pack_into("!H", echo_reply, 2, checksum(echo_reply))
-            assert receive_raw(icmp_client, 1, CLIENT[1], CLIENT[0]) == echo_reply, "client ICMP reply changed"
+            require(receive_raw(icmp_client, 1, CLIENT[1], CLIENT[0]) == echo_reply, "client ICMP reply changed")
             expected[1][0].add(payload)
             expected[1][1].add(payload)
 
             opaque = b"\x00\xff\x45\x00opaque-request-" + payload
             opaque_reply = b"\xff\x00opaque-reply-" + reply
             opaque_client.sendto(opaque, (CLIENT[1], 0))
-            assert receive_raw(opaque_server, 253, SERVER[1], SERVER[0]) == opaque, "server opaque bytes changed"
+            require(receive_raw(opaque_server, 253, SERVER[1], SERVER[0]) == opaque, "server opaque bytes changed")
             opaque_server.sendto(opaque_reply, (SERVER[1], 0))
-            assert receive_raw(opaque_client, 253, CLIENT[1], CLIENT[0]) == opaque_reply, "client opaque bytes changed"
+            require(receive_raw(opaque_client, 253, CLIENT[1], CLIENT[0]) == opaque_reply,
+                    "client opaque bytes changed")
             expected[253][0].add(opaque)
             expected[253][1].add(opaque_reply)
 
             tcp_client.sendall(payload)
-            assert receive_exact(accepted, len(payload)) == payload, "server TCP bytes changed"
+            require(receive_exact(accepted, len(payload)) == payload, "server TCP bytes changed")
             accepted.sendall(reply)
-            assert receive_exact(tcp_client, len(reply)) == reply, "client TCP bytes changed"
+            require(receive_exact(tcp_client, len(reply)) == reply, "client TCP bytes changed")
             streams[0].extend(payload)
             streams[1].extend(reply)
             drain()
@@ -331,12 +332,12 @@ def run(binary, directory, encrypted=False):
 
         for process in reversed(processes):
             process.terminate()
-            assert process.wait(timeout=15) in (0, 143), "mixed peer failed orderly shutdown"
-        assert not set(TUN_NAMES) & {item["ifname"] for item in json.loads(command("ip", "-j", "link", "show"))}, \
-            "TUN interface survived peer shutdown"
-        assert "WWCAP" not in iptables("-S", "INPUT"), "capture rules survived shutdown"
-        assert "WWCAP" not in iptables("-t", "raw", "-S"), "capture rules or private chains survived shutdown"
-        assert "WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT")
+            require(process.wait(timeout=15) in (0, 143), "mixed peer failed orderly shutdown")
+        require(not set(TUN_NAMES) & {item["ifname"] for item in json.loads(command("ip", "-j", "link", "show"))},
+                "TUN interface survived peer shutdown")
+        require("WWCAP" not in iptables("-S", "INPUT"), "capture rules survived shutdown")
+        require("WWCAP" not in iptables("-t", "raw", "-S"), "capture rules or private chains survived shutdown")
+        require("WWRAW_NOTRACK" not in iptables("-t", "raw", "-S", "OUTPUT"))
 
 
 def main():

@@ -1,16 +1,8 @@
 /*
- * Covers: line task scheduling; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: line task scheduling.
  * Cases: testShutdownContext, testSuccessfulSubmissions, testSynchronousRefusals,
  * testLineDeathNullAndBufferedSettlement, testQuiescenceSettlement, testTeardownSettlement,
  * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction
- * Checks: Assertion labels include: owner-pool buffer was not available for pointer-identical
- * reacquisition; line-task callback received no probe tunnel; line task ran outside its owner worker;
- * task did not execute exactly once
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.line_task_scheduling_unit
  */
 /* Focused contract coverage for the four canonical line-task schedulers. */

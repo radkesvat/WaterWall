@@ -63,6 +63,12 @@ function(ww_native_run_dump prefix)
 endfunction()
 
 function(ww_native_run_build target)
+  # The Linux CI unit job has just built its entire aggregate. Scope the
+  # exemption to that immutable tree for this invocation only. A developer
+  # run or a nested runner fixture still checks freshness under the lock.
+  if(WW_RUN_BUILD_DIR STREQUAL "$ENV{WATERWALL_CI_PREBUILT_DIR}")
+    return()
+  endif()
   set(build_args --build "${WW_RUN_BUILD_DIR}" --target "${target}")
   if(NOT WW_RUN_CONFIG STREQUAL "")
     list(APPEND build_args --config "${WW_RUN_CONFIG}")

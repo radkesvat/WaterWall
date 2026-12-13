@@ -1,15 +1,7 @@
 /*
- * Covers: httpclient split id; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: httpclient split id.
  * Cases: caseGenerateIdUsesTwoFastRand64Values,
  * caseGenerateIdRejectsInvalidBuffersWithoutAdvancingRandomState
- * Checks: Assertion labels include: split-ID generation failed; split ID was not built from two consecutive
- * fastRand64 values; split-ID generation did not consume exactly two fastRand64 values (16 bytes); split
- * ID length was not exactly 32 hexadecimal characters
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpclient_split_id_unit
  */
 /* Unit tests for HttpClient HTTP/1.1 split pairing-ID generation. */

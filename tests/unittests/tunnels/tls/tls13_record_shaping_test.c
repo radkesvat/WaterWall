@@ -1,15 +1,7 @@
 /*
- * Covers: tls13 record shaping; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: tls13 record shaping.
  * Cases: testAbsentAndNormalization, testDeterministicBoundariesAndScope, testInvalidConfigurations,
  * testOutputFramingAndDeadlines, testOutputStorage, testOutputMetadataMismatch
- * Checks: Assertion labels include: test JSON did not parse as an object; invalid shaping configuration was
- * accepted; invalid shaping configuration returned no diagnostic; absent shaping setting was not
- * disabled
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tls13_record_shaping_unit
  */
 #include "TlsRecordShapingCommon/record_shaping.h"

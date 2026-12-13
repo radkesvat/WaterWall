@@ -18,10 +18,6 @@
  * testServerProgressiveVisitorPrefixForwarding, testServerPendingPrefixFlushesBeforeFinish,
  * testServerPendingFinishReentryAndOwnership, testServerSensitiveModesDoNotFlushPendingBytes,
  * testServerFastRandomIsIndependentOfOsProvider; the driver lists the remaining cases
- * Checks: Assertion labels include: server lifecycle event overflow; server final alert has the wrong TLS
- * shape; server delivered the wrong application payload; server cover capture overflow
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reality_close_lifecycle_unit
  * Organization: The server handshake, authorization and terminal callbacks share one synchronous
  * neighbor/line fixture. The opposite side uses a separate translation unit, preserving its structure

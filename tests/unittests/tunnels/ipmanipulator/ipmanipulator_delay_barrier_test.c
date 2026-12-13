@@ -1,13 +1,7 @@
 /*
  * Covers: ipmanipulator delay barrier; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testKind
- * Checks: Assertion labels include: delay-barrier capture overflow; delay-barrier packet became empty;
- * delay-barrier flow entry disappeared; delay-barrier entry was missing before removal
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_delay_barrier_unit
  */
 #include "IpManipulator/structure.h"

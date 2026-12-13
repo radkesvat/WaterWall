@@ -31,7 +31,8 @@ starting inner traffic so the initial carrier and handshake can become ready.
 CTest registrations:
 
 - `waterwall.wireguard_tcpcarrier_packet_roundtrip`: ordinary handshake and traffic.
-- `waterwall.wireguard_tcpcarrier_cookie_roundtrip`: the same topology with
+- `waterwall.wireguard_tcpcarrier_cookie_roundtrip` uses the test-only
+  `WaterwallLoadTest` executable with
   `WATERWALL_TEST_FORCE_SYSTEM_LOAD=1`, requiring cookie-challenged handshakes to
   complete over the TCP carrier before any inner roundtrip can succeed.
 

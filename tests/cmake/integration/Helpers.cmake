@@ -8,16 +8,30 @@ function(add_waterwall_case_resource_lock test_name case_name)
     APPEND PROPERTY RESOURCE_LOCK "waterwall_case_${case_name}"
   )
 endfunction()
+
+# Use only for fixtures whose sole shared resource is a loopback port.
+function(add_waterwall_host_port_lock test_name port_group)
+  if(NOT WATERWALL_ENABLE_INTEGRATION_TEST_NETNS)
+    add_waterwall_case_resource_lock(${test_name} ${port_group})
+  endif()
+endfunction()
+
+# Fixtures that change interfaces, routes or firewall rules must always use
+# this helper or manage their own verified private namespaces.
+function(add_waterwall_netns_test test_name)
+  add_test(
+    NAME ${test_name}
+    COMMAND
+      "${BASH_EXECUTABLE}"
+      "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
+      ${ARGN}
+  )
+  add_waterwall_test_labels(${test_name} "network-isolated")
+endfunction()
+
 function(add_waterwall_isolated_test test_name)
   if(WATERWALL_ENABLE_INTEGRATION_TEST_NETNS)
-    add_test(
-      NAME ${test_name}
-      COMMAND
-        "${BASH_EXECUTABLE}"
-        "${WATERWALL_TEST_SOURCE_ROOT}/run_in_network_namespace.sh"
-        ${ARGN}
-    )
-    add_waterwall_test_labels(${test_name} "network-isolated")
+    add_waterwall_netns_test(${test_name} ${ARGN})
   else()
     add_test(
       NAME ${test_name}
@@ -157,11 +171,13 @@ function(add_waterwall_probe_integration_test test_name case_name timeout_second
     "${PYTHON3_EXECUTABLE}"
   )
 
-  set_tests_properties(
-    ${test_name}
-    PROPERTIES
-      TIMEOUT 120
-  )
+  # Leave time for namespace setup, private copies, bounded termination
+  # and diagnostic capture when the probe reaches its own deadline.
+  math(EXPR outer_timeout "${timeout_seconds} + 15")
+  if(outer_timeout LESS 120)
+    set(outer_timeout 120)
+  endif()
+  set_tests_properties(${test_name} PROPERTIES TIMEOUT ${outer_timeout})
   add_waterwall_test_labels(${test_name} "integration" "tunnels" "probe")
   add_waterwall_case_resource_lock(${test_name} ${case_name})
 endfunction()
@@ -169,7 +185,7 @@ function(add_waterwall_privileged_probe_integration_test test_name case_name tim
   set(case_dir "${WATERWALL_TEST_SOURCE_ROOT}/cases/${case_name}")
 
   if(WATERWALL_ENABLE_PRIVILEGED_INTEGRATION_TESTS)
-    add_waterwall_isolated_test(
+    add_waterwall_netns_test(
       ${test_name}
       "${BASH_EXECUTABLE}"
       "${WATERWALL_TEST_SOURCE_ROOT}/run_waterwall_privileged_probe_case.sh"
@@ -231,6 +247,7 @@ function(add_waterwall_packet_analysis_test test_name case_name)
     "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>"
     "${case_dir}"
     "30"
+    "${PYTHON3_EXECUTABLE}"
   )
 
   set_tests_properties(
@@ -251,6 +268,8 @@ function(add_waterwall_speedtest test_name speedtest_name)
     "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>"
     "${speedtest_dir}"
     "45"
+    "${PYTHON3_EXECUTABLE}"
+    ${ARGN}
   )
 
   set_tests_properties(
@@ -273,6 +292,7 @@ function(add_waterwall_external_speedtest test_name speedtest_name)
       "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>"
       "${speedtest_dir}"
       "45"
+      "${PYTHON3_EXECUTABLE}"
   )
 
   set_tests_properties(

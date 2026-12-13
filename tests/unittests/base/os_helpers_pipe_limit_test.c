@@ -1,12 +1,6 @@
 /*
  * Covers: splice capacity budgets and OS pipe/descriptor limits. Profile and detected-RAM inputs
  * determine the budget; isolated fake sysctl and descriptor boundaries verify how it is applied.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Checks: Assertion labels include: startup did not invoke fake sysctl; startup attempted an incorrect
- * pipe-limit operation or retried; unsupported splice build changed system pipe limits
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.os_helpers_pipe_limit_unit
  */
 #include "loggers/core_logger.h"

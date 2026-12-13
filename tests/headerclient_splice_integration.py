@@ -15,6 +15,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import configure_listener, connect_when_ready
 from wwtest.config import core_config
 from wwtest.sockets import exact as read_exact
@@ -62,20 +63,20 @@ def run(binary, enabled):
                         with listener.accept()[0] as conn:
                             conn.settimeout(15)
                             expected = f"PROXY TCP4 127.0.0.1 192.0.2.2 {source_port} 27941\r\n".encode()
-                            assert receive_exact(conn, len(expected)) == expected, "incorrect PROXY prefix"
-                            assert receive_exact(conn, len(payload)) == payload, "upstream bytes differ"
+                            require(receive_exact(conn, len(expected)) == expected, "incorrect PROXY prefix")
+                            require(receive_exact(conn, len(payload)) == payload, "upstream bytes differ")
                             conn.sendall(response)
                             # Keep the peer open until the client has consumed all response bytes.
-                            assert conn.recv(1) == b"", "unexpected bytes after payload"
+                            require(conn.recv(1) == b"", "unexpected bytes after payload")
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                         result = executor.submit(peer)
                         client.sendall(payload)
-                        assert receive_exact(client, len(response)) == response, "downstream bytes differ"
+                        require(receive_exact(client, len(response)) == response, "downstream bytes differ")
                         client.shutdown(socket.SHUT_RDWR)
                         result.result(timeout=20)
                 process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean WaterWall shutdown"
+                require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean WaterWall shutdown")
 
 
 if __name__ == "__main__":

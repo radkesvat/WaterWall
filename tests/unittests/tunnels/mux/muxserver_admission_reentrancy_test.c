@@ -1,18 +1,11 @@
 /*
  * Covers: muxserver admission reentrancy; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseExactPerParentCapPreservesSiblings, caseAggregateCapAcrossParentsReusesOneReleasedSlot,
  * caseMemoryAdmissionDrivesProductionParser, caseReserveBoundaryAndTwoConditionRecovery,
  * caseInitialProviderStatusUsesImmediateFallback, caseLastValidFreshnessThenFallback,
  * caseFreshAbundantUsesButNeverBypassesHardCeiling, caseRejectionCanDestroyParentReentrantly; the driver
  * lists the remaining cases
- * Checks: Assertion labels include: re-entrant callback destroyed an unknown parent; rejection emitted the
- * wrong byte count; rejection emitted a malformed Close frame; re-entrant rejection reached the wrong
- * previous tunnel
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.muxserver_admission_reentrancy_unit
  */
 #include "MuxServer/structure.h"

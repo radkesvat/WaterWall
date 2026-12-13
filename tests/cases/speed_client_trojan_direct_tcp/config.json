@@ -13,6 +13,7 @@
         "payload-size": 1024,
         "target-megabits-per-sec": 8,
         "verify-payload": true,
+        "json-summary": true,
         "terminate-on-complete": true
       },
       "next": "trojan-client"

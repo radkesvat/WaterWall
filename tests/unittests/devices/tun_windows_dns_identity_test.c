@@ -1,12 +1,6 @@
 /*
  * Covers: tun windows dns identity; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real implementation entry points with the explicit substituted OS/allocation/timer boundary
- * shown below.
- * Checks: Assertion labels include: LUID queried for an unowned adapter; index lookup did not use returned
- * adapter LUID; 192.0.2.1; DNS lost device ownership
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.tun_windows_dns_identity_unit
  */
 /* The production backend resolves DNS targets from the returned adapter handle.

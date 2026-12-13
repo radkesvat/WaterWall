@@ -1,16 +1,10 @@
 /*
  * Covers: capture windows lifetime; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testSuccessfulShutdownOrdering, testShutdownFailurePreservesLiveReaderResources,
  * testShutdownFailureAfterProvenExitCanStillClose, testJoinFailurePreservesHandle,
  * testThreadHandleReleaseFailureStillClosesWinDivert, testCloseFailureRetainsHandleForRetry,
  * testReaderCreationFailureRollback, testPartialStartupAndRepeatedShutdown
- * Checks: Assertion labels include: normal shutdown failed; shutdown occurred before stopping state was
- * published; reader joined before WinDivert shutdown; WinDivert handle closed before reader joined
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.capture_windows_lifetime_unit
  */
 #include "capture_windows_lifetime.h"

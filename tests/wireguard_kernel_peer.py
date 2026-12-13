@@ -17,7 +17,9 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support" / "python"))
+from wwtest import require
 from wwtest.config import core_config
+from wwtest.linux_commands import require_private_network
 from wwtest.process import Process, install_termination_handler
 from wwtest.run_directory import RunDirectory
 from wwtest.sockets import exact
@@ -74,7 +76,7 @@ def tcp(source):
 def echo(sock):
     data = bytes(range(256)) * 16
     sock.sendall(data)
-    assert exact(sock, len(data)) == data, "TCP payload changed"
+    require(exact(sock, len(data)) == data, "TCP payload changed")
 
 
 def admitted(source, runtime, timeout=20):
@@ -113,9 +115,13 @@ def api(operation, body):
 
 def run(args):
     wg = os.environ.get("WATERWALL_WG") or shutil.which("wg")
-    parent = os.environ.get("WATERWALL_TEST_PARENT_NETNS")
-    if not wg or not parent or os.readlink("/proc/self/ns/net") == parent:
-        print("SKIP: requires wg and the private namespace harness")
+    if not wg:
+        print("SKIP: requires wg")
+        return 77
+    try:
+        require_private_network()
+    except RuntimeError as error:
+        print(f"SKIP: {error}")
         return 77
     try:
         command("ip", "link", "add", "wg-test", "type", "wireguard")
@@ -184,7 +190,7 @@ def run(args):
                         udp.connect(("10.90.0.2", UDP))
                         payload = bytes(range(256)) * 4
                         udp.send(payload)
-                        assert udp.recv(65535) == payload, "UDP datagram changed"
+                        require(udp.recv(65535) == payload, "UDP datagram changed")
                     denied("10.90.0.1")
                     time.sleep(2.5)
                     with admitted("10.90.0.1", runtime) as final:
@@ -207,7 +213,7 @@ def run(args):
                         old_udp.settimeout(.4)
                         old_udp.connect(("10.90.0.2", UDP))
                         old_udp.send(b"before-update")
-                        assert old_udp.recv(1024) == b"before-update"
+                        require(old_udp.recv(1024) == b"before-update")
                         # Unchanged installed refreshes must preserve existing flows.
                         for _ in range(5):
                             time.sleep(.25)
@@ -247,7 +253,7 @@ def run(args):
                     print("Live refresh, range retirement and credential reassignment passed", flush=True)
                     runtime.check_running("completed independent WireGuard workload")
                     runtime.send_signal(signal.SIGTERM)
-                    assert runtime.wait(timeout=10) == 143, "orderly shutdown failed"
+                    require(runtime.wait(timeout=10) == 143, "orderly shutdown failed")
             finally:
                 tcp_server.shutdown()
                 udp_server.shutdown()

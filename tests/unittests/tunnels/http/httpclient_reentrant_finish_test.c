@@ -1,18 +1,11 @@
 /*
  * Covers: httpclient reentrant finish; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseFinishDuringFirstFinalChunkStopsRemainingOutput,
  * caseSplitFinishAbsorbsCompanionBackpressure, caseSplitFailureClosesSiblingDuringFinish,
  * caseSplitFinishClosesSiblingDuringFinalPayload, caseSplitUploadFinishKeepsTheResponse,
  * caseSplitPayloadDistinguishesUploadAndDownloadRoles, caseSplitRetiringDownloadRecyclesLateInput,
  * caseSplitUploadFinishDuringDownloadInit
- * Checks: Assertion labels include: HttpClient sent payload after the next direction finished; split upload
- * transport received Finish twice; split download transport received Finish twice; unexpected line
- * reached the split transport finish observer
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.httpclient_reentrant_finish_unit
  */
 /*

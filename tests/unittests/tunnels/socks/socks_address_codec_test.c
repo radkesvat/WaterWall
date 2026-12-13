@@ -1,12 +1,6 @@
 /*
- * Covers: shared SOCKS address codec; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: shared SOCKS address codec.
  * Cases: vector
- * Checks: Assertion labels include: requirement failed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socks_address_codec_unit
  */
 #include "SocksAddress/address_codec.h"

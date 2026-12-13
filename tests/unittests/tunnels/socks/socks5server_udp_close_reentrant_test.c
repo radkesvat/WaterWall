@@ -1,17 +1,10 @@
 /*
  * Covers: socks5server udp close reentrant; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseClientPayloadCloseDrainsCurrentRemoteSafely, caseRemoteInitCanCloseProviderClientSafely,
  * caseProviderCloseAllowsIndependentRemoteFinish, caseMalformedUdpFinishesClientBeforeRemote,
  * caseInactiveAssociationReplyClosesOnlyItsRemote,
  * caseOwnerCloseRejectsNextLineDestruction
- * Checks: Assertion labels include: Socks5Server finished the wrong UDP remote line; Socks5Server delivered
- * the remote response on the wrong client line; Socks5Server destroyed its borrowed UDP client line;
- * provider close received the wrong dynamic endpoint handle
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.socks5server_udp_close_reentrant_unit
  */
 /*

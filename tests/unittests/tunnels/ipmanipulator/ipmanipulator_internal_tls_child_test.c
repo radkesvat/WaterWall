@@ -1,13 +1,6 @@
 /*
  * Covers: ipmanipulator internal tls child; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Assertion labels include: IpManipulator did not create its internal TlsClient; synfin-sni did not
- * retain the private TlsClient tunnel; the private child node and tunnel instance disagree; the private
- * TlsClient does not reference its parent-owned child node
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.ipmanipulator_internal_tls_child_unit
  */
 #include "IpManipulator/interface.h"

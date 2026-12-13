@@ -1,16 +1,9 @@
 /*
  * Covers: reverseclient owner drain; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testConnectingPairDrain, testActivePairDrain, testSpliceActivation, testStartupPause,
  * testActivationBeforeEst, testReentrantInitClose, testFinishBeforeDrainDoesNotDuplicateClose,
  * testCanceledIdleDeliveryPreservesPairForDrain; startup, refill, and stop races
- * Checks: Assertion labels include: ReverseClient replaced the application buffer; ReverseClient changed
- * payload representation; ReverseClient changed application bytes; startup signal replay preserves FIFO
- * and cleanup; activation and repeated Est preserve connection accounting
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.reverseclient_owner_drain_unit
  */
 #include "ReverseClient/structure.h"

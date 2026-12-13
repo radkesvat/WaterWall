@@ -407,6 +407,9 @@
             "name": "options",
             "hidden": true,
             "configuration": "Release",
+            "execution": {
+                "noTestsAction": "error"
+            },
             "output": {
                 "verbosity": "verbose"
             }

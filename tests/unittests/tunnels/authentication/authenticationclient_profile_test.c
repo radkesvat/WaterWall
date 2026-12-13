@@ -1,13 +1,7 @@
 /*
  * Covers: authenticationclient profile; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: testSuccess, testAbsentFields
- * Checks: Assertion labels include: user construction failed; user insertion failed; alice; profile lookup
- * returns complete owned credentials
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.authenticationclient_profile_unit
  */
 #include "AuthenticationClient/structure.h"

@@ -1,15 +1,9 @@
 /*
  * Covers: packetstostream bridge affinity; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseDecodedPacketUsesStreamWorker, caseSameWorkerDecodeIsDirect,
  * caseEveryFlowRemainsOnStreamWorker, caseUnrelatedWorkerAdmissionCannotBlockDecode,
  * caseReentrantStreamLineDeathStopsExtraction
- * Checks: Assertion labels include: the test packet was not hashable; no test flow maps to the requested
- * worker; the test buffer is too small; the outer line must not already be on the flow worker
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packetstostream_bridge_affinity_unit
  */
 /*

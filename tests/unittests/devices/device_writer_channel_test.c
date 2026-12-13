@@ -1,16 +1,8 @@
 /*
- * Covers: device writer channel; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: device writer channel.
  * Cases: testAllSendResultsAndIdempotentClose, testSelectedOldGenerationNeverReachesReopen,
  * testCallPausedBeforeSelectionMayUseReopen, testConcurrentSendersRemainSafeThroughRetire,
  * testRepeatedGenerationsAndDestroyPrecondition
- * Checks: Assertion labels include: an unpublished writer did not report down; an empty writer channel
- * rejected a buffer; a full writer channel did not report ring-full; a selected closed channel did not
- * report channel-closed
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.device_writer_channel_unit
  */
 #include "wwapi.h"

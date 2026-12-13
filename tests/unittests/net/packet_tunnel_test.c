@@ -1,13 +1,6 @@
 /*
- * Covers: packet tunnel; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
+ * Covers: packet tunnel.
  * Cases: testPacketTunnelLifecycleCallbacksPassThrough, testFragmentPolicySettings
- * Checks: Assertion labels include: packet tunnel did not forward upstream Init to next; packet tunnel did
- * not forward upstream Est to next; packet tunnel did not forward upstream Pause to next; packet tunnel
- * did not forward upstream Resume to next
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.packet_tunnel_unit
  */
 #include "wwapi.h"

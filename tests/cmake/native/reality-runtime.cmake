@@ -1,4 +1,3 @@
-# Explicit native registrations; included in dependency order by unittests/CMakeLists.txt.
 if(TARGET RealityServer)
   waterwall_add_native_executable(reality_tls_binding_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/reality/reality_tls_binding_test.c)
   target_include_directories(reality_tls_binding_test PRIVATE
@@ -6,8 +5,6 @@ if(TARGET RealityServer)
     ${CMAKE_SOURCE_DIR}/tunnels/RealityServer/include/RealityServer
   )
   target_link_libraries(reality_tls_binding_test PRIVATE RealityServer RealityCommon ww)
-  add_dependencies(waterwall_unit_tests reality_tls_binding_test)
-
   add_waterwall_unit_test(waterwall.reality_tls_binding_unit reality_tls_binding_test "unit;tunnels;reality;v2;tls-parser")
 endif()
 
@@ -30,8 +27,6 @@ if(TARGET RealityServer AND TARGET TlsClient)
   target_link_libraries(reality_tls_binding_interop_test PRIVATE
     RealityServer RealityCommon TlsClient ww ssl crypto
   )
-  add_dependencies(waterwall_unit_tests reality_tls_binding_interop_test)
-
   add_waterwall_unit_test(
     waterwall.reality_tls_binding_interop_unit
     reality_tls_binding_interop_test
@@ -60,12 +55,9 @@ if(TARGET RealityClient AND TARGET RealityServer AND TARGET TlsClient)
   target_link_libraries(reality_close_lifecycle_test PRIVATE
     RealityClient RealityServer RealityCommon TlsClient TlsRecordShapingCommon ww ssl crypto
   )
-  add_dependencies(waterwall_unit_tests reality_close_lifecycle_test)
-
   add_waterwall_unit_test(
     waterwall.reality_close_lifecycle_unit
     reality_close_lifecycle_test
     "unit;tunnels;reality;v2;lifecycle;reentry"
   )
 endif()
-

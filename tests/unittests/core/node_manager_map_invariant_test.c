@@ -1,15 +1,8 @@
 /*
  * Covers: node manager map invariant; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
  * Cases: testMaximumFitsWithoutGrowth, testExceedMaximumRecordsStartupFailure,
  * testFrozenMapMutationRecordsStartupFailure
- * Checks: Assertion labels include: the config node map did not reserve the logical maximum; the config
- * node map grew while loading an allowed node; the config node map did not retain every allowed node;
- * the config node map did not enter the frozen phase
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.node_manager_map_invariant_unit
  */
 /*

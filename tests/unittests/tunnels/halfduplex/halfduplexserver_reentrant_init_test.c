@@ -1,8 +1,6 @@
 /*
  * Covers: halfduplexserver reentrant init; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
  * Cases: caseFragmentedIntroPairsAndStripsCompletePrefix, caseSecondHalfOfPairIdParticipatesInMatching,
  * caseInvalidAndDuplicateRolesCloseLocally, caseSimultaneousOppositeRolesCannotBothMiss,
  * caseWaitingBoundary, caseSpliceFragments, caseSetupClosureAndRefusal, casePairingOrder; the driver
@@ -11,11 +9,6 @@
  * Early download pressure and nested Init pressure retain the primary application path.
  * Transport close cases cover a paired receiver's route back to the closing upload transform, real
  * queue delivery and refusal, independent peer Finish, and worker-stop settlement.
- * Checks: Assertion labels include: HalfDuplexServer scheduled a NULL transport close; HalfDuplexServer
- * unexpectedly requested cancellation notification; HalfDuplexServer scheduled the wrong transport for
- * closure; the upload transport was not retained across the re-entrant main Init
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.halfduplexserver_no_splice_unit; waterwall.halfduplexserver_reentrant_init_unit
  * Organization: Pair registration, matching and nested Init/Finish use the same registry, transport
  * halves and synchronous callback observers. The barrier race case tests that same pairing state.

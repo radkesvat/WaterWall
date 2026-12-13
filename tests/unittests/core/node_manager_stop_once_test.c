@@ -1,13 +1,6 @@
 /*
- * Covers: node manager stop once; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
+ * Covers: node manager stop once.
  * Cases: verifyTotalCallbackChecker, completeTunnel, addConfig, dropConfig
- * Checks: Assertion labels include: quiesce request lost its lifecycle context; worker quiesce lost its
- * lifecycle context; quiesce wait lost its lifecycle context; worker stop lost its lifecycle context
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
  * CTest: waterwall.node_manager_stop_once_unit
  */
 #include "wwapi.h"

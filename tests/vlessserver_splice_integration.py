@@ -25,6 +25,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR",
                                 str(Path(__file__).resolve().parent / "support" / "python")))
+from wwtest import require
 from wwtest.sockets import connect_when_ready
 from wwtest.config import core_config
 from wwtest.trace import positive_splice_counts
@@ -59,9 +60,9 @@ def shared_bandwidth_tcp(client, backend, header):
         prefix = exact(conn, 1)
         assert prefix == expected[:1], "shared stream changed its first byte"
         first_prefix.set()  # A one-byte grant proves the larger delivery has entered shaping.
-        assert prefix + exact(conn, len(expected) - 1) == expected, "shared stream FIFO changed"
+        require(prefix + exact(conn, len(expected) - 1) == expected, "shared stream FIFO changed")
         conn.sendall(expected[::-1])
-        assert conn.recv(1) == b"", "unexpected shared-stream shutdown bytes"
+        require(conn.recv(1) == b"", "unexpected shared-stream shutdown bytes")
 
     with socket.create_connection(("127.0.0.1", 27961), timeout=5) as second, \
             close_on_error(client), close_on_error(second):
@@ -75,8 +76,8 @@ def shared_bandwidth_tcp(client, backend, header):
                            for conn, data in zip((first_remote, second_remote), payloads)]
                 streams = (client, second)
                 for stream in streams:
-                    assert exact(stream, 2) == b"\x00\x00", "missing shared VLESS response"
-                    assert exact(stream, 12) == b"server-first", "second same-user session was not admitted"
+                    require(exact(stream, 2) == b"\x00\x00", "missing shared VLESS response")
+                    require(exact(stream, 12) == b"server-first", "second same-user session was not admitted")
 
                 with api.connect(27963) as admin, admin.makefile("rb") as reader:
                     sequence = 0
@@ -112,12 +113,12 @@ def shared_bandwidth_tcp(client, backend, header):
                     for stream, data in zip(streams, payloads):
                         stream.sendall(data[:31])
                         stream.sendall(data[31:])
-                    assert first_prefix.wait(5), "queued shared-user input made no initial progress"
+                    require(first_prefix.wait(5), "queued shared-user input made no initial progress")
                     # At 1 byte/s these bodies cannot finish within socket deadlines. This
                     # edit must release retained FIFO data on both already-open sessions.
                     change_rate(0)
                     for stream, data in zip(streams, payloads):
-                        assert exact(stream, len(data)) == data[::-1], "refreshed shared-user reply changed"
+                        require(exact(stream, len(data)) == data[::-1], "refreshed shared-user reply changed")
                 for stream in streams:
                     stream.shutdown(socket.SHUT_RDWR)
                 for result in results:
@@ -214,8 +215,8 @@ def run(binary, mode, enabled, fallback_delay=7):
                             response = (b"HTTP/1.1 200 OK\r\n"
                                         b"Allow: GET, HEAD, POST, PUT, DELETE, OPTIONS, CONNECT\r\n"
                                         b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-                            assert exact(client, len(response)) == response, "local fallback response lost"
-                            assert client.recv(1) == b"", "fallback did not finish after its response"
+                            require(exact(client, len(response)) == response, "local fallback response lost")
+                            require(client.recv(1) == b"", "fallback did not finish after its response")
                         elif udp:
                             client.sendall(header)
                             payloads = [b"", b"a", bytes(range(256)) * 32, b"last", b""]
@@ -225,15 +226,15 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 assert received == data, "UDP request boundary changed"
                                 backend.sendto(data[::-1], origin)
                                 if index == 0:
-                                    assert exact(client, 2) == b"\x00\x00", "missing VLESS response"
-                                assert receive_frame(client) == data[::-1], "UDP reply framing changed"
+                                    require(exact(client, 2) == b"\x00\x00", "missing VLESS response")
+                                require(receive_frame(client) == data[::-1], "UDP reply framing changed")
                             batch = (b"one", b"", b"two", b"")
                             client.sendall(b"".join(frame(data) for data in batch))
                             for expected in batch:
                                 data, origin = backend.recvfrom(9000)
                                 assert data == expected, "fixed destination UDP order changed"
                                 backend.sendto(data, origin)
-                                assert receive_frame(client) == expected
+                                require(receive_frame(client) == expected)
                         elif shared_bandwidth:
                             shared_bandwidth_tcp(client, backend, header)
                         else:
@@ -246,24 +247,28 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 with backend.accept()[0] as conn:
                                     conn.settimeout(15)
                                     if fallback:
-                                        assert exact(conn, len(probe)) == probe, "fallback replay changed inspected bytes"
+                                        require(exact(conn, len(probe)) == probe,
+                                                "fallback replay changed inspected bytes")
                                     conn.sendall(b"server-first")
-                                    assert exact(conn, len(data)) == data, "upstream TCP body changed"
+                                    require(exact(conn, len(data)) == data, "upstream TCP body changed")
                                     conn.sendall(data[::-1])
-                                    assert conn.recv(1) == b"", "unexpected bytes during shutdown"
+                                    require(conn.recv(1) == b"", "unexpected bytes during shutdown")
 
                             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client):
                                 result = executor.submit(peer)
                                 client.sendall(probe if fallback else header)
                                 if not fallback:
-                                    assert exact(client, 2) == b"\x00\x00", "missing VLESS response"
-                                assert exact(client, 12) == b"server-first"
+                                    require(exact(client, 2) == b"\x00\x00", "missing VLESS response")
+                                require(exact(client, 12) == b"server-first")
                                 if database:
                                     with socket.create_connection(("127.0.0.1", 27961), timeout=5) as rejected:
                                         rejected.settimeout(5)
                                         rejected.sendall(header)
-                                        assert rejected.recv(1) == b"", "UserController allowed a second active connection"
-                                    assert "UserController: rejected new connection: connection limit reached" in (root / "stdout.log").read_text(), "rejection did not reach UserController"
+                                        require(rejected.recv(1) == b"",
+                                                "UserController allowed a second active connection")
+                                    require("UserController: rejected new connection: connection limit reached"
+                                            in (root / "stdout.log").read_text(),
+                                            "rejection did not reach UserController")
                                 # Bound fallback delay batches without depending on
                                 # receive-pool geometry or socket segmentation.
                                 if fallback:
@@ -272,14 +277,14 @@ def run(binary, mode, enabled, fallback_delay=7):
                                         time.sleep(0.02)
                                 else:
                                     client.sendall(data)
-                                assert exact(client, len(data)) == data[::-1], "downstream TCP body changed"
+                                require(exact(client, len(data)) == data[::-1], "downstream TCP body changed")
                                 client.shutdown(socket.SHUT_RDWR)
                                 result.result(timeout=20)
                         # UDP keeps the fixed backend line live until the source owner drains them.
                         process.send_signal(signal.SIGTERM)
-                        assert process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean server shutdown"
+                        require(process.wait(timeout=10) == 128 + signal.SIGTERM, "unclean server shutdown")
                         if udp:
-                            assert client.recv(1) == b"", "carrier survived server shutdown"
+                            require(client.recv(1) == b"", "carrier survived server shutdown")
                     trace = (root / "splice.log").read_text()
                     successful = positive_splice_counts(trace)
                     # HttpProxyServer materializes its local OPTIONS input on the splice-capable chain.

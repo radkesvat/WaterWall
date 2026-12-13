@@ -1,26 +1,14 @@
-/*
- * Covers: trojanclient splice; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
- * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testOptionalSettings, testUdpTargetSnapshot, testDomainAddressOwnership, testTcp,
- * testRequestAndPause, testUdp, testSplits, testUdpPause, testMalformed and testLimits.
- * Checks: Assertion labels include: inventory exhaustion; TrojanClient destroyed a borrowed line;
- * Finish reached owner on carrier line; Finish sent on wrong transport
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
- * CTest: waterwall.trojanclient_no_splice_unit; waterwall.trojanclient_splice_unit
- * Organization: Ordinary, prefix and pipe inputs reuse this side's protocol fixture, allocation/queue
- * fault seams and buffer-read/ownership oracle. The opposite side is compiled separately; the no-splice
- * variant runs the same named case list.
+/* The previous mock owns the application. The client borrows it for TCP and owns
+ * a separate carrier for UDP. Count parser reads before the sink inspects delivered bytes.
+ * The no-splice target exercises ordinary fallback without the pipe wrappers.
+ * CTest: waterwall.trojanclient_splice_unit and waterwall.trojanclient_no_splice_unit
  */
 #include "TrojanClient/interface.h"
 #include "internal.h"
-/* Keep the normal ownership ledger while refusing one first-output allocation. */
-#define __wrap_bufferpoolTryGetBestFit trackedTryGetBestFit
-#include "fixtures/failure/tunnel_line_failure_harness.h"
+
+#include "fixtures/protocols/proxy_client_faults.h"
+#include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
-#undef __wrap_bufferpoolTryGetBestFit
 
 static bool     count_domain_allocations;
 static unsigned domain_allocations;
@@ -33,79 +21,7 @@ void           *__wrap_memoryAllocate(size_t size)
     return __real_memoryAllocate(size);
 }
 
-static bool fail_initial_allocation;
-sbuf_t     *__wrap_bufferpoolTryGetBestFit(buffer_pool_t *pool, uint64_t size, uint16_t padding);
-sbuf_t     *__wrap_bufferpoolTryGetBestFit(buffer_pool_t *pool, uint64_t size, uint16_t padding)
-{
-    if (fail_initial_allocation)
-    {
-        fail_initial_allocation = false;
-        return NULL;
-    }
-    return trackedTryGetBestFit(pool, size, padding);
-}
-#include "wloop_internal.h"
-
-static bool refuse_first_payload_reset;
-bool        __real_wtimerReset(wtimer_t *, uint32_t);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
-{
-    return ! refuse_first_payload_reset && __real_wtimerReset(timer, timeout_ms);
-}
-
-#if WW_HAVE_SPLICE
-#include <fcntl.h>
-#include <unistd.h>
-#endif
-
-static bool     fail_queue;
-static bool                         pressure, immediate_pressure;
-static unsigned                     moves, pressure_refusals;
 static test_splice_inventory_hold_t held_pipes;
-static size_t   reads;
-bool            __real_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool            __wrap_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool            __wrap_bufferqueueTryPushBack(buffer_queue_t *q, sbuf_t **n)
-{
-    if (fail_queue)
-    {
-        fail_queue = false;
-        return false;
-    }
-    return __real_bufferqueueTryPushBack(q, n);
-}
-#if WW_HAVE_SPLICE
-ssize_t __real_splice(int, off_t *, int, off_t *, size_t, unsigned);
-ssize_t __wrap_splice(int, off_t *, int, off_t *, size_t, unsigned);
-ssize_t __wrap_splice(int in, off_t *oi, int out, off_t *oo, size_t count, unsigned flags)
-{
-    /* Inject destination-pipe pressure, not refusal by the discard sink. */
-    if ((pressure || immediate_pressure) && fcntl(out, F_GETPIPE_SZ) < 0)
-        return __real_splice(in, oi, out, oo, count, flags);
-    if (immediate_pressure)
-    {
-        ++pressure_refusals;
-        errno = EAGAIN;
-        return -1;
-    }
-    if (pressure && moves++ != 0)
-    {
-        errno = EAGAIN;
-        return -1;
-    }
-    return __real_splice(in, oi, out, oo, pressure ? min(count, (size_t) 17) : count, flags);
-}
-ssize_t __real_read(int, void *, size_t);
-ssize_t __wrap_read(int, void *, size_t);
-ssize_t __wrap_read(int fd, void *out, size_t count)
-{
-    ssize_t n = __real_read(fd, out, count);
-    if (n > 0)
-        reads += (size_t) n;
-    return n;
-}
-#endif
 
 typedef struct fixture_s
 {
@@ -332,13 +248,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *b)
     f.last        = b;
     f.last_splice = sbufIsSplice(b);
     f.headroom    = sbufGetHeadroom(b);
-    f.parser_reads += reads;
-    reads            = 0;
+    f.parser_reads += splice_faults.reads;
+    splice_faults.reads = 0;
     uint8_t *capture = up ? f.up : f.down;
     size_t  *length  = up ? &f.up_len : &f.down_len;
     twfRequire(*length + n <= sizeof(f.up), "fixture capture overflow");
     sbufReadRangeToMemory(b, capture + *length, n);
-    reads = 0; /* Exclude the sink's materialization. */
+    splice_faults.reads = 0; /* Exclude the sink's materialization. */
     *length += n;
     lineReuseBuffer(l, b);
     if (request)
@@ -384,8 +300,7 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
                              unsigned admission, uint32_t timeout_ms)
 {
     memoryZero(&f, sizeof(f));
-    pressure = fail_queue = immediate_pressure = false;
-    reads = moves = pressure_refusals               = 0;
+    memoryZero(&splice_faults, sizeof(splice_faults));
     f.udp                                           = udp;
     twfWorkerEnvSetupWithBufferSizes(&f.env, pool_size, 512, 352, 8192, pool_size);
     if (test_wid != 0)
@@ -925,7 +840,7 @@ static void testFailuresAndClose(void)
         if (udp || false)
         {
             begin(udp, "127.0.0.1", 128, 0, false);
-            fail_queue = true;
+            splice_faults.fail_queue = true;
             tunnelDownStreamPayload(f.t, f.carrier, bytes("x", 1, true, 320));
             twfRequire(! lineIsAlive(f.application), "parser queue refusal left flow alive");
             end();
@@ -986,8 +901,8 @@ static void testFallback(void)
             {
                 if (fault == 1)
                     held_pipes = testSpliceInventoryHoldAvailable(getCurrentWorkerBufferPool());
-                pressure           = fault == 2;
-                immediate_pressure = fault == 3;
+                splice_faults.pressure           = fault == 2;
+                splice_faults.immediate_pressure = fault == 3;
             }
             tunnelDownStreamPayload(f.t, f.carrier, part);
             offset += size;
@@ -1001,9 +916,10 @@ static void testFallback(void)
             twfRequire(held_pipes.count != 0 && ! f.last_splice,
                        "exhausted inventory did not select ordinary fallback");
         if (fault == 2)
-            twfRequire(moves >= 2 && ! f.last_splice, "partial transfer pressure did not select complete fallback");
+            twfRequire(splice_faults.moves >= 2 && ! f.last_splice,
+                       "partial transfer pressure did not select complete fallback");
         if (fault == 3)
-            twfRequire(pressure_refusals != 0 && ! f.last_splice,
+            twfRequire(splice_faults.pressure_refusals != 0 && ! f.last_splice,
                        "immediate pipe pressure did not select ordinary fallback");
 #endif
         end();
