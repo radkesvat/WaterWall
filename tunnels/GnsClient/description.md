@@ -224,9 +224,11 @@ when efficient batching matters more than isolated write latency.
   to one second after native close, within the original close-drain deadline.
   This gives the close notice and answers to late packets time to pass.
   Incoming application bytes are discarded after Finish.
-- `close-drain-timeout-ms` after that Finish the node stops waiting, sends the
-  close notice and closes. It logs a warning with the number of unacknowledged
-  bytes.
+- If delivery remains unconfirmed at `close-drain-timeout-ms`, the node
+  logs a warning and ends the session. Include time for headers, retries
+  and acknowledgements when setting this deadline. At `send-rate=1024`,
+  64 KiB of data alone takes about 64 seconds, longer than the default
+  30-second deadline.
 - When the peer closes, bytes that arrived before the close are delivered first
   and the previous node then receives Finish. Bytes that were still unsent
   locally are discarded; GNS has no half-close.
@@ -251,6 +253,7 @@ when efficient batching matters more than isolated write latency.
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `228`. Set `send-mtu` in the node. |
 | Log line `the send limit refused a payload` | A write exceeded the send budget or message limit, or the previous node offered data after the refusal threshold was crossed. Check write sizes and whether the application producer honors Pause. |
 | Debug log shows `refused_datagrams` at session end | This count appears only if the carrier queue filled. Check worker load and burst size before raising `carrier-queue-limit`. A larger queue can use more memory per connection. |
+| Startup warns about `send-rate` and `close-drain-timeout-ms` | At this rate, even one 64 KiB message takes longer than the configured deadline. Allow enough time to send the expected backlog and receive acknowledgements. WaterWall keeps the configured deadline. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |
 | Debug log line `the peer acknowledged nothing for no-recv-timeout-ms` | The peer's packets arrive, but it confirms none of this side's. Check the direction from this node to the peer. |
 

@@ -91,6 +91,14 @@ bool gnsSettingsParse(gns_settings_t *settings, const cJSON *json, const char *n
              settings->send_hard_limit / 2U);
         settings->send_buffer_limit = settings->send_hard_limit / 2U;
     }
+    /* Warn on an optimistic lower bound. Headers, retransmissions and the final ACK take more time. */
+    if ((uint64_t) settings->send_rate * settings->close_drain_timeout_ms < (uint64_t) kGnsMessageBytesMaximum * 1000U)
+    {
+        LOGW("%s: at send-rate %u a 64 KiB write alone can take longer than close-drain-timeout-ms %u",
+             node_type,
+             settings->send_rate,
+             settings->close_drain_timeout_ms);
+    }
     settings->receive_messages_limit =
         max(settings->receive_buffer_limit / kGnsReceiveMessageBytes, (uint32_t) kGnsReceiveMessagesFloor);
     return true;

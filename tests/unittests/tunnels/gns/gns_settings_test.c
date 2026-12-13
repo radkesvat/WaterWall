@@ -169,6 +169,7 @@ static void testSendBudget(void)
 
 void gnsTestEnableStartupDiagnostics(bool enabled);
 
+static int drain_warnings;
 static int native_warning_level;
 static int native_error_level;
 
@@ -178,6 +179,10 @@ static void captureNativeDiagnostics(int level, const char *message, int length)
     const int used = min(length, (int) sizeof(text) - 1);
     memoryCopy(text, message, (size_t) used);
     text[used] = '\0';
+    if (level == LOG_LEVEL_WARN && strstr(text, "send-rate") != NULL && strstr(text, "close-drain-timeout-ms") != NULL)
+    {
+        ++drain_warnings;
+    }
     if (strstr(text, "native GNS fixture warning") != NULL)
     {
         native_warning_level = level;
@@ -194,6 +199,13 @@ static void testNativeDiagnostics(void)
     const logger_handler saved  = loggerGetHandle(logger);
     loggerSetHandler(logger, captureNativeDiagnostics);
     loggerSetLevel(logger, LOG_LEVEL_WARN);
+    gns_settings_t settings;
+    gnsRequire(parse("{\"send-rate\":1024,\"close-drain-timeout-ms\":64000}", &settings) && drain_warnings == 0,
+               "a 64 KiB write at the deadline caused an unexpected warning");
+    gnsRequire(parse("{\"send-rate\":1024}", &settings) && settings.close_drain_timeout_ms == 30000 &&
+                   drain_warnings == 1,
+               "a short drain deadline was rejected, changed or not reported");
+
     /* The service thread emits both diagnostics at startup. The final release joins it before we read the results. */
     gnsTestEnableStartupDiagnostics(true);
     for (int pass = 0; pass < 2; ++pass)
