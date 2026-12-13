@@ -1,6 +1,6 @@
 /*
- * Covers: restricted config.
- * Cases: testReads
+ * Covers: restricted config and node-file byte boundaries in both input modes.
+ * Cases: testReads, testNodeFileBytes
  * CTest: waterwall.restricted_config_unit
  */
 #include "node_builder/config_policy.h"
@@ -69,6 +69,21 @@ static void testReads(size_t limit)
     }
 }
 
+static void testNodeFileBytes(void)
+{
+    const char path[] = "node-file-bytes.json";
+    // A C-string reader would accept the prefix and silently discard the rest of the file.
+    const char input[] = "{\"name\":\"fixture\",\"nodes\":[{}]} //comment\0tail\n";
+    require(writeFile(path, input, strlen(input)), "write valid node file");
+    config_file_t *config = configfileParse(path);
+    require(config != NULL, "valid node file with a trailing comment");
+    configfileDestroy(config);
+
+    require(writeFile(path, input, sizeof(input) - 1), "write node file with embedded NUL");
+    require(configfileParse(path) == NULL, "raw NUL in a node file comment must reject the file");
+    require(remove(path) == 0, "remove node file");
+}
+
 int main(int argc, char **argv)
 {
     testCaseSet("restricted_config_test");
@@ -104,8 +119,10 @@ int main(int argc, char **argv)
     require(nodelibraryLoadByTypeHash(43).hash_type == 0 && loader_calls != 0, "ordinary CLI reaches loader");
     loader_calls = 0;
 #endif
+    testNodeFileBytes();
     configPolicyRestrict();
     require(configPolicyIsRestricted(), "restricted policy enabled");
+    testNodeFileBytes();
     buffer   = memoryAllocate(1);
     length   = WW_HOST_NODE_JSON_LIMIT;
     capacity = 1;
@@ -169,7 +186,8 @@ int main(int argc, char **argv)
     testReads(WW_HOST_CORE_JSON_LIMIT);
     testReads(WW_HOST_NODE_JSON_LIMIT);
 
-    char *comments = stripJsonLineComments("{\"url\":\"https://x\",//comment\n\"x\":1}");
+    const char commented[] = "{\"url\":\"https://x\",//comment\n\"x\":1}";
+    char      *comments    = stripJsonLineComments(commented, sizeof(commented) - 1);
     require(comments != NULL, "comments accepted");
     expectParse(comments, true);
     memoryFree(comments);

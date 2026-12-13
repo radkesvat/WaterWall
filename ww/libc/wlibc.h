@@ -954,6 +954,8 @@ static inline char *stringChrDir(const char *filepath)
     return NULL;
 }
 
+// Both readers append a NUL. The optional length counts only bytes read from the file.
+char *readFileWithLength(const char *path, size_t *length);
 char *readFile(const char *path);
 bool  writeFile(const char *path, const char *data, size_t len);
 

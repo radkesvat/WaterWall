@@ -214,9 +214,8 @@ static bool appendJsonChunk(char **buffer, size_t *length, size_t *capacity, con
     return true;
 }
 
-static char *stripJsonLineComments(const char *json_text)
+static char *stripJsonLineComments(const char *json_text, size_t input_len)
 {
-    size_t input_len = stringLength(json_text);
     size_t capacity  = input_len + 1;
     size_t out_len   = 0;
     bool   in_string = false;
@@ -821,12 +820,12 @@ config_file_t *configfileParse(const char *const file_path)
     }
     stringCopy(state->file_path, file_path);
 
-    char *data_json;
+    char  *data_json;
+    size_t length = 0;
     if (configPolicyIsRestricted())
     {
-        FILE  *input  = fopen(file_path, "rb");
-        size_t length = 0;
-        data_json     = input != NULL ? configPolicyRead(input, WW_HOST_NODE_JSON_LIMIT, &length) : NULL;
+        FILE *input = fopen(file_path, "rb");
+        data_json   = input != NULL ? configPolicyRead(input, WW_HOST_NODE_JSON_LIMIT, &length) : NULL;
         if (input != NULL && fclose(input) != 0)
         {
             memoryFree(data_json);
@@ -835,7 +834,14 @@ config_file_t *configfileParse(const char *const file_path)
     }
     else
     {
-        data_json = readFile(file_path);
+        data_json = readFileWithLength(file_path, &length);
+        if (data_json != NULL && memchr(data_json, '\0', length) != NULL)
+        {
+            LOGF("JSON Error: config file \"%s\" contains a raw NUL byte", file_path);
+            memoryFree(data_json);
+            configfileDestroy(state);
+            return NULL;
+        }
     }
 
     if (! data_json)
@@ -845,7 +851,7 @@ config_file_t *configfileParse(const char *const file_path)
         return NULL;
     }
 
-    char *json_without_comments = stripJsonLineComments(data_json);
+    char *json_without_comments = stripJsonLineComments(data_json, length);
     memoryFree(data_json);
 
     if (json_without_comments == NULL)

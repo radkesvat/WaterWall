@@ -263,6 +263,11 @@ bool stringAppendFormat(char *buffer, size_t capacity, size_t *offset, const cha
 
 char *readFile(const char *const path)
 {
+    return readFileWithLength(path, NULL);
+}
+
+char *readFileWithLength(const char *const path, size_t *length)
+{
     FILE *f = fopen(path, "rb");
 
     if (! f)
@@ -284,12 +289,6 @@ char *readFile(const char *const path)
     }
 
     char *string = memoryAllocate((size_t) fsize + 1);
-    if (string == NULL)
-    {
-        fclose(f);
-        return NULL;
-    }
-
     if (fsize > 0)
     {
         size_t count = fread(string, 1, (size_t) fsize, f);
@@ -308,6 +307,10 @@ char *readFile(const char *const path)
     }
 
     string[fsize] = 0;
+    if (length != NULL)
+    {
+        *length = (size_t) fsize;
+    }
     return string;
 }
 
