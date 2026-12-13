@@ -770,8 +770,6 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         while (env->state->pending_count > 0 && benchNowNs() < deadline_ns)
             pumpWorker(env, 0);
         const uint64_t drain_end_ns = benchNowNs();
-        if (env->state->pending_count > 0)
-            ++timeouts;
 
         benchRequire(env->state->pending_count == 0 && env->state->pending_charge == 0 &&
                          atomicLoad(&env->state->dispatch.count) == 0 && atomicLoad(&env->state->dispatch.bytes) == 0,
@@ -797,6 +795,8 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
                 fifo_delays_ns[fifo_delay_n++] = env->capture.fifo_dequeue_ns[seq] - env->capture.fifo_admit_ns[seq];
             }
         }
+        if (last_deliver_ns > deadline_ns)
+            ++timeouts;
         total_missing += countCaptureMissing(&env->capture);
         drain_times_ns[drain_time_n++] = last_deliver_ns - resume_ns;
         env->capture.active            = false;

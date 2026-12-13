@@ -209,10 +209,11 @@ static void caseLastDispatchSlot(void)
     binding_t     *binding       = f.state->binding_head;
     const unsigned baseline_refs = atomicLoad(&binding->ingress->references);
     sbuf_t        *probe         = replyToClient(&f);
+    const size_t   probe_charge  = sbufGetAllocationCharge(probe);
     tunnelPrevDownStreamPayload(f.state->ptc, inner, probe);
     twfRequire(atomicLoad(&dispatch->count) == 1, "spare queue refused byte probe");
     const size_t job_bytes = (size_t) atomicLoad(&dispatch->bytes);
-    twfRequire(job_bytes > sbufGetAllocationCharge(probe), "dispatch byte charge omitted private job storage");
+    twfRequire(job_bytes > probe_charge, "dispatch byte charge omitted private job storage");
     wgServerFixtureExchange(&f);
     twfRequire(f.delivered == 2 && atomicLoad(&dispatch->count) == 0 && (size_t) atomicLoad(&dispatch->bytes) == 0,
                "probe reply did not settle dispatch counters");

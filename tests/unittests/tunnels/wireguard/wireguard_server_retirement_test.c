@@ -279,6 +279,7 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
                        atomicLoad(&f.state->dispatch.count) == 0 && (size_t) atomicLoad(&f.state->dispatch.bytes) == 0,
                    "Resume altered pending state or dispatch counters before worker 0 serviced it");
 
+        f.state->binding_head->pending_since -= 1000U;
         const uint32_t        original_since = f.state->binding_head->pending_since;
         const uint64_t        send_counter   = peer->curr_keypair.sending_counter;
         wireguard_dispatch_t *dispatch       = &f.state->dispatch;
