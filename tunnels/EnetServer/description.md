@@ -199,8 +199,10 @@ up native compatibility.
   discarded; ENet has no half-close.
 - When the previous node finishes the carrier, the connection ends at once and
   the next node receives Finish.
-- A carrier on which no ENet connection is accepted within `no-recv-timeout-ms`
-  is finished. No stream line is created for it.
+- The server waits up to `no-recv-timeout-ms` from carrier setup for the
+  handshake to finish, including the final acknowledgement. Retries do not
+  extend the deadline. On timeout, the server finishes the carrier without
+  creating a stream line.
 - At shutdown every connection ends without waiting for a drain.
 
 ### Troubleshooting

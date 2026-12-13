@@ -175,7 +175,6 @@ static void enetDriverFinish(enet_driver_t *driver, enet_driver_close_t why)
     driver->sinks.closed(driver->user, why);
 }
 
-/* ENet resets these when it resets a peer, so they are applied again once the peer is connected. */
 static void enetDriverApplyPeerSettings(enet_driver_t *driver)
 {
     enet_peer_timeout(driver->peer, 0, driver->config.no_recv_timeout_ms, driver->config.no_recv_timeout_ms);
@@ -416,6 +415,13 @@ void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t leng
     enetDriverRun(driver);
     driver->transport.input        = NULL;
     driver->transport.input_length = 0;
+
+    /* A server sends VERIFY_CONNECT before its CONNECT event. Configure that command before time advances,
+     * including when ENet reset the peer slot to its defaults and accepted a new request in the same pass. */
+    if (driver->peer->state == ENET_PEER_STATE_ACKNOWLEDGING_CONNECT)
+    {
+        enetDriverApplyPeerSettings(driver);
+    }
     enetDriverLeave(driver, previous);
 }
 

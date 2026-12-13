@@ -72,6 +72,54 @@ static void testHandshakeCompletes(void)
     simDestroy(&world);
 }
 
+static void testServerHandshakeUsesConfiguredTimeout(void)
+{
+    sim_world_t                world;
+    const enet_driver_config_t client = simConfig(kEnetDriverRoleClient);
+    enet_driver_config_t       server = simConfig(kEnetDriverRoleServer);
+    server.no_recv_timeout_ms         = 60000;
+    simOpen(&world, &client, &server, 10);
+
+    /* Hold the final ACK past ENet's default 30 s timeout. Drop retries so no other ACK can arrive first. */
+    simAdvance(&world, 2 * world.delay_ms + 1);
+    require(world.end[0].connected_calls == 1 && world.end[1].connected_calls == 0,
+            "server should await the client ACK");
+    require(world.queue != NULL && world.queue->to == 1 && world.queue->next == NULL, "expected only the final ACK");
+    world.queue->deliver_at = world.now + 31000;
+    world.cut               = true;
+    simAdvance(&world, 31001);
+    require(bothConnected(&world), "the server discarded an ACK inside the configured handshake timeout");
+    simDestroy(&world);
+}
+
+static bool serverWaitingForAck(const sim_world_t *world)
+{
+    return world->end[1].next_service_at != UINT64_MAX;
+}
+
+static void testServerHandshakeTimeoutSurvivesPeerReset(void)
+{
+    sim_world_t                world;
+    const enet_driver_config_t client = simConfig(kEnetDriverRoleClient);
+    enet_driver_config_t       server = simConfig(kEnetDriverRoleServer);
+    server.ping_interval_ms           = 50;
+    server.no_recv_timeout_ms         = 100;
+    simOpen(&world, &client, &server, 10);
+
+    /* Lose VERIFY_CONNECT. Each client retry reuses the server's one peer slot after ENet resets it. */
+    world.end[1].lose_small = 2;
+    for (unsigned attempt = 1; attempt <= 2; ++attempt)
+    {
+        require(simAdvanceUntil(&world, 2000, serverWaitingForAck), "server did not send VERIFY_CONNECT");
+        simAdvance(&world, server.no_recv_timeout_ms - 1);
+        require(world.end[1].next_service_at == world.now, "server stopped waiting before the handshake deadline");
+        simStep(&world);
+        require(! serverWaitingForAck(&world), "server kept an expired handshake");
+    }
+    require(world.end[1].connected_calls == 0, "the server admitted an unacknowledged handshake");
+    simDestroy(&world);
+}
+
 static void testConnectRequestIsNativeAndCarriesSettings(void)
 {
     sim_world_t          world;
@@ -523,6 +571,8 @@ static void testLostCommandPassesTheReceiveLimit(void)
 int main(void)
 {
     TEST_RUN_CASE(testHandshakeCompletes);
+    TEST_RUN_CASE(testServerHandshakeUsesConfiguredTimeout);
+    TEST_RUN_CASE(testServerHandshakeTimeoutSurvivesPeerReset);
     TEST_RUN_CASE(testConnectRequestIsNativeAndCarriesSettings);
     TEST_RUN_CASE(testStreamRoundTripInOrder);
     TEST_RUN_CASE(testWriteBeforeHandshakeIsDelivered);
