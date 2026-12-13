@@ -1257,6 +1257,46 @@ static void testLoadFailurePreservation(void)
     twfRequire(closedir(dir) == 0 && rmdir(directory) == 0, "load preservation cleanup failed");
 }
 
+static void checkHistoryPeriodNames(authenticationserver_tstate_t *ts)
+{
+    static const struct
+    {
+        authenticationserver_normal_backups_mode_t mode;
+        const char                                *older_period;
+        const char                                *operator_file;
+    } cases[] = {
+        {kAuthenticationServerNormalBackupsDaily, "daily-20240229", "daily-20261022-copy"},
+        {kAuthenticationServerNormalBackupsDaily, "daily-20261019", "daily-20260229"},
+        {kAuthenticationServerNormalBackupsDaily, "daily-20261019", "daily-2026101x"},
+        {kAuthenticationServerNormalBackupsHourly, "hourly-2026102223", "hourly-2026102224"},
+        {kAuthenticationServerNormalBackupsHourly, "hourly-2026102200", "hourly-20261022"},
+        {kAuthenticationServerNormalBackupsWeekly, "weekly-20261019", "weekly-20261020"},
+    };
+    char prefix[512];
+    snprintf(prefix,
+             sizeof(prefix),
+             "%s/authenticationserver-users.json-%016llx-",
+             ts->normal_backups_path,
+             (unsigned long long) calcHashBytes(ts->db_path, stringLength(ts->db_path)));
+    ts->normal_backups_count_limit = 1;
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        char older[1024], keep[1024];
+        snprintf(older, sizeof(older), "%s%s.json", prefix, cases[i].older_period);
+        snprintf(keep, sizeof(keep), "%s%s.json", prefix, cases[i].operator_file);
+        twfRequire(authenticationserverPrivateWrite(older, "old", 3) &&
+                       authenticationserverPrivateWrite(keep, "keep", 4) && chmod(keep, 0640) == 0,
+                   "history period setup failed");
+        ts->normal_backups_mode      = cases[i].mode;
+        ts->normal_backups_last_slot = 0;
+        twfRequire(authenticationserverSaveDatabase(ts), "history period save failed");
+        struct stat info;
+        twfRequire(stat(older, &info) == -1 && errno == ENOENT, "valid older period escaped retention");
+        twfRequire(stat(keep, &info) == 0 && (info.st_mode & 0777) == 0640,
+                   "history pruning removed or restricted an operator file");
+    }
+}
+
 static void testBackwardHistoryRetention(void)
 {
     char directory[] = "/tmp/ww-history-backward-XXXXXX";
@@ -1339,6 +1379,7 @@ static void testBackwardHistoryRetention(void)
         requirePrivateFileEquals(unrelated, "keep", 4);
         requirePrivateFileEquals(corrupt, "preserved", 9);
     }
+    checkHistoryPeriodNames(&ts);
     use_test_clock = false;
     usersDestroy(&ts.store.users);
     rwlockDestroy(&ts.state_lock);

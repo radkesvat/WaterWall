@@ -222,11 +222,41 @@ static int authenticationserverCompareBackupPaths(const void *left, const void *
     return stringCompare(*left_path, *right_path);
 }
 
+/* Only files named for a generated period belong to retention. Operator copies
+ * can share both the database prefix and the .json extension. */
+static bool authenticationserverIsNormalBackup(authenticationserver_normal_backups_mode_t mode, const char *prefix,
+                                               const char *name)
+{
+    if (! stringStartsWith(name, prefix))
+        return false;
+
+    const char  *period = name + stringLength(prefix);
+    const bool   hourly = mode == kAuthenticationServerNormalBackupsHourly;
+    const size_t digits = hourly ? 10U : 8U;
+    if (strspn(period, "0123456789") != digits || stringCompare(period + digits, ".json") != 0)
+        return false;
+
+    int year, month, day, hour = 0;
+    if (sscanf(period, "%4d%2d%2d%2d", &year, &month, &day, &hour) != (hourly ? 4 : 3) || year == 0 || day == 0 ||
+        day > daysOfMonth(month, year) || hour > 23)
+        return false;
+    if (mode != kAuthenticationServerNormalBackupsWeekly)
+        return true;
+
+    /* Weekly periods start on Mondays. Count Gregorian days from Monday,
+     * 0001-01-01, independently of local DST rules and the host time_t range. */
+    const int years = year - 1;
+    int       days  = years * 365 + years / 4 - years / 100 + years / 400 + day - 1;
+    for (int m = 1; m < month; ++m)
+        days += daysOfMonth(m, year);
+    return days % 7 == 0;
+}
+
 static bool authenticationserverMaybeCollectNormalBackupFile(authenticationserver_backup_path_list_t *list,
                                                              authenticationserver_tstate_t *ts, const char *prefix,
                                                              const char *name)
 {
-    if (! stringStartsWith(name, prefix) || ! stringEndsWith(name, ".json"))
+    if (! authenticationserverIsNormalBackup(ts->normal_backups_mode, prefix, name))
     {
         return true;
     }
