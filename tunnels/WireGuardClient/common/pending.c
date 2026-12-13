@@ -88,9 +88,10 @@ void wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument)
 
     wireguardclient_tstate_t *state = tunnelGetState(t);
 
-    if (state->carrier == NULL)
-        discard wireguardclientEnsureCarrier(state);
+    const bool carrier_reopened = state->carrier == NULL && wireguardclientEnsureCarrier(state) != NULL;
     wireguardclientFlushPending(state);
+    if (carrier_reopened)
+        wireguardclientStartPendingHandshake(state);
     bool routed = false;
     if (LIKELY(state->pending_count == 0 && wireguardclientCarrierWritable(state) &&
                wireguardCommonPeerCanSend(state->engine.first_peer)))

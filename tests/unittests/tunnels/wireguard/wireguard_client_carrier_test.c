@@ -380,6 +380,32 @@ static void testCarrierRetry(wireguardclient_tstate_t *state)
                "failed carrier creation consumed the next handshake interval");
     finishHandshake(state);
     expectDelivery(state, "p");
+
+    tunnelPrevDownStreamFinish(state->tunnel->next, state->carrier);
+    const uint32_t retry_base = now_millis + REJECT_AFTER_TIME * 1000U;
+    setTime(retry_base);
+    wireguardCommonLoop(&state->engine);
+    twfRequire(state->carrier == NULL && ! state->engine.first_peer->curr_keypair.valid,
+               "key expiry did not clear session before payload retry test");
+    refuse_init = true;
+    setTime(retry_base + 20U);
+    const size_t first_charge = submitInnerPacket(state->tunnel, 'q');
+    expectPending(state, 1, first_charge, "failed carrier creation on payload did not queue first packet");
+    twfRequire(state->carrier == NULL && remote_response == NULL,
+               "failed carrier creation on payload left a carrier or handshake");
+    refuse_init = false;
+    setTime(retry_base + 400U);
+    state->timer->cb((wevent_t *) state->timer);
+    twfRequire(state->carrier == NULL && remote_response == NULL,
+               "timer retried carrier creation before the 400 ms cooldown");
+    expectPending(state, 1, first_charge, "postponed retry timer modified queued plaintext");
+    setTime(retry_base + 421U);
+    const size_t second_charge = submitInnerPacket(state->tunnel, 'r');
+    expectPending(state, 2, first_charge + second_charge, "second packet bypassed or dropped before handshake");
+    twfRequire(state->carrier != NULL && remote_response != NULL,
+               "payload-driven carrier reopening waited for the next timer before starting handshake");
+    finishHandshake(state);
+    expectDelivery(state, "qr");
 }
 
 static void testPendingExpiry(wireguardclient_tstate_t *state)
