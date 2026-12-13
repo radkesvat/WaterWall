@@ -63,7 +63,6 @@ struct gns_session_s
     uint64_t                 close_deadline_us;
     uint64_t                 linger_deadline_us;
     uint64_t                 progress_deadline_us; /* zero when no ACK wait is active */
-    bool                     opened : 1;           /* the listen socket or the connection was asked for */
     bool                     started : 1;
     bool                     driving : 1;
     bool                     dead : 1;
@@ -252,9 +251,10 @@ static bool sessionExpire(gns_session_t *s, uint64_t now_us)
         sessionFail(s, kGnsSessionDrainTimeout);
         return true;
     }
-    if (! s->config.client && ! s->connected && now_us >= s->connect_deadline_us)
+    if (! s->connected && now_us >= s->connect_deadline_us)
     {
-        LOGD("GnsServer: closing carrier: no native connection (timeout-initial-ms=%u)",
+        LOGD("Gns%s: closing carrier: no native connection (timeout-initial-ms=%u)",
+             sessionRole(s),
              s->config.settings.timeout_initial_ms);
         sessionFail(s, kGnsSessionConnectTimeout);
         return true;
@@ -520,7 +520,7 @@ static bool sessionArmTimer(const gns_session_t *s, wtimer_t *timer)
         {
             deadline_us = min(deadline_us, s->close_deadline_us);
         }
-        if (! s->config.client && ! s->connected)
+        if (! s->connected)
         {
             deadline_us = min(deadline_us, s->connect_deadline_us);
         }
@@ -567,29 +567,29 @@ static void sessionBeginLinger(gns_session_t *s)
 /* Process one input at a time. Nested callbacks append to the same FIFO. */
 static void sessionDrive(gns_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
+    if (s->driving || s->dead || s->quiesced || s->carrier_finishing)
     {
         return;
     }
     gnsSessionRetain(s);
     s->driving = true;
-    gnsPortEnter(s->port);
+    if (s->started)
+    {
+        gnsPortEnter(s->port);
+    }
     for (uint32_t round = 0; ! s->dead && ! s->quiesced;)
     {
-        if (! s->opened)
+        /* A carrier paused in Init is still subject to the original connection and drain deadlines. */
+        if (sessionExpire(s, getHRTimeUs()) || ! s->started)
         {
-            s->opened = true;
-            if (! sessionOpen(s))
-            {
-                LOGE("Gns%s: GameNetworkingSockets did not open the session's %s",
-                     sessionRole(s),
-                     s->config.client ? "connection" : "listen socket");
-                gnsSessionAbort(s, kGnsSessionProtocolFailure);
-                break;
-            }
+            break;
         }
-        if (sessionExpire(s, getHRTimeUs()))
+        if (s->connection == 0 && s->listen == 0 && ! sessionOpen(s))
         {
+            LOGE("Gns%s: GameNetworkingSockets did not open the session's %s",
+                 sessionRole(s),
+                 s->config.client ? "connection" : "listen socket");
+            gnsSessionAbort(s, kGnsSessionProtocolFailure);
             break;
         }
         if (! gns_work_queue_t_is_empty(&s->work) && ! sessionProcessInput(s))
@@ -773,11 +773,12 @@ gns_session_t *gnsSessionCreate(const gns_session_config_t *config, const gns_se
     {
         s->address.ip[8 + i] = (uint8_t) (key >> (56 - 8 * i));
     }
-    s->peer       = s->address;
-    s->peer.ip[3] = 0x02;
-    s->endpoint   = config->client ? gns_external_endpoint_create_connect(&s->address, gnsPortSend, s->port)
-                                   : gns_external_endpoint_create_listen(&s->address, gnsPortSend, s->port);
-    s->timer      = wtimerAddDeadline(config->loop, sessionTimerCallback, kGnsSessionPollConnectingMs);
+    s->peer                   = s->address;
+    s->peer.ip[3]             = 0x02;
+    s->endpoint               = config->client ? gns_external_endpoint_create_connect(&s->address, gnsPortSend, s->port)
+                                               : gns_external_endpoint_create_listen(&s->address, gnsPortSend, s->port);
+    const uint32_t initial_ms = min(config->settings.timeout_initial_ms, (uint32_t) kGnsSessionPollConnectingMs);
+    s->timer                  = wtimerAddDeadline(config->loop, sessionTimerCallback, initial_ms);
     if (s->endpoint == NULL || s->timer == NULL)
     {
         s->callbacks.destroy_user = NULL;

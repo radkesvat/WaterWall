@@ -772,6 +772,118 @@ static void caseTransferAndOwnership(void)
     teardown();
 }
 
+static void wireInitPaused(tunnel_t *t, line_t *line)
+{
+    wireInit(t, line);
+    tunnelPrevDownStreamPause(t, line);
+}
+
+static void wireInitResumed(tunnel_t *t, line_t *line)
+{
+    wireInitPaused(t, line);
+    tunnelPrevDownStreamResume(t, line);
+    gnsRequire(! wireHasPacket(), "Resume started the handshake before carrier Init returned");
+}
+
+static void appResumeAndPauseCarrier(tunnel_t *t, line_t *line)
+{
+    appResume(t, line);
+    tunnelPrevDownStreamPause(active->wire, active->transport);
+}
+
+static void caseClientStartupPressure(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.wire->fnInitU    = wireInitResumed;
+    fixture.defer_client_est = true;
+    openApp();
+    gnsRequire(appReady() && pumpUntil(serviceOpened) && fixture.app_ests == 0,
+               "a Resume inside carrier Init did not let the client start without Est");
+    teardown();
+
+    setup(&fixture, kDefaultSettings);
+    fixture.wire->fnInitU     = wireInitPaused;
+    fixture.source->fnResumeD = appResumeAndPauseCarrier;
+    fixture.defer_client_est  = true;
+    openApp();
+    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    gnsRequire(! wireHasPacket() && fixture.app_pauses == 2, "startup ignored a nested carrier Pause");
+    fixture.source->fnResumeD = appResume;
+    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    gnsRequire(appReady() && pumpUntil(serviceOpened) && fixture.app_ests == 0,
+               "the next Resume did not start a writable carrier");
+    teardown();
+
+    setup(&fixture, kDefaultSettings);
+    fixture.wire->fnInitU    = wireInitPaused;
+    fixture.defer_client_est = true;
+    fixture.hold_wire        = true;
+    openApp();
+    gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0, "carrier Init failed to pause the producer");
+    /* A batch already in flight can arrive after Pause. Its owner finishes before the carrier is ready. */
+    sendBytes(0, 37);
+    sendBytes(0, kChunk);
+    finishApplication(0);
+    gnsRequire(! wireHasPacket() && lineIsAlive(fixture.transport), "the paused carrier started or lost its drain");
+    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    fixture.hold_wire = false;
+    gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs) && transferDone() && fixture.service_inits == 1,
+               "Resume did not drain all pre-start writes through one handshake");
+    gnsRequire(fixture.app_finishes == 0 && fixture.app_resumes == 0, "startup reached the detached application");
+    teardown();
+}
+
+static void appResumeAndFinishCarrier(tunnel_t *t, line_t *line)
+{
+    appResume(t, line);
+    finishCarrier(active->wire, active->transport, 0);
+}
+
+static bool transportFinished(void)
+{
+    return ! lineIsAlive(active->transport);
+}
+
+static void caseClientStartupInterrupted(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.wire->fnInitU     = wireInitPaused;
+    fixture.source->fnResumeD = appResumeAndFinishCarrier;
+    openApp();
+    tunnelPrevDownStreamResume(fixture.wire, fixture.transport);
+    gnsRequire(! lineIsAlive(fixture.transport) && fixture.app_finishes == 1 && fixture.transport_finishes == 0,
+               "carrier Finish inside startup Resume did not retire the client");
+    gnsRequire(! wireHasPacket(), "the interrupted client emitted a handshake");
+    teardown();
+
+    setup(&fixture, kShortHandshake);
+    fixture.wire->fnInitU = wireInitPaused;
+    fixture.hold_wire     = true;
+    const uint64_t begin  = loopNowMs();
+    openApp();
+    gnsRequire(pumpUntilWithin(appFinished, kCloseWaitMs) && loopNowMs() >= begin + 600,
+               "a paused client did not respect timeout-initial-ms");
+    gnsRequire(! wireHasPacket() && fixture.transport_finishes == 1 && ! lineIsAlive(fixture.transport),
+               "the paused client emitted a handshake or leaked its carrier");
+    teardown();
+
+    /* An application Finish while paused can impose an even earlier deadline. */
+    setup(&fixture, "{\"timeout-initial-ms\":10000,\"close-drain-timeout-ms\":100}");
+    fixture.wire->fnInitU = wireInitPaused;
+    fixture.hold_wire     = true;
+    openApp();
+    sendBytes(0, 37);
+    const uint64_t closing = gnsTestNowMs();
+    finishApplication(0);
+    gnsRequire(pumpUntilWithin(transportFinished, kCloseWaitMs) && gnsTestNowMs() >= closing + 100,
+               "a paused drain did not respect close-drain-timeout-ms");
+    gnsRequire(! wireHasPacket() && fixture.transport_finishes == 1, "an expired drain started the handshake");
+    teardown();
+}
+
 static void caseServiceEstDuringPromotion(void)
 {
     static fixture_t          fixture;
@@ -1049,7 +1161,7 @@ static void caseAdmissionDeadline(void)
     gnsRequire(pumpUntil(carrierFinished), "a carrier without a native connection was not finished");
     gnsRequire(loopNowMs() >= begin + 600, "the server gave up before timeout-initial-ms");
     gnsRequire(fixture.service_inits == 0, "a service line was created without a native connection");
-    /* The client's connection attempt ends by GNS's own timeout. */
+    /* Both sessions enforce their own deadline from creation. */
     gnsRequire(pumpUntil(appFinished), "the client's failed connect did not finish the application");
     gnsRequire(! lineIsAlive(fixture.transport) && fixture.transport_finishes == 1,
                "the client's carrier was not finished and destroyed");
@@ -1189,6 +1301,8 @@ int main(void)
         gnsTestRuntimeStart();
         timers_at_start = wloopNTimers(getWorkerLoop(0));
         TEST_RUN_CASE(caseTransferAndOwnership);
+        TEST_RUN_CASE(caseClientStartupPressure);
+        TEST_RUN_CASE(caseClientStartupInterrupted);
         TEST_RUN_CASE(caseServiceEstDuringPromotion);
         TEST_RUN_CASE(caseServicePauseDuringPromotion);
         TEST_RUN_CASE(caseServiceFinishDuringPromotion);

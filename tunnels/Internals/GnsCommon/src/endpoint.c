@@ -48,9 +48,10 @@ struct gns_association_s
     wid_t              wid;
     bool               carrier_established;
     bool               application_established;
-    bool               carrier_paused;
-    bool               carrier_pause_pending; /* pre-service hold awaiting delivery during promotion */
-    bool               application_paused;
+    bool               carrier_write_paused;     /* the UDP adapter asks the stream producer to stop */
+    bool               application_write_paused; /* the stream consumer asks the UDP adapter to stop reads */
+    bool               pending_service_pause;    /* server: hold awaiting delivery during promotion */
+    bool               client_start_pending;     /* client: carrier Init returned with a write hold */
 };
 
 static void endpointLinestateDestroy(gns_endpoint_lstate_t *ls)
@@ -106,7 +107,7 @@ static void associationPressure(void *user, bool paused)
     gns_association_t *a = user;
     /* The producer stays paused while either reason holds. The carrier's pause is already in force. */
     assert(a->application != NULL); /* A live application admitted the writes that changed the send hold. */
-    if (a->carrier_paused)
+    if (a->carrier_write_paused)
     {
         return;
     }
@@ -154,7 +155,7 @@ static void serverPromote(gns_association_t *a)
     /* Take the earlier carrier Est before publishing the service. Any first Est during Init or Pause is
      * forwarded by its handler, without becoming pending here. */
     const bool pending_est   = a->carrier_established;
-    a->carrier_pause_pending = a->carrier_paused;
+    a->pending_service_pause = a->carrier_write_paused;
     a->application           = service;
 
     /* Detaching this owned service destroys it before either callback returns. */
@@ -162,8 +163,8 @@ static void serverPromote(gns_association_t *a)
     gnsSessionRetain(session);
     lineRef(service);
     ts->output->init_owned(t, service);
-    const bool pending_pause = a->carrier_pause_pending;
-    a->carrier_pause_pending = false;
+    const bool pending_pause = a->pending_service_pause;
+    a->pending_service_pause = false;
     bool service_alive       = lineIsAlive(service);
     if (service_alive && pending_pause)
     {
@@ -348,14 +349,16 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
 
     gns_session_t *session = a->session;
     gnsSessionRetain(session);
-    lineRef(carrier);
-    ts->output->init_owned(t, carrier);
-    /* The terminal callback destroys this owned carrier before returning. */
-    if (lineIsAlive(carrier))
+    /* A Resume inside Init updates the hold, but cannot start the handshake. Only a live return can
+     * start it or leave it pending. Terminal cleanup always destroys this owned carrier. */
+    if (lineCallWithRef(carrier, ts->output->init_owned, t))
     {
-        gnsSessionStart(session);
+        a->client_start_pending = a->carrier_write_paused;
+        if (! a->client_start_pending)
+        {
+            gnsSessionStart(session);
+        }
     }
-    lineUnref(carrier);
     gnsSessionRelease(session);
     /* Published. Reentry may already have closed the borrowed application. */
     return true;
@@ -464,7 +467,7 @@ void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused)
     /* The stream's consumer is full or ready again: stop or restart datagram ingress at the UDP adapter. */
     if (a->carrier != NULL)
     {
-        a->application_paused = paused;
+        a->application_write_paused = paused;
         endpointSignal(t, a->carrier, paused ? ts->output->carrier_pause : ts->output->carrier_resume);
     }
 }
@@ -473,16 +476,30 @@ void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsCarrierLine && ls->association != NULL);
-    gns_association_t           *a  = ls->association;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    gns_association_t           *a       = ls->association;
+    const gns_endpoint_tstate_t *ts      = tunnelGetState(t);
+    gns_session_t               *session = a->session;
+    if (session == NULL)
+    {
+        return; /* A terminal application Finish can reenter on the still-linked carrier. */
+    }
     /* Publish the reason and supersede any pending replay before calling out. The producer hears this signal
      * only while the session's own hold is clear. */
-    a->carrier_paused        = paused;
-    a->carrier_pause_pending = false;
-    if (a->application != NULL && ! gnsSessionIsPressured(a->session))
+    a->carrier_write_paused  = paused;
+    a->pending_service_pause = false;
+    gnsSessionRetain(session);
+    if (a->application != NULL && ! gnsSessionIsPressured(session))
     {
         endpointSignal(t, a->application, paused ? ts->output->application_pause : ts->output->application_resume);
     }
+    /* A nested callback can pause or finish the carrier again. A detached application may still
+     * have queued bytes to drain, so only the retained association's current carrier matters. */
+    if (a->client_start_pending && a->carrier != NULL && ! a->carrier_write_paused)
+    {
+        a->client_start_pending = false;
+        gnsSessionStart(session);
+    }
+    gnsSessionRelease(session);
 }
 
 void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
@@ -494,9 +511,9 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
     gns_session_t         *session = a->session;
     gnsSessionRetain(session);
     /* Clear both directions first. No later payload or pressure notice targets this application. */
-    const bool release_read_hold = a->application_paused;
+    const bool release_read_hold = a->application_write_paused;
     a->application               = NULL;
-    a->application_paused        = false;
+    a->application_write_paused  = false;
     endpointLinestateDestroy(ls);
     if (ts->role == kGnsServerEndpoint)
     {

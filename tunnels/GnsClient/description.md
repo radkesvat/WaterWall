@@ -69,7 +69,7 @@ be an integer in its documented range.
 | `send-mtu` | core `misc.mtu` | IPv4 packet budget for outgoing data datagrams, from `228` to `65535`. See [Sending MTU](#sending-mtu). |
 | `send-rate` | `262144` | Bytes per second that one connection sends, from `1024` to `104857600`. See [Send rate](#send-rate). |
 | `no-recv-timeout-ms` | `30000` | Liveness timeout `T`, from `1` to `2147483647`. Sets the native receive timeout and the maximum wait for acknowledgement progress on outstanding data. |
-| `timeout-initial-ms` | `10000` | How long the connection attempt may take, from `1` to `2147483647`. |
+| `timeout-initial-ms` | `10000` | Time from session creation through the handshake, from `1` to `2147483647`. This includes time waiting for the carrier to accept writes. |
 | `send-buffer-limit` | `524288` | Accepted but unacknowledged bytes above which the previous node is paused, from `4096` to `134217728`. If the value exceeds half the [send budget](#flow-control-and-memory), WaterWall warns and lowers it to that threshold. The threshold is 9,600,000 bytes when `send-mtu` is at least `1328`. |
 | `receive-buffer-limit` | `1048576` | Limit for received data that waits behind a missing packet, from `131072` to `268435456`. The largest accepted GNS message is half of it. |
 | `carrier-queue-limit` | `256` | Datagrams that may wait for the next node, from `1` to `65535`. |
@@ -223,15 +223,18 @@ and one `KcpClient` connection 51 to 67 Mbit/s.
   carrier immediately. During normal operation it delivers any complete
   messages already available to the attached application in order before
   sending Finish to the previous node.
-- A connection attempt that gets no answer ends after `timeout-initial-ms`. GNS
-  repeats its first packet every half second until then.
+- The handshake starts once carrier Init returns and the carrier accepts
+  writes. If it returns paused, Resume starts the handshake even when the
+  application has finished and queued bytes still need delivery. Waiting
+  for Resume counts toward `timeout-initial-ms`. Once started, GNS retries
+  unanswered connection requests every half second until the deadline.
 - At shutdown every connection ends without waiting for a drain.
 
 ## Troubleshooting
 
 | Symptom | Checks |
 | --- | --- |
-| The stream opens, but no data arrives and it closes after 10 seconds | The carrier being ready only means that the UDP socket exists. The connection attempt got no answer within `timeout-initial-ms`. Check that the datagrams reach a `GnsServer` and that the answers come back. If small datagrams arrive and the first GNS packet does not, the path drops datagrams that are mostly zeros: put `ObfuscatorClient` and `ObfuscatorServer` around the UDP path. |
+| The stream opens, but no data arrives and it closes after 10 seconds | Check whether the carrier stayed paused during startup. If the handshake started, check that the datagrams reach `GnsServer` and the answers come back before `timeout-initial-ms`. |
 | Transfers are slow, while the link has capacity | `send-rate` is the limit. The default is 262144 bytes per second. Raise it on the side that sends, and raise `send-buffer-limit` there and `receive-buffer-limit` on the other side with it. |
 | Raising `send-rate` does not make transfers faster | Either `send-buffer-limit` holds the sender back, or the rate is above what the path carries and GNS repeats the dropped packets. Raise the limits with the rate, and keep the rate at or below the path's capacity. |
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `228`. Set `send-mtu` in the node. |
