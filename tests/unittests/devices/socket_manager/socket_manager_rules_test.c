@@ -203,6 +203,32 @@ static void testCidrParser(void)
             "IPv6 prefixes longer than 128 should be rejected");
 }
 
+static void testIpOrCidr(void)
+{
+    static const struct
+    {
+        const char *address;
+        const char *host_route;
+    } cases[] = {
+        {"192.0.2.5", "192.0.2.5/32"},
+        {"2001:db8::5", "2001:db8::5/128"},
+        {"::ffff:192.0.2.5", "::ffff:192.0.2.5/128"},
+    };
+
+    ipmask_t range;
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        ipmask_t expected;
+        require(parseIPWithSubnetMask(cases[i].host_route, &expected.ip, &expected.mask) != ERR_ARG,
+                "test host route did not parse");
+        require(parseIpOrCidr(cases[i].address, &range), "bare IP did not parse");
+        require(ipAddrEqualsExact(&range.ip, &expected.ip) && ipAddrEqualsExact(&range.mask, &expected.mask),
+                "bare IP changed family, address or host mask");
+    }
+    require(! parseIpOrCidr("example.test", &range), "numeric rule accepted a hostname");
+    require(! parseIpOrCidr("192.0.2.5/", &range), "empty prefix became a host route");
+}
+
 static void testCidrParserRejectsMalformedInput(void)
 {
     static const char *const malformed_cases[] = {"",
@@ -375,6 +401,7 @@ int main(void)
 {
     testCaseSet("socket_manager_rules_test");
     testCidrParser();
+    testIpOrCidr();
     testCidrParserRejectsMalformedInput();
     testAclAddressFamilies();
     testRuleRanks();

@@ -66,6 +66,13 @@ void socketfilteroptionInit(socket_filter_option_t *sfo);
 bool socketfilteroptionParsePorts(socket_filter_option_t *sfo, const cJSON *settings, const char *settings_path);
 
 /**
+ * Fill the listener's initialized ACL vectors. The caller owns both vectors
+ * even when a later entry fails validation.
+ */
+bool socketfilteroptionParseAcls(vec_ipmask_t *white_list, vec_ipmask_t *black_list, const cJSON *settings,
+                                 const char *settings_path);
+
+/**
  * @brief Release dynamically managed resources in a socket filter option.
  *
  * @param sfo Filter option object to deinitialize.

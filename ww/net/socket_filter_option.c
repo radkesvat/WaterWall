@@ -2,6 +2,7 @@
 
 #include "loggers/network_logger.h"
 #include "utils/json_primitive.h"
+#include "wsocket.h"
 
 void socketfilteroptionInit(socket_filter_option_t *sfo)
 {
@@ -164,6 +165,37 @@ bool socketfilteroptionParsePorts(socket_filter_option_t *sfo, const cJSON *sett
 
     sfo->multiport_backend = selectMultiportBackend(sfo, settings);
     return true;
+}
+
+static bool parseIpMaskList(vec_ipmask_t *entries, const cJSON *settings, const char *path, const char *key)
+{
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(settings, key);
+    if (! cJSON_IsArray(list))
+        return true;
+
+    const cJSON *item;
+    cJSON_ArrayForEach(item, list)
+    {
+        ipmask_t range;
+        if ((item->type & cJSON_StringHasEmbeddedNul) != 0 || ! parseIpOrCidr(cJSON_GetStringValue(item), &range))
+        {
+            LOGF("JSON Error: %s->%s at index %zu must be a numeric IP or CIDR",
+                 path,
+                 key,
+                 (size_t) vec_ipmask_t_size(entries));
+            return false;
+        }
+        vec_ipmask_t_push(entries, range);
+    }
+    return true;
+}
+
+bool socketfilteroptionParseAcls(vec_ipmask_t *white_list, vec_ipmask_t *black_list, const cJSON *settings,
+                                 const char *settings_path)
+{
+    assert(vec_ipmask_t_size(white_list) == 0 && vec_ipmask_t_size(black_list) == 0);
+    return parseIpMaskList(white_list, settings, settings_path, "whitelist") &&
+           parseIpMaskList(black_list, settings, settings_path, "blacklist");
 }
 
 void socketfilteroptionDeInit(socket_filter_option_t *sfo)

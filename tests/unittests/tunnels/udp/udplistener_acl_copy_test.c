@@ -2,7 +2,7 @@
  * Covers: UdpListener ACL copying and socket listener port configuration.
  * Cases: testEmptyAclCopiesKeepInitializedStorage, testAclCopiesGrowAndPreserveMatching,
  * testAclCopyRejectsUnrepresentableGeometry,
- * testCreateDestroyEmptyAndPopulatedAcls, testListenerPortSettings
+ * testCreateDestroyEmptyAndPopulatedAcls, testListenerFilterSettings
  * CTest: waterwall.udplistener_acl_copy_unit
  */
 #include "UdpListener/structure.h"
@@ -288,7 +288,7 @@ static void testCreateDestroyEmptyAndPopulatedAcls(void)
     uninstallCreateWorkerContext();
 }
 
-static void testListenerPortSettings(node_t node, uint8_t protocol)
+static void testListenerFilterSettings(node_t node, uint8_t protocol)
 {
     const listener_port_case_t valid[] = {
         {"{\"port\":1}", 1, 1, kMultiportBackendNone, 0, {0}},
@@ -323,6 +323,10 @@ static void testListenerPortSettings(node_t node, uint8_t protocol)
         "{\"port-range\":[53]}",
         "{\"port-range\":[54,53]}",
         "{\"port\":53,\"port-range\":[53,54]}",
+        "{\"port\":53,\"whitelist\":[\"192.0.2.1\",\"192.0.2.0/33\"]}",
+        "{\"port\":53,\"whitelist\":[\"192.0.2.0/24\"],\"blacklist\":[\"2001:db8::/129\"]}",
+        "{\"port\":53,\"whitelist\":[\"192.0.2.1\\u0000/24\"]}",
+        "{\"port\":53,\"blacklist\":[42]}",
     };
 
     installCreateWorkerContext();
@@ -345,23 +349,35 @@ static void testListenerPortSettings(node_t node, uint8_t protocol)
     }
 
     g_expected_ports = NULL;
+    resetCreateCounters();
+    cJSON *host_settings = cJSON_Parse("{\"address\":\"127.0.0.1\",\"port\":53,\"whitelist\":[\"192.0.2.1\"],"
+                                       "\"blacklist\":[\"2001:db8::1\"]}");
+    require(host_settings != NULL, "failed to create host ACL fixture");
+    node.node_settings_json = host_settings;
+    tunnel_t *listener      = node.createHandle(&node);
+    require(listener != NULL && g_registration_calls == 1, "bare IPs failed listener startup");
+    require(g_registered_whitelist_size == 1 && g_registered_blacklist_size == 1, "bare IPs missing from filter");
+    listener->onDestroy(listener, wwLifecycleStartupRollback());
+    cJSON_Delete(host_settings);
+
     for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
     {
         resetCreateCounters();
 
         cJSON *settings = cJSON_Parse(invalid[i]);
         require(settings != NULL && cJSON_AddStringToObject(settings, "address", "127.0.0.1") != NULL,
-                "failed to create invalid port settings fixture");
+                "failed to create invalid filter settings fixture");
         node.node_settings_json = settings;
 
         ww_startup_context_t startup = {0};
         wwStartupContextBegin(&startup);
         tunnel_t *t = node.createHandle(&node);
         discard   wwStartupContextEnd(&startup);
-        require(t == NULL, "invalid port settings constructed a listener");
-        require(g_registration_calls == 0, "invalid port settings registered a filter");
-        require(g_option_deinit_calls == 1, "invalid port settings did not release filter storage exactly once");
-        require(g_tunnel_destroy_calls == 1, "invalid port settings did not destroy the partial listener exactly once");
+        require(t == NULL, "invalid filter settings constructed a listener");
+        require(g_registration_calls == 0, "invalid filter settings registered a filter");
+        require(g_option_deinit_calls == 1, "invalid filter settings did not release filter storage exactly once");
+        require(g_tunnel_destroy_calls == 1,
+                "invalid filter settings did not destroy the partial listener exactly once");
         cJSON_Delete(settings);
     }
     uninstallCreateWorkerContext();
@@ -376,9 +392,9 @@ int main(void)
     testAclCopyRejectsUnrepresentableGeometry();
 #if defined(OS_LINUX)
     testCreateDestroyEmptyAndPopulatedAcls();
-    testListenerPortSettings(nodeUdpListenerGet(), IPPROTO_UDP);
+    testListenerFilterSettings(nodeUdpListenerGet(), IPPROTO_UDP);
 #if defined(LISTENER_PORT_TEST_WITH_TCP)
-    testListenerPortSettings(nodeTcpListenerGet(), IPPROTO_TCP);
+    testListenerFilterSettings(nodeTcpListenerGet(), IPPROTO_TCP);
 #endif
 #endif
 

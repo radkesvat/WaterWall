@@ -54,52 +54,6 @@ static bool validateAndSetAddress(udplistener_tstate_t *state, const cJSON *sett
     return true;
 }
 
-static void parseIpMaskListEntry(const cJSON *list_item, vec_ipmask_t *target_list, const char *list_name, int index)
-{
-    char    *ip_str = NULL;
-    ipmask_t ipmask;
-
-    if (! getStringFromJson(&ip_str, list_item) || ! verifyIPCdir(ip_str))
-    {
-        LOGF("JSON Error: UdpListener->settings->%s (array of strings field) index %d : The data was empty or invalid",
-             list_name,
-             index);
-        memoryFree(ip_str);
-        startupFailureRecord(1);
-        return;
-    }
-
-    int parse_result = parseIPWithSubnetMask(ip_str, &(ipmask.ip), &(ipmask.mask));
-    if (parse_result != 4 && parse_result != 6)
-    {
-        LOGF("UdpListener: stopping due to %s address [%d] \"%s\" parse failure", list_name, index, ip_str);
-        memoryFree(ip_str);
-        startupFailureRecord(1);
-        return;
-    }
-
-    vec_ipmask_t_push(target_list, ipmask);
-    memoryFree(ip_str);
-}
-
-static void parseIpMaskList(const cJSON *settings, const char *list_name, vec_ipmask_t *target_list)
-{
-    const cJSON *list = cJSON_GetObjectItemCaseSensitive(settings, list_name);
-
-    if (! cJSON_IsArray(list))
-    {
-        return;
-    }
-
-    int          i         = 0;
-    const cJSON *list_item = NULL;
-    cJSON_ArrayForEach(list_item, list)
-    {
-        parseIpMaskListEntry(list_item, target_list, list_name, i);
-        i++;
-    }
-}
-
 static bool copyIpMaskList(vec_ipmask_t *dst, const vec_ipmask_t *src)
 {
     /* socketfilteroptionInit() already gave both destination vectors owned
@@ -151,7 +105,9 @@ bool udplistenerTestCopyIpMaskList(vec_ipmask_t *dst, const vec_ipmask_t *src)
 static bool setupFilterOptions(socket_filter_option_t *filter_opt, udplistener_tstate_t *state, const cJSON *settings)
 {
     socketfilteroptionInit(filter_opt);
-    if (! socketfilteroptionParsePorts(filter_opt, settings, "UdpListener->settings"))
+    const char *path = "UdpListener->settings";
+    if (! socketfilteroptionParsePorts(filter_opt, settings, path) ||
+        ! socketfilteroptionParseAcls(&state->white_list, &state->black_list, settings, path))
     {
         return false;
     }
@@ -203,8 +159,6 @@ tunnel_t *udplistenerTunnelCreate(node_t *node)
 
     getStringFromJsonObject(&(state->interface_name), settings, "interface");
     getIntFromJsonObjectOrDefault(&(state->fwmark), settings, "fwmark", -1);
-    parseIpMaskList(settings, "whitelist", &state->white_list);
-    parseIpMaskList(settings, "blacklist", &state->black_list);
 
     socket_filter_option_t filter_opt;
     if (! setupFilterOptions(&filter_opt, state, settings))

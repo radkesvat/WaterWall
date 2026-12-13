@@ -1029,6 +1029,31 @@ static inline int parseIPWithSubnetMask(const char *ip_str, ip_addr_t *ip, ip_ad
 }
 
 /**
+ * Parse a numeric IP or CIDR without normalizing IPv4-mapped IPv6 addresses.
+ * A bare address is a host route. CIDR-only settings use parseIPWithSubnetMask().
+ */
+static inline bool parseIpOrCidr(const char *text, ipmask_t *range)
+{
+    assert(range != NULL);
+    if (text == NULL)
+        return false;
+
+    if (stringChr(text, '/') != NULL)
+        return parseIPWithSubnetMask(text, &range->ip, &range->mask) != ERR_ARG;
+
+    *range = (ipmask_t) {0};
+    if (! ipaddr_aton(text, &range->ip))
+        return false;
+
+    range->mask.type = range->ip.type;
+    if (range->ip.type == IPADDR_TYPE_V4)
+        range->mask.u_addr.ip4.addr = UINT32_MAX;
+    else
+        memorySet(range->mask.u_addr.ip6.addr, 0xFF, sizeof(range->mask.u_addr.ip6.addr));
+    return true;
+}
+
+/**
  * @brief Check whether an IPv4 address is inside a subnet.
  *
  * @param test_addr Address to test.
