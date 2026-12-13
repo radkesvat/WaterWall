@@ -201,13 +201,22 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
         rtmpFail(t, l, "output buffer geometry refused");
         return false;
     }
-    bool         sent_application_data = false;
-    const size_t taken = wire ? rtmpSessionTakeWire(ls->session, sbufGetMutablePtr(buf), length, &sent_application_data)
-                              : rtmpSessionTakePlain(ls->session, sbufGetMutablePtr(buf), length);
+    bool   sent_application_data = false;
+    size_t taken = wire ? rtmpSessionTakeWire(ls->session, sbufGetMutablePtr(buf), length, &sent_application_data)
+                        : rtmpSessionTakePlain(ls->session, sbufGetMutablePtr(buf), length);
     if (taken != length)
     {
         LOGF("%s: queued output length changed without dispatch", tunnelGetNode(t)->type);
         abortProgramNow(1);
+    }
+    if (sent_application_data)
+    {
+        /* Only one encoded message is staged. Pack its complete, credit-eligible
+         * chunks into this buffer without waiting for more data or another ACK. */
+        const size_t capacity = sbufGetWritableCapacity(buf);
+        size_t       extra;
+        while ((extra = rtmpSessionTakeWire(ls->session, sbufGetMutablePtr(buf) + taken, capacity - taken, NULL)) != 0)
+            taken += extra;
     }
     sbufSetLength(buf, taken);
 

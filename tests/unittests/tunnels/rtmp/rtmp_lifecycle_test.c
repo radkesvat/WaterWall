@@ -202,6 +202,7 @@ typedef struct rtmp_peer_fixture_s
 {
     est_fixture_t   flow;
     rtmp_session_t *peer;
+    unsigned        carrier_writes;
     bool            in_backend_init;
 } rtmp_peer_fixture_t;
 
@@ -213,6 +214,7 @@ static void capturePeerInput(tunnel_t *t, line_t *l, sbuf_t *buf)
     twfRequire(! f->in_backend_init, "server emitted acceptance or data inside backend Init");
     twfRequire(rtmpSessionQueueCarrier(f->peer, sbufGetRawPtr(buf), sbufGetLength(buf)),
                "could not queue wire output at the peer");
+    ++f->carrier_writes;
     lineReuseBuffer(l, buf);
 }
 
@@ -254,6 +256,7 @@ static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
     est_fixture_t *f = &fixture->flow;
     setupFixture(f, metadata, false);
     fixture->peer            = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 1024);
+    fixture->carrier_writes  = 0;
     fixture->in_backend_init = false;
     twfRequire(fixture->peer != NULL, "could not create server peer");
     f->next->fnPayloadU = capturePeerInput;
@@ -263,6 +266,33 @@ static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
     tunnelDownStreamEst(f->node, f->line);
     exchangeWithPeer(fixture, tunnelDownStreamPayload);
     twfRequire(rtmpSessionIsActive(fixture->peer) && ! wloopNTimers(f->env.loop), "client did not reach active state");
+}
+
+static void testClientBatchesDefaultBlock(void)
+{
+    rtmp_peer_fixture_t fixture;
+    node_t              metadata;
+    startClient(&fixture, &metadata);
+    est_fixture_t *f = &fixture.flow;
+    uint8_t        block[16 * 1024], decoded[sizeof(block)];
+    for (size_t i = 0; i < sizeof(block); ++i)
+        block[i] = (uint8_t) (i ^ (i >> 8));
+
+    /* With an ordinary timestamp, the 16-byte AMF envelope, 12-byte first header and four
+     * one-byte continuation headers all fit alongside the block in one carrier buffer. */
+    const size_t   wire_size = sizeof(block) + 16 + 12 + 4;
+    const unsigned before    = fixture.carrier_writes;
+    tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, block, sizeof(block)));
+    twfRequire(lineIsAlive(f->line) && fixture.carrier_writes == before + 1 &&
+                   rtmpSessionPendingRx(fixture.peer) == wire_size,
+               "default RTMP block did not reach the carrier in one handoff");
+    exchangeWithPeer(&fixture, tunnelDownStreamPayload);
+    twfRequire(lineIsAlive(f->line) && rtmpSessionTakePlain(fixture.peer, decoded, sizeof(decoded)) == sizeof(block) &&
+                   memcmp(decoded, block, sizeof(block)) == 0 && rtmpSessionPeekPlain(fixture.peer) == 0,
+               "batched RTMP chunks changed or duplicated application bytes");
+    ownerFinish(f, f->line);
+    rtmpSessionDestroy(fixture.peer);
+    destroyFixture(f, &metadata);
 }
 
 static unsigned replenish_remaining;
@@ -396,6 +426,7 @@ static void initServer(rtmp_peer_fixture_t *startup, node_t *metadata, est_injec
     est_fixture_t *f = &startup->flow;
     setupFixture(f, metadata, true);
     startup->peer            = rtmpSessionCreate(false, "waterwall", "tunnel", "rtmp://localhost/waterwall", 1024);
+    startup->carrier_writes  = 0;
     startup->in_backend_init = false;
     twfRequire(startup->peer != NULL && rtmpSessionStart(startup->peer), "could not start the RTMP peer");
     f->prev->fnPayloadD = capturePeerInput;
@@ -999,6 +1030,7 @@ int main(void)
 {
     TEST_RUN_CASE(testClientUrls);
     TEST_RUN_CASE(testClientStartupPressure);
+    TEST_RUN_CASE(testClientBatchesDefaultBlock);
     TEST_RUN_CASE(testReplenishingProducerYields);
     TEST_RUN_CASE(testClientApplicationPause);
     TEST_RUN_CASE(testClientFinishFromEst);
