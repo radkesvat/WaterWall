@@ -991,6 +991,7 @@ endif()
 
 #kcp client
 if(INCLUDE_KCP_CLIENT OR INCLUDE_KCP_SERVER)
+  add_subdirectory(tunnels/Internals/FecCommon/reedsolomon)
   add_subdirectory(tunnels/Internals/KcpCommon)
 endif()
 

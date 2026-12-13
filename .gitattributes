@@ -11,6 +11,7 @@
 *.s linguist-vendored
 tests/** linguist-vendored
 tunnels/Router/geosite_ww_style_generator/domain-list-community/** linguist-vendored
+tunnels/Internals/FecCommon/reedsolomon/** linguist-vendored
 tunnels/Internals/KcpCommon/fec/** linguist-vendored
 tunnels/Internals/KcpCommon/kcp/** linguist-vendored
 tunnels/TlsClient/boringssl/** linguist-vendored

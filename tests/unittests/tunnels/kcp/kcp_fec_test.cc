@@ -1,8 +1,9 @@
 /*
- * Covers: Verifies the KCP Reed-Solomon FEC helper directly, including one missing data shard
- * recovery, encoder reset after a failed parity emit callback, and malformed packet rejection.
+ * Covers: KCP Reed-Solomon recovery and retention, late parity, sequence wrap,
+ * encoder reset after a failed parity emit callback, and malformed packet rejection.
  * CTest: waterwall.kcp_fec_unit
  */
+#include "reedsolomon.h"
 #include "ww_fec.h"
 #include "ww_fec_allocator.h"
 
@@ -77,6 +78,141 @@ Bytes bytesFromString(const char *text)
     return Bytes(text, text + std::char_traits<char>::length(text));
 }
 
+// Make a full block whose data payloads identify their index.
+std::vector<Bytes> encodeBlock(uint8_t data, uint8_t parity)
+{
+    kcp_fec_encoder_t *encoder = kcpFecEncoderCreate(data, parity);
+    require(encoder != nullptr, "failed to create FEC encoder");
+    EmitCollector encoded;
+    for (uint8_t i = 0; i < data; ++i)
+        require(kcpFecEncodePacket(encoder, &i, 1, collectPacket, &encoded), "FEC encode failed");
+    kcpFecEncoderDestroy(&encoder);
+    require(encoded.packets.size() == size_t(data + parity), "incorrect block size");
+    return encoded.packets;
+}
+
+void decode(kcp_fec_decoder_t *decoder, const Bytes &packet, EmitCollector &decoded)
+{
+    require(kcpFecDecodePacket(decoder, packet.data(), packet.size(), collectPacket, &decoded), "FEC decode failed");
+}
+
+void testParityAloneRepairsSingleDataShard()
+{
+    const auto    block   = encodeBlock(1, 1);
+    auto         *decoder = kcpFecDecoderCreate(1, 1);
+    EmitCollector decoded;
+    Bytes         unaligned{0};
+    unaligned.insert(unaligned.end(), block[1].begin(), block[1].end());
+    require(kcpFecDecodePacket(decoder, unaligned.data() + 1, block[1].size(), collectPacket, &decoded),
+            "unaligned parity packet was rejected");
+    require(decoded.packets == std::vector<Bytes>{{0}}, "1+1 parity alone did not repair the missing data");
+    decode(decoder, block[1], decoded);
+    require(decoded.calls == 1, "duplicate parity repaired a completed block twice");
+    kcpFecDecoderDestroy(&decoder);
+}
+
+void testLateParityDoesNotReplayData()
+{
+    const auto    block   = encodeBlock(2, 2);
+    auto         *decoder = kcpFecDecoderCreate(2, 2);
+    EmitCollector decoded;
+    for (const Bytes &packet : block)
+        decode(decoder, packet, decoded);
+    require(decoded.calls == 2, "late parity replayed data from a complete block");
+    // Let KCP see direct duplicates so it can acknowledge them again.
+    decode(decoder, block[0], decoded);
+    require(decoded.calls == 3 && decoded.packets.back() == Bytes{0}, "direct duplicate did not reach KCP");
+    kcpFecDecoderDestroy(&decoder);
+}
+
+// Sequence numbers are outside the coded bytes, so a single encoded block
+// can exercise multiple loss patterns and wrap on the same decoder.
+void setSequence(Bytes &packet, uint32_t sequence)
+{
+    for (unsigned j = 0; j < 4; ++j)
+        packet[j] = static_cast<uint8_t>(sequence >> (8 * j));
+}
+
+void testRepairLeavesUnusedParityAbsent()
+{
+    auto                codec = ReedSolomon::New(2, 3);
+    FecVector<row_type> rows(5);
+    for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = fecMakeShared<FecVector<byte>>(32, static_cast<byte>(i + 1));
+    codec.Encode(rows);
+    const auto original = rows[1];
+    rows[1].reset();
+    rows[2].reset();
+    rows[3].reset();
+    codec.ReconstructData(rows);
+    require(rows[1] && *rows[1] == *original, "recovery from the last parity row failed");
+    require(! rows[2] && ! rows[3], "repair allocated unused parity rows");
+}
+
+void testRecoveryAcrossLossPatterns()
+{
+    constexpr uint8_t data = 10, parity = 3;
+    auto              block   = encodeBlock(data, parity);
+    auto             *decoder = kcpFecDecoderCreate(data, parity);
+    require(decoder != nullptr, "failed to create FEC decoder");
+#if defined(WW_FEC_ALLOCATOR_TEST)
+    std::size_t retained = 0;
+#endif
+    for (uint8_t missing = 0; missing < data; ++missing)
+    {
+        EmitCollector decoded;
+        for (uint32_t i = 0; i <= data; ++i)
+        {
+            if (i == missing)
+                continue;
+            setSequence(block[i], missing * (data + parity) + i);
+            decode(decoder, block[i], decoded);
+        }
+        require(decoded.packets.size() == data && decoded.packets.back() == Bytes{missing},
+                "recovery failed when the missing shard changed");
+#if defined(WW_FEC_ALLOCATOR_TEST)
+        // The first completed block establishes the receive and history vectors.
+        // Each later repair must release its inverse before returning.
+        if (missing == 0)
+            retained = allocation_calls - free_calls;
+        else
+            require(allocation_calls - free_calls == retained, "FEC retained storage for another loss pattern");
+#endif
+    }
+    kcpFecDecoderDestroy(&decoder);
+}
+
+void testRecoveryAcrossSequenceWrap()
+{
+    const auto    block   = encodeBlock(10, 3);
+    auto         *decoder = kcpFecDecoderCreate(10, 3);
+    EmitCollector decoded;
+
+    // Fill the 39-shard receive queue with partial blocks just before the
+    // encoder's block-aligned wrap.
+    constexpr uint32_t wrap = (UINT32_MAX / 13 - 1) * 13;
+    for (uint32_t base = wrap - 13 * 13; base < wrap; base += 13)
+    {
+        for (uint32_t i = 10; i < 13; ++i)
+        {
+            Bytes old = block[i];
+            setSequence(old, base + i);
+            decode(decoder, old, decoded);
+        }
+    }
+    require(decoded.calls == 0, "partial old blocks produced data");
+
+    // Lose shard 0 and reorder 9 behind its parity. A duplicate parity shard
+    // must not count twice, and the old queue must make room for new low IDs.
+    for (size_t i = 1; i <= 8; ++i)
+        decode(decoder, block[i], decoded);
+    decode(decoder, block[10], decoded);
+    decode(decoder, block[10], decoded);
+    require(decoded.calls == 8, "duplicate parity counted as another shard");
+    decode(decoder, block[9], decoded);
+    require(decoded.calls == 10 && decoded.packets.back() == Bytes{0}, "data repair failed after sequence wrap");
+    kcpFecDecoderDestroy(&decoder);
+}
 
 // Proves that a 3+2 FEC block can recover all original data when one data shard
 // is missing but enough parity remains.
@@ -140,8 +276,8 @@ void testEncoderRecoversAfterFailedParityEmit()
     require(first_block.packets.size() == 2, "failed parity emit should keep the two data packets only");
 
     EmitCollector second_block;
-    Bytes          third  = bytesFromString("third");
-    Bytes          fourth = bytesFromString("fourth");
+    Bytes         third  = bytesFromString("third");
+    Bytes         fourth = bytesFromString("fourth");
     require(kcpFecEncodePacket(encoder, third.data(), third.size(), collectPacket, &second_block),
             "encoder did not accept data after a failed parity emit");
     require(kcpFecEncodePacket(encoder, fourth.data(), fourth.size(), collectPacket, &second_block),
@@ -254,6 +390,11 @@ int main()
     const auto frees_before       = free_calls;
 #endif
     testRecoveryWithOneMissingDataShard();
+    testParityAloneRepairsSingleDataShard();
+    testLateParityDoesNotReplayData();
+    testRepairLeavesUnusedParityAbsent();
+    testRecoveryAcrossLossPatterns();
+    testRecoveryAcrossSequenceWrap();
     testEncoderRecoversAfterFailedParityEmit();
     testInvalidPacketsAreRejected();
     testInvalidGeometryIsRejected();

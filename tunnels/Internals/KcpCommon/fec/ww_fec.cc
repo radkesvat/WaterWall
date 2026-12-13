@@ -55,7 +55,7 @@ static bool kcpFecEmitRecoveredShard(const row_type &shard, kcp_fec_emit_fn emit
     }
 
     uint16_t shard_size = 0;
-    decode16u((byte *) shard->data(), &shard_size);
+    decode16u(shard->data(), &shard_size);
 
     if (shard_size < 2 || (size_t) shard_size > shard->size())
     {
@@ -249,8 +249,7 @@ extern "C" bool kcpFecDecodePacket(kcp_fec_decoder_t *decoder, const uint8_t *pa
 
     try
     {
-        FecVector<byte>   packet_copy(packet, packet + packet_len);
-        fecPacket         decoded = FEC::Decode(packet_copy.data(), packet_copy.size());
+        const fecPacket decoded = FEC::Decode(packet, packet_len);
 
         if (decoded.flag != typeData && decoded.flag != typeFEC)
         {

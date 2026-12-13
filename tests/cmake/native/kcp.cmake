@@ -1,7 +1,6 @@
 if(TARGET kcp_fec)
   waterwall_add_native_executable(kcp_fec_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/kcp_fec_test.cc)
   target_compile_features(kcp_fec_test PRIVATE cxx_std_17)
-  target_include_directories(kcp_fec_test PRIVATE ${CMAKE_SOURCE_DIR}/ww/libc)
   target_link_libraries(kcp_fec_test PRIVATE kcp_fec "$<LINK_ONLY:ww>")
   if(LINUX AND NOT ALLOCATOR_BYPASS)
     target_compile_definitions(kcp_fec_test PRIVATE WW_FEC_ALLOCATOR_TEST=1)
