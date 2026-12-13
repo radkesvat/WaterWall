@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
 void vmessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
@@ -20,11 +21,10 @@ void vmessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     }
     assert(target->proto_tcp != target->proto_udp);
 
-    ls->tunnel = t;
-    ls->kind   = target->proto_udp ? kVmessClientLineKindUdpApplication : kVmessClientLineKindDirect;
-    addresscontextCopy(&ls->target_addr, target);
+    ls->kind = target->proto_udp ? kVmessClientLineKindUdpApplication : kVmessClientLineKindDirect;
+    proxyClientCopyTarget(&ls->target_addr, target, ts->resolve_domains);
 
-    if (ts->packetaddr && target->proto_udp && ! vmessclientPacketTarget(target, &ls->packet_target))
+    if (ts->packetaddr && target->proto_udp && ! vmessclientPacketTarget(&ls->target_addr, &ls->packet_target))
     {
         vmessclientSetReason(ls, kVmessClientReasonPacketAddrNeedsIp);
         vmessclientLinestateDestroy(ls);

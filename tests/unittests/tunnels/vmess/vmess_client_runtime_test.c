@@ -55,6 +55,7 @@ static client_fixture_t f;
 static wid_t            fixture_wid;
 static unsigned         initial_action;
 static const char      *initial_address;
+static const char      *initial_resolved_ip;
 static uint16_t         initial_port;
 static unsigned         initial_protocol;
 static bool             initial_pinned;
@@ -422,6 +423,16 @@ static void begin(cJSON *settings, bool udp)
     f.prev->fnResumeD = f.next->fnResumeU = resumeSignal;
     f.boundary                            = 1;
     f.action                              = initial_action;
+    if (initial_resolved_ip != NULL)
+    {
+        vmessclient_tstate_t *ts = tunnelGetState(f.client);
+        ts->resolve_domains      = true;
+        twfRequire(addresscontextIsDomain(context) && ipaddr_aton(initial_resolved_ip, &context->ip_address),
+                   "invalid resolved destination fixture");
+        context->domain_resolved = true;
+        twfRequire(vmessclientDomainResolverPrepare(NULL, f.client, f.application, NULL),
+                   "resolved destination refused before Init");
+    }
     tunnelUpStreamInit(f.client, f.application);
 }
 static void end(void)
@@ -1243,6 +1254,18 @@ static void packetAddress(void)
     cJSON_ReplaceItemInObjectCaseSensitive(settings, "address", cJSON_CreateString("unresolved.example.test"));
     begin(settings, true);
     twfRequire(! lineIsAlive(f.application) && f.init_count == 0, "packetaddr unresolved domain opened a transport");
+    end();
+    settings = configuration("aes-128-gcm", true);
+    cJSON_AddStringToObject(settings, "packet-encoding", "packetaddr");
+    cJSON_ReplaceItemInObjectCaseSensitive(settings, "address", cJSON_CreateString("dest_context->address"));
+    initial_address     = "resolved.example.test";
+    initial_resolved_ip = "127.0.0.1";
+    begin(settings, true);
+    initial_address = initial_resolved_ip = NULL;
+    twfRequire(lineIsAlive(f.application) && f.init_count == 1, "packetaddr rejected a locally resolved hostname");
+    sendApplication(NULL, 0);
+    readRequest();
+    twfRequire(vmessRequestIsPacketAddr(&f.request), "resolved packetaddr request lost its wire destination");
     end();
     /* Dynamic TCP retains its ordinary destination, even when packetaddr is selected. */
     settings = configuration("aes-128-gcm", false);

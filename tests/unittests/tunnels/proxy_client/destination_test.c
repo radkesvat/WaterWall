@@ -76,6 +76,33 @@ static void requireProtocol(const address_context_t *context, bool udp)
             "selected transport protocol was not normalized");
 }
 
+static void testTargetSnapshot(void)
+{
+    for (unsigned form = 0; form < 5; ++form)
+    {
+        address_context_t target = {0}, snapshot = {0};
+        setAddress(&target, form, false);
+        addresscontextSetResolverDns(&target, true);
+        proxyClientCopyTarget(&snapshot, &target, false);
+        requireAddress(&snapshot, &target);
+        proxyClientCopyTarget(&snapshot, &target, true);
+        if (form == 4)
+        {
+            require(addresscontextIsDomain(&target) && addresscontextIsDomainResolved(&target),
+                    "snapshot changed the inherited destination");
+            require(addresscontextIsIpv4(&snapshot) && snapshot.domain == NULL &&
+                        ip_addr_cmp(&snapshot.ip_address, &target.ip_address),
+                    "local resolution lost the selected IP");
+        }
+        else
+            requireAddress(&snapshot, &target);
+        require(snapshot.port == target.port && snapshot.proto_udp && addresscontextIsResolverDns(&snapshot),
+                "wire snapshot lost the transport, port or DNS origin");
+        addresscontextReset(&snapshot);
+        addresscontextReset(&target);
+    }
+}
+
 static void testSourceCombinations(void)
 {
     for (unsigned form = 0; form < 5; ++form)
@@ -245,6 +272,7 @@ int main(void)
     client        = tunnelCreate(&node, 0, 0);
     require(client != NULL, "proxy-client fixture could not create its tunnel");
     TEST_RUN_CASE(testSourceCombinations);
+    TEST_RUN_CASE(testTargetSnapshot);
     TEST_RUN_CASE(testProtocolFlags);
     TEST_RUN_CASE(testMissingAddress);
     TEST_RUN_CASE(testMissingPort);

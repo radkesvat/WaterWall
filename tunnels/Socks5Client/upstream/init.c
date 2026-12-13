@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
 void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
@@ -19,7 +20,7 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     socks5clientLinestateInitialize(
         ls, t, l, target->proto_udp ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect);
     ls->protocol = target->proto_udp ? kSocks5ClientProtocolUdp : kSocks5ClientProtocolTcp;
-    addresscontextCopy(&ls->target_addr, target);
+    proxyClientCopyTarget(&ls->target_addr, target, ts->resolve_domains);
 
     if (ts->verbose)
     {

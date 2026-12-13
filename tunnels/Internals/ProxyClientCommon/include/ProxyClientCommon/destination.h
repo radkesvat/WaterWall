@@ -30,3 +30,7 @@ typedef struct proxy_client_destination_s
  * consumes the pin before an independent outer carrier selects its target. */
 bool proxyClientApplyDestination(tunnel_t *client, address_context_t *destination,
                                  const proxy_client_destination_t *selection);
+
+/* Snapshot the prepared endpoint for the wire encoder. With local resolution
+ * enabled, use the selected IP even when the line also retains its hostname. */
+void proxyClientCopyTarget(address_context_t *out, const address_context_t *target, bool resolve_domains);

@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
 void trojanclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
@@ -23,7 +24,7 @@ void trojanclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     ls->protocol = target->proto_udp ? kTrojanClientProtocolUdp : kTrojanClientProtocolTcp;
     ls->kind =
         ls->protocol == kTrojanClientProtocolUdp ? kTrojanClientLineKindUdpApplication : kTrojanClientLineKindDirect;
-    addresscontextCopy(&ls->target_addr, target);
+    proxyClientCopyTarget(&ls->target_addr, target, ts->resolve_domains);
 
     if (ts->verbose)
     {

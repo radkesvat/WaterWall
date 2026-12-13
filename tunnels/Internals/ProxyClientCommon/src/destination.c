@@ -3,6 +3,20 @@
 #include "loggers/network_logger.h"
 #include "objects/node.h"
 
+void proxyClientCopyTarget(address_context_t *out, const address_context_t *target, bool resolve_domains)
+{
+    assert(out != target);
+    if (resolve_domains && addresscontextIsDomain(target) && addresscontextGetSockAddrFamily(target) != AF_UNSPEC)
+    {
+        /* Copy just the IP endpoint and its metadata. The line owns the original name. */
+        address_context_t resolved = *target;
+        resolved.type_ip           = kCCTypeIp;
+        addresscontextCopy(out, &resolved);
+        return;
+    }
+    addresscontextCopy(out, target);
+}
+
 bool proxyClientApplyDestination(tunnel_t *client, address_context_t *destination,
                                  const proxy_client_destination_t *selection)
 {
