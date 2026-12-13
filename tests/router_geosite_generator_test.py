@@ -1,32 +1,28 @@
 #!/usr/bin/env python3
-"""Check GeoSite generator normalization using local source-list fixtures.
+"""Check GeoSite normalization and database replacement using local fixtures.
 
-Exercises parsing, deduplication and JSON generation for literal keyword dots
-and normalized full/root domains. No downloaded domain database is required.
+Exercises keyword and domain normalization and verifies that failed refreshes,
+including NULs in list data, leave the previous database intact. No download is required.
 Run: python3 tests/router_geosite_generator_test.py
 CTest: waterwall.router_geosite_generator_unit
 """
 
 from __future__ import annotations
 
-import importlib.util
+import json
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.dont_write_bytecode = True
-GENERATOR_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "tunnels/Router/geosite_ww_style_generator/generate.py"
-)
-SPEC = importlib.util.spec_from_file_location("router_geosite_generator", GENERATOR_PATH)
-if SPEC is None or SPEC.loader is None:
-    raise ImportError(f"Unable to load GeoSite generator at {GENERATOR_PATH}")
-generator = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = generator
-SPEC.loader.exec_module(generator)
+GENERATOR_DIR = Path(__file__).resolve().parents[1] / "tunnels/Router/geosite_ww_style_generator"
+with patch.object(sys, "path", [str(GENERATOR_DIR), *sys.path]):
+    import do_the_job
+    import generate as generator
 
 
 class GeositeGeneratorTest(unittest.TestCase):
@@ -55,6 +51,58 @@ class GeositeGeneratorTest(unittest.TestCase):
             {(rule["type"], rule["value"]) for rule in domains},
             {("domain", "example.com"), ("full", "host.example.com")},
         )
+
+    def test_refresh_replaces_the_previous_database_only_on_success(self) -> None:
+        def partial_write(output, file, **kwargs):
+            file.write('{"lists":')
+            raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            data = root / "data"
+            data.mkdir()
+            source = data / "example"
+            database = root / "geosite_generated.json"
+            previous = b'{"lists":[]}\n'
+            database.write_bytes(previous)
+            database.chmod(0o640)
+            mode = stat.S_IMODE(database.stat().st_mode)
+
+            with patch.object(generator, "OUTPUT_JSON", database), patch.object(
+                do_the_job.download_domain_list_community, "fetch_repo", return_value=root
+            ) as fetch:
+                fetch.side_effect = OSError("download failed")
+                with self.assertRaises(OSError):
+                    do_the_job.main()
+                self.assertEqual(database.read_bytes(), previous)
+
+                fetch.side_effect = None
+                with self.assertRaises(ValueError):
+                    do_the_job.main()
+                self.assertEqual(database.read_bytes(), previous)
+
+                source.write_text("include:missing\n", encoding="utf-8")
+                with self.assertRaises(KeyError):
+                    do_the_job.main()
+                self.assertEqual(database.read_bytes(), previous)
+
+                for invalid in ("example.or\x00g", "example.org @we\x00b"):
+                    source.write_text(invalid + "\n", encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        do_the_job.main()
+                    self.assertEqual(database.read_bytes(), previous)
+
+                source.write_text("example.org # ignored \x00\n", encoding="utf-8")
+                with patch.object(json, "dump", partial_write), self.assertRaises(OSError):
+                    do_the_job.main()
+                self.assertEqual(database.read_bytes(), previous)
+                self.assertEqual(set(root.iterdir()), {data, database})
+
+                do_the_job.main()
+                result = json.loads(database.read_text(encoding="utf-8"))
+                self.assertEqual(result["lists"][0]["domains"][0]["value"], "example.org")
+                self.assertEqual(stat.S_IMODE(database.stat().st_mode), mode)
+                self.assertEqual(set(root.iterdir()), {data, database})
 
 
 if __name__ == "__main__":

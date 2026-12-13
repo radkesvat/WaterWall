@@ -7,6 +7,8 @@ import dataclasses
 import enum
 import json
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -164,6 +166,9 @@ def parse_data_file(path: Path, name: str) -> Tuple[RawList, List[Tuple[str, Rul
             line = strip_comment(original)
             if not line:
                 continue
+            # JSON can escape a NUL, but Router rejects it anywhere in the decoded database.
+            if "\x00" in line:
+                raise ValueError(f"{path}:{line_number}: NUL in list data")
 
             match = LINE_RE.match(line)
             if not match:
@@ -286,18 +291,30 @@ def generate_json_data(resolved: Dict[str, List[Rule]]) -> Dict[str, object]:
     }
 
 
-def main() -> None:
-    raw_lists = read_raw_lists(DATA_DIR)
+def write_database(data_dir: Path, destination: Path) -> None:
+    raw_lists = read_raw_lists(data_dir)
+    if not raw_lists:
+        raise ValueError(f"No domain lists found in {data_dir}")
     resolved = resolve_lists(raw_lists)
     output = generate_json_data(resolved)
 
-    OUTPUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_JSON.open("w", encoding="utf-8") as file:
-        json.dump(output, file, ensure_ascii=False, separators=(",", ":"))
-        file.write("\n")
+    # Keep the previous database available until the new file closes successfully.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+        staged = Path(work) / destination.name
+        with staged.open("w", encoding="utf-8") as file:
+            json.dump(output, file, ensure_ascii=False, separators=(",", ":"))
+            file.write("\n")
+        if destination.is_file() and not destination.is_symlink():
+            shutil.copymode(destination, staged)
+        staged.replace(destination)
 
     rule_count = sum(len(rules) for rules in resolved.values())
-    print(f"Wrote {OUTPUT_JSON}: {len(resolved)} lists, {rule_count} rules")
+    print(f"Wrote {destination}: {len(resolved)} lists, {rule_count} rules")
+
+
+def main() -> None:
+    write_database(DATA_DIR, OUTPUT_JSON)
 
 
 if __name__ == "__main__":
