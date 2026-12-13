@@ -108,6 +108,13 @@ function(waterwall_enable_gns)
     "#ifndef OPENSSL_IS_BORINGSSL\n\t\tCRYPTO_cleanup_all_ex_data();\n#endif\n")
   waterwall_gns_write("${overlay}/opensslwrapper.cpp" "${text}")
 
+  # The service thread checks the flush hint outside the log lock. Other
+  # threads set it when writing to an enabled native diagnostics file.
+  file(READ "${source}/steamnetworkingsockets/clientlib/steamnetworkingsockets_spew.cpp" text)
+  waterwall_gns_replace(text "static bool s_bNeedToFlushSystemSpew = false;"
+    "static std::atomic<bool> s_bNeedToFlushSystemSpew{false};")
+  waterwall_gns_write("${overlay}/steamnetworkingsockets_spew.cpp" "${text}")
+
   # Snapshot the native message queues with the byte counters under the same
   # connection lock. Aggregate ACKed bytes cannot identify ACKed messages.
   file(READ "${source}/steamnetworkingsockets/clientlib/steamnetworkingsockets_snp.cpp" text)
@@ -132,7 +139,6 @@ function(waterwall_enable_gns)
       steamnetworkingsockets/clientlib/steamnetworkingsockets_connections.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_lowlevel_misc.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp
-      steamnetworkingsockets/clientlib/steamnetworkingsockets_spew.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_taskqueue.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_udp.cpp
       tier0/dbg.cpp tier0/platformtime.cpp tier0/valve_tracelogging.cpp
@@ -143,6 +149,7 @@ function(waterwall_enable_gns)
   list(APPEND gns_sources "${overlay}/steamnetworkingsockets_certs.cpp"
     "${overlay}/crypto_digest_opensslevp.cpp" "${overlay}/opensslwrapper.cpp"
     "${overlay}/steamnetworkingsockets_snp.cpp"
+    "${overlay}/steamnetworkingsockets_spew.cpp"
     "${transport}/steamnetworkingsockets_externaltransport.cpp")
 
   add_library(waterwall_gns STATIC ${gns_sources})

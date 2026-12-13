@@ -894,24 +894,28 @@ bool BSteamNetworkingSocketsLowLevelAddRef( SteamNetworkingErrMsg &errMsg )
 	if ( !s_bManualPollMode.load(std::memory_order_relaxed) && !s_pServiceThread )
 		s_pServiceThread = new std::thread( SteamNetworkingThreadProc );
 
-	// Install an axexit handler, so that if static destruction is triggered without
-	// cleaning up the library properly, we won't crash.
-	static bool s_bInstalledAtExitHandler = false;
-	if ( !s_bInstalledAtExitHandler )
-	{
-		s_bInstalledAtExitHandler = true;
-		atexit( []{
-			SteamNetworkingGlobalLock scopeLock( "atexit" );
+    // [ADAPTED] Handle process exit before the last owner releases the library.
+    static bool s_bInstalledAtExitHandler = false;
+    if (! s_bInstalledAtExitHandler)
+    {
+        s_bInstalledAtExitHandler = true;
+        atexit([] {
+            SteamNetworkingGlobalLock scopeLock("atexit");
 
-			// Static destruction is about to happen.  If we have a thread,
-			// we need to nuke it
-			KillSpew();
-			while ( s_nLowLevelSupportRefCount.load(std::memory_order_acquire) > 0 )
-				SteamNetworkingSocketsLowLevelDecRef();
-		} );
-	}
+            // The service thread flushes logs outside the global lock. Join it before
+            // clearing logging callbacks, including on early process exit.
+            if (s_pServiceThread)
+            {
+                s_bManualPollMode.store(true, std::memory_order_relaxed);
+                StopServiceThread();
+            }
+            KillSpew();
+            while (s_nLowLevelSupportRefCount.load(std::memory_order_acquire) > 0)
+                SteamNetworkingSocketsLowLevelDecRef();
+        });
+    }
 
-	return true;
+    return true;
 }
 
 // [ADAPTED 3851-3959]  Removed: closing the wake objects, the epoll handle,
