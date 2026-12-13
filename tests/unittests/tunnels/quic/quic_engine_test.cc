@@ -252,6 +252,8 @@ void TestRoundtrip(bool impairment, const char *protocol)
     // live controllers, since advertised credit alone cannot detect auto-tuning.
     for (auto *engine : {pair.client.get(), pair.server.get()})
     {
+        const auto *sender = engine->session->connection()->sent_packet_manager().GetSendAlgorithm();
+        require(sender->GetCongestionControlType() == quic::kBBRv2, "QUIC sender did not retain BBRv2");
         auto      *controller = engine->session->flow_controller();
         auto      *stream     = engine->session->GetActiveStream(0);
         const auto expected   = engine->config->settings.receive_window_bytes;

@@ -578,6 +578,8 @@ struct ww_quic_engine final : webtransport::SessionVisitor
                                                     quic::GetQuicVersionsForGenericSession(),
                                                     generator);
         connection->SetMaxPacketLength(config->settings.max_packet_size);
+        // Select the local sender before either role emits its first packet.
+        connection->sent_packet_manager().SetSendAlgorithm(quic::kBBRv2);
         if (config->settings.is_client)
             client_crypto = config->CreateClientCrypto();
         else

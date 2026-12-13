@@ -131,6 +131,10 @@ def run(binary, roles=("client", "server")):
             "close-drain-timeout-ms": 1,
             "max-packet-size": 1200, "max-buffered-bytes": 65536,
             "receive-window-bytes": 16384, "max-buffered-buffers": 8, "verbose": True})
+        run_case(binary, role, "window-fits-default-budget", {**base, "receive-window-bytes": 8388608})
+        run_case(binary, role, "budget-fits-default-window", {**base, "max-buffered-bytes": 4194304})
+        run_case(binary, role, "budget-below-default-window", {**base, "max-buffered-bytes": 4194303},
+                 "receive-window-bytes")
         run_case(binary, role, "maximum-geometry", {**base, "protocol": "x" * 255,
             "handshake-timeout-ms": 86400000, "idle-timeout-ms": 86400000,
             "close-drain-timeout-ms": 86400000,
@@ -150,7 +154,7 @@ def run(binary, roles=("client", "server")):
             "max-packet-size": [False, "1350", 1199, 1453, 65508, 1200.5],
             "max-buffered-bytes": [None, True, "2097152", 0, 67108865, 65536.5],
             "max-buffered-buffers": [False, "1024", 0, 65537, 8.5],
-            "receive-window-bytes": [None, True, 0, 2097153, 16384.5],
+            "receive-window-bytes": [None, True, 0, 8388609, 16384.5],
             "verbose": [None, 0, "false", []],
         }
         if role == "client":

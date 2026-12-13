@@ -318,6 +318,16 @@ static void abortCarrier(est_fixture_t *f)
     requireSettled(f);
 }
 
+static void testQuicDefaults(void)
+{
+    const node_t         node = {0};
+    quic_node_settings_t settings;
+    twfRequire(quicReadCommonSettings(&node, &settings), "omitted QUIC settings failed validation");
+    twfRequire(settings.engine.max_buffered_bytes == 8 * 1024 * 1024 &&
+                   settings.engine.receive_window_bytes == 4 * 1024 * 1024,
+               "unexpected default QUIC backlog or receive window");
+}
+
 static void testDirectConstructorStrings(void)
 {
     const char *const invalid[] = {"{\"verbose\\u0000suffix\":false}", "{\"protocol\":\"h3\\u0000suffix\"}"};
@@ -1646,6 +1656,7 @@ static void testIdleResumeFinishReentry(void)
 
 int main(void)
 {
+    TEST_RUN_CASE(testQuicDefaults);
     TEST_RUN_CASE(testDirectConstructorStrings);
     TEST_RUN_CASE(testInitAndSignals);
     TEST_RUN_CASE(testSplitLineContexts);

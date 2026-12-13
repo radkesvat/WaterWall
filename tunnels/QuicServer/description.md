@@ -56,22 +56,26 @@ WaterWall line does not by itself validate that address.
 
 ### Shared settings
 
+Both nodes use BBRv2 for outgoing QUIC traffic. Each peer selects its
+congestion controller locally.
+
 | Setting | Default | Accepted values and behavior |
 | --- | --- | --- |
 | `protocol` | `"h3"` | One exact, printable ASCII ALPN identifier, 1–255 bytes. Both peers must agree. |
-| `handshake-timeout-ms` | `10000` | Integer 1–86,400,000. Total deadline through authenticated handshake and application-stream opening; partial input does not restart it. |
-| `idle-timeout-ms` | `60000` | Integer 1–86,400,000. QUIC idle lifetime, subject to peer negotiation and the carrier's own lifetime. |
+| `handshake-timeout-ms` | `10000` | Integer 1–86,400,000. The handshake and stream opening must both complete within this fixed interval. |
+| `idle-timeout-ms` | `60000` | Integer 1–86,400,000. Both peers advertise a network idle limit. The server adds three seconds of grace to the smaller value. Keepalive traffic can keep an idle application connected, and the carrier can close sooner. |
 | `close-drain-timeout-ms` | `30000` | Integer 1–86,400,000. Local delivery deadline from the first local application Finish or peer FIN, including before handshake readiness; it is not extended by progress or retries. |
 | `max-packet-size` | `1350` | Integer 1200–1452. Maximum emitted QUIC datagram. Input independently accepts up to 1,472 bytes. |
-| `max-buffered-bytes` | `2097152` | Integer 65,536–67,108,864. Per-line bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
-| `max-buffered-buffers` | `1024` | Integer 1–65,536. Per-backlog entry bound, including active retention. |
-| `receive-window-bytes` | `1048576` | Integer 16,384–16,777,216 and no greater than `max-buffered-bytes`; initial stream receive credit. |
+| `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-line bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
+| `max-buffered-buffers` | `1024` | Integer 1–65,536. Per-backlog entry bound. Very small limits can close the connection during a handshake or a burst of packets. |
+| `receive-window-bytes` | `4194304` | Integer 16,384–16,777,216 up to `max-buffered-bytes`. Fixed receive window for both stream and connection. |
 | `verbose` | `false` | Boolean extra diagnostics; does not log plaintext, private keys or session secrets. |
 
 Integers must be JSON integer tokens. Strings, booleans and fractional numbers do
 not satisfy integer fields. Invalid values fail startup with a setting-specific
-diagnostic. Set `receive-window-bytes` as well when reducing the byte budget
-below its default.
+diagnostic. If you set `max-buffered-bytes` below 4 MiB, also set
+`receive-window-bytes` to a value that fits within that budget. For example,
+a 2 MiB budget (`2097152`) can use a 1 MiB window (`1048576`).
 
 Each configured entry reserves descriptor storage: require
 `(max-buffered-buffers + 1) * 24 <= max-buffered-bytes`. A send ledger reserves
