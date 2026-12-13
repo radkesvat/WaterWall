@@ -17,8 +17,10 @@ void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(dest, transport);
     ls->datagram_input = transport == kAddressContextTransportUdp;
 
-    /*
-     * Init is intentionally not propagated yet. The selected branch is
-     * initialized lazily after the first cleartext bytes are classified.
-     */
+    // With no routes we can start a server-first protocol immediately.
+    const sniffrouter_tstate_t *ts = tunnelGetState(t);
+    if (ts->routes_count == 0)
+    {
+        sniffrouterCommitRoute(t, l, ls, NULL);
+    }
 }

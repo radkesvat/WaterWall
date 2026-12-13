@@ -12,6 +12,8 @@ See [probe.py](probe.py) for the exact staged inputs and observable checks. Run 
 
 CTest: `waterwall.sniffrouter_tls_sni_camouflage_probe`.
 
-Contract exercised: Verifies SNI routing with real-TLS cover fallback using a loopback probe: expected SNI completes through the protected
-  `TlsServer` branch, while mismatched SNI, absent SNI, and plaintext HTTP on the public TLS port are routed untouched to
-  the default cover fixture (which completes TLS with the observed SNI or returns an nginx-like 400 Bad Request error).
+The route sets `"detection": "tls"`. Matching SNI reaches the protected
+`TlsServer` branch. With mismatched or absent SNI, the default peer completes
+TLS and records the observed SNI. Both plaintext requests must reach the default
+peer byte for byte and receive HTTP 400, even when the `Host` header matches
+the configured domain. This last case catches accidental HTTP Host detection.

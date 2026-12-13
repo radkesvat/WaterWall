@@ -1,80 +1,52 @@
 #include "structure.h"
 
-
-static bool hostEndsWith(const uint8_t *host, uint32_t host_len, const char *suffix, uint32_t suffix_len)
+static bool domainMatches(const sniffrouter_domain_t *pattern, const uint8_t *host, uint32_t host_len)
 {
-    assert(host_len >= suffix_len);
-    uint32_t offset = host_len - suffix_len;
-    for (uint32_t i = 0; i < suffix_len; ++i)
+    switch (pattern->kind)
     {
-        if (asciiLower(host[offset + i]) != (uint8_t) suffix[i])
-        {
+    case kSniffDomainAny:
+        return host_len != 0;
+    case kSniffDomainExact:
+        if (host_len != pattern->length)
             return false;
-        }
+        break;
+    case kSniffDomainSuffix:
+        if (host_len <= pattern->length)
+            return false;
+        host += host_len - pattern->length;
+        break;
     }
 
+    for (uint32_t i = 0; i < pattern->length; ++i)
+    {
+        if (asciiLower(host[i]) != (uint8_t) pattern->value[i])
+            return false;
+    }
     return true;
 }
 
-static bool hostEquals(const uint8_t *host, uint32_t host_len, const char *domain, uint32_t domain_len)
+bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len)
 {
-    if (host_len != domain_len)
+    for (uint32_t i = 0; i < route->domains_count; ++i)
     {
-        return false;
+        if (domainMatches(&route->domains[i], host, host_len))
+            return true;
     }
-
-    for (uint32_t i = 0; i < domain_len; ++i)
-    {
-        if (asciiLower(host[i]) != (uint8_t) domain[i])
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool sniffrouterDomainMatches(const char *pattern, const uint8_t *host, uint32_t host_len)
-{
-    uint32_t pattern_len = (uint32_t) stringLength(pattern);
-
-    if (pattern_len == 1U && pattern[0] == '*')
-    {
-        return true;
-    }
-
-    if (pattern_len > 2U && pattern[0] == '*' && pattern[1] == '.')
-    {
-        const char *suffix     = pattern + 1;
-        uint32_t    suffix_len = pattern_len - 1U;
-
-        return host_len > suffix_len && hostEndsWith(host, host_len, suffix, suffix_len);
-    }
-
-    return hostEquals(host, host_len, pattern, pattern_len);
+    return false;
 }
 
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts)
 {
-    if (ts->routes == NULL)
-    {
-        return;
-    }
-
     for (uint32_t ri = 0; ri < ts->routes_count; ++ri)
     {
         sniffrouter_route_t *route = &ts->routes[ri];
-        if (route->domains != NULL)
-        {
-            for (uint32_t di = 0; di < route->domains_count; ++di)
-            {
-                memoryFree(route->domains[di]);
-            }
-            memoryFree(route->domains);
-        }
+        for (uint32_t di = 0; di < route->domains_count; ++di)
+            memoryFree(route->domains[di].value);
+        memoryFree(route->domains);
     }
 
     memoryFree(ts->routes);
-    ts->routes       = NULL;
-    ts->routes_count = 0;
+    ts->routes             = NULL;
+    ts->routes_count       = 0;
+    ts->enabled_detections = 0;
 }

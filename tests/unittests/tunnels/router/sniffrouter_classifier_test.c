@@ -1,12 +1,6 @@
 /*
- * Covers: sniffrouter classifier; the explicit inputs, callbacks and expected results below define this
- * suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Cases: expect_match
- * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Covers SniffRouter domain and detector settings, route order, HTTP Host,
+ * TLS SNI and reverse handshakes. Targets stand in for resolved branch entries.
  * CTest: waterwall.sniffrouter_classifier_unit
  */
 #include "SniffRouter/structure.h"
@@ -89,44 +83,73 @@ static int expect_match(const char *name, sniffrouter_match_t got, enum sniffrou
     return 1;
 }
 
-int main(void)
+static int testRouteSettings(void)
 {
-    tunnel_t *http_target  = (tunnel_t *) (uintptr_t) 0x10;
-    tunnel_t *tls_target   = (tunnel_t *) (uintptr_t) 0x20;
-    tunnel_t *exact_target = (tunnel_t *) (uintptr_t) 0x28;
-
-    char  http_domain[]   = "api.example.test";
-    char  tls_domain[]    = "*.example.test";
-    char  exact_domain[]  = "protected.integration.test";
-    char *http_domains[]  = {http_domain};
-    char *tls_domains[]   = {tls_domain};
-    char *exact_domains[] = {exact_domain};
-
-    sniffrouter_route_t routes[] = {
-        {
-            .tunnel        = http_target,
-            .domains       = http_domains,
-            .domains_count = 1,
-            .detection     = kSniffDetectionHttp1,
-        },
-        {
-            .tunnel        = tls_target,
-            .domains       = tls_domains,
-            .domains_count = 1,
-            .detection     = kSniffDetectionTlsClientHello,
-        },
-        {
-            .tunnel        = exact_target,
-            .domains       = exact_domains,
-            .domains_count = 1,
-            .detection     = kSniffDetectionTlsClientHello,
-        },
+    static const struct
+    {
+        const char                        *json;
+        bool                               valid;
+        enum sniffrouter_classify_result_e result;
+    } cases[] = {
+        {"{\"domain\":\"*\"}", true, kSniffClassifyTarget},
+        {"{\"domain\":\"*.\"}", false, kSniffClassifyDefault},
+        {"{\"domain\":\"*..\"}", false, kSniffClassifyDefault},
+        {"{\"domain\":\"*..test\"}", false, kSniffClassifyDefault},
+        {"{\"domain\":\"*\\u0000.example.test\"}", false, kSniffClassifyDefault},
+        {"{\"domains\":[\"example.test\",\"*...\"]}", false, kSniffClassifyDefault},
+        {"{\"domain\":\"*.EXAMPLE.test.\"}", true, kSniffClassifyTarget},
+        {"{\"domain\":\"*.api.example.test\"}", true, kSniffClassifyDefault},
+        {"{\"domain\":\"*.xample.test\"}", true, kSniffClassifyDefault},
+        {"{\"domains\":\"API.Example.test..\",\"detection\":\"HTtp1\"}", true, kSniffClassifyTarget},
+        {"{\"domains\":[\"other.test\",\"*.test\"],\"detection\":[\"Tls\",\"Http1\"]}", true, kSniffClassifyTarget},
+        {"{\"domain\":\"*\",\"detection\":\"TLS\"}", true, kSniffClassifyDefault},
+        {"{\"domain\":\"*\",\"detection\":[\"tls\",\"http1\\u0000x\"]}", false, kSniffClassifyDefault},
+        {"{\"domain\":[\"*\"]}", false, kSniffClassifyDefault},
+        {"{\"domain\":\"*\",\"domains\":\"*\"}", false, kSniffClassifyDefault},
+        {"{\"detection\":\"tls\"}", false, kSniffClassifyDefault},
+        {"{\"detection\":\"reverse-handshake\"}", true, kSniffClassifyDefault},
+        {"{\"detection\":\"http\",\"domain\":\"*\"}", false, kSniffClassifyDefault},
     };
+    static const uint8_t request[] = "GET / HTTP/1.1\r\nHost: Api.EXAMPLE.test.:443\r\n\r\n";
+    tunnel_t             target    = {0};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        sniffrouter_tstate_t ts = {.routes_count = 1, .routes = memoryAllocateZero(sizeof(sniffrouter_route_t))};
+        ts.routes[0].tunnel     = &target;
+        cJSON *json             = cJSON_Parse(cases[i].json);
+        if (json == NULL)
+        {
+            fprintf(stderr, "invalid test JSON: %s\n", cases[i].json);
+            sniffrouterRouteTableDestroy(&ts);
+            return 1;
+        }
+        const bool valid = sniffrouterLoadRouteMatch(&ts, json, 0);
+        cJSON_Delete(json);
+        int failed = valid != cases[i].valid;
+        if (failed)
+            fprintf(stderr, "unexpected route acceptance for %s\n", cases[i].json);
+        else if (valid)
+            failed = expect_match(cases[i].json,
+                                  sniffrouterClassify(&ts, request, sizeof(request) - 1),
+                                  cases[i].result,
+                                  cases[i].result == kSniffClassifyTarget ? &target : NULL);
+        sniffrouterRouteTableDestroy(&ts);
+        if (failed)
+            return 1;
+    }
+    return 0;
+}
 
-    sniffrouter_tstate_t ts = {
-        .routes       = routes,
-        .routes_count = 3,
-    };
+static int testClassifications(sniffrouter_tstate_t ts)
+{
+    sniffrouter_route_t *routes       = ts.routes;
+    tunnel_t            *http_target  = (tunnel_t *) (uintptr_t) 0x10;
+    tunnel_t            *tls_target   = (tunnel_t *) (uintptr_t) 0x20;
+    tunnel_t            *exact_target = (tunnel_t *) (uintptr_t) 0x28;
+
+    routes[0].tunnel = http_target;
+    routes[1].tunnel = tls_target;
+    routes[2].tunnel = exact_target;
 
     const uint8_t http_request[] = "GET / HTTP/1.1\r\nHost: api.example.test:443\r\n\r\n";
     if (expect_match("http route",
@@ -244,8 +267,9 @@ int main(void)
         return 1;
     }
 
-    routes[1].detection = kSniffDetectionHttp1;
-    routes[2].detection = kSniffDetectionHttp1;
+    routes[1].detection   = kSniffDetectionHttp1;
+    routes[2].detection   = kSniffDetectionHttp1;
+    ts.enabled_detections = kSniffDetectionHttp1;
     if (expect_match("tls disabled for route",
                      sniffrouterClassify(&ts, wildcard_hello, wildcard_hello_len),
                      kSniffClassifyDefault,
@@ -254,8 +278,9 @@ int main(void)
         return 1;
     }
 
-    routes[1].detection = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
-    routes[2].detection = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
+    routes[1].detection   = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
+    routes[2].detection   = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
+    ts.enabled_detections = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
     if (expect_match("combined detection route",
                      sniffrouterClassify(&ts, wildcard_hello, wildcard_hello_len),
                      kSniffClassifyTarget,
@@ -263,17 +288,21 @@ int main(void)
     {
         return 1;
     }
+    if (expect_match("first match before overlapping wildcard",
+                     sniffrouterClassify(&ts, http_request, sizeof(http_request) - 1),
+                     kSniffClassifyTarget,
+                     http_target) != 0)
+    {
+        return 1;
+    }
 
     // Reverse-link handshake detection.
     tunnel_t *reverse_target = (tunnel_t *) (uintptr_t) 0x30;
 
-    char  reverse_http_domain[]  = "api.example.test";
-    char *reverse_http_domains[] = {reverse_http_domain};
-
     sniffrouter_route_t reverse_routes[] = {
         {
             .tunnel        = http_target,
-            .domains       = reverse_http_domains,
+            .domains       = routes[0].domains,
             .domains_count = 1,
             .detection     = kSniffDetectionHttp1,
         },
@@ -286,8 +315,9 @@ int main(void)
     };
 
     sniffrouter_tstate_t reverse_ts = {
-        .routes       = reverse_routes,
-        .routes_count = 2,
+        .routes             = reverse_routes,
+        .routes_count       = 2,
+        .enabled_detections = kSniffDetectionHttp1 | kSniffDetectionReverse,
     };
 
     uint8_t handshake[8192];
@@ -343,7 +373,7 @@ int main(void)
     }
 
     reverse_routes[1].detection     = kSniffDetectionHttp1 | kSniffDetectionReverse;
-    reverse_routes[1].domains       = reverse_http_domains;
+    reverse_routes[1].domains       = routes[0].domains;
     reverse_routes[1].domains_count = 1;
     if (expect_match("combined http+reverse matches handshake",
                      sniffrouterClassify(&reverse_ts, handshake, reverseclientHandshakeLength),
@@ -353,7 +383,8 @@ int main(void)
         return 1;
     }
 
-    reverse_routes[1].detection = kSniffDetectionHttp1;
+    reverse_routes[1].detection   = kSniffDetectionHttp1;
+    reverse_ts.enabled_detections = kSniffDetectionHttp1;
     if (expect_match("reverse detection disabled falls back",
                      sniffrouterClassify(&reverse_ts, handshake, reverseclientHandshakeLength),
                      kSniffClassifyDefault,
@@ -377,6 +408,7 @@ int main(void)
     sniffrouter_tstate_t custom_reverse_ts = {
         .routes                   = reverse_routes,
         .routes_count             = 2,
+        .enabled_detections       = kSniffDetectionHttp1 | kSniffDetectionReverse,
         .reverse_handshake_bytes  = custom_handshake,
         .reverse_handshake_length = (uint32_t) sizeof(custom_handshake),
     };
@@ -407,4 +439,33 @@ int main(void)
     }
 
     return 0;
+}
+
+int main(void)
+{
+    if (testRouteSettings() != 0)
+        return 1;
+
+    static const char *const entries[] = {
+        "{\"domain\":\"api.example.test\",\"detection\":\"http1\"}",
+        "{\"domain\":\"*.example.test\",\"detection\":\"tls\"}",
+        "{\"domain\":\"protected.integration.test\",\"detection\":\"tls\"}",
+    };
+    sniffrouter_tstate_t ts = {.routes_count = ARRAY_SIZE(entries),
+                               .routes       = memoryAllocateZero(sizeof(sniffrouter_route_t) * ARRAY_SIZE(entries))};
+    for (uint32_t i = 0; i < ts.routes_count; ++i)
+    {
+        cJSON     *item  = cJSON_Parse(entries[i]);
+        const bool valid = item != NULL && sniffrouterLoadRouteMatch(&ts, item, i);
+        cJSON_Delete(item);
+        if (! valid)
+        {
+            fprintf(stderr, "cannot load route %s\n", entries[i]);
+            sniffrouterRouteTableDestroy(&ts);
+            return 1;
+        }
+    }
+    const int result = testClassifications(ts);
+    sniffrouterRouteTableDestroy(&ts);
+    return result;
 }

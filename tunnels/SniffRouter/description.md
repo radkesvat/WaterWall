@@ -12,12 +12,9 @@ domain-sniffing setups. It can be placed **right after a `TlsServer`**
 (TLS termination) to route by the first decrypted HTTP/1 request, or before TLS
 termination to route by the TLS ClientHello SNI.
 
-- if the request `Host` header matches a configured route, the connection is
-  handed to that route's `next` node;
-- if TLS ClientHello detection is enabled for a route and the SNI matches, the
-  connection is handed to that route's `next` node;
-- otherwise, including non-HTTP traffic and HTTP traffic with no matching host,
-  the connection continues to the node's normal top-level `next`.
+The first matching route selects its `next` node for the entire connection.
+If no route matches, the connection uses the top-level `next`. Omit `routes`
+to initialize that destination immediately, even for server-first protocols.
 
 This makes it possible to share one TLS port between multiple HTTP backends and
 a default tunnel/fail path.
@@ -78,11 +75,16 @@ Domain matching is case-insensitive.
 - `example.com` matches exactly `example.com`.
 - `*.example.com` matches subdomains such as `www.example.com` and
   `api.edge.example.com`, but not `example.com` itself.
-- `*` matches any non-empty Host value.
+- Only the literal `*` matches every non-empty Host or SNI. Trailing dots
+  are removed from domain names. A wildcard still needs a suffix, so
+  `*.example.com.` is valid and `*.` and `*..` fail at startup.
 
 Host header ports are ignored for matching, so `example.com:443` matches
 `example.com`.
 
+HTTP/1 detection recognizes the case-sensitive methods supported by HttpClient
+and HttpServer, including `PROPFIND` and `M-SEARCH`. It waits for the entire
+header block before reading `Host`.
 HTTP/2 cleartext prefaces do not carry an HTTP/1 `Host` header, so they fall
 back to top-level `next` unless routed by some earlier tunnel.
 
@@ -96,7 +98,8 @@ single-record ClientHellos use direct parsing.
 
 | key | type | required | description |
 |-----|------|----------|-------------|
-| `routes` | array | no | ordered list of domain routes |
+| `routes` | array | no | Ordered list of routes. If present, the array must be nonempty. |
+| `sniff-timeout-ms` | integer | no | Fixed classification deadline in milliseconds, `1..2147483647`. Omit to disable. |
 
 Each route object:
 
@@ -173,23 +176,35 @@ uses `destination-domain` and `target`.
   router to the previous node. Sharing a chain does not make a node inside
   another configured branch a valid target. The default branch and repeated
   explicit targets remain valid, including their private inserted helpers.
-- Upstream `Init` is deferred until the first payload selects a branch. The
-  buffered bytes are then replayed to the chosen branch with no loss. This is
-  the same for HTTP Host and TLS SNI routing.
+- With routes configured, SniffRouter waits for client bytes, initializes the
+  selected branch and replays the buffered bytes in order.
+- SniffRouter checks for complete HTTP headers or a complete single-record
+  ClientHello before applying the 8,192-byte cutoff. If the input still needs
+  more bytes at that point, the connection uses `next`. A partial HTTP header
+  block can therefore fall back even when the `Host` line is already visible.
+- With `"sniff-timeout-ms": 10000`, a ten-second timer starts the first time
+  classification needs more input. Further fragments do not extend the deadline.
+  Selection cancels the timer. Expiry or failure to start the timer closes the
+  connection without starting either branch. Listener idle limits still apply.
+  Even a partial read refreshes the active idle timeout on TcpListener
+  (default 600 seconds). The initial timeout (default 60 seconds) covers the
+  wait for the first bytes.
 - Input arriving reentrantly during the selected branch's `Init` or initial
   replay stays behind the original bytes. For streams, this additional input
   is coalesced into one ordinary buffer with a 2 MiB logical-byte limit. The
   original accepted stream sniff batch keeps its existing size behavior.
 - SniffRouter selects a transport during `Init`, preferring TCP when the line
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,
-  a FIFO keeps each delivery, including empty datagrams, and supplies a separate
-  byte view for sniffing. It admits at most 2 MiB of payload, 4 MiB of buffer
+  a FIFO keeps each delivery, including empty datagrams. SniffRouter inspects
+  the first datagram directly and combines bytes only if it needs more input.
+  The FIFO admits at most 2 MiB of payload, 4 MiB of buffer
   capacity charge, and 1,024 deliveries, including startup reentry. Overflow
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
-- `Pause` and `Resume` are advisory. Once a branch is selected, every notification
-  follows that branch, including duplicates; initial replay does not wait for
-  `Resume`. Before selection there is no initialized upstream recipient.
+- Before selection, an upstream `Pause` stays pending until `Resume` clears it.
+  SniffRouter delivers any outstanding `Pause` after branch `Init`, before
+  replay. New signals during `Init` replace the pending signal and pass through
+  immediately, including repeats. Replay proceeds without waiting for `Resume`.
 - After fallback `Init` and initial replay finish, the router destroys its line
   state and permanently bypasses itself on that line. Configured route targets
   remain active to preserve branch dispatch and their upstream `Est` suppression,
@@ -215,6 +230,7 @@ Configuration example:
     "routes": [
       {
         "domain": "vpn.example.com",
+        "detection": "tls",
         "next": "protected-tls-server"
       }
     ]
@@ -228,8 +244,7 @@ Configuration example:
 - **Matching SNI**: Connections presenting a valid TLS ClientHello with an SNI matching the configured domain route to `protected-tls-server`.
 - **Default Fallback**: Connections with mismatched SNI, absent SNI, unparseable input, or plaintext HTTP on the TLS port route to top-level `next` (`nginx-fallback-connector`).
 - **Initial Replay**: Initial stream bytes buffered during sniffing are replayed intact in FIFO order; callback and TCP packet segmentation are not preserved. UDP replay preserves each datagram, including empty datagrams.
-- **8192-byte Sniff Window**: Complete single-record ClientHellos are parsed and classified first, even if larger than 8192 bytes. Fragmented handshakes have an 8192-byte reassembly limit. If input remains incomplete and the accumulated prefix reaches 8192 bytes, `SniffRouter` stops waiting and selects the default `next` branch.
-- **Listener-Owned Idle Timeout**: Incomplete ClientHellos below 8192 bytes remain unassigned. `SniffRouter` does not set an internal timer; the front listener's idle settings (e.g. `TcpListener`) govern the timeout.
+- The [sniff window and classification deadline](#how-it-works) also apply to this TLS-only route.
 - **Why a Real Nginx TLS Fallback**: Routing default traffic to a real nginx HTTPS listener ensures unknown SNI handshakes, no-SNI handshakes, and plaintext HTTP receive authentic nginx responses and error pages (such as HTTP 400 "The plain HTTP request was sent to HTTPS port"), avoiding synthetic handshake rejection fingerprints.
 - See `tests/examples/vless_tls_sni_camouflage_server.json` for a complete server example.
 

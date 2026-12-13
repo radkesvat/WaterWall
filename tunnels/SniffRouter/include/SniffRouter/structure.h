@@ -3,25 +3,8 @@
 #include "ReverseClient/reverseclient_handshake.h"
 #include "wwapi.h"
 
-/*
- * SniffRouter
- * -----------
- * A layer-4 content router. It can sit right after a TlsServer (TLS
- * termination) node and inspect the first decrypted HTTP/1 request, or sit
- * before TLS termination and inspect the TLS ClientHello SNI. It then
- * decides where the connection should go:
- *
- *   - if the HTTP Host or TLS SNI matches one configured route -> send to
- *                                                                  that route
- *   - otherwise                                               -> normal "next"
- *
- * The "next" branch is a normal chain continuation (upstream payload). The
- * configured route targets are folded into the same chain during onChain so
- * they get per-line state slots and so their downstream traffic returns through
- * us. The decision is made lazily on the first payload, and the buffered bytes
- * are replayed to the chosen branch with no loss.
- */
-
+// A layer-4 selector on a borrowed line. Route targets share the chain for
+// per-line storage and downstream dispatch. Only the default path may bypass.
 enum sniffrouter_route_e
 {
     kSniffRouteUndecided = 0,
@@ -47,13 +30,27 @@ enum sniffrouter_detection_e
     kSniffDetectionReverse = 1U << 2U
 };
 
+enum sniffrouter_domain_kind_e
+{
+    kSniffDomainExact,
+    kSniffDomainSuffix,
+    kSniffDomainAny
+};
+
+typedef struct sniffrouter_domain_s
+{
+    char                          *value; // lowercase, including the leading dot for a suffix
+    uint32_t                       length;
+    enum sniffrouter_domain_kind_e kind;
+} sniffrouter_domain_t;
+
 typedef struct sniffrouter_route_s
 {
-    node_t   *node;
-    tunnel_t *tunnel;
-    char    **domains;
-    uint32_t  domains_count;
-    uint8_t   detection;
+    node_t               *node;
+    tunnel_t             *tunnel;
+    sniffrouter_domain_t *domains;
+    uint32_t              domains_count;
+    uint8_t               detection;
 } sniffrouter_route_t;
 
 typedef struct sniffrouter_match_s
@@ -66,19 +63,31 @@ typedef struct sniffrouter_tstate_s
 {
     sniffrouter_route_t *routes;
     uint32_t             routes_count;
+    uint32_t             sniff_timeout_ms;
     uint8_t             *reverse_handshake_bytes;
     uint32_t             reverse_handshake_length;
+    uint8_t              enabled_detections;
 } sniffrouter_tstate_t;
 
 typedef struct sniffrouter_lstate_s
 {
-    buffer_queue_t datagrams;      // original UDP deliveries, separate from the sniffing view
-    sbuf_t        *pending;        // stream input, or a copy used only to sniff queued datagrams
-    tunnel_t      *target;         // selected route tunnel; NULL means normal next branch
-    uint8_t        decided;        // enum sniffrouter_route_e
-    bool           replaying;      // selected Init and initial FIFO replay are on the stack
-    bool           datagram_input; // selected in Init and retained across branch context rewrites
-    bool           pending_pause;  // receiver Pause waiting for the selected branch's Init
+    buffer_queue_t datagrams; // UDP deliveries, including empty datagrams
+    sbuf_t        *pending;   // stream input or a private view spanning multiple datagrams
+    wtimer_t      *sniff_timer;
+    // The timer is disarmed before publishing the branch, so its callback
+    // context and the selected target never need storage at the same time.
+    union {
+        struct
+        {
+            tunnel_t *router;
+            line_t   *line;
+        } waiting;
+        tunnel_t *selected_target;
+    };
+    enum sniffrouter_route_e route_kind;
+    bool                     replaying;      // covers branch Init, pending Pause and all startup deliveries
+    bool                     datagram_input; // latched before branch Init can rewrite the transport
+    bool                     pending_pause;
 } sniffrouter_lstate_t;
 
 enum
@@ -87,24 +96,24 @@ enum
     kLineStateSize                = sizeof(sniffrouter_lstate_t),
     kSniffRouterMaxReplayBytes    = 2U * 1024U * 1024U,
     kSniffRouterMaxDatagramCharge = 4U * 1024U * 1024U,
-    kSniffRouterMaxDatagrams      = 1024U,
-
-    // Reverse-link handshake defaults use ReverseClient's exported handshake
-    // bytes and length so SniffRouter, ReverseClient, and ReverseServer cannot
-    // drift apart when the default reverse-link handshake changes.
+    kSniffRouterMaxDatagrams      = 1024U
 };
 
 WW_EXPORT void         sniffrouterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *sniffrouterTunnelCreate(node_t *node);
 WW_EXPORT api_result_t sniffrouterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-sniffrouter_match_t sniffrouterClassify(sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);
-bool                sniffrouterDomainMatches(const char *pattern, const uint8_t *host, uint32_t host_len);
-void                sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
-void                sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
-void                sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
+bool                sniffrouterLoadRouteMatch(sniffrouter_tstate_t *ts, const cJSON *route_json, uint32_t route_index);
+sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);
+bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len);
+void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
+void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
+void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
 void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+
+// A NULL target selects next. Detaches pending input before calling the branch.
+void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpStreamEst(tunnel_t *t, line_t *l);

@@ -5,11 +5,11 @@ void sniffrouterTunnelUpStreamResume(tunnel_t *t, line_t *l)
     sniffrouter_lstate_t *ls = lineGetState(l, t);
 
     ls->pending_pause = false;
-    if (ls->decided == kSniffRouteTarget)
+    if (ls->route_kind == kSniffRouteTarget)
     {
-        tunnelUpStreamResume(ls->target, l);
+        tunnelUpStreamResume(ls->selected_target, l);
     }
-    else if (ls->decided == kSniffRouteDefault)
+    else if (ls->route_kind == kSniffRouteDefault)
     {
         tunnelNextUpStreamResume(t, l);
     }

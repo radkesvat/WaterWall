@@ -18,8 +18,7 @@ void routerLinestateDestroy(line_t *l, router_lstate_t *ls)
     bufferqueueDestroy(&ls->datagrams);
     if (ls->pending != NULL)
     {
-        // Sniff views for queued deliveries were allocated without a pool checkout.
-        // Recycling them would incorrectly decrement the pool's debug in-use count.
+        // A UDP inspection view is a private allocation.
         if (ls->preserve_deliveries)
             sbufDestroy(ls->pending);
         else

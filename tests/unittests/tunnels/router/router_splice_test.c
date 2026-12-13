@@ -1,5 +1,5 @@
 /*
- * Covers: router splice.
+ * Covers: router splice, startup reentry, SniffRouter deadlines and no-route Init.
  * Cases: testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
  * testBorrowedFinish, testStartupOverflow, testExplicitNextTarget, testClose, testLargeCompleteHeader, testCapabilities
  * CTest: waterwall.router_splice_unit
@@ -13,6 +13,7 @@
 #include "Router/structure.h"
 #include "SniffRouter/interface.h"
 #include "SniffRouter/structure.h"
+#include "wloop_internal.h"
 
 #if WW_HAVE_SPLICE
 #include <unistd.h>
@@ -92,6 +93,7 @@ typedef struct router_fixture_s
     bool            reenter_init;
     bool            reenter_empty;
     bool            reenter_payload;
+    bool            reenter_splice;
     bool            reenter_pause;
     bool            overflow_init;
     bool            init_running;
@@ -201,8 +203,8 @@ static void requireRouteState(router_fixture_t *f, bool bypassed)
 
 static void repeatSignals(router_fixture_t *f)
 {
-    const unsigned up_pauses   = f->upstream_pauses;
-    const unsigned down_pauses = f->downstream_pauses;
+    const unsigned up_pauses    = f->upstream_pauses;
+    const unsigned down_pauses  = f->downstream_pauses;
     const unsigned up_resumes   = f->upstream_resumes;
     const unsigned down_resumes = f->downstream_resumes;
     const unsigned down_ests    = f->downstream_ests;
@@ -284,7 +286,7 @@ static void init(tunnel_t *t, line_t *l)
     }
     else if (fixture->reenter_init)
     {
-        tunnelUpStreamPayload(fixture->router, l, payload("I", 1, false, 0));
+        tunnelUpStreamPayload(fixture->router, l, payload("I", 1, fixture->reenter_splice, 0));
         if (fixture->reenter_empty)
             tunnelUpStreamPayload(fixture->router, l, payload("", 0, false, 0));
     }
@@ -315,7 +317,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (fixture->reenter_payload)
         {
             fixture->reenter_payload = false;
-            tunnelUpStreamPayload(fixture->router, l, payload("P", 1, false, 0));
+            tunnelUpStreamPayload(fixture->router, l, payload("P", 1, fixture->reenter_splice, 0));
         }
         if (fixture->close_on_payload)
             tunnelPrevDownStreamFinish(t, l);
@@ -387,18 +389,17 @@ static void setupBeforeInit(router_fixture_t *f, bool sniffrouter, bool target, 
     tunnelBindDown(f->router, f->target);
     f->expected_receiver = target ? f->target : f->next;
 
-    if (sniffrouter)
+    if (sniffrouter && (sniffing || target))
     {
-        sniffrouter_tstate_t *ts    = tunnelGetState(f->router);
-        ts->routes                  = memoryAllocateZero(sizeof(*ts->routes));
-        ts->routes_count            = 1;
-        ts->routes[0].tunnel        = f->target;
-        ts->routes[0].detection     = kSniffDetectionHttp1 | kSniffDetectionTlsClientHello;
-        ts->routes[0].domains       = memoryAllocate(sizeof(char *));
-        ts->routes[0].domains[0]    = stringDuplicate(target ? "route.test" : "other.test");
-        ts->routes[0].domains_count = 1;
+        sniffrouter_tstate_t *ts = tunnelGetState(f->router);
+        ts->routes               = memoryAllocateZero(sizeof(*ts->routes));
+        ts->routes_count         = 1;
+        ts->routes[0].tunnel     = f->target;
+        cJSON *route             = cJSON_Parse(target ? "{\"domain\":\"route.test\"}" : "{\"domain\":\"other.test\"}");
+        require(sniffrouterLoadRouteMatch(ts, route, 0), "parse SniffRouter fixture route");
+        cJSON_Delete(route);
     }
-    else
+    else if (! sniffrouter)
     {
         router_tstate_t *ts = tunnelGetState(f->router);
         ts->sniffing_modes  = sniffing ? kRouterSniffHttp1 | kRouterSniffTls : 0;
@@ -575,10 +576,10 @@ static void testRouting(bool sniffrouter, bool target, bool splice, bool tls)
     teardown(&f);
 }
 
-static void testMetadataRouting(bool target, bool splice)
+static void testMetadataRouting(bool sniffrouter, bool target, bool splice)
 {
     router_fixture_t f;
-    setup(&f, false, target, false, false);
+    setup(&f, sniffrouter, target, false, false);
     require(f.inits == 1, "metadata route did not commit during Init");
     requireRouteState(&f, ! target);
     repeatSignals(&f);
@@ -1066,6 +1067,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     f.datagram_bytes[4]                        = (const uint8_t *) "P";
     f.datagram_lengths[4]                      = 1;
     f.datagram_count                           = 5;
+    f.reenter_splice                           = WW_HAVE_SPLICE && ! empty_first;
     f.reenter_init = f.reenter_empty = f.reenter_payload = true;
     f.close_on_init                                      = close_mode == 1;
     f.close_on_payload                                   = close_mode == 2;
@@ -1074,6 +1076,9 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     tunnelNextUpStreamInit(delayed_finish ? f.owner : f.prev, f.line);
     tunnelUpStreamPayload(f.router, f.line, payload(request, split, false, 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete UDP sniff input committed early");
+    const sniffrouter_lstate_t *ls = lineGetState(f.line, f.router);
+    require(ls->pending == NULL && bufferqueueGetEntryCount(&ls->datagrams) == 1,
+            "first UDP delivery should use the queue entry directly");
     tunnelUpStreamPayload(f.router, f.line, payload(request + split, sizeof(request) - 1U - split, false, 0));
     if (close_mode != 0)
     {
@@ -1093,6 +1098,8 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     {
         require(f.payloads == f.datagram_count && f.inits == 1, "SniffRouter UDP replay lost a datagram");
         requireRouteState(&f, ! target);
+        if (target)
+            require(ls->datagrams.q.cbuf == NULL, "selected target kept the startup FIFO allocation");
     }
     require(sniff_view_destroys != 0, "SniffRouter did not destroy its detached inspection view");
     teardown(&f);
@@ -1134,11 +1141,127 @@ static void testSniffRouterUdpLimits(void)
         const uint8_t *state = lineGetState(line, f.router);
         for (uint32_t i = 0; i < f.router->lstate_size; ++i)
             require(state[i] == 0, "SniffRouter UDP overflow retained line state");
-        require(sniff_view_destroys == (mode == 1 ? 0U : 1U),
-                "SniffRouter UDP refusal did not destroy its inspection view exactly once");
+        require(sniff_view_destroys == (mode == 0 ? 1U : 0U),
+                "only multi-datagram classification should own an inspection copy");
         lineUnref(line);
         teardown(&f);
     }
+}
+
+static void testSniffTimeoutSettings(void)
+{
+    static const struct
+    {
+        const char *json;
+        int         expected_ms;
+    } cases[] = {
+        {"{}", 0},
+        {"{\"sniff-timeout-ms\":1}", 1},
+        {"{\"sniff-timeout-ms\":2147483647}", INT_MAX},
+        {"{\"sniff-timeout-ms\":0}", -1},
+        {"{\"sniff-timeout-ms\":-1}", -1},
+        {"{\"sniff-timeout-ms\":1.5}", -1},
+        {"{\"sniff-timeout-ms\":2147483648}", -1},
+        {"{\"sniff-timeout-ms\":\"10\"}", -1},
+        {"{\"sniff-timeout-ms\":null}", -1},
+    };
+    node_t node = nodeSniffRouterGet();
+    node.next   = (char *) "default";
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet(cases[i].json);
+        node.node_settings_json = cJSON_Parse(cases[i].json);
+        require(node.node_settings_json != NULL, "invalid timeout test settings");
+        tunnel_t *router = node.createHandle(&node);
+        require((router != NULL) == (cases[i].expected_ms >= 0), "unexpected timeout setting acceptance");
+        if (router != NULL)
+        {
+            const sniffrouter_tstate_t *ts = tunnelGetState(router);
+            require(ts->sniff_timeout_ms == (uint32_t) cases[i].expected_ms, "wrong timeout setting");
+            router->onDestroy(router, wwLifecycleStartupRollback());
+        }
+        cJSON_Delete(node.node_settings_json);
+    }
+    memoryFree(node.type);
+}
+
+static void testSniffDeadline(bool udp)
+{
+    testCaseSet(udp ? "UDP classification deadline" : "TCP classification deadline");
+    wloop_t         *loop   = getWorkerLoop(0);
+    const uint32_t   timers = loop->ntimers;
+    router_fixture_t f;
+    setupBeforeInit(&f, true, true, true, false);
+    sniffrouter_tstate_t *ts = tunnelGetState(f.router);
+    ts->sniff_timeout_ms     = 5;
+    if (udp)
+        addresscontextSetTransportOffer(lineGetDestinationAddressContext(f.line), kAddressContextTransportUdp);
+    line_t *line = f.line;
+    lineRef(line);
+    const sniffrouter_lstate_t *ls = lineGetState(line, f.router);
+    tunnelUpStreamInit(f.router, line);
+    require(ls->sniff_timer == NULL, "deadline armed before any incomplete input");
+    tunnelUpStreamPayload(f.router, line, payload("G", 1, false, 0));
+    require(ls->sniff_timer != NULL && loop->ntimers == timers + 1, "deadline was not armed");
+    const uint64_t deadline = ls->sniff_timer->next_timeout;
+    tunnelUpStreamPayload(f.router, line, payload("ET ", 3, false, 0));
+    require(ls->sniff_timer != NULL && ls->sniff_timer->next_timeout == deadline && loop->ntimers == timers + 1,
+            "second fragment moved or duplicated the deadline");
+
+    atomicStoreRelaxed(&loop->status, WLOOP_STATUS_RUNNING);
+    const uint64_t end = getHRTimeUs() + 500000;
+    while (lineIsAlive(line) && getHRTimeUs() < end)
+        require(wloopProcessEvents(loop, 5) >= 0, "deadline dispatch failed");
+    atomicStoreRelaxed(&loop->status, WLOOP_STATUS_STOP);
+    require(! lineIsAlive(line) && f.line == NULL && f.inits == 0 && f.payloads == 0 && f.finishes == 1,
+            "deadline did not close only the owner");
+    require(loop->ntimers == timers && atomicLoadU32Relaxed(&line->refc) == 1, "expired deadline retained resources");
+    const uint8_t *state = lineGetState(line, f.router);
+    for (uint32_t i = 0; i < f.router->lstate_size; ++i)
+        require(state[i] == 0, "expired deadline retained router state");
+    lineUnref(line);
+    teardown(&f);
+}
+
+static void testSniffDeadlineCancellation(void)
+{
+    testCaseSet("classification deadline cancellation");
+    wloop_t          *loop      = getWorkerLoop(0);
+    const uint32_t    timers    = loop->ntimers;
+    static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        router_fixture_t f;
+        setupBeforeInit(&f, true, mode == 0, true, false);
+        sniffrouter_tstate_t *ts = tunnelGetState(f.router);
+        ts->sniff_timeout_ms     = 1000;
+        tunnelUpStreamInit(f.router, f.line);
+        tunnelUpStreamPayload(f.router, f.line, payload(request, 3, false, 0));
+        require(loop->ntimers == timers + 1, "missing pending classification timer");
+        if (mode != 2)
+        {
+            expect(&f, request, sizeof(request) - 1, false, NULL);
+            tunnelUpStreamPayload(f.router, f.line, payload(request + 3, sizeof(request) - 4, false, 0));
+            require(f.inits == 1 && f.payloads == 1 && loop->ntimers == timers, "branch retained deadline");
+            requireRouteState(&f, mode == 1);
+        }
+        teardown(&f);
+        require(loop->ntimers == timers, "owner Finish retained deadline");
+    }
+}
+
+static void testSniffDeadlineRefusal(void)
+{
+    testCaseSet("classification timer refusal during quiescence");
+    router_fixture_t f;
+    setupBeforeInit(&f, true, true, true, false);
+    sniffrouter_tstate_t *ts = tunnelGetState(f.router);
+    ts->sniff_timeout_ms     = 1000;
+    tunnelUpStreamInit(f.router, f.line);
+    wloopBeginQuiesce(getWorkerLoop(0));
+    tunnelUpStreamPayload(f.router, f.line, payload("G", 1, false, 0));
+    require(f.line == NULL && f.inits == 0 && f.finishes == 1, "refused deadline left line waiting");
+    teardown(&f);
 }
 
 #ifdef ROUTER_ENABLE_QUIC_SNIFFING
@@ -1183,6 +1306,7 @@ static void testUdpReplay(bool target, bool metadata, unsigned close_mode)
     f.datagram_bytes[index]     = (const uint8_t *) "P";
     f.datagram_lengths[index++] = 1;
     f.datagram_count            = index;
+    f.reenter_splice            = WW_HAVE_SPLICE && ! metadata;
     f.reenter_init = f.reenter_empty = f.reenter_payload = true;
     f.close_on_init                                      = close_mode == 1;
     f.close_on_payload                                   = close_mode == 2;
@@ -1282,8 +1406,9 @@ int main(void)
             for (unsigned mode = 0; mode < 3; ++mode)
                 testClose(sniffrouter != 0, splice != 0, mode);
         }
-        testMetadataRouting(false, splice != 0);
-        testMetadataRouting(true, splice != 0);
+        testMetadataRouting(false, false, splice != 0);
+        testMetadataRouting(false, true, splice != 0);
+        testMetadataRouting(true, false, splice != 0);
     }
     for (unsigned sniffrouter = 0; sniffrouter < 2; ++sniffrouter)
     {
@@ -1302,8 +1427,8 @@ int main(void)
                 testPendingPauseBoundary(sniffrouter != 0, target != 0, true, borrowed != 0);
             }
             testStartupReplay(sniffrouter != 0, target != 0, false);
-            if (! sniffrouter)
-                testStartupReplay(false, target != 0, true);
+            if (! sniffrouter || ! target)
+                testStartupReplay(sniffrouter != 0, target != 0, true);
             testBorrowedFinish(sniffrouter != 0, target != 0, true);
             testBorrowedFinish(sniffrouter != 0, target != 0, false);
         }
@@ -1327,6 +1452,11 @@ int main(void)
             for (unsigned close_mode = 0; close_mode < 3; ++close_mode)
                 testUdpReplay(target != 0, metadata != 0, close_mode);
 #endif
+    testSniffTimeoutSettings();
+    testSniffDeadline(false);
+    testSniffDeadline(true);
+    testSniffDeadlineCancellation();
+    testSniffDeadlineRefusal();
     worker_t                     *worker  = getWorker(0);
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable, "quiesce");

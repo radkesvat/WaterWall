@@ -465,8 +465,12 @@ def main():
     if not cert_path.exists() or not key_path.exists():
         fail(f"Missing certificates in {root}")
 
+    protected_host = "protected.integration.test"
+    plain_hosts = ("plain.integration.test", protected_host)
     protected_srv = ProtectedServer(HOST, PROTECTED_BACKEND_PORT, expected_connections=1)
-    cover_srv = CoverServer(HOST, COVER_BACKEND_PORT, str(cert_path), str(key_path), expected_connections=3)
+    cover_srv = CoverServer(
+        HOST, COVER_BACKEND_PORT, str(cert_path), str(key_path), expected_connections=2 + len(plain_hosts)
+    )
 
     try:
         protected_srv.start()
@@ -480,8 +484,8 @@ def main():
         client_ctx.verify_mode = ssl.CERT_NONE
 
         with socket.create_connection((HOST, LISTENER_PORT), timeout=5.0) as raw_sock:
-            with client_ctx.wrap_socket(raw_sock, server_hostname="protected.integration.test") as tls_sock:
-                tls_sock.sendall(b"GET /protected HTTP/1.1\r\nHost: protected.integration.test\r\n\r\n")
+            with client_ctx.wrap_socket(raw_sock, server_hostname=protected_host) as tls_sock:
+                tls_sock.sendall(f"GET /protected HTTP/1.1\r\nHost: {protected_host}\r\n\r\n".encode("ascii"))
                 resp1 = recv_subcase_response(tls_sock, "Subcase 1 (expected SNI)", timeout=5.0)
 
         if PROTECTED_SENTINEL not in resp1:
@@ -550,29 +554,31 @@ def main():
             if protected_srv.accepted_count != 1 or len(protected_srv.connections) != 1:
                 fail(f"Subcase 3 unexpectedly hit protected backend: {bounded_repr(protected_srv.connections)}")
 
-        # 4. Plain HTTP on public TLS port -> default route -> cover service
-        plain_req = b"GET /plain HTTP/1.1\r\nHost: plain.integration.test\r\n\r\n"
-        with socket.create_connection((HOST, LISTENER_PORT), timeout=5.0) as raw_sock:
-            raw_sock.sendall(plain_req)
-            resp4 = recv_subcase_response(raw_sock, "Subcase 4 (plain HTTP)", timeout=5.0)
+        # 4. A matching HTTP Host must still take the plaintext fallback on a TLS-only route.
+        for expected_count, host in enumerate(plain_hosts, start=3):
+            subcase = f"Subcase 4 (plain HTTP, Host {host})"
+            plain_req = f"GET /plain HTTP/1.1\r\nHost: {host}\r\n\r\n".encode("ascii")
+            with socket.create_connection((HOST, LISTENER_PORT), timeout=5.0) as raw_sock:
+                raw_sock.sendall(plain_req)
+                response = recv_subcase_response(raw_sock, subcase, timeout=5.0)
 
-        if b"400 Bad Request" not in resp4 or NGINX_400_MARKER not in resp4:
-            fail(f"Subcase 4 (plain HTTP) failed: expected nginx 400 response, got {bounded_repr(resp4)}")
+            if b"400 Bad Request" not in response or NGINX_400_MARKER not in response:
+                fail(f"{subcase} expected nginx 400 response, got {bounded_repr(response)}")
 
-        wait_for_connections(cover_srv, 3, timeout=5.0)
-        with cover_srv.lock:
-            if cover_srv.accepted_count != 3 or len(cover_srv.connections) != 3:
-                fail(
-                    "Subcase 4 expected three accepted and completed cover connections, "
-                    f"got accepted={cover_srv.accepted_count}, completed={len(cover_srv.connections)}"
-                )
-            conn4 = cover_srv.connections[2]
-            if conn4.get("type") != "plain":
-                fail(f"Subcase 4 connection type is not plain: {bounded_repr(conn4)}")
-            received_plain = conn4.get("received", b"")
+            wait_for_connections(cover_srv, expected_count, timeout=5.0)
+            with cover_srv.lock:
+                if cover_srv.accepted_count != expected_count or len(cover_srv.connections) != expected_count:
+                    fail(
+                        f"{subcase} expected {expected_count} accepted and completed cover connections, "
+                        f"got accepted={cover_srv.accepted_count}, completed={len(cover_srv.connections)}"
+                    )
+                connection = cover_srv.connections[-1]
+            if connection.get("type") != "plain":
+                fail(f"{subcase} connection type is not plain: {bounded_repr(connection)}")
+            received_plain = connection.get("received", b"")
             if received_plain != plain_req:
                 fail(
-                    "Subcase 4 plaintext replay mismatch: "
+                    f"{subcase} plaintext replay mismatch: "
                     f"received={bounded_repr(received_plain)}, sent={bounded_repr(plain_req)}"
                 )
 
@@ -602,9 +608,10 @@ def main():
     with cover_srv.lock:
         if cover_srv.server_error:
             fail(f"Cover listener error: {cover_srv.server_error}")
-        if cover_srv.accepted_count != 3 or len(cover_srv.connections) != 3:
+        expected = cover_srv.expected_connections
+        if cover_srv.accepted_count != expected or len(cover_srv.connections) != expected:
             fail(
-                "Final accounting: expected three accepted and completed cover connections, "
+                f"Final accounting: expected {expected} accepted and completed cover connections, "
                 f"got accepted={cover_srv.accepted_count}, completed={len(cover_srv.connections)}"
             )
         for connection in cover_srv.connections:

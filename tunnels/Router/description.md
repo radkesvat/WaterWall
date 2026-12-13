@@ -629,17 +629,14 @@ is detected as BitTorrent. Any one failing → the rule is skipped.
 
 ### Router vs SniffRouter
 
-Both share the same lazy-decision, target-folding lifecycle; they differ in the
-**decision input**:
+Both nodes include their branch targets in the same chain.
 
 - Use **`Router`** to route on a flexible mix of **connection facts** —
   source/destination address, ports, network type, detected protocol,
   authenticated identity, and (optionally sniffed) destination domain.
-- Use **[`SniffRouter`](../SniffRouter/description.md)** when you only need to
-  route on the **first decrypted/visible bytes** (HTTP `Host`/`:authority`,
-  TLS/QUIC SNI, or the
-  ReverseClient/ReverseServer handshake) — for example to share one TLS port
-  between several HTTP backends.
+- Use **[`SniffRouter`](../SniffRouter/description.md)** for HTTP/1 `Host`,
+  TLS ClientHello SNI or the ReverseClient/ReverseServer handshake. With no
+  routes configured, SniffRouter starts the default branch during `Init`.
 
 ### Ordered rule fragment
 
@@ -709,10 +706,11 @@ This includes the default route and a rule whose resolved entry is that same
 link. Other targets keep their routing state so later callbacks reach the chosen
 branch. Destination metadata published by sniffing remains on the line.
 
-Pause and Resume are repeatable advisory signals. Once a branch is selected,
-Router forwards each signal along that path without storing consumer-pause state
-or delaying ready replay until Resume. Before selection there is no initialized
-upstream recipient. Downstream signals continue toward the previous node.
+Before selection, Router remembers an upstream `Pause` until `Resume` clears it.
+It delivers any outstanding `Pause` after branch `Init` and before replay.
+After selection, every signal passes through immediately, including repeats.
+A new signal during `Init` supersedes the pending signal. Replay proceeds
+without waiting for `Resume`. Downstream signals continue toward the previous node.
 
 With DNS resolution enabled, an internal `DomainResolver` runs before step 1
 and hands the line to Router only after the destination is usable — see
@@ -854,7 +852,7 @@ first upstream payload. It needs no root `sniffing`: if any rule uses
 
 | value | detects |
 |-------|---------|
-| `http1` | an HTTP/1 request method prefix (`GET `, `POST `, …) — note: **not** the HTTP/2 preface |
+| `http1` | A case-sensitive HttpClient or HttpServer method followed by a space, such as `GET ` or `PROPFIND `. The HTTP/2 preface is excluded. |
 | `tls` | a TLS ClientHello record |
 | `bittorrent` | the BitTorrent handshake prefix (`0x13` followed by `BitTorrent protocol`) |
 

@@ -52,6 +52,8 @@ static void routerRejectPendingPayload(tunnel_t *t, line_t *l, router_lstate_t *
 
 static bool routerQueueDatagram(tunnel_t *t, line_t *l, router_lstate_t *ls, sbuf_t **buf)
 {
+    // Both initial and reentrant deliveries are charged and replayed as ordinary buffers.
+    *buf                = sbufEnsureOrdinary(lineGetBufferPool(l), *buf);
     const size_t bytes  = sbufGetLength(*buf);
     const size_t charge = sbufGetQueueCharge(*buf);
     if (bytes > kRouterPendingBytes || bufferqueueGetLength(&ls->datagrams) > kRouterPendingBytes - bytes ||
@@ -96,7 +98,8 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
     if (transport != 0)
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), transport);
 
-    tunnel_t *target = match.target;
+    tunnel_t      *target = match.target;
+    buffer_pool_t *pool   = first == NULL ? NULL : lineGetBufferPool(l);
     lineRef(l);
 
     ls->target    = target;
@@ -149,7 +152,7 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
 
     if (first != NULL)
     {
-        lineReuseBuffer(l, first);
+        bufferpoolReuseBuffer(pool, first);
     }
 
     lineUnref(l);
@@ -197,8 +200,6 @@ void routerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     // Sniffing and pending storage use ordinary memory until the route is committed.
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-
     if (ls->preserve_deliveries)
     {
         if (! routerQueueDatagram(t, l, ls, &buf))
@@ -206,7 +207,7 @@ void routerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         routerAppendDatagramSniffView(ls, buf);
     }
     else
-        routerBufferPendingPayload(l, ls, buf);
+        routerBufferPendingPayload(l, ls, sbufEnsureOrdinary(lineGetBufferPool(l), buf));
 
     router_match_ctx_t mctx = {
         .router_state = ts,
@@ -237,8 +238,7 @@ void routerTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     ls->pending   = NULL;
     if (ls->preserve_deliveries)
     {
-        // This view was allocated directly, without a pool checkout.
-        // Recycling it would incorrectly decrement the pool's debug in-use count.
+        // The FIFO owns the datagrams. Only the private inspection copy is discarded.
         sbufDestroy(first);
         first = NULL;
     }

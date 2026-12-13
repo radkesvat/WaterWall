@@ -2,219 +2,241 @@
 
 #include "loggers/network_logger.h"
 
-static void bufferPendingPayload(line_t *l, sniffrouter_lstate_t *ls, sbuf_t *buf)
+static void closePendingRoute(tunnel_t *t, line_t *l)
 {
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-
-    if (ls->pending == NULL)
-    {
-        ls->pending = buf;
-        return;
-    }
-
-    uint32_t need = sbufGetLength(ls->pending) + sbufGetLength(buf);
-    ls->pending   = sbufReserveSpace(ls->pending, need);
-    sbufConcatNoCheck(ls->pending, buf);
-    lineReuseBuffer(l, buf);
-}
-
-static void closePendingRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls)
-{
-    const uint8_t decided = ls->decided;
-    tunnel_t     *target  = ls->decided == kSniffRouteTarget ? ls->target : t->next;
-
+    // Finish the branch only if Init has started. The previous side owns the line.
     lineRef(l);
-    sniffrouterLinestateDestroy(l, ls);
-    if (decided != kSniffRouteUndecided)
-        tunnelUpStreamFin(target, l);
+    sniffrouterTunnelUpStreamFinish(t, l);
     if (lineIsAlive(l))
-    {
         tunnelPrevDownStreamFinish(t, l);
-    }
     lineUnref(l);
 }
 
-static bool queueDatagram(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, sbuf_t **buf)
+static void onSniffTimeout(wtimer_t *timer)
 {
-    const size_t bytes  = sbufGetLength(*buf);
-    const size_t charge = sbufGetQueueCharge(*buf);
-    if (bytes > kSniffRouterMaxReplayBytes ||
-        bufferqueueGetLength(&ls->datagrams) > kSniffRouterMaxReplayBytes - bytes ||
-        charge > kSniffRouterMaxDatagramCharge ||
-        bufferqueueGetCharge(&ls->datagrams) > kSniffRouterMaxDatagramCharge - charge ||
-        bufferqueueGetEntryCount(&ls->datagrams) >= kSniffRouterMaxDatagrams)
+    sniffrouter_lstate_t *ls = weventGetUserdata(timer);
+    assert(ls->sniff_timer == timer && ls->route_kind == kSniffRouteUndecided);
+    ls->sniff_timer = NULL;
+    closePendingRoute(ls->waiting.router, ls->waiting.line);
+}
+
+static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, uint32_t timeout_ms)
+{
+    // This is a fixed deadline from the first incomplete delivery.
+    if (timeout_ms == 0 || ls->sniff_timer != NULL)
+        return;
+
+    ls->sniff_timer = wtimerAddDeadline(getWorkerLoop(lineGetWID(l)), onSniffTimeout, timeout_ms);
+    if (ls->sniff_timer == NULL)
     {
-        LOGE("SniffRouter: closing connection: pending datagram %s limit exceeded "
-             "(queued_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, queued_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, charge_limit_bytes=%u, queued_datagrams=%zu, datagram_limit=%u)",
-             bytes > kSniffRouterMaxReplayBytes ||
-                     bufferqueueGetLength(&ls->datagrams) > kSniffRouterMaxReplayBytes - bytes
-                 ? "byte"
-             : charge > kSniffRouterMaxDatagramCharge ||
-                     bufferqueueGetCharge(&ls->datagrams) > kSniffRouterMaxDatagramCharge - charge
-                 ? "storage charge"
-                 : "count",
-             bufferqueueGetLength(&ls->datagrams),
-             bytes,
-             (unsigned) kSniffRouterMaxReplayBytes,
-             bufferqueueGetCharge(&ls->datagrams),
-             charge,
-             (unsigned) kSniffRouterMaxDatagramCharge,
-             bufferqueueGetEntryCount(&ls->datagrams),
-             (unsigned) kSniffRouterMaxDatagrams);
-        lineReuseBuffer(l, *buf);
-        closePendingRoute(t, l, ls);
+        LOGE("SniffRouter: could not arm classification deadline, closing line");
+        closePendingRoute(t, l);
+        return;
+    }
+    ls->waiting.router = t;
+    ls->waiting.line   = l;
+    weventSetUserData(ls->sniff_timer, ls);
+}
+
+static bool bufferStream(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, sbuf_t *buf)
+{
+    buffer_pool_t *pool     = lineGetBufferPool(l);
+    const size_t   queued   = ls->pending == NULL ? 0 : sbufGetLength(ls->pending);
+    const size_t   incoming = sbufGetLength(buf);
+    if (ls->replaying && incoming > kSniffRouterMaxReplayBytes - queued)
+    {
+        LOGE("SniffRouter: initial replay backlog limit exceeded (pending_bytes=%zu, incoming_bytes=%zu, "
+             "limit_bytes=%u)",
+             queued,
+             incoming,
+             (unsigned) kSniffRouterMaxReplayBytes);
+        lineReuseBuffer(l, buf);
+        closePendingRoute(t, l);
         return false;
     }
-    *buf = bufferqueuePushBack(&ls->datagrams, *buf);
+
+    // The classified batch can exceed the sniff window when a complete header arrives.
+    size_t capacity;
+    if (ls->pending != NULL && incoming > sbufGetTailroom(ls->pending) &&
+        ! sbufTryComputeCapacity((uint64_t) queued + incoming, sbufGetInitialHeadroom(ls->pending), &capacity))
+    {
+        LOGE("SniffRouter: accumulated input exceeds buffer capacity");
+        lineReuseBuffer(l, buf);
+        closePendingRoute(t, l);
+        return false;
+    }
+
+    buf         = sbufEnsureOrdinary(pool, buf);
+    ls->pending = ls->pending == NULL ? buf : sbufAppendMerge(pool, ls->pending, buf);
     return true;
 }
 
-static void appendDatagramSniffView(sniffrouter_lstate_t *ls, const sbuf_t *buf)
+// The returned view borrows the queue's actual entry, including after Debug replacement.
+static const sbuf_t *queueDatagram(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, sbuf_t *buf)
 {
-    // Replay retains each queue entry; only the inspection view joins their bytes.
-    const uint32_t length     = sbufGetLength(buf);
-    const uint32_t old_length = ls->pending != NULL ? sbufGetLength(ls->pending) : 0;
-    const uint32_t total      = old_length + length; // bounded by datagram queue admission
+    buf                        = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
+    const size_t bytes         = sbufGetLength(buf);
+    const size_t charge        = sbufGetQueueCharge(buf);
+    const size_t queued_bytes  = bufferqueueGetLength(&ls->datagrams);
+    const size_t queued_charge = bufferqueueGetCharge(&ls->datagrams);
+    const size_t count         = bufferqueueGetEntryCount(&ls->datagrams);
+    const bool exceeds_bytes = bytes > kSniffRouterMaxReplayBytes || queued_bytes > kSniffRouterMaxReplayBytes - bytes;
+    const bool exceeds_charge =
+        charge > kSniffRouterMaxDatagramCharge || queued_charge > kSniffRouterMaxDatagramCharge - charge;
+    if (exceeds_bytes || exceeds_charge || count >= kSniffRouterMaxDatagrams)
+    {
+        const char *reason = exceeds_bytes ? "byte" : exceeds_charge ? "storage charge" : "count";
+        LOGE("SniffRouter: closing connection: pending datagram %s limit exceeded "
+             "(queued_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, queued_charge_bytes=%zu, "
+             "incoming_charge_bytes=%zu, charge_limit_bytes=%u, queued_datagrams=%zu, datagram_limit=%u)",
+             reason,
+             queued_bytes,
+             bytes,
+             (unsigned) kSniffRouterMaxReplayBytes,
+             queued_charge,
+             charge,
+             (unsigned) kSniffRouterMaxDatagramCharge,
+             count,
+             (unsigned) kSniffRouterMaxDatagrams);
+        lineReuseBuffer(l, buf);
+        closePendingRoute(t, l);
+        return NULL;
+    }
+    return bufferqueuePushBack(&ls->datagrams, buf);
+}
+
+static const sbuf_t *datagramSniffView(sniffrouter_lstate_t *ls, const sbuf_t *last)
+{
+    if (bufferqueueGetEntryCount(&ls->datagrams) == 1)
+        return last;
+
+    // Only build a separate byte view when classification spans multiple datagrams.
+    const size_t total = bufferqueueGetLength(&ls->datagrams);
     if (ls->pending == NULL)
+    {
         ls->pending = sbufCreateWithPadding(total, 0);
+        sbufConcatNoCheck(ls->pending, bufferqueueFront(&ls->datagrams));
+    }
     else
         ls->pending = sbufReserveSpace(ls->pending, total);
-    sbufConcatNoCheck(ls->pending, buf);
+
+    sbufConcatNoCheck(ls->pending, last);
+    return ls->pending;
 }
 
-static void forwardSelectedPayload(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, sbuf_t *buf)
+static void forwardSelectedPayload(tunnel_t *t, line_t *l, const sniffrouter_lstate_t *ls, sbuf_t *buf)
 {
-    if (ls->decided == kSniffRouteTarget)
-    {
-        tunnelUpStreamPayload(ls->target, l, buf);
-        return;
-    }
-
-    tunnelNextUpStreamPayload(t, l, buf);
-}
-
-static void initializeSelectedRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target, sbuf_t *first)
-{
-    lineRef(l);
-
-    ls->replaying = true;
-    if (target != NULL)
-    {
-        ls->target  = target;
-        ls->decided = kSniffRouteTarget;
-        tunnelUpStreamInit(target, l);
-    }
+    if (ls->route_kind == kSniffRouteTarget)
+        tunnelUpStreamPayload(ls->selected_target, l, buf);
     else
+        tunnelNextUpStreamPayload(t, l, buf);
+}
+
+static sbuf_t *takeReplayPayload(sniffrouter_lstate_t *ls)
+{
+    if (ls->datagram_input)
+        return bufferqueuePopFront(&ls->datagrams);
+
+    sbuf_t *buf = ls->pending;
+    ls->pending = NULL;
+    return buf;
+}
+
+void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
+{
+    // Keep the accepted stream batch separate from the nested input budget.
+    // UDP replays the original datagrams and no longer needs the combined view.
+    sbuf_t *first = ls->pending;
+    ls->pending   = NULL;
+    if (ls->datagram_input && first != NULL)
     {
-        ls->target  = NULL;
-        ls->decided = kSniffRouteDefault;
+        sbufDestroy(first);
+        first = NULL;
+    }
+    buffer_pool_t *pool = first == NULL ? NULL : lineGetBufferPool(l);
+    lineRef(l);
+    wtimerDeleteAndClear(&ls->sniff_timer);
+    ls->selected_target = target;
+    ls->route_kind      = target != NULL ? kSniffRouteTarget : kSniffRouteDefault;
+    ls->replaying       = true;
+
+    if (target != NULL)
+        tunnelUpStreamInit(target, l);
+    else
         tunnelNextUpStreamInit(t, l);
-    }
 
-    if (lineIsAlive(l) && ls->pending_pause)
-    {
-        // Keep startup input queued until this notification returns, including reentry.
+    if (lineIsAlive(l) && ls->replaying && ls->pending_pause)
         sniffrouterTunnelUpStreamPause(t, l);
-    }
 
+    // Keep nested input behind the classified stream batch or original datagrams.
+    // Finish can retire this slot while the owner's line is still alive.
     while (lineIsAlive(l) && ls->replaying)
     {
-        if (first == NULL)
-        {
-            if (ls->datagram_input)
-                first = bufferqueuePopFront(&ls->datagrams);
-            else
-            {
-                first       = ls->pending;
-                ls->pending = NULL;
-            }
-        }
-        if (first == NULL)
+        sbuf_t *out = first != NULL ? first : takeReplayPayload(ls);
+        first       = NULL;
+        if (out == NULL)
         {
             ls->replaying = false;
-            if (ls->decided == kSniffRouteDefault)
+            if (ls->route_kind == kSniffRouteDefault)
             {
                 sniffrouterLinestateDestroy(l, ls);
                 tunnelBypassLine(t, l);
             }
+            else if (ls->datagram_input)
+                bufferqueueDestroy(&ls->datagrams);
             break;
         }
-
-        sbuf_t *out = first;
-        first       = NULL;
         forwardSelectedPayload(t, l, ls, out);
     }
 
     if (first != NULL)
-    {
-        lineReuseBuffer(l, first);
-    }
+        bufferpoolReuseBuffer(pool, first);
     lineUnref(l);
+}
+
+static void classifyInitialPayload(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, sbuf_t *buf)
+{
+    const sbuf_t *view;
+    if (ls->datagram_input)
+    {
+        const sbuf_t *last = queueDatagram(t, l, ls, buf);
+        if (last == NULL)
+            return;
+        view = datagramSniffView(ls, last);
+    }
+    else
+    {
+        if (! bufferStream(t, l, ls, buf))
+            return;
+        view = ls->pending;
+    }
+
+    const sniffrouter_tstate_t *ts    = tunnelGetState(t);
+    const sniffrouter_match_t   match = sniffrouterClassify(ts, sbufGetRawPtr(view), sbufGetLength(view));
+    if (match.result == kSniffClassifyNeedMore)
+    {
+        waitForMoreInput(t, l, ls, ts->sniff_timeout_ms);
+        return;
+    }
+
+    sniffrouterCommitRoute(t, l, ls, match.target);
 }
 
 void sniffrouterTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    sniffrouter_tstate_t *ts = tunnelGetState(t);
     sniffrouter_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->decided != kSniffRouteUndecided)
+    if (ls->replaying)
     {
-        if (ls->replaying)
-        {
-            if (ls->datagram_input)
-            {
-                discard queueDatagram(t, l, ls, &buf);
-                return;
-            }
-            uint32_t pending_len = ls->pending != NULL ? sbufGetLength(ls->pending) : 0;
-            if (sbufGetLength(buf) > kSniffRouterMaxReplayBytes - pending_len)
-            {
-                LOGE("SniffRouter: closing connection: initial replay backlog limit exceeded "
-                     "(pending_bytes=%u, incoming_bytes=%zu, limit_bytes=%u)",
-                     pending_len,
-                     sbufGetLength(buf),
-                     (unsigned) kSniffRouterMaxReplayBytes);
-                lineReuseBuffer(l, buf);
-                closePendingRoute(t, l, ls);
-                return;
-            }
-            bufferPendingPayload(l, ls, buf);
-            return;
-        }
+        if (ls->datagram_input)
+            discard queueDatagram(t, l, ls, buf);
+        else
+            discard bufferStream(t, l, ls, buf);
+        return;
+    }
+    if (ls->route_kind != kSniffRouteUndecided)
+    {
         forwardSelectedPayload(t, l, ls, buf);
         return;
     }
-
-    // Sniffing and pending storage use ordinary memory until the route is committed.
-    if (ls->datagram_input)
-    {
-        buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        if (! queueDatagram(t, l, ls, &buf))
-            return;
-        appendDatagramSniffView(ls, buf);
-    }
-    else
-        bufferPendingPayload(l, ls, buf);
-
-    const uint8_t *p = sbufGetRawPtr(ls->pending);
-    uint32_t       n = sbufGetLength(ls->pending);
-
-    sniffrouter_match_t match = sniffrouterClassify(ts, p, n);
-    if (match.result == kSniffClassifyNeedMore)
-    {
-        return;
-    }
-
-    sbuf_t *first = ls->pending;
-    ls->pending   = NULL;
-    if (ls->datagram_input)
-    {
-        // This UDP sniff view was allocated directly, without a pool checkout.
-        // Recycling it would incorrectly decrement the pool's debug in-use count.
-        sbufDestroy(first);
-        first = NULL;
-    }
-
-    initializeSelectedRoute(t, l, ls, match.result == kSniffClassifyTarget ? match.target : NULL, first);
+    classifyInitialPayload(t, l, ls, buf);
 }

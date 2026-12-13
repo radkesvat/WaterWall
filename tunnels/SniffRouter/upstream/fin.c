@@ -4,10 +4,9 @@ void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
 
-    uint8_t   route  = ls->decided;
-    tunnel_t *target = ls->target;
+    const enum sniffrouter_route_e route  = ls->route_kind;
+    tunnel_t                      *target = route == kSniffRouteTarget ? ls->selected_target : NULL;
 
-    lineRef(l);
     sniffrouterLinestateDestroy(l, ls);
 
     if (route == kSniffRouteTarget)
@@ -18,6 +17,4 @@ void sniffrouterTunnelUpStreamFinish(tunnel_t *t, line_t *l)
     {
         tunnelNextUpStreamFinish(t, l);
     }
-
-    lineUnref(l);
 }
