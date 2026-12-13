@@ -61,6 +61,12 @@ extern "C"
         kGnsEngineSendFailed,  /* there is no connection to send on */
     } gns_engine_send_t;
 
+    /* A short batch tells the session that it has drained the native queue. */
+    enum
+    {
+        kGnsEngineReceiveBatch = 16,
+    };
+
     typedef struct gns_engine_message_s
     {
         const uint8_t *data;
@@ -99,7 +105,7 @@ extern "C"
 
     void              gnsEngineStatus(uint32_t connection, gns_engine_status_t *status);
     gns_engine_send_t gnsEngineSend(uint32_t connection, const uint8_t *data, uint32_t length);
-    /* Takes up to capacity received messages, oldest first. Returns their number. */
+    /* Takes up to min(capacity, kGnsEngineReceiveBatch) messages, oldest first. Returns their number. */
     int  gnsEngineReceive(uint32_t connection, gns_engine_message_t *messages, int capacity);
     void gnsEngineMessagesRelease(gns_engine_message_t *messages, int count);
     /* Ends the connection now. The library tells the peer once and answers its packets for a few seconds more. */

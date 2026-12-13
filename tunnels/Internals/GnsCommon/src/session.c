@@ -11,8 +11,7 @@ enum
     kGnsSessionNestedBytes  = 2 * 1024 * 1024,
     kGnsSessionNestedCharge = 8 * 1024 * 1024,
     /* How often a drive takes what GNS's own thread left in the port before it lets the worker do other work. */
-    kGnsSessionRounds       = 4,
-    kGnsSessionReceiveBatch = 16,
+    kGnsSessionRounds = 4,
     /* GNS runs its own timers. The session's timer only carries its deadlines and looks for what GNS decided on
      * its service thread, such as a timeout. */
     kGnsSessionPollConnectingMs = 250,
@@ -380,8 +379,8 @@ static void sessionReceive(gns_session_t *s)
     }
     for (;;)
     {
-        gns_engine_message_t messages[kGnsSessionReceiveBatch];
-        const int            count = gnsEngineReceive(s->connection, messages, kGnsSessionReceiveBatch);
+        gns_engine_message_t messages[kGnsEngineReceiveBatch];
+        const int            count = gnsEngineReceive(s->connection, messages, kGnsEngineReceiveBatch);
         for (int i = 0; i < count && ! s->closing && s->callbacks.payload != NULL; ++i)
         {
             const uint8_t *data   = messages[i].data;
@@ -404,7 +403,7 @@ static void sessionReceive(gns_session_t *s)
             sessionDiscardInbound(s);
             return;
         }
-        if (count < kGnsSessionReceiveBatch)
+        if (count < kGnsEngineReceiveBatch)
         {
             return;
         }

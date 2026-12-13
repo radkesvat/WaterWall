@@ -12,7 +12,6 @@ namespace
 enum
 {
     kOptionSlots       = 12,
-    kReceiveBatch      = 32,
     kSendBufferMaximum = 0x10000000, /* the library's largest SendBufferSize */
 };
 
@@ -208,9 +207,9 @@ gns_engine_send_t gnsEngineSend(uint32_t connection, const uint8_t *data, uint32
 
 int gnsEngineReceive(uint32_t connection, gns_engine_message_t *messages, int capacity)
 {
-    SteamNetworkingMessage_t *taken[kReceiveBatch];
+    SteamNetworkingMessage_t *taken[kGnsEngineReceiveBatch];
     const int                 count = SteamNetworkingSockets()->ReceiveMessagesOnConnection(
-        connection, taken, capacity < kReceiveBatch ? capacity : kReceiveBatch);
+        connection, taken, capacity < kGnsEngineReceiveBatch ? capacity : kGnsEngineReceiveBatch);
     for (int i = 0; i < count; ++i)
     {
         messages[i].data   = static_cast<const uint8_t *>(taken[i]->m_pData);

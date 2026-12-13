@@ -115,14 +115,7 @@ function(waterwall_enable_gns)
     "static std::atomic<bool> s_bNeedToFlushSystemSpew{false};")
   waterwall_gns_write("${overlay}/steamnetworkingsockets_spew.cpp" "${text}")
 
-  # Snapshot the native message queues with the byte counters under the same
-  # connection lock. Aggregate ACKed bytes cannot identify ACKed messages.
-  file(READ "${source}/steamnetworkingsockets/clientlib/steamnetworkingsockets_snp.cpp" text)
-  string(PREPEND text "#include \"gns_external_transport.h\"\n")
-  set(snp_status "\t\tpStatus->m_cbSentUnackedReliable = m_senderState.m_cbSentUnackedReliable;")
-  waterwall_gns_replace(text "${snp_status}"
-    "${snp_status}\n\t\tpStatus->reserved[GNS_REALTIME_OUTSTANDING_MESSAGES_SLOT] = m_senderState.m_messagesQueued.m_nMessageCount + m_senderState.m_unackedReliableMessages.m_nMessageCount;")
-  waterwall_gns_write("${overlay}/steamnetworkingsockets_snp.cpp" "${text}")
+  include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/gns_snp.cmake")
 
   # Upstream's GNS_COMMON_SRCS, GNS_CLIENTLIB_SRCS and its OpenSSL crypto
   # sources. Not compiled: the socket file named above, the ICE and WebRTC
@@ -135,12 +128,8 @@ function(waterwall_enable_gns)
       steamnetworkingsockets/steamnetworkingsockets_shared.cpp
       steamnetworkingsockets/steamnetworkingsockets_stats.cpp
       steamnetworkingsockets/steamnetworkingsockets_thinker.cpp
-      steamnetworkingsockets/clientlib/csteamnetworkingsockets.cpp
-      steamnetworkingsockets/clientlib/steamnetworkingsockets_connections.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_lowlevel_misc.cpp
-      steamnetworkingsockets/clientlib/steamnetworkingsockets_p2p.cpp
       steamnetworkingsockets/clientlib/steamnetworkingsockets_taskqueue.cpp
-      steamnetworkingsockets/clientlib/steamnetworkingsockets_udp.cpp
       tier0/dbg.cpp tier0/platformtime.cpp tier0/valve_tracelogging.cpp
       tier1/ipv6text.c tier1/netadr.cpp tier1/utlbuffer.cpp tier1/utlmemory.cpp
       vstdlib/strtools.cpp)
@@ -148,6 +137,10 @@ function(waterwall_enable_gns)
   endforeach()
   list(APPEND gns_sources "${overlay}/steamnetworkingsockets_certs.cpp"
     "${overlay}/crypto_digest_opensslevp.cpp" "${overlay}/opensslwrapper.cpp"
+    "${overlay}/csteamnetworkingsockets.cpp"
+    "${overlay}/steamnetworkingsockets_connections.cpp"
+    "${overlay}/steamnetworkingsockets_p2p.cpp"
+    "${overlay}/steamnetworkingsockets_udp.cpp"
     "${overlay}/steamnetworkingsockets_snp.cpp"
     "${overlay}/steamnetworkingsockets_spew.cpp"
     "${transport}/steamnetworkingsockets_externaltransport.cpp")
@@ -159,7 +152,7 @@ function(waterwall_enable_gns)
   target_include_directories(waterwall_gns PUBLIC "${transport}")
   # The overlay and transport sources use the include lines of the directories
   # they replace files in.
-  target_include_directories(waterwall_gns PRIVATE "${source}/common" "${source}/public"
+  target_include_directories(waterwall_gns PRIVATE "${overlay}" "${source}/common" "${source}/public"
     "${source}/steamnetworkingsockets" "${source}/steamnetworkingsockets/clientlib" "${generated}")
   # STATIC_LINK keeps the interface functions plain extern "C". FOREXPORT is
   # upstream's name for "this is the library itself": among other things it

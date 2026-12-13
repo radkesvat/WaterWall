@@ -200,10 +200,10 @@ removed without giving up native compatibility.
 - When the next node pauses the upstream direction, `GnsServer` pauses the
   previous node, which stops datagram intake. That also stops acknowledgements:
   a pause longer than the liveness timeout can end the connection.
-- At `receive-buffer-limit` GNS refuses data that arrives ahead of a missing
-  packet, and the peer sends it again. Acknowledged bytes are never discarded,
-  and one connection holds less than twice the limit. A received GNS message
-  larger than half of the limit ends the connection.
+- At `receive-buffer-limit`, GNS refuses more data beyond a gap so the
+  peer can retry it. Once the gap closes, GNS delivers complete messages in
+  order as receive slots become available, even if the peer sends nothing
+  else. A message larger than half the receive limit ends the connection.
 - More than `carrier-queue-limit` datagrams waiting for the previous node are
   refused. GNS keeps their data and offers it again a moment later. The
   connection stays open.
@@ -224,8 +224,10 @@ removed without giving up native compatibility.
   first. The next node then receives Finish, and the previous node receives
   Finish on the carrier. Bytes that were still unsent locally are discarded; GNS
   has no half-close.
-- When the previous node finishes the carrier, the connection ends at once and
-  the next node receives Finish.
+- When the previous node finishes the carrier, `GnsServer` detaches the
+  borrowed carrier immediately. During normal operation it delivers any
+  complete messages already available to the attached service in order before
+  sending Finish to the next node.
 - A carrier on which no GNS connection is accepted within `timeout-initial-ms`
   is finished. No stream line is created for it.
 - At shutdown every connection ends without waiting for a drain.

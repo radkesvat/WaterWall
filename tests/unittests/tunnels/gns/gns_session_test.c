@@ -542,6 +542,69 @@ static void caseReorderedAcknowledgements(void)
     pairStop(&pair);
 }
 
+/* Exported by the external transport, also used by gns_transport_test.cc. */
+void SteamNetworkingSockets_SetManualPollMode(bool enabled);
+
+/* A single gap can hide more complete messages than fit the native receive queue. The final
+ * datagram must release all of them, even if the sender has no more data to send. */
+static void recoverTinyMessages(bool client_sends, const char *settings, size_t count)
+{
+    pair_t pair;
+    pairStart(&pair, settings, settings);
+    const uint64_t deadline = gnsTestNowMs() + kGnsTestDeadlineMs;
+    /* Give GNS a nonzero RTT estimate so it won't immediately retry the missing datagram. */
+    while (! gnsSessionIsConnected(pair.client.session) || ! gnsSessionIsConnected(pair.server.session))
+    {
+        gnsRequire(gnsTestNowMs() < deadline && ! pair.client.terminal && ! pair.server.terminal,
+                   "the delayed handshake failed");
+        wwSleepMS(50);
+        pairStep(&pair);
+    }
+    end_t *from = client_sends ? &pair.client : &pair.server;
+    end_t *to   = from->other;
+    from->hold  = true;
+    /* Prepare the burst before the first packet is sent. Even a heavily instrumented
+     * producer should finish queuing the writes before retransmit timers start. */
+    SteamNetworkingSockets_SetManualPollMode(true);
+    endSendOne(from, 200);
+    for (size_t i = 0; i < count; ++i)
+    {
+        endSendOne(from, 1);
+    }
+    SteamNetworkingSockets_SetManualPollMode(false);
+    sbuf_t *first = NULL;
+    pairUntil(&pair, (first = endTakeDataPacket(from, 200)) != NULL, "missing first data packet");
+    /* Deliver this burst before admitting any ACKs. A NACK immediately schedules
+     * the first packet again, so keep the retransmission on the fixture wire. */
+    const uint64_t until = gnsTestNowMs() + 100;
+    while (gnsTestNowMs() < until)
+    {
+        gnsTestStep();
+        wwSleepMS(1);
+    }
+    from->hold = false;
+    endDeliver(from);
+    from->hold = true;
+    pairUntil(&pair,
+              from->terminal || to->terminal || gnsSessionOutstandingBytes(from->session) <= kGnsPacketSizeMaximum,
+              "later messages were not acknowledged");
+    gnsRequire(! from->terminal && ! to->terminal, "a session ended before the gap closed");
+    gnsRequire(to->received == 0, "data arrived before the gap closed");
+    gnsSessionInput(to->session, first);
+    gnsRequire(to->received == from->sent, "filling the gap stranded complete messages behind the native queue limit");
+    from->hold = false;
+    gnsSessionAppFinish(from->session);
+    pairUntil(&pair, to->terminal, "the peer never saw close after filling the gap");
+    gnsRequire(to->result == kGnsSessionPeerClosed && to->received == from->sent, "incorrect delivery at close");
+    pairStop(&pair);
+}
+
+static void caseRecoveredBurst(void)
+{
+    recoverTinyMessages(true, "{}", 4800);
+    recoverTinyMessages(false, "{\"receive-buffer-limit\":131072}", 1200);
+}
+
 /* GNS carries 16 bits of each packet number, so the session never lets more than 16,000 packets' worth of bytes
  * wait for acknowledgement. The absolute boundary includes the reliable message headers. */
 static void caseWindowLimit(void)
@@ -747,6 +810,7 @@ static void runCases(void)
     TEST_RUN_CASE(caseMessageLimit);
     TEST_RUN_CASE(caseMessagesAcknowledged);
     TEST_RUN_CASE(caseReorderedAcknowledgements);
+    TEST_RUN_CASE(caseRecoveredBurst);
     TEST_RUN_CASE(caseWindowLimit);
     TEST_RUN_CASE(caseFirstWriteAfterIdle);
     TEST_RUN_CASE(caseQueuedDuringHandshake);

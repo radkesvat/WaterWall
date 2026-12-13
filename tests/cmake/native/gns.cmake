@@ -95,8 +95,9 @@ if(TARGET GnsCommon)
   # functions would stop the link.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     FetchContent_GetProperties(ww_gns)
-    set(gns_socket_file
-      "${ww_gns_SOURCE_DIR}/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_socketthread.cpp")
+    set(gns_socket_file "${CMAKE_BINARY_DIR}/ww-dependencies/gns-overlay/steamnetworkingsockets_socketthread.cpp")
+    configure_file("${ww_gns_SOURCE_DIR}/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_socketthread.cpp"
+      "${gns_socket_file}" COPYONLY)
     waterwall_add_native_executable(gns_stock_peer
       SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/gns/gns_stock_peer.cc "${gns_socket_file}"
       LIBRARIES WaterWall::Gns waterwall_cpu_options)
