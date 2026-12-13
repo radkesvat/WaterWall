@@ -149,7 +149,7 @@ static void setup(est_fixture_t *f, uint32_t timeout_ms)
     ts->user_count                  = 1;
     ts->allow_connect               = true;
     ts->allow_udp                   = true;
-    ts->allowed_security            = 15;
+    ts->allowed_security            = kVmessServerSecurityAll;
     ts->send_termination            = true;
     ts->packetaddr                  = true;
     ts->packetaddr_max_destinations = 2;
@@ -771,6 +771,33 @@ static void authenticationRefreshWithTightCache(void)
     authenticationRefreshWithBudget(192);
 }
 
+static void authenticationCacheRetry(void)
+{
+    est_fixture_t f;
+    setup(&f, 5000);
+    vmessserver_tstate_t *ts          = tunnelGetState(f.node);
+    const size_t          cache_limit = ts->auth_cache_max_bytes;
+    /* Simulate a full cache for the first build on this single worker. */
+    ts->auth_cache_max_bytes = 1;
+    sendBytes(&f, vector_request, sizeof(vector_request));
+    const uint64_t end = getHRTimeUs() + 4000000;
+    while (f.env.loop->ntimers < 2 && lineIsAlive(f.line) && getHRTimeUs() < end)
+        discard wloopProcessEvents(f.env.loop, 1);
+    twfRequire(f.env.loop->ntimers == 2 && f.init_count == 0, "missing cache retry alongside handshake deadline");
+    /* The earlier timer must never fire before the rebuild is allowed, even
+     * when the current clock happens to align with a maintenance timer. */
+    const wtimer_t *retry = TIMER_ENTRY(f.env.loop->timers.root);
+    twfRequire(retry->exact_deadline, "cache retry can fire before the rebuild deadline");
+
+    ts->auth_cache_max_bytes = cache_limit;
+    while (lineIsAlive(f.line) && f.init_count == 0 && getHRTimeUs() < end)
+        discard wloopProcessEvents(f.env.loop, 10);
+    twfRequire(f.init_count == 1 && f.down_finish_count == 0 && lineIsAlive(f.line),
+               "cache recovery did not complete the waiting request without more traffic");
+    discard tcpService(&f);
+    closeFixture(&f);
+}
+
 static void fallbackSourceFinish(void)
 {
     est_fixture_t f;
@@ -863,30 +890,15 @@ static void queuedResponseLimit(void)
     tunnelDownStreamEst(f.node, tcpService(&f));
     twfRequire(! lineIsAlive(f.line), "reentrant response queue exceeded its charge limit");
     twfRequire(f.up_finish_count == 1 && f.down_finish_count == 1, "queue refusal did not close both directions");
+    const vmessserver_tstate_t *ts = tunnelGetState(f.node);
+    twfRequire(atomicLoadU64Relaxed(&ts->stats.tx_application_bytes) == 0, "refused reply counted as admitted");
     closeFixture(&f);
 }
 
-static void customRequest(est_fixture_t *f, uint8_t security, uint8_t options, bool udp, bool packetaddr)
+static void sendCustomHeader(est_fixture_t *f, vmess_request_header_t request)
 {
-    vmess_request_header_t request = {.version        = 1,
-                                      .command        = udp ? 2 : 1,
-                                      .security       = security,
-                                      .options        = options,
-                                      .response       = 42,
-                                      .address_type   = 1,
-                                      .address_length = 4,
-                                      .port           = 4242,
-                                      .address        = {127, 0, 0, 1}};
     memoryCopy(request.key, vector_key, 16);
     memoryCopy(request.iv, vector_iv, 16);
-    if (packetaddr)
-    {
-        static const char marker[] = "sp.packet-addr.v2fly.arpa";
-        request.address_type       = 2;
-        request.address_length     = sizeof(marker) - 1;
-        request.port               = 0;
-        memoryCopy(request.address, marker, sizeof(marker) - 1);
-    }
     vmess_prepared_key_t prepared;
     twfRequire(vmessPrepareKey(vector_uuid, &prepared) == kWCryptoOk, "custom key");
     uint8_t auth[16], random[4] = {1, 2, 3, 4}, nonce[8] = {0}, wire[512];
@@ -901,6 +913,61 @@ static void customRequest(est_fixture_t *f, uint8_t security, uint8_t options, b
            ((vmessserver_lstate_t *) lineGetState(f->line, f->node))->phase == kVmessServerPhaseWaitInitial &&
            getHRTimeUs() < end)
         discard wloopProcessEvents(f->env.loop, 1);
+}
+
+static void customRequest(est_fixture_t *f, uint8_t security, uint8_t options, bool udp, bool packetaddr)
+{
+    vmess_request_header_t request = {.version        = 1,
+                                      .command        = udp ? 2 : 1,
+                                      .security       = security,
+                                      .options        = options,
+                                      .response       = 42,
+                                      .address_type   = 1,
+                                      .address_length = 4,
+                                      .port           = 4242,
+                                      .address        = {127, 0, 0, 1}};
+    if (packetaddr)
+    {
+        static const char marker[] = "sp.packet-addr.v2fly.arpa";
+        request.address_type       = 2;
+        request.address_length     = sizeof(marker) - 1;
+        request.port               = 0;
+        memoryCopy(request.address, marker, sizeof(marker) - 1);
+    }
+    sendCustomHeader(f, request);
+}
+
+static void udpDomainRecreation(void)
+{
+    est_fixture_t f;
+    setupUdpIngress(&f);
+    vmess_request_header_t request = {
+        .version        = 1,
+        .command        = kVmessCmdUdp,
+        .security       = VMESS_SECURITY_AES128_GCM,
+        .options        = VMESS_OPTION_CHUNK | VMESS_OPTION_MASK | VMESS_OPTION_PADDING,
+        .address_type   = kVmessAtypDomain,
+        .address        = "backend.example",
+        .address_length = sizeof("backend.example") - 1,
+        .port           = 4242,
+    };
+    sendCustomHeader(&f, request);
+    vmessserver_lstate_t *carrier = lineGetState(f.line, f.node);
+    line_t               *remote  = carrier->udp_remote_line;
+    twfRequire(remote != NULL, "native UDP domain did not initialize a backend");
+    sendBytes(&f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
+    /* A connector can replace its destination after resolving the name. */
+    twfRequire(addresscontextSetIpAddressPort(lineGetDestinationAddressContext(remote), "192.0.2.1", 4242),
+               "mock UDP resolution failed");
+    tunnelDownStreamFin(f.node, remote);
+    sendBytes(&f, vector_frame_3_13_1, sizeof(vector_frame_3_13_1));
+    twfRequire(f.init_count == 2 && f.up_len == 42 && carrier->udp_remote_line != NULL,
+               "recreated domain backend lost the next datagram");
+    const address_context_t *destination = lineGetDestinationAddressContext(carrier->udp_remote_line);
+    twfRequire(destination->port == 4242 && destination->domain != carrier->udp_target.domain,
+               "recreated UDP destination shared carrier storage or changed its port");
+    twfRequireEqualText(destination->domain, "backend.example", "recreated UDP backend lost the original domain");
+    closeFixture(&f);
 }
 
 static void sealSend(est_fixture_t *f, vmess_body_ctx_t *sender, const void *bytes, size_t size)
@@ -1128,7 +1195,7 @@ static void deniedSecurityAndTermination(void)
     est_fixture_t f;
     setup(&f, 1000);
     vmessserver_tstate_t *ts = tunnelGetState(f.node);
-    ts->allowed_security     = 4;
+    ts->allowed_security     = 1U << kVmessServerModeNone;
     customRequest(&f, VMESS_SECURITY_AES128_GCM, 13, false, false);
     twfRequire(! lineIsAlive(f.line) && f.init_count == 0 &&
                    atomic_load(&ts->stats.reasons[kVmessServerReasonSecurityDenied]) == 1,
@@ -1743,6 +1810,9 @@ static void packetaddrQueuedReplyOwnership(void)
     const unsigned    destinations[] = {1, 0};
     const char *const payloads[]     = {"first", "queued"};
     verifyPacketReplies(&f, false, destinations, payloads, ARRAY_SIZE(destinations));
+    const vmessserver_tstate_t *ts = tunnelGetState(f.node);
+    twfRequire(atomicLoadU64Relaxed(&ts->stats.tx_application_bytes) == 11,
+               "queued packetaddr replies changed application byte accounting");
     twfRequire(lineIsAlive(f.line) &&
                    ((vmessserver_lstate_t *) lineGetState(f.line, f.node))->udp_destination_count == 1,
                "queued reply retirement killed carrier or retained map entry");
@@ -1844,11 +1914,31 @@ static void serverConfiguration(void)
 {
     const char *const cases[] = {
         "{\"uuid\":\"waterwall\"}",
-        ("{\"user-id\":\"waterwall\",\"encrypted-counter-policy\":\"strict\",\"allowed-security\":[\"none\"],\"send-"
-         "termination\":false,\"packetaddr\":false,\"packetaddr-max-destinations\":1024}"),
+        ("{\"user-id\":\"waterwall\",\"uuids\":[\"ffffffff-ffff-ffff-ffff-ffffffffffff\"],"
+         "\"clients\":[{\"uuid\":\"01010101-0101-0101-0101-010101010101\",\"username\":\"third\"}],"
+         "\"encrypted-counter-policy\":\"strict\",\"allowed-security\":[\"none\"],\"send-termination\":false,"
+         "\"packetaddr\":false,\"packetaddr-max-destinations\":1024,\"udp\":false,\"verbose\":true,"
+         "\"fallback-intentional-delay-ms\":0,\"fallback-intentional-delay-jitter-ms\":2147483647}"),
         "{\"users\":[\"waterwall\",\"106b9dde-356b-5769-b2f6-7ea4193ec5f7\"]}",
+        "{\"uuid\":\"waterwall\",\"uuids\":[\"other\"],\"users\":[{\"id\":\"106b9dde356b5769b2f67ea4193ec5f7\"}]}",
+        "{\"users\":[{\"username\":\"first\",\"id\":\"waterwall\"},{}]}",
+        "{\"uuid\":\"waterwall\",\"clients\":[]}",
         "{\"uuid\":\"waterwall\\u0000suffix\"}",
         "{\"uuid\":\"1234567890123456789012345678901\"}",
+        "{\"uuid\":\"waterwall\",\"udp\":\"false\"}",
+        "{\"uuid\":\"waterwall\",\"connect\":0}",
+        "{\"uuid\":\"waterwall\",\"connect\":false,\"udp\":false}",
+        "{\"uuid\":\"waterwall\",\"connect\":true,\"connect\":false}",
+        "{\"uuid\":\"waterwall\",\"udp\":false,\"udp\":false}",
+        "{\"uuid\":\"waterwall\",\"udp\\u0000suffix\":false}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-ms\":1.5}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-ms\":2147483648}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-ms\":1,\"fallback-intentional-delay-ms\":2}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-jitter-ms\":\"1\"}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-jitter-ms\":-1}",
+        "{\"uuid\":\"waterwall\",\"fallback-intentional-delay-ms\":0,\"fallback-intentional-delay-jitter-ms\":null}",
+        ("{\"uuid\":\"waterwall\",\"fallback-intentional-delay-jitter-ms\":1,"
+         "\"fallback-intentional-delay-jitter-ms\":1}"),
         "{\"uuid\":\"waterwall\",\"send-termination\":1}",
         "{\"uuid\":\"waterwall\",\"send-termination\":true,\"send-termination\":false}",
         "{\"uuid\":\"waterwall\",\"packetaddr\":null}",
@@ -1874,13 +1964,22 @@ static void serverConfiguration(void)
         node.node_settings_json = cJSON_Parse(cases[i]);
         twfRequire(node.node_settings_json != NULL, "configuration fixture JSON");
         tunnel_t *t = vmessserverTunnelCreate(&node);
-        twfRequire((t != NULL) == (i < 2), "server strict configuration acceptance");
+        twfRequire((t != NULL) == (i < 2), cases[i]);
         if (t != NULL)
         {
             vmessserver_tstate_t *ts = tunnelGetState(t);
             twfRequire(ts->counter_policy == (i == 0 ? kVmessCounterWrap : kVmessCounterStrict) &&
                            ts->send_termination == (i == 0) && ts->packetaddr == (i == 0),
                        "server effective defaults");
+            twfRequire(ts->allow_connect && ts->allow_udp == (i == 0) && ts->verbose == (i != 0) &&
+                           ts->fallback_replay_config.delay_ms == (i == 0 ? 7U : 0U) &&
+                           ts->fallback_replay_config.jitter_ms == (i == 0 ? 1U : INT_MAX),
+                       "server command, verbosity and fallback options");
+            if (i == 1)
+                twfRequire(ts->user_count == 3 && ts->users[0].uuid[0] == 0x10 && ts->users[1].uuid[0] == 0xff &&
+                               ts->users[2].uuid[0] == 0x01 && ts->users[2].username != NULL &&
+                               strcmp(ts->users[2].username, "third") == 0,
+                           "local user order or username changed");
             vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         }
         cJSON_Delete(node.node_settings_json);
@@ -2107,8 +2206,10 @@ int main(void)
     TEST_RUN_CASE(authenticationDeadlineAndCancellation);
     TEST_RUN_CASE(authenticationRefreshAfterMiss);
     TEST_RUN_CASE(authenticationRefreshWithTightCache);
+    TEST_RUN_CASE(authenticationCacheRetry);
     TEST_RUN_CASE(fallbackSourceFinish);
     TEST_RUN_CASE(udpBackendRecreation);
+    TEST_RUN_CASE(udpDomainRecreation);
     TEST_RUN_CASE(queuedResponseLimit);
     wCryptoGlobalCleanup();
     frandThreadCleanup();

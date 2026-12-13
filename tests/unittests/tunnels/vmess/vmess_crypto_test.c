@@ -560,7 +560,8 @@ static void testModes(void)
     vmess_body_ctx_t ctx = {0};
     require(vmessBodyInit(&ctx, vector_key, vector_iv, 5, 0, 1, true, kVmessCounterStrict) == kWCryptoOk && ctx.raw,
             "raw NONE TCP rejected");
-    uint8_t out[8];
+    require(vmessBodyMaxOverhead(ctx.security, ctx.options) == 0, "raw NONE reserved framing bytes");
+    uint8_t out[3];
     size_t  length = 0;
     require(vmessBodySeal(&ctx, (const uint8_t *) "raw", 3, false, out, sizeof(out), &length) == kWCryptoOk &&
                 length == 3,
@@ -847,7 +848,7 @@ static void testPacketAddrLimits(void)
                             kWCryptoOk,
                         "packetaddr size sender initialization failed");
                 size_t envelope = vmessPacketAddrHeaderSize(&address);
-                size_t body_max = vmessBodyMaxPlaintext(&tx);
+                size_t body_max = vmessBodyMaxPlaintext(security, options);
                 size_t expected = UINT16_MAX + ((options & VMESS_OPTION_AUTH_LENGTH) != 0 ? 16U : 0U) -
                                   (security == VMESS_SECURITY_NONE ? 0U : 16U) -
                                   ((options & VMESS_OPTION_PADDING) != 0 ? 63U : 0U);
@@ -857,8 +858,10 @@ static void testPacketAddrLimits(void)
                 require(vmessPacketAddrEncode(&address, plain, body_max, &header_length) == kWCryptoOk &&
                             header_length == envelope && body_max - envelope == expected - (family == 1 ? 7U : 19U),
                         "packetaddr application maximum omitted exact envelope");
-                require(vmessBodySeal(&tx, plain, body_max, false, wire, VMESS_MAX_BODY_WIRE_SIZE + 18, &wire_length) ==
-                            kWCryptoOk,
+                const size_t capacity = body_max + vmessBodyMaxOverhead(security, options);
+                require(capacity == ((options & VMESS_OPTION_AUTH_LENGTH) ? 65551U + 18U : 65535U + 2U),
+                        "record capacity differs from the selected length encoding");
+                require(vmessBodySeal(&tx, plain, body_max, false, wire, capacity, &wire_length) == kWCryptoOk,
                         "maximum packetaddr application datagram rejected");
                 require(
                     vmessBodySeal(&tx, plain, body_max + 1, false, wire, VMESS_MAX_BODY_WIRE_SIZE + 18, &wire_length) ==

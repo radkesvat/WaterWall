@@ -1,7 +1,5 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
@@ -32,6 +30,7 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
+        const size_t length = sbufGetLength(buf);
         lineRef(l);
         if (client->packetaddr)
         {
@@ -43,8 +42,7 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                                                     : (const void *) &target->ip_address.u_addr.ip6,
                        addresscontextIsIpv4(target) ? 4 : 16);
             size_t prefix = vmessPacketAddrHeaderSize(&address);
-            size_t length = sbufGetLength(buf);
-            if (length > vmessBodyMaxPlaintext(&client->output_crypto) - prefix)
+            if (length > vmessBodyMaxPlaintext(client->output_crypto.security, client->output_crypto.options) - prefix)
             {
                 vmessserverDrop(client, kVmessServerReasonUdpOversize);
                 lineReuseBuffer(l, buf);
@@ -64,7 +62,7 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             buf = wrapped;
         }
-        discard vmessserverForwardResponse(t, client_l, buf);
+        discard vmessserverForwardResponse(t, client_l, buf, length);
         lineUnref(l);
         return;
     }
@@ -80,5 +78,5 @@ void vmessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
     }
-    discard vmessserverForwardResponse(t, l, buf);
+    discard vmessserverForwardResponse(t, l, buf, sbufGetLength(buf));
 }

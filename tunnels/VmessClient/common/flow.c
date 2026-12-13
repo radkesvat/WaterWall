@@ -27,6 +27,7 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
+        vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
         vmessclientCloseLine(ls->tunnel, ls->line, kVmessClientCloseInternal);
     }
 }
@@ -51,6 +52,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
                 vmessclientSendDueRequest(t, l);
                 break;
             case kFirstPayloadWindowArmFailed:
+                vmessclientSetReason(ls, kVmessClientReasonAdmissionRefused);
                 vmessclientCloseLine(t, l, kVmessClientCloseInternal);
                 break;
             case kFirstPayloadWindowArmed:
@@ -116,6 +118,7 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
     lineRef(l);
     if (application != l)
         lineRef(application);
+    vmessclient_tstate_t *ts = tunnelGetState(t);
     ls->transmitting = true;
     while (vmessclientAssociationAlive(t, l, application))
     {
@@ -129,8 +132,10 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
         }
         size_t available = header_only ? 0 : sbufGetLength(ls->transmit_head);
         size_t take =
-            ls->kind == kVmessClientLineKindUdpCarrier ? available : min(available, (size_t) kVmessClientTcpRecordSize);
-        size_t         capacity = (ls->request_sent ? 0 : 374) + take + 18 + 16 + 63;
+            ls->kind == kVmessClientLineKindUdpCarrier ? available : min(available, (size_t) VMESS_TCP_RECORD_SIZE);
+        size_t capacity = ls->request_sent ? 0 : VMESS_REQUEST_WIRE_MAX;
+        if (! header_only)
+            capacity += take + vmessBodyMaxOverhead(ts->security, ts->options);
         buffer_pool_t *pool     = lineGetBufferPool(l);
         sbuf_t        *frame    = bufferpoolGetBestFit(pool, capacity, bufferpoolGetLargeBufferPadding(pool));
         size_t         prefix = 0, written = 0;
@@ -141,30 +146,25 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
             vmessclientCloseLine(t, l, kVmessClientCloseInternal);
             break;
         }
-        vmessclient_tstate_t *ts      = tunnelGetState(t);
-        const uint32_t        ordinal = ls->output_crypto.counter;
-        wcrypto_status_t      status  = kWCryptoOk;
-        if (! header_only)
-            status = vmessBodySeal(&ls->output_crypto,
-                                   sbufGetRawPtr(ls->transmit_head),
-                                   take,
-                                   false,
-                                   sbufGetMutablePtr(frame) + prefix,
-                                   capacity - prefix,
-                                   &written);
-        if (status != kWCryptoOk)
-        {
-            lineReuseBuffer(l, frame);
-            vmessclientSetReason(ls,
-                                 ls->output_crypto.security != VMESS_SECURITY_NONE &&
-                                         ts->counter_policy == kVmessCounterStrict && ordinal >= UINT16_MAX
-                                     ? kVmessClientReasonStrictExhaustion
-                                     : kVmessClientReasonProviderFailure);
-            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-            break;
-        }
         if (! header_only)
         {
+            const uint32_t   ordinal = ls->output_crypto.counter;
+            wcrypto_status_t status  = vmessBodySeal(&ls->output_crypto,
+                                                    sbufGetRawPtr(ls->transmit_head),
+                                                    take,
+                                                    false,
+                                                    sbufGetMutablePtr(frame) + prefix,
+                                                    capacity - prefix,
+                                                    &written);
+            if (status != kWCryptoOk)
+            {
+                lineReuseBuffer(l, frame);
+                vmessclientSetReason(ls,
+                                     status == kVmessCounterExhausted ? kVmessClientReasonStrictExhaustion
+                                                                      : kVmessClientReasonProviderFailure);
+                vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+                break;
+            }
             size_t envelope = ts->packetaddr && ls->kind == kVmessClientLineKindUdpCarrier
                                   ? vmessPacketAddrHeaderSize(&ls->packet_target)
                                   : 0;
@@ -174,9 +174,7 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
             if (ls->output_crypto.security != VMESS_SECURITY_NONE && ordinal == UINT16_MAX &&
                 ts->counter_policy == kVmessCounterWrap)
                 atomicIncU64Relaxed(&ts->stats.tx_wraps);
-        }
-        if (! header_only)
-        {
+
             sbufShiftRight(ls->transmit_head, take);
             bufferbudgetReservationSetBytes(&ls->transmit_reservation, sbufGetLength(ls->transmit_head));
             if (sbufGetLength(ls->transmit_head) == 0)
@@ -186,7 +184,7 @@ void vmessclientTransmit(tunnel_t *t, line_t *l)
                 bufferbudgetReservationRelease(&ls->transmit_reservation);
             }
         }
-        sbufSetLength(frame, (prefix + written));
+        sbufSetLength(frame, prefix + written);
         atomicAddU64Explicit(&ts->stats.tx_wire_bytes, prefix + written, memory_order_relaxed);
         /* Request marker and both cipher contexts are published before this callback. */
         tunnelNextUpStreamPayload(t, l, frame);

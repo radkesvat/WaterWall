@@ -12,7 +12,7 @@ void vmessserverLinestateInitialize(vmessserver_lstate_t *ls, tunnel_t *t, line_
     };
     bufferqueueInitEmpty(&ls->pending_up);
     bufferqueueInitEmpty(&ls->pending_down);
-    buffer_budget_cost_t limits = {kVmessServerMaxPendingBytes, 8U * 1024U * 1024U};
+    buffer_budget_cost_t limits = {kVmessServerMaxPendingBytes, kVmessServerMaxPendingCharge};
     bufferbudgetInit(&ls->upstream_budget, limits);
     bufferbudgetInit(&ls->response_budget, limits);
     vmessRecordReaderInit(&ls->record_reader, lineGetBufferPool(l), &ls->upstream_budget);

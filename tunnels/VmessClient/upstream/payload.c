@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "loggers/network_logger.h"
 
 void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -7,32 +6,27 @@ void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     vmessclient_lstate_t *ls     = lineGetState(l, t);
     size_t                length = sbufGetLength(buf);
     assert(ls->kind != kVmessClientLineKindUdpCarrier);
-    if (ls->phase == kVmessClientPhaseClosed ||
-        (! length && (! ts->packetaddr || ls->kind != kVmessClientLineKindUdpApplication)))
+    const bool udp        = ls->kind == kVmessClientLineKindUdpApplication;
+    const bool packetaddr = udp && ts->packetaddr;
+    if (ls->phase == kVmessClientPhaseClosed || (length == 0 && ! packetaddr))
     {
         lineReuseBuffer(l, buf);
         return;
     }
-    line_t               *next    = ls->kind == kVmessClientLineKindUdpApplication ? ls->carrier_line : l;
+    line_t               *next     = udp ? ls->carrier_line : l;
     vmessclient_lstate_t *next_ls = lineGetState(next, t);
-    if (ls->kind == kVmessClientLineKindUdpApplication)
+    const size_t          envelope = packetaddr ? vmessPacketAddrHeaderSize(&next_ls->packet_target) : 0;
+    if (udp && length > vmessBodyMaxPlaintext(ts->security, ts->options) - envelope)
     {
-        /* Before bootstrap, use the same maximum-frame arithmetic as the codec. */
-        vmess_body_ctx_t geometry = {.security = ts->security, .options = ts->options};
-        size_t           envelope = ts->packetaddr ? vmessPacketAddrHeaderSize(&next_ls->packet_target) : 0;
-        if (length > vmessBodyMaxPlaintext(next_ls->request_sent ? &next_ls->output_crypto : &geometry) - envelope)
-        {
-            vmessclientRecordReason(t, kVmessClientReasonUdpOversize, true);
-            lineReuseBuffer(l, buf);
-            return;
-        }
+        vmessclientRecordReason(t, kVmessClientReasonUdpOversize, true);
+        lineReuseBuffer(l, buf);
+        return;
     }
     assert(! sbufIsSplice(buf));
-    if (ts->packetaddr && ls->kind == kVmessClientLineKindUdpApplication)
+    if (packetaddr)
     {
-        const size_t     envelope = vmessPacketAddrHeaderSize(&next_ls->packet_target);
-        sbuf_t          *encoded  = bufferpoolGetBestFit(
-            lineGetBufferPool(l), (length + envelope), bufferpoolGetLargeBufferPadding(lineGetBufferPool(l)));
+        buffer_pool_t   *pool    = lineGetBufferPool(l);
+        sbuf_t          *encoded = bufferpoolGetBestFit(pool, length + envelope, bufferpoolGetLargeBufferPadding(pool));
         size_t           written  = 0;
         wcrypto_status_t status   = vmessPacketAddrEncode(
             &next_ls->packet_target, sbufGetMutablePtr(encoded), sbufGetWritableCapacity(encoded), &written);
@@ -43,29 +37,6 @@ void vmessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         buf = encoded;
     }
-    buf = vmessclientCompactInput(l, buf);
-    if (! bufferqueueTryPushBack(&next_ls->pending_up, &buf))
-    {
-        const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&next_ls->upstream_budget);
-        const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&next_ls->upstream_budget);
-        const size_t               incoming_bytes  = sbufGetLength(buf);
-        const size_t               incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("VmessClient: closing connection: upstream ordering queue refused: %s "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-             incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-             : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                              : "queue admission failed",
-             usage.bytes,
-             incoming_bytes,
-             limits.bytes,
-             usage.charge,
-             incoming_charge,
-             limits.charge);
-        lineReuseBuffer(l, buf);
-        vmessclientSetReason(next_ls, kVmessClientReasonRetainedInput);
-        vmessclientCloseLine(t, next, kVmessClientCloseInternal);
-        return;
-    }
-    vmessclientTransmit(t, next);
+    if (vmessclientQueueInput(next_ls, &next_ls->pending_up, buf))
+        vmessclientTransmit(t, next);
 }

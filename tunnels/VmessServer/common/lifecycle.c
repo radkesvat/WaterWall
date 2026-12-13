@@ -51,13 +51,6 @@ static void vmessserverDetachRemoteFromClient(vmessserver_lstate_t *remote_ls)
     remote_ls->client_line_ref_held = false;
 }
 
-static bool vmessserverHasTcpUpstreamPeer(const vmessserver_lstate_t *ls)
-{
-    /* Protected TCP uses a different, owned service line. Only raw fallback
-     * initializes a next-side peer on the borrowed wire line itself. */
-    return ls->line_kind == kVmessServerLineKindClient && ls->phase == kVmessServerPhaseFallback;
-}
-
 void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     vmessserver_lstate_t *remote_ls = lineGetState(remote_l, t);
@@ -84,7 +77,7 @@ void vmessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool c
     if (client_l != NULL)
     {
         if (lineIsAlive(client_l))
-            vmessserverReconcileUdpSourcePermission(t, client_l);
+            vmessserverUpdateUdpSourcePause(t, client_l);
         lineUnref(client_l);
     }
     lineUnref(remote_l);
@@ -194,19 +187,22 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
         return;
     }
 
-    assert(origin != kVmessServerCloseFromNext || vmessserverHasTcpUpstreamPeer(ls));
+    /* Only raw fallback initializes a next-side peer on the wire line itself. */
+    const bool has_fallback_peer = ls->phase == kVmessServerPhaseFallback;
+    assert(origin != kVmessServerCloseFromNext || has_fallback_peer);
     ls->prev_finished |= origin == kVmessServerCloseFromPrev;
     ls->next_finished |= origin == kVmessServerCloseFromNext;
-    bool      close_next = ! ls->next_finished && vmessserverHasTcpUpstreamPeer(ls);
-    bool      close_prev = ! ls->prev_finished;
-    bool      use_target = ls->phase == kVmessServerPhaseFallback;
-    tunnel_t *target     = use_target ? ((vmessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel : NULL;
-
-    assert(! use_target || target != NULL);
-    if (origin == kVmessServerCloseFromPrev && use_target)
+    const bool close_prev = ! ls->prev_finished;
+    tunnel_t  *fallback   = NULL;
+    if (has_fallback_peer && ! ls->next_finished)
     {
-        vmessserverCloseFallbackFromUpstream(t, l, ls, target);
-        return;
+        fallback = ((vmessserver_tstate_t *) tunnelGetState(t))->fallback_tunnel;
+        assert(fallback != NULL);
+        if (origin == kVmessServerCloseFromPrev)
+        {
+            vmessserverCloseFallbackFromUpstream(t, l, ls, fallback);
+            return;
+        }
     }
 
     ls->phase = kVmessServerPhaseClosing;
@@ -218,17 +214,8 @@ static void vmessserverCloseLine(tunnel_t *t, line_t *l, vmessserver_close_origi
     vmessserverCloseOwnedUdpRemoteLine(t, ls);
     vmessserverLinestateDestroy(ls);
 
-    if (close_next && LIKELY(lineIsAlive(l)))
-    {
-        if (use_target)
-        {
-            tunnelUpStreamFin(target, l);
-        }
-        else
-        {
-            tunnelNextUpStreamFinish(t, l);
-        }
-    }
+    if (fallback != NULL && LIKELY(lineIsAlive(l)))
+        tunnelUpStreamFin(fallback, l);
 
     if (close_prev && LIKELY(lineIsAlive(l)))
     {

@@ -110,32 +110,19 @@ static bool vmessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
     return true;
 }
 
-static bool vmessserverAppendUuid(vmessserver_tstate_t *ts, const uint8_t uuid[kVmessServerUuidLen],
-                                  const char *username, const char *path)
+static bool fieldIsUniqueAndExact(const cJSON *object, const char *key)
 {
-    for (uint32_t i = 0; i < ts->user_count; ++i)
-    {
-        if (memoryEqual(ts->users[i].uuid, uuid, kVmessServerUuidLen))
-        {
-            LOGF("JSON Error: VmessServer->settings->%s duplicates a configured local UUID", path);
-            return false;
-        }
-    }
-
-    size_t new_count = (size_t) ts->user_count + 1U;
-    if (UNLIKELY(ts->user_count == UINT32_MAX || new_count > SIZE_MAX / sizeof(*ts->users)))
-    {
-        LOGF("VmessServer: too many configured users");
+    if (! jsonObjectFieldStringsAreExact(object, key))
         return false;
+    bool seen = false;
+    for (const cJSON *field = object->child; field != NULL; field = field->next)
+    {
+        if (field->string == NULL || strcmp(field->string, key) != 0)
+            continue;
+        if (seen)
+            return false;
+        seen = true;
     }
-
-    vmessserver_user_t *users = memoryReAllocate(ts->users, sizeof(*users) * new_count);
-
-    ts->users       = users;
-    char *name_copy = username != NULL ? stringDuplicate(username) : NULL;
-    memoryCopy(ts->users[ts->user_count].uuid, uuid, kVmessServerUuidLen);
-    ts->users[ts->user_count].username = name_copy;
-    ts->user_count                     = (uint32_t) new_count;
     return true;
 }
 
@@ -149,53 +136,35 @@ static bool vmessserverParseUuidValue(vmessserver_tstate_t *ts, const cJSON *ite
         return false;
     }
 
-    uint8_t uuid[kVmessServerUuidLen] = {0};
-    if (vmessNormalizeId(item->valuestring, strlen(item->valuestring), uuid) != kWCryptoOk)
+    vmessserver_user_t *user = &ts->users[ts->user_count];
+    if (vmessNormalizeId(item->valuestring, strlen(item->valuestring), user->uuid) != kWCryptoOk)
     {
         LOGF("JSON Error: VmessServer->settings->%s must be a UUID or a UTF-8 ID of 1..30 bytes", path);
         return false;
     }
 
-    return vmessserverAppendUuid(ts, uuid, username, path);
+    user->username = stringDuplicate(username);
+    ++ts->user_count;
+    return true;
 }
 
-static const cJSON *vmessserverGetObjectUuidField(const cJSON *item, const char *path, bool *invalid)
+static bool vmessserverGetObjectUuidField(const cJSON *item, const char *path, const cJSON **uuid)
 {
-    *invalid                 = false;
     const char *const keys[] = {"uuid", "id", "user-id"};
-    for (size_t i = 0; i < 3; ++i)
+    *uuid                    = NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(keys); ++i)
     {
-        unsigned count = 0;
-        if (! jsonObjectFieldStringsAreExact(item, keys[i]))
-            *invalid = true;
-        for (const cJSON *field = item->child; field != NULL; field = field->next)
-            if (field->string != NULL && strcmp(field->string, keys[i]) == 0 && ++count > 1)
-                *invalid = true;
+        const cJSON *field = cJSON_GetObjectItemCaseSensitive(item, keys[i]);
+        if (field == NULL)
+            continue;
+        if (*uuid != NULL || ! fieldIsUniqueAndExact(item, keys[i]))
+        {
+            LOGF("JSON Error: VmessServer->settings->%s must use a single valid uuid, id or user-id field", path);
+            return false;
+        }
+        *uuid = field;
     }
-    if (*invalid)
-        return NULL;
-    const cJSON *uuid        = cJSON_GetObjectItemCaseSensitive(item, "uuid");
-    const cJSON *id          = cJSON_GetObjectItemCaseSensitive(item, "id");
-    const cJSON *user_id     = cJSON_GetObjectItemCaseSensitive(item, "user-id");
-    uint32_t     field_count = (uuid != NULL ? 1U : 0U) + (id != NULL ? 1U : 0U) + (user_id != NULL ? 1U : 0U);
-    if (field_count > 1U)
-    {
-        LOGF("JSON Error: VmessServer->settings->%s object must use only one of uuid, id, or user-id", path);
-        *invalid = true;
-        return NULL;
-    }
-
-    if (uuid != NULL)
-    {
-        return uuid;
-    }
-
-    if (id != NULL)
-    {
-        return id;
-    }
-
-    return user_id;
+    return true;
 }
 
 static bool vmessserverParseUserEntry(vmessserver_tstate_t *ts, const cJSON *item, const char *path)
@@ -211,12 +180,9 @@ static bool vmessserverParseUserEntry(vmessserver_tstate_t *ts, const cJSON *ite
         return false;
     }
 
-    bool         uuid_invalid = false;
-    const cJSON *uuid         = vmessserverGetObjectUuidField(item, path, &uuid_invalid);
-    if (uuid_invalid)
-    {
+    const cJSON *uuid;
+    if (! vmessserverGetObjectUuidField(item, path, &uuid))
         return false;
-    }
     if (uuid == NULL)
     {
         LOGF("JSON Error: VmessServer->settings->%s object must contain uuid, id, or user-id", path);
@@ -238,48 +204,43 @@ static bool vmessserverParseUserEntry(vmessserver_tstate_t *ts, const cJSON *ite
     return vmessserverParseUuidValue(ts, uuid, path, username_text);
 }
 
-static bool vmessserverParseUuidArray(vmessserver_tstate_t *ts, const cJSON *array, const char *path)
+static int compareUuidPointers(const void *left, const void *right)
 {
-    if (! cJSON_IsArray(array) || cJSON_GetArraySize(array) <= 0)
-    {
-        LOGF("JSON Error: VmessServer->settings->%s must be a non-empty array", path);
-        return false;
-    }
+    const uint8_t *const *a = left;
+    const uint8_t *const *b = right;
+    return memoryCompare(*a, *b, kWwUuidBytesLen);
+}
 
-    int    index = 0;
-    cJSON *item  = NULL;
-    cJSON_ArrayForEach(item, array)
+static bool vmessserverUniqueUuids(const vmessserver_tstate_t *ts)
+{
+    if (ts->user_count == 1)
+        return true;
+
+    /* Sort a temporary index so local AuthID trials still follow configuration order. */
+    const uint8_t **uuids = memoryAllocate(ts->user_count * sizeof(*uuids));
+    for (uint32_t i = 0; i < ts->user_count; ++i)
+        uuids[i] = ts->users[i].uuid;
+    qsort(uuids, ts->user_count, sizeof(*uuids), compareUuidPointers);
+    for (uint32_t i = 1; i < ts->user_count; ++i)
     {
-        char item_path[64] = {0};
-        snprintf(item_path, sizeof(item_path), "%s[%d]", path, index);
-        if (! vmessserverParseUserEntry(ts, item, item_path))
+        if (memoryEqual(uuids[i - 1], uuids[i], kWwUuidBytesLen))
         {
+            memoryFree(uuids);
+            LOGF("JSON Error: VmessServer->settings duplicates a configured local UUID");
             return false;
         }
-        ++index;
     }
-
+    memoryFree(uuids);
     return true;
 }
 
 static bool vmessserverParseUsers(vmessserver_tstate_t *ts, const cJSON *settings)
 {
-    bool         invalid = false;
-    const cJSON *uuid    = vmessserverGetObjectUuidField(settings, "credentials", &invalid);
-    if (invalid)
+    const cJSON *uuid;
+    if (! vmessserverGetObjectUuidField(settings, "credentials", &uuid))
         return false;
 
-    if (uuid != NULL && ! vmessserverParseUuidValue(ts, uuid, uuid->string != NULL ? uuid->string : "uuid", NULL))
-    {
-        return false;
-    }
-
-    const cJSON *uuids = cJSON_GetObjectItemCaseSensitive(settings, "uuids");
-    if (uuids != NULL && ! vmessserverParseUuidArray(ts, uuids, "uuids"))
-    {
-        return false;
-    }
-
+    const cJSON *uuids   = cJSON_GetObjectItemCaseSensitive(settings, "uuids");
     const cJSON *users   = cJSON_GetObjectItemCaseSensitive(settings, "users");
     const cJSON *clients = cJSON_GetObjectItemCaseSensitive(settings, "clients");
     if (users != NULL && clients != NULL)
@@ -288,23 +249,54 @@ static bool vmessserverParseUsers(vmessserver_tstate_t *ts, const cJSON *setting
         return false;
     }
 
-    if (users != NULL && ! vmessserverParseUuidArray(ts, users, "users"))
+    const cJSON *arrays[] = {uuids, users != NULL ? users : clients};
+    uint64_t     count    = uuid != NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
     {
-        return false;
+        const cJSON *array = arrays[i];
+        if (array == NULL)
+            continue;
+        if (! cJSON_IsArray(array) || array->child == NULL)
+        {
+            LOGF("JSON Error: VmessServer->settings->%s must be a non-empty array", array->string);
+            return false;
+        }
+        const cJSON *item;
+        cJSON_ArrayForEach(item, array)
+        {
+            ++count;
+        }
     }
-
-    if (clients != NULL && ! vmessserverParseUuidArray(ts, clients, "clients"))
-    {
-        return false;
-    }
-
-    if (ts->user_count == 0)
+    if (count == 0)
     {
         LOGF("JSON Error: VmessServer->settings requires at least one uuid, uuids, users, or clients entry");
         return false;
     }
+    if (count > UINT32_MAX || count > SIZE_MAX / sizeof(*ts->users))
+    {
+        LOGF("VmessServer: too many configured users");
+        return false;
+    }
 
-    return true;
+    /* On failure, cleanup owns only the successfully parsed prefix. */
+    ts->users = memoryAllocate((size_t) count * sizeof(*ts->users));
+    if (uuid != NULL && ! vmessserverParseUuidValue(ts, uuid, uuid->string, NULL))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
+    {
+        const cJSON *array = arrays[i];
+        const cJSON *item;
+        uint32_t     index = 0;
+        cJSON_ArrayForEach(item, array)
+        {
+            char path[64];
+            snprintf(path, sizeof(path), "%s[%u]", array->string, (unsigned int) index++);
+            if (! vmessserverParseUserEntry(ts, item, path))
+                return false;
+        }
+    }
+    assert(ts->user_count == count);
+    return vmessserverUniqueUuids(ts);
 }
 
 static bool vmessserverHasLocalUserSettings(const cJSON *settings)
@@ -348,80 +340,122 @@ static bool vmessserverParseAuthMode(vmessserver_tstate_t *ts, tunnel_t *t, node
     return vmessserverCreateUserControllerTunnel(t, node);
 }
 
-static bool vmessserverParseMaturity(vmessserver_tstate_t *ts, const cJSON *settings)
+static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
 {
-    static const char *const fields[] = {"encrypted-counter-policy",
-                                         "allowed-security",
-                                         "send-termination",
-                                         "packetaddr",
-                                         "packetaddr-max-destinations",
-                                         "verbose"};
-    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+    *out = default_value;
+    if (! fieldIsUniqueAndExact(settings, key) || jsonGetObjectBoolean(settings, key, out) == kJsonValueInvalid)
     {
-        unsigned count = 0;
-        if (! jsonObjectFieldStringsAreExact(settings, fields[i]))
-            return false;
-        for (const cJSON *field = settings->child; field != NULL; field = field->next)
-            if (field->string != NULL && strcmp(field->string, fields[i]) == 0 && ++count > 1)
-                return false;
-    }
-    ts->counter_policy              = kVmessCounterWrap;
-    ts->send_termination            = true;
-    ts->packetaddr                  = true;
-    ts->packetaddr_max_destinations = 64;
-    ts->allowed_security            = 15;
-    const cJSON *policy             = cJSON_GetObjectItemCaseSensitive(settings, "encrypted-counter-policy");
-    if (policy != NULL)
-    {
-        if (! cJSON_IsString(policy))
-            return false;
-        if (strcmp(policy->valuestring, "strict") == 0)
-            ts->counter_policy = kVmessCounterStrict;
-        else if (strcmp(policy->valuestring, "wrap") != 0)
-            return false;
-    }
-    const char *const booleans[] = {"send-termination", "packetaddr", "verbose"};
-    bool             *outputs[]  = {&ts->send_termination, &ts->packetaddr, &ts->verbose};
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        const cJSON *value = cJSON_GetObjectItemCaseSensitive(settings, booleans[i]);
-        if (value != NULL)
-        {
-            if (! cJSON_IsBool(value))
-                return false;
-            *outputs[i] = cJSON_IsTrue(value);
-        }
-    }
-    int64_t limit = 64;
-    if (jsonGetObjectIntegerInRange(settings, "packetaddr-max-destinations", 1, 1024, &limit) == kJsonValueInvalid)
+        LOGF("JSON Error: VmessServer->settings->%s must be a single boolean", key);
         return false;
-    ts->packetaddr_max_destinations = (uint16_t) limit;
-    const cJSON *allowed            = cJSON_GetObjectItemCaseSensitive(settings, "allowed-security");
-    if (allowed != NULL)
+    }
+    return true;
+}
+
+static bool readDelay(const cJSON *settings, const char *key, uint32_t default_ms, uint32_t *out)
+{
+    int64_t value = default_ms;
+    if (! fieldIsUniqueAndExact(settings, key) ||
+        jsonGetObjectIntegerInRange(settings, key, 0, INT_MAX, &value) == kJsonValueInvalid)
     {
-        if (! cJSON_IsArray(allowed) || allowed->child == NULL)
+        LOGF("JSON Error: VmessServer->settings->%s must be a single integer in [0, %d]", key, INT_MAX);
+        return false;
+    }
+    *out = (uint32_t) value;
+    return true;
+}
+
+static bool vmessserverParseAllowedSecurity(vmessserver_tstate_t *ts, const cJSON *settings)
+{
+    if (! fieldIsUniqueAndExact(settings, "allowed-security"))
+        return false;
+    const cJSON *allowed = cJSON_GetObjectItemCaseSensitive(settings, "allowed-security");
+    if (allowed == NULL)
+    {
+        ts->allowed_security = kVmessServerSecurityAll;
+        return true;
+    }
+    if (! cJSON_IsArray(allowed) || allowed->child == NULL)
+        return false;
+
+    ts->allowed_security = 0;
+    const cJSON *value;
+    cJSON_ArrayForEach(value, allowed)
+    {
+        if (! cJSON_IsString(value) || value->valuestring == NULL || (value->type & cJSON_StringHasEmbeddedNul) != 0 ||
+            ! configLexicalCheckEncodingQuiet(value->valuestring, strlen(value->valuestring)))
             return false;
-        ts->allowed_security = 0;
-        for (const cJSON *value = allowed->child; value != NULL; value = value->next)
-        {
-            if (! cJSON_IsString(value) || value->valuestring == NULL ||
-                (value->type & cJSON_StringHasEmbeddedNul) != 0 ||
-                ! configLexicalCheckEncodingQuiet(value->valuestring, strlen(value->valuestring)))
-                return false;
-            const char *const modes[] = {"aes-128-gcm", "chacha20-poly1305", "none", "zero"};
-            unsigned          mode    = 0;
-            while (mode < 4 && strcmp(value->valuestring, modes[mode]) != 0)
-                ++mode;
-            if (mode == 4 || (ts->allowed_security & (1U << mode)) != 0)
-                return false;
-            if (mode < 2 &&
-                ! vmessCipherAvailable(mode == 0 ? VMESS_SECURITY_AES128_GCM : VMESS_SECURITY_CHACHA20_POLY1305))
-                return false;
-            ts->allowed_security |= (uint8_t) (1U << mode);
-        }
+        unsigned mode = 0;
+        while (mode < kVmessServerModeCount && strcmp(value->valuestring, vmessserverModeNames[mode]) != 0)
+            ++mode;
+        if (mode == kVmessServerModeCount || (ts->allowed_security & (1U << mode)) != 0)
+            return false;
+        if ((mode == kVmessServerModeAes && ! vmessCipherAvailable(VMESS_SECURITY_AES128_GCM)) ||
+            (mode == kVmessServerModeChaCha && ! vmessCipherAvailable(VMESS_SECURITY_CHACHA20_POLY1305)))
+            return false;
+        ts->allowed_security |= (uint8_t) (1U << mode);
+    }
+    return true;
+}
+
+static bool vmessserverParseProtocolOptions(vmessserver_tstate_t *ts, const cJSON *settings)
+{
+    fallback_replay_config_t *replay = &ts->fallback_replay_config;
+    if (! readBoolean(settings, "connect", true, &ts->allow_connect) ||
+        ! readBoolean(settings, "udp", true, &ts->allow_udp) ||
+        ! readBoolean(settings, "verbose", false, &ts->verbose) ||
+        ! readBoolean(settings, "send-termination", true, &ts->send_termination) ||
+        ! readBoolean(settings, "packetaddr", true, &ts->packetaddr) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-ms",
+                    kVmessServerDefaultFallbackIntentionalDelayMs,
+                    &replay->delay_ms) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-jitter-ms",
+                    kVmessServerDefaultFallbackIntentionalDelayJitterMs,
+                    &replay->jitter_ms))
+        return false;
+
+    replay->max_batch_bytes = kVmessServerMaxPendingBytes;
+    if (replay->delay_ms == 0 && replay->jitter_ms > 0)
+        LOGD("VmessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
+
+    if (! ts->allow_connect && ! ts->allow_udp)
+    {
+        LOGF("JSON Error: VmessServer must enable at least one of connect/udp");
+        return false;
+    }
+
+    int64_t limit = 64;
+    if (! fieldIsUniqueAndExact(settings, "packetaddr-max-destinations") ||
+        jsonGetObjectIntegerInRange(settings, "packetaddr-max-destinations", 1, 1024, &limit) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: VmessServer->settings->packetaddr-max-destinations must be a single integer in [1, 1024]");
+        return false;
+    }
+    ts->packetaddr_max_destinations = (uint16_t) limit;
+
+    const char *policy = "wrap";
+    if (! fieldIsUniqueAndExact(settings, "encrypted-counter-policy") ||
+        jsonGetObjectNonEmptyString(settings, "encrypted-counter-policy", &policy) == kJsonValueInvalid ||
+        (strcmp(policy, "wrap") != 0 && strcmp(policy, "strict") != 0))
+    {
+        LOGF("JSON Error: VmessServer->settings->encrypted-counter-policy must be wrap or strict");
+        return false;
+    }
+    ts->counter_policy = strcmp(policy, "strict") == 0 ? kVmessCounterStrict : kVmessCounterWrap;
+
+    if (! vmessserverParseAllowedSecurity(ts, settings))
+    {
+        LOGF("JSON Error: VmessServer->settings->allowed-security requires a non-empty list of unique supported modes");
+        return false;
     }
     /* Raw zero cannot represent UDP datagram boundaries. */
-    return ts->allow_connect || (ts->allowed_security & 7U) != 0;
+    if (! ts->allow_connect && (ts->allowed_security & kVmessServerSecurityUdp) == 0)
+    {
+        LOGF("JSON Error: VmessServer UDP-only configurations require a framed mode in allowed-security");
+        return false;
+    }
+    return true;
 }
 
 tunnel_t *vmessserverTunnelCreate(node_t *node)
@@ -482,57 +516,10 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->allow_connect                        = true;
-    ts->allow_udp                            = true;
-    int fallback_intentional_delay_ms        = kVmessServerDefaultFallbackIntentionalDelayMs;
-    int fallback_intentional_delay_jitter_ms = kVmessServerDefaultFallbackIntentionalDelayJitterMs;
-    getBoolFromJsonObjectOrDefault(&ts->allow_connect, settings, "connect", true);
-    getBoolFromJsonObjectOrDefault(&ts->allow_udp, settings, "udp", true);
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_ms,
-                                  settings,
-                                  "fallback-intentional-delay-ms",
-                                  kVmessServerDefaultFallbackIntentionalDelayMs);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_jitter_ms,
-                                  settings,
-                                  "fallback-intentional-delay-jitter-ms",
-                                  kVmessServerDefaultFallbackIntentionalDelayJitterMs);
-
-    if (! ts->allow_connect && ! ts->allow_udp)
+    if (! vmessserverParseProtocolOptions(ts, settings))
     {
-        LOGF("JSON Error: VmessServer must enable at least one of connect/udp");
         vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
-    }
-
-    if (! vmessserverParseMaturity(ts, settings))
-    {
-        LOGF("VmessServer: invalid body policy, packetaddr, termination or diagnostic setting");
-        vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (fallback_intentional_delay_ms < 0)
-    {
-        LOGF("JSON Error: VmessServer->settings->fallback-intentional-delay-ms (number field) : The value was invalid");
-        vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.delay_ms        = (uint32_t) fallback_intentional_delay_ms;
-    ts->fallback_replay_config.max_batch_bytes = kVmessServerMaxPendingBytes;
-
-    if (fallback_intentional_delay_jitter_ms < 0)
-    {
-        LOGF("JSON Error: VmessServer->settings->fallback-intentional-delay-jitter-ms (number field) : The value was "
-             "invalid");
-        vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.jitter_ms = (uint32_t) fallback_intentional_delay_jitter_ms;
-
-    if (ts->fallback_replay_config.delay_ms == 0 && ts->fallback_replay_config.jitter_ms > 0)
-    {
-        LOGD("VmessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
     }
 
     const struct
@@ -594,7 +581,7 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         return NULL;
     }
     const bool                  stream   = ts->allow_connect;
-    const bool                  datagram = ts->allow_udp && (ts->allowed_security & 7U) != 0;
+    const bool                  datagram = ts->allow_udp && (ts->allowed_security & kVmessServerSecurityUdp) != 0;
     const enum node_layer_group logical_side =
         stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
     node->layer_group_next_node = logical_side;

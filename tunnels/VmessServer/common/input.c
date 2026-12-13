@@ -50,6 +50,27 @@ void vmessserverRetainActiveHead(vmessserver_lstate_t *ls)
     }
 }
 
+static bool deliverDecoded(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload)
+{
+    if (ls->next_finished)
+    {
+        lineReuseBuffer(line, payload);
+        return false;
+    }
+    if (ls->request.command == kVmessCmdUdp)
+        return vmessserverDeliverUdp(t, line, ls, payload);
+
+    line_t *service = ls->tcp_service_line;
+    assert(service != NULL);
+    vmessserver_tstate_t *ts = tunnelGetState(t);
+    atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
+    lineRef(line);
+    discard lineCallWithRefWithBuf(service, tunnelNextUpStreamPayload, t, payload);
+    bool    active = lineIsAlive(line) && ls->tunnel == t && ! ls->next_finished;
+    lineUnref(line);
+    return active;
+}
+
 static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
 {
     const vmess_record_input_t input = {
@@ -64,7 +85,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             ls->input_head = NULL;
             ls->input_bytes -= sbufGetLength(out);
             bufferbudgetReservationRelease(&ls->input_reservation);
-            if (! vmessserverDeliverDecoded(t, l, out))
+            if (! deliverDecoded(t, l, ls, out))
                 return false;
             continue;
         }
@@ -77,13 +98,13 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
             return true;
         case kVmessRecordLengthError:
             vmessserverReason(ls, kVmessServerReasonLengthAuth);
-            goto malformed;
+            goto close;
         case kVmessRecordBodyError:
             vmessserverReason(ls, kVmessServerReasonBodyAuth);
-            goto malformed;
+            goto close;
         case kVmessRecordLimitError:
             vmessserverReason(ls, kVmessServerReasonAdmission);
-            goto malformed;
+            goto close;
         case kVmessRecordPayload:
         case kVmessRecordEof:
             break;
@@ -95,21 +116,21 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
         if (result.status == kVmessRecordEof)
         {
             vmessserverReason(ls, kVmessServerReasonNormal);
-            goto malformed;
+            goto close;
         }
         sbuf_t *out = result.payload;
-        if (! vmessserverDeliverDecoded(t, l, out))
+        if (! deliverDecoded(t, l, ls, out))
             return false;
         if (ls->input_crypto.counter_policy == kVmessCounterStrict &&
             ls->input_crypto.security != VMESS_SECURITY_NONE && ls->input_crypto.counter > UINT16_MAX)
         {
             vmessserverReason(ls, kVmessServerReasonStrictExhaustion);
             atomicAddU64(&ts->stats.strict_exhaustion, 1);
-            goto malformed;
+            goto close;
         }
     }
     return true;
-malformed:
+close:
     vmessserverCloseLineBidirectional(t, l);
     return false;
 }

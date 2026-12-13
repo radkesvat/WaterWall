@@ -11,7 +11,7 @@ bool vmessserverDrainInput(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
 void vmessserverCloseLineFromUpstream(tunnel_t *t, line_t *l);
 void vmessserverCloseLineFromDownstream(tunnel_t *t, line_t *l);
 void vmessserverCloseLineBidirectional(tunnel_t *t, line_t *l);
-bool vmessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool vmessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf, size_t application_bytes);
 bool vmessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted);
 void vmessserverFinishResponse(tunnel_t *t, line_t *l);
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
@@ -26,13 +26,13 @@ void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused);
 bool vmessserverLineAuthenticated(const vmessserver_lstate_t *ls);
 void vmessserverRecordLineUser(line_t *l, vmessserver_lstate_t *ls);
 void vmessserverApplyDestinationContext(line_t *l, const address_context_t *target, bool udp);
-void vmessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l);
+void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l);
 bool vmessserverStartUdpBranch(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, const address_context_t *target);
 bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
 
 /* The wire carrier is borrowed normal; TCP service and UDP backend lines are owned normal. */
 void        vmessserverProcessInput(tunnel_t *t, line_t *line);
-bool        vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload);
+bool        vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload);
 bool        vmessserverSendTermination(tunnel_t *t, line_t *line);
 bool        vmessserverRegisterApi(tunnel_t *t);
 void        vmessserverReason(vmessserver_lstate_t *ls, vmessserver_reason_t reason);

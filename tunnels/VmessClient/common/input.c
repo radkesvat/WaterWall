@@ -96,13 +96,13 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             return true;
         case kVmessRecordLengthError:
             vmessclientSetReason(ls, kVmessClientReasonLengthFailure);
-            goto malformed;
+            goto close;
         case kVmessRecordBodyError:
             vmessclientSetReason(ls, kVmessClientReasonBodyFailure);
-            goto malformed;
+            goto close;
         case kVmessRecordLimitError:
             vmessclientSetReason(ls, kVmessClientReasonRetainedInput);
-            goto malformed;
+            goto close;
         case kVmessRecordPayload:
         case kVmessRecordEof:
             break;
@@ -112,7 +112,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             ts->counter_policy == kVmessCounterWrap)
             atomicIncU64Relaxed(&ts->stats.rx_wraps);
         if (result.status == kVmessRecordEof)
-            goto malformed;
+            goto close;
         sbuf_t *out     = result.payload;
         bool    deliver = true;
         if (ts->packetaddr && ls->kind == kVmessClientLineKindUdpCarrier)
@@ -123,7 +123,7 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             {
                 lineReuseBuffer(l, out);
                 vmessclientSetReason(ls, kVmessClientReasonMalformedPacketAddr);
-                goto malformed;
+                goto close;
             }
             if (source.address_type != ls->packet_target.address_type || source.port != ls->packet_target.port ||
                 memoryCompare(source.address, ls->packet_target.address, source.address_type == 1 ? 4 : 16) != 0)
@@ -146,11 +146,11 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             ls->input_crypto.counter > UINT16_MAX)
         {
             vmessclientSetReason(ls, kVmessClientReasonStrictExhaustion);
-            goto malformed;
+            goto close;
         }
     }
     return false;
-malformed:
+close:
     vmessclientCloseLine(t, l, kVmessClientCloseInternal);
     return false;
 }

@@ -140,17 +140,24 @@ they do not impose an application throughput rate.
 | `packetaddr-max-destinations` | `64` | Integer `1..1024`; maximum live backends per packetaddr carrier. |
 | `verbose` | `false` | Reason-coded diagnostics limited to one message per node per second, without credentials or destination labels. |
 
-Authentication limits and the handshake timeout are integers in `1..2147483647`;
-replay table geometry must also fit the host. Invalid
-configuration rejects startup. New options reject wrong types, duplicate keys,
-unknown values, embedded NUL, malformed UTF-8 and fractional/out-of-range limits.
-Capacity exhaustion rejects the affected new
-request; it never evicts an unexpired replay mark to make room.
+Use JSON booleans for `connect` and `udp`. For example, `"udp": false` disables UDP.
+The string `"false"` fails startup. Both fallback timing settings accept integers
+in `0..2147483647`. Supply each of these four settings at most once. Defaults
+apply only to omitted fields. The server validates jitter even when the delay is zero.
+Protocol options reject duplicate keys, wrong types, unsupported values, embedded
+NULs, malformed UTF-8 and fractional or out-of-range limits.
+
+Authentication limits and the handshake timeout accept integers in
+`1..2147483647`. Replay tables must also fit the host. A full table refuses the
+new request and keeps all unexpired marks. Allow room for the busiest three
+minutes of new sessions on this node. For example, 1,000 new sessions per
+second use 180,000 session entries over that interval. Leave extra capacity
+for bursts and check both `authid_marks` and `session_marks` in `stats`.
 
 Before authentication completes, one connection retains at most 65,536 logical
-input bytes in 256 buffers. Input and response queues each have limits of
-2 MiB logical bytes, 8 MiB retained-buffer allocation charge and 1,024 entries;
-active popped buffers remain charged. These fixed limits complement the shared
+input bytes. Input and response queues each have limits of
+2 MiB logical bytes and 8 MiB retained-buffer allocation charge.
+Active popped buffers remain charged. These fixed limits complement the shared
 authentication budgets. They are not an RSS or total-process memory limit.
 
 ## Usage and troubleshooting
@@ -292,7 +299,7 @@ when Finish reenters an active response or Est callback. Accepted response buffe
 the active response suffix, crypto state and any final framed EOF belong to the separate
 wire line. They drain in FIFO order on that line, then its owner receives Finish once.
 No queued output, pressure signal or decoded request body can target the retired service.
-The existing response byte, allocation-charge and entry limits remain in force.
+The response byte and allocation-charge limits remain in force.
 
 Wire closure or a terminal protocol/admission failure settles local buffers and any
 still-attached service synchronously. Worker Stop drains the owned service inventory

@@ -296,7 +296,7 @@ static bool parseSecurity(vmessclient_tstate_t *ts, const cJSON *settings)
     return vmessPrepareKey(ts->uuid, &ts->key) == kWCryptoOk;
 }
 
-static bool parseMaturityOptions(vmessclient_tstate_t *ts, const cJSON *settings)
+static bool parseProtocolOptions(vmessclient_tstate_t *ts, const cJSON *settings)
 {
     ts->counter_policy  = kVmessCounterWrap;
     const cJSON *policy = cJSON_GetObjectItemCaseSensitive(settings, "encrypted-counter-policy");
@@ -373,7 +373,7 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     if (! validateSettings(settings) || ! parseUuid(ts, settings) || ! parseTargetAddress(ts, settings) ||
         ! parseTargetPort(ts, settings) || ! parseProtocol(ts, settings) || ! parseDnsBehaviour(ts, settings) ||
         ! parseFirstPayloadTimeout(ts, settings) || ! parseSecurity(ts, settings) ||
-        ! parseMaturityOptions(ts, settings))
+        ! parseProtocolOptions(ts, settings))
     {
         LOGF("VmessClient: invalid or unsupported client settings");
         vmessclientTunnelstateDestroy(ts);

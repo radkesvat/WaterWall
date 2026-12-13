@@ -176,7 +176,7 @@ static bool authArmWorker(vmessserver_auth_worker_t *worker, uint64_t due_ms)
     }
     else
     {
-        worker->timer = wtimerAdd(getWorkerLoop(worker->wid), authWorkerTimer, delay, 1);
+        worker->timer = wtimerAddDeadline(getWorkerLoop(worker->wid), authWorkerTimer, delay);
         if (worker->timer == NULL)
             return false;
         weventSetUserData(worker->timer, worker);
@@ -289,9 +289,12 @@ static void authRetryBuild(vmessserver_auth_runtime_t *runtime)
     runtime->retry_at_ms = getHRTimeUs() / 1000U + kVmessAuthBuildRetryMs;
     const bool stopping  = runtime->stopping;
     mutexUnlock(&runtime->mutex);
-    if (! stopping && runtime->retry_timer == NULL)
+    if (! stopping)
     {
-        runtime->retry_timer = wtimerAdd(getWorkerLoop(0), authBuildRetryTimer, kVmessAuthBuildRetryMs, 1);
+        /* Traffic can queue a build after retry_at_ms but before the old timer
+         * runs. Replace it so the next wake cannot precede the new deadline. */
+        wtimerDeleteAndClear(&runtime->retry_timer);
+        runtime->retry_timer = wtimerAddDeadline(getWorkerLoop(0), authBuildRetryTimer, kVmessAuthBuildRetryMs);
         if (runtime->retry_timer != NULL)
             weventSetUserData(runtime->retry_timer, runtime);
         else
@@ -513,7 +516,7 @@ static void authRotateJob(vmessserver_auth_worker_t *worker, vmessserver_auth_jo
     worker->tail       = job;
 }
 
-static void authLookupFinished(vmessserver_auth_job_t *job, uint8_t result)
+static void authLookupFinished(vmessserver_auth_job_t *job, vmessserver_auth_result_t result)
 {
     vmessserver_lstate_t *ls   = job->state;
     tunnel_t             *t    = ls->tunnel;
@@ -542,7 +545,7 @@ static void authLookupMiss(vmessserver_auth_job_t *job)
         job->waiting_cache = false;
         return;
     }
-    authLookupFinished(job, 2);
+    authLookupFinished(job, kVmessServerAuthFallbackEligible);
 }
 
 static void authWorkerTimer(wtimer_t *timer)
@@ -595,14 +598,14 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
             if (pinned < 0)
             {
                 vmessserverReason(job->state, kVmessServerReasonAuthUnavailable);
-                authLookupFinished(job, 2);
+                authLookupFinished(job, kVmessServerAuthFallbackEligible);
             }
             if (pinned <= 0)
                 continue;
         }
         if (job->trial.cipher == NULL && vmessAuthIdInit(&job->trial) != kWCryptoOk)
         {
-            authLookupFinished(job, 3);
+            authLookupFinished(job, kVmessServerAuthFailed);
             continue;
         }
         bool complete = false;
@@ -629,7 +632,7 @@ static void authRunWorker(vmessserver_auth_worker_t *worker)
                 ls->auth_key             = entry->key;
                 ls->auth_timestamp       = timestamp;
             }
-            authLookupFinished(job, checked == kWCryptoOk ? 1 : 3);
+            authLookupFinished(job, checked == kWCryptoOk ? kVmessServerAuthMatched : kVmessServerAuthFailed);
             complete = true;
             break;
         }
@@ -788,7 +791,7 @@ void vmessserverAuthLineDetach(vmessserver_lstate_t *ls)
 
 bool vmessserverAuthResolve(vmessserver_lstate_t *ls)
 {
-    assert(ls->auth_result == 1 && ls->auth_username == NULL && ls->auth_password == NULL);
+    assert(ls->auth_result == kVmessServerAuthMatched && ls->auth_username == NULL && ls->auth_password == NULL);
     vmessserver_tstate_t *ts = tunnelGetState(ls->tunnel);
     if (ts->auth_client_tunnel != NULL)
     {
@@ -842,18 +845,9 @@ void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
     worker->stopping                  = true;
-    if (worker->timer != NULL)
-    {
-        weventSetUserData(worker->timer, NULL);
-        wtimerDelete(worker->timer);
-        worker->timer = NULL;
-    }
-    if (wid == 0 && ts->auth->retry_timer != NULL)
-    {
-        weventSetUserData(ts->auth->retry_timer, NULL);
-        wtimerDelete(ts->auth->retry_timer);
-        ts->auth->retry_timer = NULL;
-    }
+    wtimerDeleteAndClear(&worker->timer);
+    if (wid == 0)
+        wtimerDeleteAndClear(&ts->auth->retry_timer);
 }
 
 void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)

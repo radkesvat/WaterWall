@@ -772,23 +772,35 @@ wcrypto_status_t vmessBodySetLengthMaterial(vmess_body_ctx_t *ctx, const uint8_t
     return status;
 }
 
+static size_t bodyLengthSize(uint8_t options)
+{
+    if ((options & VMESS_OPTION_CHUNK) == 0)
+        return 0;
+    return (options & VMESS_OPTION_AUTH_LENGTH) != 0 ? 18 : 2;
+}
+
+static size_t bodyMaxTrailer(uint8_t security, uint8_t options)
+{
+    const size_t tag     = security == VMESS_SECURITY_NONE ? 0 : 16;
+    const size_t padding = (options & VMESS_OPTION_PADDING) != 0 ? 63 : 0;
+    return tag + padding;
+}
+
+size_t vmessBodyMaxOverhead(uint8_t security, uint8_t options)
+{
+    return bodyLengthSize(options) + bodyMaxTrailer(security, options);
+}
+
 size_t vmessBodyLengthSize(const vmess_body_ctx_t *ctx)
 {
     assert(ctx != NULL);
-    return ctx->raw ? 0 : ((ctx->options & VMESS_OPTION_AUTH_LENGTH) != 0 ? 18 : 2);
+    return bodyLengthSize(ctx->options);
 }
 
-size_t vmessBodyMaxPlaintext(const vmess_body_ctx_t *ctx)
+size_t vmessBodyMaxPlaintext(uint8_t security, uint8_t options)
 {
-    assert(ctx != NULL);
-    if (ctx->raw)
-    {
-        return UINT16_MAX;
-    }
-    size_t tag     = ctx->security == VMESS_SECURITY_NONE ? 0 : 16;
-    size_t offset  = (ctx->options & VMESS_OPTION_AUTH_LENGTH) != 0 ? 16 : 0;
-    size_t padding = (ctx->options & VMESS_OPTION_PADDING) != 0 ? 63 : 0;
-    return UINT16_MAX + offset - tag - padding;
+    const size_t offset = (options & VMESS_OPTION_AUTH_LENGTH) != 0 ? 16 : 0;
+    return UINT16_MAX + offset - bodyMaxTrailer(security, options);
 }
 
 static bool shakeNext(vmess_body_ctx_t *ctx, uint16_t *value)
@@ -975,13 +987,12 @@ wcrypto_status_t vmessBodySeal(vmess_body_ctx_t *ctx, const uint8_t *plaintext, 
     {
         return kVmessCounterExhausted;
     }
-    size_t prefix_length = vmessBodyLengthSize(ctx);
-    size_t max_padding   = (ctx->options & VMESS_OPTION_PADDING) != 0 ? 63 : 0;
-    if (plaintext_length > vmessBodyMaxPlaintext(ctx) ||
-        capacity < prefix_length + plaintext_length + tag + max_padding)
+    if (plaintext_length > vmessBodyMaxPlaintext(ctx->security, ctx->options) ||
+        capacity < plaintext_length + vmessBodyMaxOverhead(ctx->security, ctx->options))
     {
         return kWCryptoInputTooLarge;
     }
+    size_t   prefix_length = vmessBodyLengthSize(ctx);
     uint16_t padding = 0;
     if ((ctx->options & VMESS_OPTION_PADDING) != 0)
     {

@@ -43,14 +43,30 @@ typedef struct vmessserver_stats_s
 
 enum
 {
-    kVmessVersion                = 0x01,
-    kVmessCmdTcp                 = 0x01,
-    kVmessCmdUdp                 = 0x02,
-    kVmessAtypIpv4               = 0x01,
-    kVmessAtypDomain             = 0x02,
-    kVmessAtypIpv6               = 0x03,
-    kVmessServerInitialMaxReqLen = VMESS_REQUEST_PREFIX_SIZE + VMESS_REQUEST_HEADER_MAX + 16
+    kVmessCmdTcp     = 0x01,
+    kVmessCmdUdp     = 0x02,
+    kVmessAtypIpv4   = 0x01,
+    kVmessAtypDomain = 0x02,
+    kVmessAtypIpv6   = 0x03
 };
+
+/* Bit positions in allowed_security. Framed NONE and raw zero share a wire security value. */
+typedef enum vmessserver_mode_e
+{
+    kVmessServerModeAes,
+    kVmessServerModeChaCha,
+    kVmessServerModeNone,
+    kVmessServerModeZero,
+    kVmessServerModeCount
+} vmessserver_mode_t;
+
+enum
+{
+    kVmessServerSecurityAll = (1U << kVmessServerModeCount) - 1U,
+    kVmessServerSecurityUdp = kVmessServerSecurityAll & ~(1U << kVmessServerModeZero)
+};
+
+extern const char *const vmessserverModeNames[kVmessServerModeCount];
 
 typedef enum vmessserver_line_kind_e
 {
@@ -81,8 +97,10 @@ typedef enum vmessserver_close_origin_e
 
 typedef enum vmessserver_auth_result_e
 {
-    kVmessServerAuthRejected = 0,
-    kVmessServerAuthAccepted
+    kVmessServerAuthPending = 0,
+    kVmessServerAuthMatched, /* AuthID only. Header and account checks still follow. */
+    kVmessServerAuthFallbackEligible,
+    kVmessServerAuthFailed
 } vmessserver_auth_result_t;
 
 typedef struct vmessserver_user_s
@@ -131,7 +149,7 @@ struct vmessserver_lstate_s
     vmess_request_header_t                request;
     vmess_body_ctx_t                      input_crypto, output_crypto;
     uint8_t                               response_header[VMESS_RESPONSE_HEADER_SIZE];
-    uint8_t                               auth_result;
+    vmessserver_auth_result_t             auth_result;
     bool                                  auth_recognized;
     bool                                  crypto_ready;
     bool                                  closing_output;
@@ -161,7 +179,7 @@ struct vmessserver_lstate_s
     sbuf_t               *input_head;
     /* Source wire bytes, including handshake metadata but excluding reader-owned records. */
     size_t          input_bytes;
-    uint8_t         header[kVmessServerInitialMaxReqLen];
+    uint8_t         header[VMESS_REQUEST_WIRE_MAX];
     uint16_t        header_filled;
     buffer_budget_t upstream_budget;
     buffer_budget_t response_budget;
@@ -193,12 +211,7 @@ enum
     kTunnelStateSize = sizeof(vmessserver_tstate_t),
     kLineStateSize   = sizeof(vmessserver_lstate_t),
 
-    kVmessServerUuidLen                = 16,
-    kVmessServerCanonicalUuidStringLen = 36,
-    kVmessServerResponseLen            = VMESS_RESPONSE_HEADER_SIZE,
-    kVmessServerUdpHeaderLen           = 2,
-    kVmessServerUdpMaxPacket           = UINT16_MAX,
-    kVmessServerBufferQueueCap         = 8,
-    kVmessServerMaxBufferedBytes       = 2 * 1024 * 1024 + 65537,
-    kVmessServerMaxPendingBytes        = 2 * 1024 * 1024,
+    kVmessServerMaxUnauthBytes   = 64 * 1024,
+    kVmessServerMaxPendingBytes  = 2 * 1024 * 1024,
+    kVmessServerMaxPendingCharge = 8 * 1024 * 1024,
 };

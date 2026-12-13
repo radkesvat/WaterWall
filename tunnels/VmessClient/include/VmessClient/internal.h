@@ -16,7 +16,8 @@ bool vmessclientCommitRequest(vmessclient_lstate_t *ls, uint8_t *out, size_t cap
 void vmessclientTransmit(tunnel_t *t, line_t *l);
 void vmessclientReceive(tunnel_t *t, line_t *l);
 
-sbuf_t *vmessclientCompactInput(line_t *l, sbuf_t *buf);
+/* Consumes buf on every path. On refusal the association is already closed. */
+bool vmessclientQueueInput(vmessclient_lstate_t *ls, buffer_queue_t *queue, sbuf_t *buf);
 
 bool        vmessclientRegisterApi(tunnel_t *t);
 const char *vmessclientReasonName(vmessclient_reason_t reason);

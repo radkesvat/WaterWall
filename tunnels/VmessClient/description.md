@@ -233,6 +233,11 @@ table. Invalid/nonempty bodies, expired deadlines and insufficient result/workin
 budgets return an API error. Working memory includes 4,608 bytes of fixed render/
 metadata scratch plus the actual result-pool allocation charge.
 
+In `reasons`, `admission_refused` counts failures to start or rearm the
+first-payload timer. Wire data arriving before the request counts as
+`malformed_header`. The client reports a queue or record storage refusal as
+`retained_input`. Each connection records its close reason once.
+
 ### Build and limitations
 
 `INCLUDE_VMESS_CLIENT` enables the node in standard builds. VmessClient and VmessServer
@@ -300,6 +305,10 @@ the exact carrier is paused and emits on Resume. An eligible payload still sends
 immediately. Empty TCP input does not start a request. One ordinary output does not
 promise one syscall, TCP packet or TLS record.
 
+For a service that sends a greeting first, set `first-payload-timeout-ms` to
+`0` to avoid waiting 400 ms for application data. With the default, data that
+arrives during that window still goes out immediately with the request.
+
 Outbound input never waits for a VMess response. There is no separate response-wait
 deadline: VmessServer can legitimately wait for backend response data before sending
 its response header. Existing transport lifecycle and timeouts remain applicable.
@@ -342,8 +351,8 @@ if the target remains a hostname with local resolution disabled, the association
 Fixed TCP with packetaddr fails construction; dynamic TCP keeps ordinary encoding.
 This envelope is independent of Mux.Cool and XUDP and adds no carrier pooling.
 
-Each direction has inclusive retained-input bounds of 2 MiB logical bytes,
-1,024 entries and 8 MiB charged allocation, including active popped buffers and
+Each direction has inclusive retained-input bounds of 2 MiB logical bytes
+and 8 MiB charged allocation, including active popped buffers and
 incomplete fragments. These protect admission/storage; they are not a rate limiter
 or a total-process RSS limit. TX and RX have independent reentry guards. Complete
 admitted records drain incrementally and in FIFO order even if delivery causes

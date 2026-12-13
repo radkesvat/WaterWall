@@ -1,6 +1,23 @@
 #include "auth.h"
 #include "internal.h"
 
+const char *const vmessserverModeNames[kVmessServerModeCount] = {
+    [kVmessServerModeAes]    = "aes-128-gcm",
+    [kVmessServerModeChaCha] = "chacha20-poly1305",
+    [kVmessServerModeNone]   = "none",
+    [kVmessServerModeZero]   = "zero",
+};
+
+static vmessserver_mode_t requestMode(const vmess_request_header_t *request)
+{
+    if (request->security == VMESS_SECURITY_AES128_GCM)
+        return kVmessServerModeAes;
+    if (request->security == VMESS_SECURITY_CHACHA20_POLY1305)
+        return kVmessServerModeChaCha;
+    assert(request->security == VMESS_SECURITY_NONE);
+    return (request->options & VMESS_OPTION_CHUNK) != 0 ? kVmessServerModeNone : kVmessServerModeZero;
+}
+
 void vmessserverApplyDestinationContext(line_t *line, const address_context_t *target, bool udp)
 {
     addresscontextCopy(lineGetDestinationAddressContext(line), target);
@@ -126,18 +143,21 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
     vmessserver_tstate_t *ts = tunnelGetState(t);
     if (! vmessserverGatherHeader(ls, 16))
         return true;
-    if (ls->auth_result == 0)
+    switch (ls->auth_result)
     {
+    case kVmessServerAuthPending:
         vmessserverAuthSchedule(ls);
         return true;
-    }
-    if (ls->auth_result == 2)
-    {
+    case kVmessServerAuthFallbackEligible:
         vmessserverReason(ls, kVmessServerReasonAuthMismatch);
         return vmessserverStartFallback(t, line);
-    }
-    if (ls->auth_result != 1)
+    case kVmessServerAuthMatched:
+        break;
+    case kVmessServerAuthFailed:
+    default:
         goto failed;
+    }
+
     if (! vmessserverGatherHeader(ls, VMESS_REQUEST_PREFIX_SIZE))
         return true;
     if (ls->request_length == 0 &&
@@ -162,11 +182,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         vmessserverReason(ls, kVmessServerReasonCommandDenied);
         goto failed;
     }
-    uint8_t mode = ls->request.security == VMESS_SECURITY_AES128_GCM          ? 0
-                   : ls->request.security == VMESS_SECURITY_CHACHA20_POLY1305 ? 1
-                   : (ls->request.options & VMESS_OPTION_CHUNK) != 0          ? 2
-                                                                              : 3;
-    if ((ts->allowed_security & (1U << mode)) == 0)
+    if ((ts->allowed_security & (1U << requestMode(&ls->request))) == 0)
     {
         vmessserverReason(ls, kVmessServerReasonSecurityDenied);
         goto failed;

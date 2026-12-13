@@ -31,10 +31,8 @@ typedef enum vmessclient_close_origin_e
 enum
 {
     kVmessClientMaxOrderBytes   = 2 * 1024 * 1024,
-
     kVmessClientMaxOrderCharge  = 8 * 1024 * 1024,
-    kVmessClientUuidLen         = 16,
-    kVmessClientTcpRecordSize   = 16384
+    kVmessClientUuidLen         = 16
 };
 typedef enum vmessclient_reason_e
 {
@@ -100,7 +98,7 @@ typedef struct vmessclient_lstate_s
     buffer_budget_reservation_t         transmit_reservation, input_reservation;
     sbuf_t                             *transmit_head, *receive_head;
     vmess_record_reader_t               record_reader;
-    uint8_t                             header[293];
+    uint8_t                             header[VMESS_RESPONSE_WIRE_MAX];
     uint16_t                            header_filled, response_length;
 } vmessclient_lstate_t;
 enum

@@ -27,6 +27,7 @@ enum
     kCloseTransport     = 4,
     kInitEstWithPayload = 13,
     kInitQuiesce,
+    kInitAdmissionClosed,
     kFinishDirectDuringTerminal
 };
 typedef struct client_fixture_s
@@ -43,6 +44,7 @@ typedef struct client_fixture_s
     line_t                *application, *carrier;
     uint8_t                up[kCaptureSize], down[kCaptureSize];
     size_t                 up_size, down_size, request_size, up_size_at_finish;
+    size_t                 last_wire_capacity;
     unsigned               init_count, est_count, up_calls, down_calls, finishes, transport_finishes, pauses, resumes;
     uint32_t               datagram_sizes[16];
     unsigned               action, boundary;
@@ -75,6 +77,13 @@ static void sendApplication(const void *data, size_t length)
 static void sendWire(const void *data, size_t length)
 {
     tunnelPrevDownStreamPayload(f.next, f.carrier, bytes(f.carrier, data, length));
+}
+static void expectOnlyReason(vmessclient_reason_t expected)
+{
+    const vmessclient_tstate_t *ts = tunnelGetState(f.client);
+    for (unsigned i = 0; i < kVmessClientReasonCount; ++i)
+        twfRequire(atomicLoadU64Relaxed(&ts->stats.reasons[i]) == (uint64_t) (i == expected),
+                   "wrong or duplicate client close reason");
 }
 static void finishApplication(void)
 {
@@ -317,6 +326,8 @@ static void established(tunnel_t *t, line_t *l)
 static void payload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     const bool upstream = t == f.next;
+    if (upstream)
+        f.last_wire_capacity = sbufGetTotalCapacityNoPadding(buf);
     twfRequire(l == (upstream ? f.carrier : f.application), "Payload used wrong exact line");
     twfRequire(! sbufIsSplice(buf) && sbufGetHeadroom(buf) >= 64, "output lacks ordinary storage/onward padding");
     size_t        *size    = upstream ? &f.up_size : &f.down_size;
@@ -433,6 +444,8 @@ static void begin(cJSON *settings, bool udp)
         twfRequire(vmessclientDomainResolverPrepare(NULL, f.client, f.application, NULL),
                    "resolved destination refused before Init");
     }
+    if (initial_action == kInitAdmissionClosed)
+        wloopBeginQuiesce(f.env.loop);
     tunnelUpStreamInit(f.client, f.application);
 }
 static void end(void)
@@ -615,6 +628,15 @@ static void timing(void)
     }
     for (unsigned udp = 0; udp < 2; ++udp)
     {
+        twfSetCase("first-payload timer admission refusal closes the association");
+        initial_action = kInitAdmissionClosed;
+        begin(configuration("aes-128-gcm", udp), udp);
+        initial_action = 0;
+        twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && wloopNTimers(f.env.loop) == 0,
+                   "first-payload timer refusal stranded the association");
+        expectOnlyReason(kVmessClientReasonAdmissionRefused);
+        end();
+
         twfSetCase("first-payload rearm refusal closes the association");
         begin(configuration("aes-128-gcm", udp), udp);
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
@@ -631,6 +653,7 @@ static void timing(void)
         refuse_first_payload_reset = false;
         twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && wloopNTimers(f.env.loop) == 0,
                    "first-payload rearm refusal stranded the association");
+        expectOnlyReason(kVmessClientReasonAdmissionRefused);
         end();
     }
     fixture_wid = 1;
@@ -713,11 +736,22 @@ static void reentryAndPressure(void)
             sendWire(wire, size);
         }
         twfRequire(lineIsAlive(f.application) == (action == 7), "retention charge limit did not settle correctly");
+        if (action != 7)
+            expectOnlyReason(kVmessClientReasonRetainedInput);
         end();
     }
 }
 static void closeAndMalformed(void)
 {
+    for (unsigned udp = 0; udp < 2; ++udp)
+    {
+        begin(configuration("aes-128-gcm", udp), udp);
+        sendWire("early", 5);
+        twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && f.down_calls == 0,
+                   "client accepted wire input before sending a request");
+        expectOnlyReason(kVmessClientReasonMalformedHeader);
+        end();
+    }
     for (unsigned udp = 0; udp < 2; ++udp)
         for (unsigned boundary = 1; boundary <= 4; ++boundary)
             for (unsigned action = kCloseApplication; action <= kCloseTransport; ++action)
@@ -771,6 +805,7 @@ static void closeAndMalformed(void)
     sendWire(wire, size);
     twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && f.down_calls == 0,
                "authenticated EOF became datagram or failed owner teardown");
+    expectOnlyReason(kVmessClientReasonNormalClose);
     end();
     begin(configuration("aes-128-gcm", false), false);
     finishApplication();
@@ -914,6 +949,26 @@ static void reservedPacketAddressTarget(void)
     end();
 }
 
+static void recordBufferSizing(void)
+{
+    begin(configuration("aes-128-gcm", false), false);
+    /* Each output fits the small tier exactly with a 2-byte length, a tag
+     * and maximum padding. Only the first needs space for a request. */
+    const size_t small    = bufferpoolGetSmallBufferSize(f.env.pool);
+    const size_t overhead = 2 + 16 + 63;
+    twfRequire(small > VMESS_REQUEST_WIRE_MAX + overhead, "fixture needs room for a combined request");
+    const size_t first  = small - VMESS_REQUEST_WIRE_MAX - overhead;
+    const size_t second = small - overhead;
+    uint8_t     *data   = memoryAllocateZero(first + second);
+    sendApplication(data, first);
+    twfRequire(f.last_wire_capacity == small, "combined request overallocated the length prefix");
+    sendApplication(data + first, second);
+    twfRequire(f.last_wire_capacity == small, "ordinary record overallocated the length prefix");
+    expectTx(data, first + second);
+    memoryFree(data);
+    end();
+}
+
 static void frameBoundaries(void)
 {
     const char   *names[]   = {"aes-128-gcm", "chacha20-poly1305", "none"};
@@ -929,8 +984,7 @@ static void frameBoundaries(void)
             cJSON_AddBoolToObject(settings, "global-padding", (options[o] & VMESS_OPTION_PADDING) != 0);
             cJSON_AddBoolToObject(settings, "authenticated-length", (options[o] & VMESS_OPTION_AUTH_LENGTH) != 0);
             begin(settings, true);
-            vmess_body_ctx_t geometry = {.security = modes[mode], .options = options[o]};
-            size_t           maximum  = vmessBodyMaxPlaintext(&geometry);
+            size_t           maximum  = vmessBodyMaxPlaintext(modes[mode], options[o]);
             uint8_t         *data     = memoryAllocate(maximum + 1);
             memorySet(data, 'z', maximum + 1);
             sendApplication(data, maximum + 1);
@@ -1152,9 +1206,7 @@ static void terminationPolicy(void)
                        "termination setting did not control final record");
             twfRequire(f.up_size_at_finish == f.up_size, "transport Finish preceded authenticated termination");
             expectTx("A", 1);
-            twfRequire(atomicLoadU64Relaxed(&((vmessclient_tstate_t *) tunnelGetState(f.client))
-                                                 ->stats.reasons[kVmessClientReasonNormalClose]) == 1,
-                       "paired close was counted more than once");
+            expectOnlyReason(kVmessClientReasonNormalClose);
             end();
             settings = configuration("aes-128-gcm", udp);
             cJSON_AddBoolToObject(settings, "send-termination", enabled != 0);
@@ -1167,6 +1219,7 @@ static void terminationPolicy(void)
             sendApplication("B", 1);
             twfRequire(! lineIsAlive(f.application) && (f.up_size > before) == (enabled != 0),
                        "strict exhaustion ignored termination policy");
+            expectOnlyReason(kVmessClientReasonStrictExhaustion);
             end();
             settings = configuration("aes-128-gcm", udp);
             cJSON_AddBoolToObject(settings, "send-termination", enabled != 0);
@@ -1218,8 +1271,7 @@ static void packetAddress(void)
             sendWire(wire, length);
             twfRequire(f.down_calls == 1 && f.datagram_sizes[0] == 0 && lineIsAlive(f.application),
                        "packetaddr header-only record did not deliver empty datagram");
-            vmessclient_lstate_t *ls      = lineGetState(f.carrier, f.client);
-            size_t                maximum = vmessBodyMaxPlaintext(&ls->output_crypto) - envelope_size;
+            size_t maximum = vmessBodyMaxPlaintext(f.request.security, f.request.options) - envelope_size;
             uint8_t              *data    = memoryAllocate(maximum + 1);
             memorySet(data, 'D', maximum + 1);
             sendApplication(data, maximum + 1);
@@ -1418,6 +1470,7 @@ int main(void)
     TEST_RUN_CASE(closeAndMalformed);
     TEST_RUN_CASE(destinations);
     TEST_RUN_CASE(reservedPacketAddressTarget);
+    TEST_RUN_CASE(recordBufferSizing);
     TEST_RUN_CASE(frameBoundaries);
     TEST_RUN_CASE(terminalReentry);
     TEST_RUN_CASE(directTerminalFinishPostcondition);

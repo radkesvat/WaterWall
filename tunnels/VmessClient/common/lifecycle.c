@@ -42,7 +42,8 @@ static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
     if (! ts->send_termination || ! ls->request_sent || ls->output_crypto.ended)
         return NULL;
     buffer_pool_t   *pool    = lineGetBufferPool(l);
-    sbuf_t          *frame   = bufferpoolGetBestFit(pool, 18 + 16 + 63, bufferpoolGetLargeBufferPadding(pool));
+    const size_t     capacity = vmessBodyMaxOverhead(ts->security, ts->options);
+    sbuf_t          *frame    = bufferpoolGetBestFit(pool, capacity, bufferpoolGetLargeBufferPadding(pool));
     uint32_t         ordinal = ls->output_crypto.counter;
     size_t           length  = 0;
     wcrypto_status_t status  = vmessBodySeal(

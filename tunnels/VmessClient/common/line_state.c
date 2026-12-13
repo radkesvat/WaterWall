@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "loggers/network_logger.h"
 
 void vmessclientLinestateInitialize(vmessclient_lstate_t *ls, line_t *l)
 {
@@ -44,10 +45,10 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
 
 /* Retain the smallest ordinary pool tier when a short fragment arrived in a
  * much larger allocation. This is storage compaction, never a flow-control gate. */
-sbuf_t *vmessclientCompactInput(line_t *l, sbuf_t *buf)
+static sbuf_t *compactInput(line_t *l, sbuf_t *buf)
 {
     buffer_pool_t    *pool    = lineGetBufferPool(l);
-    uint32_t          length  = sbufGetLength(buf);
+    size_t            length  = sbufGetLength(buf);
     uint16_t          padding = bufferpoolGetLargeBufferPadding(pool);
     buffer_pool_fit_t fit;
     if (bufferpoolQueryBestFit(pool, length, padding, &fit) && fit.allocation_charge < sbufGetAllocationCharge(buf))
@@ -59,6 +60,37 @@ sbuf_t *vmessclientCompactInput(line_t *l, sbuf_t *buf)
         return compact;
     }
     return buf;
+}
+
+bool vmessclientQueueInput(vmessclient_lstate_t *ls, buffer_queue_t *queue, sbuf_t *buf)
+{
+    assert(queue == &ls->pending_up || queue == &ls->pending_down);
+    assert(! sbufIsSplice(buf));
+    buf = compactInput(ls->line, buf);
+    if (bufferqueueTryPushBack(queue, &buf))
+        return true;
+
+    const buffer_budget_cost_t usage           = bufferbudgetGetUsage(queue->budget);
+    const buffer_budget_cost_t limits          = bufferbudgetGetLimits(queue->budget);
+    const size_t               incoming_bytes  = sbufGetLength(buf);
+    const size_t               incoming_charge = sbufGetQueueCharge(buf);
+    LOGW("VmessClient: closing connection: %s ordering queue refused: %s "
+         "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
+         "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
+         queue == &ls->pending_up ? "upstream" : "downstream",
+         incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
+         : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
+                                                          : "queue admission failed",
+         usage.bytes,
+         incoming_bytes,
+         limits.bytes,
+         usage.charge,
+         incoming_charge,
+         limits.charge);
+    lineReuseBuffer(ls->line, buf);
+    vmessclientSetReason(ls, kVmessClientReasonRetainedInput);
+    vmessclientCloseLine(ls->tunnel, ls->line, kVmessClientCloseInternal);
+    return false;
 }
 
 void vmessclientCountLine(vmessclient_lstate_t *ls)

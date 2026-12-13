@@ -68,12 +68,11 @@ static api_result_t vmessserverStats(tunnel_t *t, sbuf_t *message, const node_ap
                        ts->allow_udp ? "true" : "false",
                        ts->verbose ? "true" : "false",
                        ts->auth_client_node != NULL ? "true" : "false");
-    const char *const modes[] = {"aes-128-gcm", "chacha20-poly1305", "none", "zero"};
-    bool              comma   = false;
-    for (unsigned i = 0; i < 4; ++i)
+    bool comma = false;
+    for (unsigned i = 0; i < kVmessServerModeCount; ++i)
         if ((ts->allowed_security & (1U << i)) != 0)
         {
-            VMESS_STATS_APPEND("%s\"%s\"", comma ? "," : "", modes[i]);
+            VMESS_STATS_APPEND("%s\"%s\"", comma ? "," : "", vmessserverModeNames[i]);
             comma = true;
         }
     VMESS_STATS_APPEND("]");

@@ -11,6 +11,7 @@ enum
     VMESS_RESPONSE_HEADER_MAX        = 259,
     VMESS_RESPONSE_WIRE_MAX          = 293,
     VMESS_MAX_BODY_WIRE_SIZE         = 65551,
+    VMESS_TCP_RECORD_SIZE            = 16 * 1024,
     VMESS_SECURITY_AES128_GCM        = 3,
     VMESS_SECURITY_CHACHA20_POLY1305 = 4,
     VMESS_SECURITY_NONE              = 5,
@@ -172,7 +173,10 @@ WCRYPTO_MUST_USE wcrypto_status_t vmessBodySetLengthMaterial(vmess_body_ctx_t *c
                                                              const uint8_t request_iv[16]);
 void                              vmessBodyDestroy(vmess_body_ctx_t *ctx);
 size_t                            vmessBodyLengthSize(const vmess_body_ctx_t *ctx);
-size_t                            vmessBodyMaxPlaintext(const vmess_body_ctx_t *ctx);
+/* Pure sizing for a validated mode, including before the first client
+ * request. Overhead includes length prefix, body tag and maximum padding. */
+size_t vmessBodyMaxPlaintext(uint8_t security, uint8_t options);
+size_t vmessBodyMaxOverhead(uint8_t security, uint8_t options);
 /* LengthOpen advances its parser exactly once. Retain the returned length until
  * that complete body arrives, then call Open exactly once. Any failure is terminal. */
 WCRYPTO_MUST_USE wcrypto_status_t vmessBodyLengthOpen(vmess_body_ctx_t *ctx, const uint8_t *prefix,

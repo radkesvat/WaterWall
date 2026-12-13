@@ -10,6 +10,21 @@ bool vmessserverUdpMember(tunnel_t *t, const vmessserver_lstate_t *client, line_
            client->udp_destinations[backend->udp_slot] == remote;
 }
 
+void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l)
+{
+    vmessserver_lstate_t *client = lineGetState(client_l, t);
+    if (client->phase == kVmessServerPhaseClosing || client->tunnel != t ||
+        client->udp_backend_paused == client->udp_source_pause_sent)
+        return;
+    /* Publish before reentry. Resume may replace the backend and acquire a new
+     * hold, or destroy this client; nothing writes state after the callback. */
+    client->udp_source_pause_sent = client->udp_backend_paused;
+    if (client->udp_source_pause_sent)
+        discard lineCallWithRef(client_l, tunnelPrevDownStreamPause, t);
+    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
+        discard lineCallWithRef(client_l, tunnelPrevDownStreamResume, t);
+}
+
 void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
 {
     vmessserver_lstate_t *remote   = lineGetState(remote_l, t);
@@ -31,7 +46,7 @@ void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
         }
     }
     client->udp_backend_paused = client->paused_backends != 0;
-    vmessserverReconcileUdpSourcePermission(t, client_l);
+    vmessserverUpdateUdpSourcePause(t, client_l);
 }
 
 /* Permission is published before callbacks. Restart the bounded table search
@@ -179,27 +194,12 @@ bool vmessserverStartUdpBranch(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls,
     return remote != NULL;
 }
 
-bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
+bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload)
 {
-    vmessserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->next_finished)
-    {
-        lineReuseBuffer(line, payload);
-        return false;
-    }
-    vmessserver_tstate_t *ts = tunnelGetState(t);
-    if (ls->request.command == kVmessCmdTcp)
-    {
-        line_t *service = ls->tcp_service_line;
-        assert(service != NULL);
-        atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
-        lineRef(line);
-        discard lineCallWithRefWithBuf(service, tunnelNextUpStreamPayload, t, payload);
-        bool    active = lineIsAlive(line) && ls->tunnel == t && ! ls->next_finished;
-        lineUnref(line);
-        return active;
-    }
-    address_context_t target = {0};
+    /* Native UDP borrows the fixed target. A new backend takes its own
+     * copy before Init can close the carrier. Packetaddr targets are IP-only. */
+    const address_context_t *target        = &ls->udp_target;
+    address_context_t        packet_target = {0};
     if (ls->packetaddr)
     {
         vmess_packet_addr_t address;
@@ -216,15 +216,13 @@ bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
         memoryCopy(address.address_type == kVmessAtypIpv4 ? (void *) &ip.u_addr.ip4.addr : (void *) &ip.u_addr.ip6,
                    address.address,
                    address.address_type == kVmessAtypIpv4 ? 4 : 16);
-        addresscontextSetIpPort(&target, &ip, address.port);
+        addresscontextSetIpPort(&packet_target, &ip, address.port);
+        target = &packet_target;
         sbufShiftRight(payload, prefix);
     }
-    else
-        addresscontextCopy(&target, &ls->udp_target);
     buffer_pool_t *pool = lineGetBufferPool(line);
     lineRef(line);
-    line_t *remote = getOrCreateRemote(t, line, ls, &target);
-    addresscontextReset(&target);
+    line_t *remote = getOrCreateRemote(t, line, ls, target);
     if (remote == NULL)
     {
         bufferpoolReuseBuffer(pool, payload);
@@ -241,6 +239,7 @@ bool vmessserverDeliverDecoded(tunnel_t *t, line_t *line, sbuf_t *payload)
         lineUnref(line);
         return packetaddr;
     }
+    vmessserver_tstate_t *ts = tunnelGetState(t);
     atomicAddU64(&ts->stats.rx_application_bytes, sbufGetLength(payload));
     discard lineCallWithRefWithBuf(remote, tunnelNextUpStreamPayload, t, payload);
     bool    alive = lineIsAlive(line) && ls->tunnel == t;

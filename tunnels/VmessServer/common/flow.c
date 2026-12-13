@@ -5,7 +5,8 @@ static sbuf_t *encodeFrame(line_t *line, vmessserver_lstate_t *ls, const uint8_t
 {
     buffer_pool_t *pool     = lineGetBufferPool(line);
     size_t         prefix   = ls->response_sent ? 0 : VMESS_RESPONSE_HEADER_SIZE;
-    size_t         capacity = prefix + size + 18 + 16 + 63;
+    const size_t   overhead = vmessBodyMaxOverhead(ls->output_crypto.security, ls->output_crypto.options);
+    const size_t   capacity = prefix + size + overhead;
     sbuf_t        *frame    = bufferpoolGetBestFit(pool, capacity, bufferpoolGetLargeBufferPadding(pool));
     size_t         written  = 0;
     *status                 = vmessBodySeal(
@@ -89,17 +90,12 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
         if (admitted_count)
             --admitted_count;
         size_t available = sbufGetLength(out);
-        if (! available || (! tcp && available > vmessBodyMaxPlaintext(&ls->output_crypto)))
-        {
-            if (available)
-                vmessserverDrop(ls, kVmessServerReasonUdpOversize);
-            bufferbudgetReservationRelease(&ls->response_reservation);
-            lineReuseBuffer(line, out);
-            continue;
-        }
+        /* Admission already checked the complete datagram, including any envelope. */
+        assert(tcp || (available != 0 &&
+                       available <= vmessBodyMaxPlaintext(ls->output_crypto.security, ls->output_crypto.options)));
         while (available)
         {
-            size_t           take = tcp ? min(available, (size_t) 16384) : available;
+            size_t           take = tcp ? min(available, (size_t) VMESS_TCP_RECORD_SIZE) : available;
             wcrypto_status_t status;
             sbuf_t          *frame = encodeFrame(line, ls, sbufGetRawPtr(out), take, false, &status);
             if (! frame)
@@ -155,7 +151,7 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
     return true;
 }
 
-bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
+bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf, size_t application_bytes)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
     if (ls->closing_output || ! ls->crypto_ready)
@@ -164,24 +160,15 @@ bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
         return true;
     }
     if (ls->request.command == kVmessCmdUdp &&
-        (sbufGetLength(buf) == 0 || sbufGetLength(buf) > vmessBodyMaxPlaintext(&ls->output_crypto)))
+        (sbufGetLength(buf) == 0 ||
+         sbufGetLength(buf) > vmessBodyMaxPlaintext(ls->output_crypto.security, ls->output_crypto.options)))
     {
         if (sbufGetLength(buf) != 0)
             vmessserverDrop(ls, kVmessServerReasonUdpOversize);
         lineReuseBuffer(line, buf);
         return true;
     }
-    bool   older             = bufferqueueGetEntryCount(&ls->pending_down) != 0;
-    size_t application_bytes = sbufGetLength(buf);
-    if (ls->packetaddr)
-    {
-        vmess_packet_addr_t address;
-        size_t              prefix;
-        wcrypto_status_t    decoded = vmessPacketAddrDecode(sbufGetRawPtr(buf), application_bytes, &address, &prefix);
-        assert(decoded == kWCryptoOk);
-        discard decoded;
-        application_bytes -= prefix;
-    }
+    const bool older = bufferqueueGetEntryCount(&ls->pending_down) != 0;
     if (! bufferqueueTryPushBack(&ls->pending_down, &buf))
     {
         lineReuseBuffer(line, buf);
@@ -193,43 +180,24 @@ bool vmessserverForwardResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
     return vmessserverDrainResponse(t, line, ! older);
 }
 
-void vmessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
-{
-    vmessserver_lstate_t *client = lineGetState(client_l, t);
-    if (client->phase == kVmessServerPhaseClosing || client->tunnel != t ||
-        client->udp_backend_paused == client->udp_source_pause_sent)
-        return;
-    /* Publish before reentry. Resume may replace the backend and acquire a new
-     * hold, or destroy this client; nothing writes state after the callback. */
-    client->udp_source_pause_sent = client->udp_backend_paused;
-    if (client->udp_source_pause_sent)
-        discard lineCallWithRef(client_l, tunnelPrevDownStreamPause, t);
-    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        discard lineCallWithRef(client_l, tunnelPrevDownStreamResume, t);
-}
-
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls)
 {
-    line_t               *client    = l;
-    vmessserver_lstate_t *client_ls = ls;
-    const bool            tcp       = ls->line_kind == kVmessServerLineKindTcpService;
+    const bool tcp = ls->line_kind == kVmessServerLineKindTcpService;
     assert(tcp || ls->line_kind == kVmessServerLineKindUdpRemote);
+    line_t *client = ls->client_line;
+    if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
     {
-        client = ls->client_line;
-        if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
-        {
-            vmessserverCloseLineBidirectional(t, l);
-            return;
-        }
-        client_ls = lineGetState(client, t);
-        /* A sibling can first report Est while the carrier drains its backends. */
-        if (client_ls->phase == kVmessServerPhaseClosing)
-            return;
-        ls->phase = tcp ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
+        vmessserverCloseLineBidirectional(t, l);
+        return;
     }
+    vmessserver_lstate_t *client_ls = lineGetState(client, t);
+    /* A sibling can first report Est while the carrier drains its backends. */
+    if (client_ls->phase == kVmessServerPhaseClosing)
+        return;
+    ls->phase = tcp ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
     lineRef(l);
     lineRef(client);
-    client_ls->phase = tcp ? kVmessServerPhaseTcpEstablished : kVmessServerPhaseUdpEstablished;
+    client_ls->phase = ls->phase;
     if (tcp || ! client_ls->transport_est_sent)
     {
         bool was_dispatching            = client_ls->response_dispatching;
