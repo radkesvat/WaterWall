@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <openssl/evp.h>
+#include <openssl/x509.h>
 
 #include "quiche/quic/core/crypto/quic_crypto_client_config.h"
 #include "quiche/quic/core/crypto/quic_crypto_server_config.h"
@@ -90,17 +91,16 @@ inline void SetError(char *buffer, size_t size, const char *message)
 struct ww_quic_config
 {
     explicit ww_quic_config(const ww_quic_settings_t &s)
-        : settings(s), roots(ww_quic::Allocator<ww_quic::String>(settings)),
-          certificates(ww_quic::Allocator<ww_quic::String>(settings))
+        : settings(s), certificates(ww_quic::Allocator<ww_quic::String>(settings))
     {
     }
     std::unique_ptr<quic::QuicCryptoClientConfig> CreateClientCrypto() const;
     std::unique_ptr<quic::QuicCryptoServerConfig> CreateServerCrypto() const;
 
-    ww_quic_settings_t        settings;
-    char                      protocol[256]{};
-    char                      sni[254]{};
-    ww_quic::Certificates     roots;
-    ww_quic::Certificates     certificates;
-    bssl::UniquePtr<EVP_PKEY> key;
+    ww_quic_settings_t          settings;
+    char                        protocol[256]{};
+    char                        sni[254]{};
+    bssl::UniquePtr<X509_STORE> trust_store;
+    ww_quic::Certificates       certificates;
+    bssl::UniquePtr<EVP_PKEY>   key;
 };

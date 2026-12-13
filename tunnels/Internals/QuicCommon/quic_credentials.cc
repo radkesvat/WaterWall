@@ -36,6 +36,7 @@ namespace
 {
 constexpr size_t kCredentialLimit = 4 * 1024 * 1024;
 constexpr size_t kMaxChain        = 32;
+constexpr size_t kMaxRoots        = 4096;
 
 std::vector<std::string> LibraryCertificates(const Certificates &certificates)
 {
@@ -66,32 +67,54 @@ bool ReadFile(const char *path, String *output)
     return success;
 }
 
-bool LoadCertificates(absl::string_view pem, Certificates *der)
+template <typename AddCertificate>
+bool LoadCertificates(const ww_quic_settings_t &settings, const String &pem, size_t limit, AddCertificate add)
 {
     bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
     if (! bio)
-        Fatal(der->get_allocator().settings());
+        Fatal(settings);
     ERR_clear_error();
+    size_t count = 0;
     for (;;)
     {
         bssl::UniquePtr<X509> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
         if (! cert)
             break;
-        if (der->size() == 4096)
+        if (++count > limit || ! add(cert.get()))
             return false;
-        int length = i2d_X509(cert.get(), nullptr);
+    }
+    const uint32_t error = ERR_peek_last_error();
+    ERR_clear_error();
+    return count != 0 && ERR_GET_LIB(error) == ERR_LIB_PEM && ERR_GET_REASON(error) == PEM_R_NO_START_LINE;
+}
+
+bool LoadTrustStore(ww_quic_config &config, const String &pem)
+{
+    config.trust_store.reset(X509_STORE_new());
+    if (! config.trust_store)
+        Fatal(config.settings);
+    // BoringSSL retains each parsed root. Publish only the completed store.
+    return LoadCertificates(config.settings, pem, kMaxRoots, [&](X509 *cert) {
+        if (! X509_STORE_add_cert(config.trust_store.get(), cert))
+            Fatal(config.settings);
+        return true;
+    });
+}
+
+bool LoadServerChain(ww_quic_config &config, const String &pem)
+{
+    // QUICHE's server proof source takes the certificate chain in DER format.
+    return LoadCertificates(config.settings, pem, kMaxChain, [&](X509 *cert) {
+        const int length = i2d_X509(cert, nullptr);
         if (length <= 0)
             return false;
-        String encoded(static_cast<size_t>(length), '\0', Allocator<char>(der->get_allocator().settings()));
+        String encoded(static_cast<size_t>(length), '\0', Allocator<char>(config.settings));
         auto  *data = reinterpret_cast<uint8_t *>(encoded.data());
-        if (i2d_X509(cert.get(), &data) != length)
+        if (i2d_X509(cert, &data) != length)
             return false;
-        der->push_back(std::move(encoded));
-    }
-    uint32_t error = ERR_peek_last_error();
-    bool success = ! der->empty() && ERR_GET_LIB(error) == ERR_LIB_PEM && ERR_GET_REASON(error) == PEM_R_NO_START_LINE;
-    ERR_clear_error();
-    return success;
+        config.certificates.push_back(std::move(encoded));
+        return true;
+    });
 }
 
 class VerifyContext final : public quic::ProofVerifyContext, public RepositoryObject
@@ -100,19 +123,7 @@ class VerifyContext final : public quic::ProofVerifyContext, public RepositoryOb
 class Verifier final : public quic::ProofVerifier, public RepositoryObject
 {
   public:
-    Verifier(bool verify, const Certificates &roots)
-        : settings_(roots.get_allocator().settings()), verify_(verify), store_(X509_STORE_new())
-    {
-        if (! store_)
-            Fatal(settings_);
-        for (const auto &encoded : roots)
-        {
-            const auto           *p = reinterpret_cast<const uint8_t *>(encoded.data());
-            bssl::UniquePtr<X509> root(d2i_X509(nullptr, &p, static_cast<long>(encoded.size())));
-            if (! root || ! X509_STORE_add_cert(store_.get(), root.get()))
-                Fatal(settings_); // startup parsed these same immutable roots
-        }
-    }
+    explicit Verifier(const ww_quic_config &config) : config_(config) {}
     quic::QuicAsyncStatus VerifyProof(const std::string &, uint16_t, const std::string &, quic::QuicTransportVersion,
                                       absl::string_view, const std::vector<std::string> &, const std::string &,
                                       const std::string &, const quic::ProofVerifyContext *, std::string *error,
@@ -128,7 +139,7 @@ class Verifier final : public quic::ProofVerifier, public RepositoryObject
                                           std::unique_ptr<quic::ProofVerifyDetails> *, uint8_t *alert,
                                           std::unique_ptr<quic::ProofVerifierCallback>) override
     {
-        if (! verify_)
+        if (! config_.settings.verify)
             return quic::QUIC_SUCCESS;
         *alert = SSL_AD_BAD_CERTIFICATE;
         if (certs.empty() || certs.size() > kMaxChain)
@@ -139,7 +150,7 @@ class Verifier final : public quic::ProofVerifier, public RepositoryObject
         bssl::UniquePtr<STACK_OF(X509)> chain(sk_X509_new_null());
         bssl::UniquePtr<X509_STORE_CTX> context(X509_STORE_CTX_new());
         if (! chain || ! context)
-            Fatal(settings_);
+            Fatal(config_.settings);
         for (auto encoded : certs)
         {
             const auto           *p = reinterpret_cast<const uint8_t *>(encoded.data());
@@ -150,16 +161,16 @@ class Verifier final : public quic::ProofVerifier, public RepositoryObject
                 return quic::QUIC_FAILURE;
             }
             if (! sk_X509_push(chain.get(), cert.get()))
-                Fatal(settings_);
+                Fatal(config_.settings);
             cert.release();
         }
-        if (! X509_STORE_CTX_init(context.get(), store_.get(), sk_X509_value(chain.get(), 0), chain.get()))
-            Fatal(settings_);
+        if (! X509_STORE_CTX_init(context.get(), config_.trust_store.get(), sk_X509_value(chain.get(), 0), chain.get()))
+            Fatal(config_.settings);
         X509_VERIFY_PARAM *parameters = X509_STORE_CTX_get0_param(context.get());
         X509_VERIFY_PARAM_set_hostflags(parameters, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (! X509_VERIFY_PARAM_set1_host(parameters, hostname.data(), hostname.size()) ||
             ! X509_STORE_CTX_set_purpose(context.get(), X509_PURPOSE_SSL_SERVER))
-            Fatal(settings_);
+            Fatal(config_.settings);
         if (X509_verify_cert(context.get()) != 1)
         {
             *error = X509_verify_cert_error_string(X509_STORE_CTX_get_error(context.get()));
@@ -169,19 +180,19 @@ class Verifier final : public quic::ProofVerifier, public RepositoryObject
     }
     std::unique_ptr<quic::ProofVerifyContext> CreateDefaultContext() override
     {
-        return std::unique_ptr<VerifyContext>(new (settings_) VerifyContext);
+        return std::unique_ptr<VerifyContext>(new (config_.settings) VerifyContext);
     }
 
   private:
-    const ww_quic_settings_t   &settings_;
-    bool                        verify_;
-    bssl::UniquePtr<X509_STORE> store_;
+    // The configuration outlives every engine. Hostname and purpose belong
+    // to the current X509_STORE_CTX, so workers can verify independently.
+    const ww_quic_config &config_;
 };
 } // namespace
 
 std::unique_ptr<quic::QuicCryptoClientConfig> ww_quic_config::CreateClientCrypto() const
 {
-    auto verifier = std::unique_ptr<Verifier>(new (settings) Verifier(settings.verify, roots));
+    auto verifier = std::unique_ptr<Verifier>(new (settings) Verifier(*this));
     auto crypto   = std::make_unique<quic::QuicCryptoClientConfig>(std::move(verifier));
     SSL_CTX_set_early_data_enabled(crypto->ssl_ctx(), 0);
     return crypto;
@@ -289,14 +300,14 @@ try
     if (s.is_client && s.verify)
     {
         String pem(Allocator<char>(config->settings));
-        if (s.ca_file ? ! ReadFile(s.ca_file, &pem) : false)
+        if (s.ca_file && ! ReadFile(s.ca_file, &pem))
         {
             SetError(error, error_size, "cannot read ca-file (maximum 4 MiB)");
             return nullptr;
         }
         if (! s.ca_file)
             pem.assign(reinterpret_cast<const char *>(cacert_bytes), cacert_len);
-        if (! LoadCertificates(absl::string_view(pem.data(), pem.size()), &config->roots))
+        if (! LoadTrustStore(*config, pem))
         {
             SetError(error, error_size, "ca-file: malformed or empty CA certificate bundle");
             return nullptr;
@@ -310,8 +321,7 @@ try
             SetError(error, error_size, "cannot read cert-file/key-file (maximum 4 MiB each)");
             return nullptr;
         }
-        if (! LoadCertificates(absl::string_view(cert.data(), cert.size()), &config->certificates) ||
-            config->certificates.size() > kMaxChain)
+        if (! LoadServerChain(*config, cert))
         {
             SetError(error, error_size, "cert-file: malformed certificate chain (maximum 32 certificates)");
             return nullptr;

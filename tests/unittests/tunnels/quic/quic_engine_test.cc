@@ -38,7 +38,7 @@ quic::QuicByteCount quic::test::QuicStreamPeer::ReceiveWindowSize(quic::QuicStre
 
 namespace
 {
-using Config = std::unique_ptr<ww_quic_config_t, decltype(&ww_quic_config_destroy)>;
+using Config = std::shared_ptr<const ww_quic_config_t>;
 using Engine = std::unique_ptr<ww_quic_engine_t, decltype(&ww_quic_engine_destroy)>;
 
 ww_quic_settings_t Settings(bool client)
@@ -97,8 +97,11 @@ struct Pair
     size_t               client_fin_bytes = 0, server_fin_bytes = 0;
     size_t             packet_number  = 0;
 
-    Pair(ww_quic_settings_t cs = Settings(true), ww_quic_settings_t ss = Settings(false))
-        : client_config(CreateConfig(cs)), server_config(CreateConfig(ss)),
+    Pair(ww_quic_settings_t cs = Settings(true), ww_quic_settings_t ss = Settings(false)) : Pair(CreateConfig(cs), ss)
+    {
+    }
+    Pair(Config cs, ww_quic_settings_t ss)
+        : client_config(std::move(cs)), server_config(CreateConfig(ss)),
           client(ww_quic_engine_create(client_config.get()), ww_quic_engine_destroy),
           server(ww_quic_engine_create(server_config.get()), ww_quic_engine_destroy)
     {
@@ -280,6 +283,28 @@ void TestFailure(const char *name, ww_quic_settings_t client, ww_quic_settings_t
     if (! terminal)
         std::fprintf(stderr, "missing expected failure: %s\n", name);
     require(terminal && ! pair.server_ready, "invalid peer reached application readiness");
+}
+
+void TestSharedClientTrust()
+{
+    const Config config = CreateConfig(Settings(true));
+    Pair         pending(config, Settings(false));
+    pending.Step(); // Hold the server flight until the other verifiers have retired.
+
+    // Each worker owns its engines. Only the immutable client config is shared.
+    auto handshake = [&] {
+        Pair peer(config, Settings(false));
+        peer.Handshake();
+    };
+    std::thread worker(handshake);
+    handshake();
+    worker.join();
+
+    // A separate node using the bundled roots must still reject this test CA.
+    auto other    = Settings(true);
+    other.ca_file = nullptr;
+    TestFailure("trust", other, Settings(false));
+    pending.Handshake();
 }
 
 void TestAdmission()
@@ -811,9 +836,7 @@ int main()
     auto cs = Settings(true), ss = Settings(false);
     cs.sni = "wrong.example.test";
     TestFailure("hostname", cs, ss);
-    cs         = Settings(true);
-    cs.ca_file = nullptr;
-    TestFailure("trust", cs, ss);
+    TestSharedClientTrust();
     cs          = Settings(true);
     cs.protocol = "different-alpn";
     TestFailure("ALPN", cs, ss);
