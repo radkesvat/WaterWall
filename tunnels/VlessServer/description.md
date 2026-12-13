@@ -180,6 +180,12 @@ At least one of `connect` or `udp` must be enabled.
 
 ### Optional `settings` Fields
 
+Defaults apply to omitted settings. Supply `connect`, `udp` and `verbose` as
+JSON booleans. Both fallback timing settings accept integer milliseconds from
+0 through 4,294,967,295. Invalid types and out-of-range values cause a
+configuration error. The scheduled delay including jitter is capped at
+4,294,967,295 ms.
+
 - `connect` `(boolean)`
   Enables VLESS TCP command `0x01`.
   Default: `true`
@@ -200,7 +206,7 @@ At least one of `connect` or `udp` must be enabled.
   - `fallback-node`
   - `fallback`
 
-- `fallback-intentional-delay-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-ms` `(integer, milliseconds)`
   Delay applied to upstream payloads sent to the fallback branch.
   Default: `7`
 
@@ -217,12 +223,12 @@ At least one of `connect` or `udp` must be enabled.
   enough latency, and a local-service imitation may be closer with `0`. Measure the target behavior; delay and jitter are
   mitigations, not proof of timing indistinguishability.
 
-- `fallback-intentional-delay-jitter-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-jitter-ms` `(integer, milliseconds)`
   Random jitter applied to delayed fallback payload scheduling.
   Default: `1`
 
   When `fallback-intentional-delay-ms` is non-zero, each delayed FIFO drain is scheduled in the range
-  `max(0, delay - jitter)` through `delay + jitter` milliseconds. If `fallback-intentional-delay-ms` is `0`, jitter is
+  `max(0, delay - jitter)` through `min(4294967295, delay + jitter)` milliseconds. If `fallback-intentional-delay-ms` is `0`, jitter is
   ignored because no intentional delay is applied.
 
 ## Usage and troubleshooting
@@ -379,14 +385,13 @@ Authenticated TCP permanently bypasses this node after the first response header
 handoff, once initialization and retained input/replies have settled. Local line state is destroyed before bypass.
 UDP and fallback remain active for framing, owned-line cleanup and branch routing.
 
-TCP and fallback relay every Pause/Resume, including duplicates. TCP response-ordering storage and due fallback
-replay drain without waiting for Resume. UDP associations retain producer control: their independent reply drain
-waits while client output is paused, while an admitted reply may complete synchronously. Response/Est reentry cannot
-reorder older replies. The retained response FIFO is bounded to 2 MiB logical bytes plus 1,024 buffers, with transactional
-admission and per-association close on overflow. Client receiver Pause recorded before branch Init is replayed onto
-the initialized selected branch and every new or recreated owned UDP backend. Before branch selection, Resume clears
-that pending Pause. Nested application input during branch Init/replay stays behind the original input in a temporary
-FIFO with the same limits. Authentication, fallback selection and the exact owned UDP backend remain unchanged.
+TCP and fallback relay every Pause/Resume, including duplicates. TCP replies and due fallback
+replay drain without waiting for Resume. A UDP reply already being delivered can finish during Pause.
+Replies queued during its callback wait for Resume and keep their original order.
+A Pause received before backend Init reaches the selected branch once unless a newer signal supersedes it.
+Each new or recreated UDP backend inherits the observed peer and listener ports separately, along with
+current receiver pressure. Nested input waits behind the original bytes during Init and replay.
+Each ordering queue permits 2 MiB of logical bytes and 8 MiB of queue charge. Overflow closes the affected association.
 
 Partial two-byte UDP length prefixes and datagram bodies wait for later input.
 
@@ -421,8 +426,8 @@ doing this.
 The fallback branch receives `Init` immediately. During normal live operation, nonzero delay uses the configured delay
 and jitter. At delay zero, an active fallback with no older FIFO batch or scheduled drain completes admitted payload
 inline, including through Pause; independently retained bytes remain FIFO and their scheduled drain runs when due
-without requiring Resume. The delayed FIFO is bounded to 2 MiB logical bytes, 8 MiB buffer allocation charge and
-1,024 retained buffers. Before refusing ordinary input on charge or entry pressure, it coalesces the batch into best-fit
+without requiring Resume. The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
+Before refusing ordinary input on charge pressure, it coalesces the batch into best-fit
 storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from fallback
 are not intentionally delayed.
 
@@ -498,17 +503,17 @@ not every frame is guaranteed zero-copy.
 
 | Retained obligation | Inclusive limit |
 | --- | --- |
-| Upstream Init/reentry and zero-delay fallback backlog | 2,097,152 logical bytes and 1,024 buffers |
-| Delayed fallback backlog | 2,097,152 logical bytes, 8 MiB buffer charge and 1,024 buffers |
-| Downstream response-header/reentry backlog | 2,097,152 logical bytes and 1,024 buffers |
+| Upstream Init/reentry and zero-delay fallback backlog | 2,097,152 logical bytes and 8 MiB queue charge |
+| Delayed fallback backlog | 2,097,152 logical bytes and 8 MiB buffer charge |
+| Downstream response-header/reentry backlog | 2,097,152 logical bytes and 8 MiB queue charge |
 | Request/UDP parser, including cached metadata and active input | 2,162,689 logical bytes (2 MiB + 65,537) |
 
-Empty retained output buffers consume entries; incomplete UDP fragments have no 1,024-entry output cap. Equality is
+Empty retained output buffers consume charge. Equality is
 accepted; overflow or queue refusal closes the affected association and releases locally owned data. These are retention
 limits, not RSS/kernel-pipe-memory limits or size limits on an already-ready synchronous TCP handoff.
 
-Incomplete UDP bodies and nested UDP input compact when retained buffer charge exceeds 8 MiB or storage exceeds
-1,024 entries, including the active head. Compaction preserves byte order and legal fragmented datagrams; it does not
+Incomplete UDP bodies and nested UDP input compact when retained buffer charge exceeds 8 MiB,
+including the active head. Compaction preserves byte order and legal fragmented datagrams; it does not
 cap the number of fragments in a datagram. Complete datagrams keep their existing extraction path and body limit.
 
 ### Node Metadata

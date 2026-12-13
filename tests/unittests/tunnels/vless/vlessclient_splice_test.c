@@ -268,7 +268,7 @@ static void performAction(unsigned boundary)
                    "nested retention fixture lost its active older input");
         if (f.retention_fault)
         {
-            const uint32_t length = kVlessClientUdpMaxPacket + 4;
+            const uint32_t length = kVlessMaxUdpBody + 4;
             uint8_t       *wire   = memoryAllocate(length);
             memset(wire, 'C', length);
             wire[0] = wire[1] = UINT8_MAX;
@@ -848,7 +848,7 @@ static void testEmptyUdp(bool pipe)
             vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
             twfRequire(ls->response_complete && bufferreaderLength(&ls->reader) == 0 &&
                            bufferreaderHeadLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0 &&
-                           bufferreaderHeaderLength(&ls->reader) == 0 && ls->body_length == 0 && ! ls->receiving,
+                           bufferreaderHeaderLength(&ls->reader) == 0 && ! ls->receiving,
                        "empty UDP retained framing or parser accounting");
             tunnelDownStreamPayload(f.t, f.carrier, bytes("\0\1D", 3, pipe, 320));
             twfRequire(f.deliveries_down == count + 1 && f.down_lengths[count] == 1 &&
@@ -936,7 +936,7 @@ static void testUdpRetention(bool pipe)
     ls = lineGetState(f.carrier, f.t);
     requireUdpRetentionSettled(ls);
     twfRequire(bufferreaderLength(&ls->reader) == 3 && bufferreaderHeaderLength(&ls->reader) == 2 &&
-                   ls->body_length == 3,
+                   memoryEqual(bufferreaderHeader(&ls->reader), "\0\3", 2),
                "suffix compaction changed cached header or body length");
     tunnelDownStreamPayload(f.t, f.carrier, bytes("CD", 2, pipe, 320));
     twfRequire(f.deliveries_down == 2 && f.down_len == 4 && memcmp(f.down, "ABCD", 4) == 0,
@@ -1300,25 +1300,54 @@ static void testTcpBypassTransitions(void)
     }
 }
 
+static address_context_t *beginPreparedDestination(bool udp)
+{
+    begin(udp, "example.test", 128, 0, true);
+    tunnelUpStreamFin(f.t, f.application);
+    lineDestroy(f.application);
+    lineUnref(f.application);
+    if (udp)
+        lineUnref(f.carrier);
+    f.application = f.carrier = lineCreate(f.owner_pools, 0);
+    lineRef(f.application);
+    vlessclient_tstate_t *ts     = tunnelGetState(f.t);
+    ts->resolve_domains          = true;
+    ts->first_payload_timeout_ms = 0;
+    return lineGetDestinationAddressContext(f.application);
+}
+
+static void testInheritedResolvedDestination(bool udp, bool ipv6)
+{
+    twfSetCase("a previously resolved domain keeps the selected IP on the wire");
+    address_context_t    *target = beginPreparedDestination(udp);
+    vlessclient_tstate_t *ts     = tunnelGetState(f.t);
+    ts->target_addr_source       = kDvsFirstOption;
+    addresscontextDomainSetByString(target, "inherited.test");
+    addresscontextSetOnlyProtocol(target, udp ? IP_PROTO_UDP : IP_PROTO_TCP);
+    ip_addr_t selected;
+    twfRequire(ipaddr_aton(ipv6 ? "2001:db8::2" : "192.0.2.2", &selected), "resolved IP setup failed");
+    target->ip_address      = selected;
+    target->domain_resolved = true;
+
+    twfRequire(vlessclientDomainResolverPrepare(NULL, f.t, f.application, NULL), "inherited destination refused");
+    tunnelUpStreamInit(f.t, f.application);
+    twfRequire(f.up_len == (ipv6 ? 38U : 26U) && f.up[18] == (udp ? 2 : 1) && f.up[19] == 1 && f.up[20] == 187 &&
+                   f.up[21] == (ipv6 ? 3 : 1) && memoryEqual(f.up + 22, &selected.u_addr, ipv6 ? 16 : 4),
+               "request did not encode the already-resolved IP and configured port");
+    twfRequire(addresscontextIsDomain(target) && addresscontextIsDomainResolved(target) &&
+                   stringCompare(target->domain, "inherited.test") == 0,
+               "request encoding replaced the original destination context");
+    end();
+}
+
 static void testPreparedDestination(void)
 {
     twfSetCase("prepare before DNS, resolved destination preserved and UUID aliases");
     for (unsigned udp = 0; udp < 2; ++udp)
     {
-        begin(udp, "example.test", 128, 0, true);
-        tunnelUpStreamFin(f.t, f.application);
-        lineDestroy(f.application);
-        lineUnref(f.application);
-        if (udp)
-            lineUnref(f.carrier);
-        f.application = f.carrier = lineCreate(f.owner_pools, 0);
-        lineRef(f.application);
-        vlessclient_tstate_t *ts = tunnelGetState(f.t);
-        ts->resolve_domains      = true;
-        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.application),
-                                      udp ? IP_PROTO_UDP : IP_PROTO_TCP);
+        address_context_t *target = beginPreparedDestination(udp);
+        addresscontextSetOnlyProtocol(target, udp ? IP_PROTO_UDP : IP_PROTO_TCP);
         twfRequire(vlessclientDomainResolverPrepare(NULL, f.t, f.application, NULL), "prepare refused");
-        address_context_t *target = lineGetDestinationAddressContext(f.application);
         twfRequire(addresscontextIsDomain(target) && target->port == 443 && target->proto_udp == udp,
                    "target was not prepared before DNS");
         sockaddr_u resolved;
@@ -1326,7 +1355,6 @@ static void testPreparedDestination(void)
         dns_resolved_addr_t answer = {.family = AF_INET, .addrlen = sizeof(struct sockaddr_in)};
         memcpy(&answer.addr, &resolved, answer.addrlen);
         twfRequire(dnsstrategyApplyResolvedAddress(target, &answer), "DNS application failed");
-        ts->first_payload_timeout_ms = 0;
         tunnelUpStreamInit(f.t, f.application);
         establish();
         twfRequire(f.up_len == 26 && f.up[18] == (udp ? 2 : 1) && f.up[25] == 2,
@@ -1469,6 +1497,46 @@ static void testInitialAllocationRefusal(void)
                    "failed initial allocation leaked source, timer or association");
         end();
     }
+}
+
+static void testOptionalSettings(void)
+{
+    twfSetCase("missing optional fields use defaults, present values require their documented types");
+    begin(false, "127.0.0.1", 128, 0, false);
+    cJSON *settings = f.node.node_settings_json;
+    cJSON_DeleteItemFromObject(settings, "protocol");
+    tunnel_t *other = vlessclientTunnelCreate(&f.node);
+    twfRequire(other != NULL, "omitting optional settings failed");
+    const vlessclient_tstate_t *ts = tunnelGetState(other);
+    twfRequire(ts->protocol == kProxyClientProtocolTcp && ! ts->verbose, "client defaults changed");
+    other->onDestroy(other, wwLifecycleStartupRollback());
+
+    static const char *const invalid[][2] = {
+        {"protocol", "17"},
+        {"protocol", "false"},
+        {"proto", "null"},
+        {"proto", "\"\""},
+        {"proto", "\"udp\\u0000more\""},
+        {"verbose", "\"false\""},
+        {"verbose", "1"},
+        {"verbose", "null"},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        const char *key = invalid[i][0];
+        cJSON_AddItemToObject(settings, key, cJSON_Parse(invalid[i][1]));
+        twfRequire(vlessclientTunnelCreate(&f.node) == NULL, "invalid optional setting silently fell back to default");
+        cJSON_DeleteItemFromObject(settings, key);
+    }
+
+    cJSON_AddStringToObject(settings, "proto", "uDp-AsSoCiAtE");
+    cJSON_AddBoolToObject(settings, "verbose", true);
+    other = vlessclientTunnelCreate(&f.node);
+    twfRequire(other != NULL, "valid client settings refused");
+    ts = tunnelGetState(other);
+    twfRequire(ts->protocol == kProxyClientProtocolUdp && ts->verbose, "valid client settings ignored");
+    other->onDestroy(other, wwLifecycleStartupRollback());
+    end();
 }
 
 static void testTimeoutConfiguration(void)
@@ -1798,6 +1866,12 @@ int main(void)
     testNested();
     TEST_RUN_CASE(testTcpBypassTransitions);
     testPreparedDestination();
+    for (unsigned udp = 0; udp < 2; ++udp)
+    {
+        testInheritedResolvedDestination(udp, false);
+        testInheritedResolvedDestination(udp, true);
+    }
+    testOptionalSettings();
     testOwnerDrain();
     networkloggerDestroy();
     puts("VlessClient wire, splice, bounds, pressure and lifetime passed");

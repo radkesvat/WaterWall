@@ -148,7 +148,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VlessServer)
     target_link_libraries(${vless_server_test} PRIVATE ww)
     target_link_options(${vless_server_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
       "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=lineScheduleDelayedTask"
-      "-Wl,--wrap=authenticationclientCanAuthenticate" "-Wl,--wrap=authenticationclientGetUserByUUIDWithProfile")
+      "-Wl,--wrap=authenticationclientGetUserByUUIDWithProfile")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${vless_server_test} PRIVATE WW_HAVE_SPLICE=0)
     else()

@@ -29,15 +29,14 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     remote_ls->client_line          = client_l;
     remote_ls->client_line_ref_held = true;
     remote_ls->user_handle          = client_ls->user_handle;
-    remote_ls->phase                = kVlessServerPhaseUdpConnecting;
+    remote_ls->phase                = kVlessServerPhaseUdp;
 
     lineRef(client_l);
 
-    lineGetRoutingContext(remote_l)->local_listener_port = lineGetRoutingContext(client_l)->local_listener_port;
-    addresscontextCopy(lineGetSourceAddressContext(remote_l), lineGetSourceAddressContext(client_l));
-    lineCopyUsers(remote_l, client_l);
+    lineCopyIngressContext(remote_l, client_l);
     vlessserverApplyDestinationContext(remote_l, &client_ls->udp_target, true);
     client_ls->udp_remote_line = remote_l;
+    client_ls->pending_receiver_pause = client_ls->response_paused;
 
     if (UNLIKELY(! lineCallWithRef(remote_l, tunnelNextUpStreamInit, t)))
     {
@@ -55,8 +54,8 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     {
         return NULL;
     }
-    if (client_ls->response_paused && (! lineCallWithRef(remote_l, tunnelNextUpStreamPause, t) ||
-                                       ! lineIsAlive(client_l) || client_ls->udp_remote_line != remote_l))
+    if (! vlessserverReplayReceiverPause(t, remote_l, client_ls) || ! lineIsAlive(client_l) ||
+        client_ls->udp_remote_line != remote_l)
         return NULL;
     return remote_l;
 }
@@ -64,7 +63,7 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
 bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, const address_context_t *target)
 {
     addresscontextCopy(&ls->udp_target, target);
-    ls->phase = kVlessServerPhaseUdpConnecting;
+    ls->phase = kVlessServerPhaseUdp;
 
     lineRef(l);
     line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
@@ -84,10 +83,8 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
 {
     while (bufferreaderLength(&ls->reader) != 0)
     {
-        uint16_t packet_size;
-        if (! vlessReadUdpHeader(&ls->reader, &packet_size))
-            return true;
-        if (! bufferreaderBodyReady(&ls->reader, packet_size))
+        sbuf_t *packet = vlessTakeUdpPacket(&ls->reader);
+        if (packet == NULL)
         {
             if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
             {
@@ -96,8 +93,7 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
             }
             return true;
         }
-        buffer_pool_t *pool   = lineGetBufferPool(l);
-        sbuf_t        *packet = vlessserverExtractUdpBody(ls, packet_size);
+        buffer_pool_t *pool = lineGetBufferPool(l);
 
         lineRef(l);
         line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
@@ -121,26 +117,5 @@ bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls
         }
     }
 
-    return true;
-}
-
-bool vlessserverWrapUdpPayload(line_t *l, sbuf_t **buf_io)
-{
-    sbuf_t  *buf     = *buf_io;
-    uint32_t payload = sbufGetLength(buf);
-
-    if (UNLIKELY(payload > kVlessServerUdpMaxPacket))
-    {
-        return false;
-    }
-
-    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kVlessServerUdpHeaderLen);
-    sbufShiftLeft(buf, kVlessServerUdpHeaderLen);
-
-    *buf_io = buf;
-
-    uint8_t *ptr    = sbufGetMutablePtr(buf);
-    uint16_t len_be = htobe16((uint16_t) payload);
-    memoryCopy(ptr, &len_be, sizeof(len_be));
     return true;
 }

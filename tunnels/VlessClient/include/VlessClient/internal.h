@@ -20,9 +20,4 @@ void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 bool    vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls, sbuf_t *body);
-void    vlessclientWrapUdpPayload(line_t *l, sbuf_t **buf_io);
-bool    vlessclientReadUdpHeader(vlessclient_lstate_t *ls);
-sbuf_t *vlessclientExtractUdpBody(vlessclient_lstate_t *ls);
-
-int     vlessclientReadResponse(vlessclient_lstate_t *ls);
-sbuf_t *vlessclientTakeTcpBody(vlessclient_lstate_t *ls);
+vless_header_result_t vlessclientReadResponse(vlessclient_lstate_t *ls);

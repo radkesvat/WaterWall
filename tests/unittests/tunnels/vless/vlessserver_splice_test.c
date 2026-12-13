@@ -3,7 +3,7 @@
  * suite.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testUdpPressureRelease, testFirstResponse, testOrdinaryResponsePadding, testResponseOrdering,
+ * Cases: testServerSettings, testLocalUsers, testUdpSourceIdentity, testUdpPressureRelease, testFirstResponse,
  * testRequests, testFallback, testFallbackLocalReplies, testCredentialSnapshots; the driver lists the
  * remaining cases
  * Checks: Assertion labels include: inventory exhaustion; server destroyed borrowed client; exact
@@ -74,16 +74,9 @@ ssize_t __wrap_read(int fd, void *out, size_t count)
 }
 #endif
 
-static bool bare_local_user;
+static unsigned auth_calls;
+static bool     auth_available = true, auth_match = true;
 
-static unsigned              auth_calls;
-static bool                  auth_available = true, auth_match = true;
-bool                         __wrap_authenticationclientCanAuthenticate(tunnel_t *t);
-bool                         __wrap_authenticationclientCanAuthenticate(tunnel_t *t)
-{
-    discard t;
-    return auth_available;
-}
 authenticationclient_user_lookup_result_t __wrap_authenticationclientGetUserByUUIDWithProfile(
     tunnel_t *t, const uint8_t *hash, user_handle_t *handle, authenticationclient_user_profile_t *profile);
 authenticationclient_user_lookup_result_t __wrap_authenticationclientGetUserByUUIDWithProfile(
@@ -92,6 +85,8 @@ authenticationclient_user_lookup_result_t __wrap_authenticationclientGetUserByUU
     discard t;
     discard hash;
     ++auth_calls;
+    if (! auth_available)
+        return kAuthenticationClientUserLookupUsersUnavailable;
     if (! auth_match)
         return kAuthenticationClientUserLookupUserNotFound;
     userHandleSet(handle, 1, 42);
@@ -414,6 +409,10 @@ static void onInit(tunnel_t *t, line_t *l)
             f.remotes[f.remote_count++] = l;
             const address_context_t *source        = lineGetSourceAddressContext(l);
             const address_context_t *client_source = lineGetSourceAddressContext(f.line);
+            twfRequire(lineGetRoutingContext(l)->peer_source_port == lineGetRoutingContext(f.line)->peer_source_port &&
+                           lineGetRoutingContext(l)->local_listener_port ==
+                               lineGetRoutingContext(f.line)->local_listener_port,
+                       "UDP backend lost peer or listener port before Init");
             if (addresscontextIsIp(client_source))
                 twfRequire(addresscontextIsIp(source) &&
                                ipAddrEqualsExact(&source->ip_address, &client_source->ip_address) &&
@@ -438,7 +437,7 @@ static void onInit(tunnel_t *t, line_t *l)
         f.auto_est)
         tunnelDownStreamEst(f.t, l);
 }
-static void begin(bool fallback, bool database, uint32_t pool)
+static void beginWithSettings(bool fallback, bool database, uint32_t pool, const char *settings)
 {
     memoryZero(&f, sizeof(f));
     fail_queue = pressure = immediate_pressure = false;
@@ -450,12 +449,8 @@ static void begin(bool fallback, bool database, uint32_t pool)
     f.metadata                    = nodeVlessServerGet();
     f.metadata.hash_next          = 1;
     f.metadata.next               = (char *) "next";
-    f.metadata.node_settings_json = cJSON_Parse(
-        bare_local_user
-            ? "{\"uuid\": \"42424242-4242-4242-4242-424242424242\"}"
-            : "{\"users\": [{\"username\": \"alice\", \"uuid\": \"42424242-4242-4242-4242-424242424242\"}]}");
-    bare_local_user = false;
-    f.t             = vlessserverTunnelCreate(&f.metadata);
+    f.metadata.node_settings_json = cJSON_Parse(settings);
+    f.t                           = vlessserverTunnelCreate(&f.metadata);
     twfRequire(f.t != NULL, "server construction failed");
     f.prev     = twfCreatePrevTunnel(&f.trace);
     f.next     = twfCreateNextTunnel(&f.trace);
@@ -489,6 +484,13 @@ static void begin(bool fallback, bool database, uint32_t pool)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
     lineRef(f.line);
     tunnelUpStreamInit(f.t, f.line);
+}
+static void begin(bool fallback, bool database, uint32_t pool)
+{
+    beginWithSettings(fallback,
+                      database,
+                      pool,
+                      "{\"users\":[{\"username\":\"alice\",\"uuid\":\"42424242-4242-4242-4242-424242424242\"}]}");
 }
 static void end(void)
 {
@@ -545,6 +547,8 @@ static void testUdpSourceIdentity(void)
         twfRequire(
             addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(f.line), sources[i], 1234, IP_PROTO_TCP),
             "invalid source fixture");
+        lineGetRoutingContext(f.line)->local_listener_port = 1234;
+        lineGetRoutingContext(f.line)->peer_source_port    = 53142;
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(f.line), "198.51.100.9", 8443, IP_PROTO_TCP),
                    "invalid client destination fixture");
@@ -691,8 +695,7 @@ static void testFirstResponse(void)
                 const uint8_t  udp_expected[] = {0, 0, 0, 5, 'r', 'e', 'p', 'l', 'y'};
                 const uint8_t *expected       = udp ? udp_expected : tcp_expected;
                 size_t         length         = udp ? sizeof(udp_expected) : sizeof(tcp_expected);
-                uint16_t       minimum_padding =
-                    320 - kVlessServerResponseLen - kVlessServerUdpHeaderLen - (mode == 2 ? 2 : 0);
+                uint16_t       minimum_padding = 320 - kVlessResponseLen - kVlessUdpHeaderLen - (mode == 2 ? 2 : 0);
                 twfRequire(f.calls_down == 1 && f.down_len == length && ! f.last_splice &&
                                memoryCompare(f.down, expected, length) == 0 && f.headroom >= minimum_padding,
                            "first response was split, corrupted, pipe-backed, or lost onward padding");
@@ -957,13 +960,119 @@ static void testFallbackLocalReplies(void)
                "source close during fallback reply was not settled once");
     end();
 }
+
+static void testServerSettings(void)
+{
+    twfSetCase("server constructor rejects malformed settings and duplicate UUIDs");
+    const char *invalid[] = {
+        "\"udp\":\"false\"",
+        "\"connect\":0",
+        "\"verbose\":null",
+        "\"udp\":false,\"connect\":false",
+        "\"fallback-intentional-delay-ms\":0.9",
+        "\"fallback-intentional-delay-ms\":4294967296",
+        "\"fallback-intentional-delay-ms\":false",
+        "\"fallback-intentional-delay-jitter-ms\":-1",
+        "\"fallback-intentional-delay-jitter-ms\":4294967296",
+        "\"fallback-intentional-delay-jitter-ms\":\"1\"",
+        "\"id\":\"11111111111111111111111111111111\"",
+        "\"users\":[{\"username\":\"alice\"}]",
+        "\"users\":[{\"id\":\"11111111111111111111111111111111\",\"user-id\":\"22222222222222222222222222222222\"}]",
+        "\"users\":[\"11111111111111111111111111111111\"],\"clients\":[\"22222222222222222222222222222222\"]",
+        "\"users\":[{\"id\":\"42424242424242424242424242424242\",\"username\":\"bob\"}]",
+        "\"uuids\":[]",
+        "\"users\":[{\"uuid\":\"11111111111111111111111111111111\",\"username\":\"alice\"},false]"};
+
+    begin(false, false, 128);
+    node_t node = f.metadata;
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        char settings[256];
+        snprintf(settings, sizeof(settings), "{\"uuid\":\"42424242-4242-4242-4242-424242424242\",%s}", invalid[i]);
+        node.node_settings_json = cJSON_Parse(settings);
+        twfRequire(node.node_settings_json != NULL, "invalid constructor JSON fixture");
+        twfRequire(vlessserverTunnelCreate(&node) == NULL, invalid[i]);
+        cJSON_Delete(node.node_settings_json);
+    }
+
+    twfSetCase("server flag defaults and unsigned millisecond boundaries");
+    const struct
+    {
+        const char *settings;
+        bool        connect, udp, verbose;
+        uint32_t    delay, jitter;
+    } valid[] = {
+        {"{\"uuid\":\"42424242424242424242424242424242\"}", true, true, false, 7, 1},
+        {"{\"id\":\"42424242424242424242424242424242\",\"connect\":false,\"verbose\":true,"
+         "\"fallback-intentional-delay-ms\":0,\"fallback-intentional-delay-jitter-ms\":4294967295}",
+         false,
+         true,
+         true,
+         0,
+         UINT32_MAX},
+        {"{\"id\":\"42424242424242424242424242424242\",\"udp\":false,"
+         "\"fallback-intentional-delay-ms\":4294967295,\"fallback-intentional-delay-jitter-ms\":0}",
+         true,
+         false,
+         false,
+         UINT32_MAX,
+         0},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(valid[i].settings);
+        tunnel_t *server        = vlessserverTunnelCreate(&node);
+        twfRequire(server != NULL, "server rejected valid boolean or delay boundary");
+        const vlessserver_tstate_t *ts = tunnelGetState(server);
+        twfRequire(ts->allow_connect == valid[i].connect && ts->allow_udp == valid[i].udp &&
+                       ts->verbose == valid[i].verbose && ts->fallback_replay_config.delay_ms == valid[i].delay &&
+                       ts->fallback_replay_config.jitter_ms == valid[i].jitter,
+                   "server narrowed a supplied delay or ignored a boolean");
+        server->onDestroy(server, wwLifecycleStartupRollback());
+        cJSON_Delete(node.node_settings_json);
+    }
+    end();
+}
+
+static void testLocalUsers(void)
+{
+    twfSetCase("unsorted local UUIDs preserve username and reject missing keys");
+    const char *settings =
+        "{\"uuid\":\"00000000000000000000000000000003\",\"uuids\":[\"00000000000000000000000000000001\"],"
+        "\"clients\":[{\"user-id\":\"00000000000000000000000000000002\",\"username\":\"alice\"}]}";
+    for (uint8_t key = 0; key <= 4; ++key)
+    {
+        beginWithSettings(true, false, 128, settings);
+        f.next->fnInitU = twfNextInit;
+        uint8_t  wire[320];
+        uint32_t n = request(wire, 0, false);
+        memoryZero(wire + 1, kWwUuidBytesLen);
+        wire[kWwUuidBytesLen] = key;
+        tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, false, 320));
+        if (key == 0 || key == 4)
+            twfRequire(f.trace.next_init == 0 && f.fallback_inits == 1, "unknown UUID reached protected branch");
+        else
+        {
+            char password[kWwUuidCanonicalStringLen + 1];
+            wwUuidToCanonicalString(wire + 1, password);
+            twfRequire(f.trace.next_init == 1 && f.fallback_inits == 0 &&
+                           lineHasAuthenticatedCredentials(f.line, key == 2 ? "alice" : NULL, password) &&
+                           (key == 2 || lineGetAuthenticatedUsername(f.line) == NULL),
+                       "local lookup lost UUID or username");
+        }
+        end();
+    }
+}
+
 static void testCredentialSnapshots(void)
 {
     twfSetCase("complete local credential snapshots with optional username");
     for (unsigned bare = 0; bare < 2; ++bare)
     {
-        bare_local_user = bare != 0;
-        begin(true, false, 128);
+        if (bare)
+            beginWithSettings(true, false, 128, "{\"uuid\":\"42424242-4242-4242-4242-424242424242\"}");
+        else
+            begin(true, false, 128);
         uint8_t  wire[320];
         uint32_t n = request(wire, 0, false);
         tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
@@ -1019,6 +1128,8 @@ static void testAuthentication(void)
             wire[22] = 0;
         }
         tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
+        if (fault == 3)
+            twfRequire(auth_calls == 1, "unavailable account table must be handled by the profile lookup");
         if (fault < 4)
             twfRequire(f.fallback_inits == 1 && f.replay_len == n && ! memcmp(f.replay, wire, n) && f.down_len == 0,
                        "unauthenticated replay lost inspected bytes");
@@ -1292,6 +1403,8 @@ static void testFallbackReceiverPressure(void)
                        "fallback receiver pressure state did not follow nested callbacks");
             if (actions[i] == 4)
                 twfRequire(f.pauses == 1 && f.resumes == 1, "fallback replayed Pause after nested Resume");
+            if (actions[i] == 3)
+                twfRequire(f.pauses == 1, "fallback duplicated Pause received during Init");
             if (expected)
             {
                 tunnelUpStreamResume(f.t, f.line);
@@ -1550,6 +1663,8 @@ int main(void)
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto init failed");
     twfRequire(globalstateInitializeSecureRandom(), "secure random initialization failed");
     twfRequire(frandGlobalInit(), "random initialization failed");
+    testServerSettings();
+    testLocalUsers();
     testUdpSourceIdentity();
     testUdpPressureRelease();
     testOrdinaryResponsePadding();

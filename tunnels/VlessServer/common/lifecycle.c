@@ -26,8 +26,7 @@ static void vlessserverDetachRemoteFromClient(vlessserver_lstate_t *remote_ls)
 static bool vlessserverHasTcpUpstreamPeer(const vlessserver_lstate_t *ls)
 {
     return ls->line_kind == kVlessServerLineKindClient &&
-           (ls->phase == kVlessServerPhaseFallback || ls->phase == kVlessServerPhaseTcpConnecting ||
-            ls->phase == kVlessServerPhaseTcpEstablished);
+           (ls->phase == kVlessServerPhaseFallback || ls->phase == kVlessServerPhaseTcp);
 }
 
 static void vlessserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)

@@ -23,19 +23,20 @@ void vlessserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
-        if (UNLIKELY(! vlessserverWrapUdpPayload(l, &buf)))
+        if (UNLIKELY(sbufGetLength(buf) > kVlessMaxUdpBody))
         {
             lineReuseBuffer(l, buf);
             return;
         }
 
+        buf = vlessPrependUdpHeader(lineGetBufferPool(l), buf);
         lineRef(l);
         discard vlessserverForwardResponse(t, client_l, buf);
         lineUnref(l);
         return;
     }
 
-    if (ls->phase == kVlessServerPhaseUdpConnecting || ls->phase == kVlessServerPhaseUdpEstablished)
+    if (ls->phase == kVlessServerPhaseUdp)
     {
         lineReuseBuffer(l, buf);
         return;

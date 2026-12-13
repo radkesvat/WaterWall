@@ -14,15 +14,12 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         discard vlessserverSendFallbackPayload(t, l, ls, buf);
         return;
     }
-    bool tcp = ls->phase == kVlessServerPhaseTcpConnecting || ls->phase == kVlessServerPhaseTcpEstablished;
+    bool tcp = ls->phase == kVlessServerPhaseTcp;
     if (tcp && ! ls->input_dispatching)
     {
         tunnelNextUpStreamPayload(t, l, buf);
         return;
     }
-    bool first             = ! ls->first_payload_seen;
-    bool short_uuid        = first && sbufGetLength(buf) < 17;
-    ls->first_payload_seen = true;
     /* Empty parser input owns no bytes, but an empty first callback still
      * selects fallback. Output/reentry queues account even empty entries. */
     if (! tcp && sbufGetLength(buf) == 0)
@@ -36,14 +33,13 @@ void vlessserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->input_dispatching)
     {
-        if ((ls->phase == kVlessServerPhaseUdpConnecting || ls->phase == kVlessServerPhaseUdpEstablished) &&
-            ! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
+        if (ls->phase == kVlessServerPhaseUdp && ! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
             vlessserverCloseLineBidirectional(t, l);
         return;
     }
     lineRef(l);
     ls->input_dispatching = true;
-    bool ok               = vlessserverDrainInput(t, l, ls, short_uuid);
+    bool ok               = vlessserverDrainInput(t, l, ls);
     if (ok)
     {
         ls = lineGetState(l, t);

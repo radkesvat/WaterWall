@@ -136,41 +136,34 @@ static bool parseTargetPort(vlessclient_tstate_t *ts, const cJSON *settings)
 
 static bool parseProtocol(vlessclient_tstate_t *ts, const cJSON *settings)
 {
-    char *protocol = NULL;
-    if (! getStringFromJsonObjectByKeys(&protocol, settings, "protocol", "proto", NULL))
+    const cJSON *value = getJsonObjectItemByKeys(settings, "protocol", "proto", NULL);
+    if (value == NULL)
     {
-        ts->protocol = kVlessClientProtocolTcp;
+        ts->protocol = kProxyClientProtocolTcp;
         return true;
     }
-
-    stringLowerCase(protocol);
-
-    if (stringCompare(protocol, "tcp") == 0 || stringCompare(protocol, "connect") == 0)
+    if (! cJSON_IsString(value) || ! jsonObjectFieldStringsAreExact(settings, value->string))
     {
-        ts->protocol = kVlessClientProtocolTcp;
-        memoryFree(protocol);
-        return true;
+        LOGF("JSON Error: VlessClient->settings->%s must be a protocol string", value->string);
+        return false;
     }
 
-    if (stringCompare(protocol, "udp") == 0 || stringCompare(protocol, "udp-associate") == 0)
+    const char *protocol = value->valuestring;
+    if (stringAsciiCaseEquals(protocol, "tcp") || stringAsciiCaseEquals(protocol, "connect"))
+        ts->protocol = kProxyClientProtocolTcp;
+    else if (stringAsciiCaseEquals(protocol, "udp") || stringAsciiCaseEquals(protocol, "udp-associate"))
+        ts->protocol = kProxyClientProtocolUdp;
+    else if (stringAsciiCaseEquals(protocol, "dest_context->protocol") ||
+             stringAsciiCaseEquals(protocol, "line->dest_ctx->protocol"))
+        ts->protocol = kProxyClientProtocolDestContext;
+    else
     {
-        ts->protocol = kVlessClientProtocolUdp;
-        memoryFree(protocol);
-        return true;
+        LOGF("JSON Error: VlessClient->settings->%s expects tcp, connect, udp, udp-associate, "
+             "dest_context->protocol or line->dest_ctx->protocol",
+             value->string);
+        return false;
     }
-
-    if (stringCompare(protocol, "dest_context->protocol") == 0 ||
-        stringCompare(protocol, "line->dest_ctx->protocol") == 0)
-    {
-        ts->protocol = kVlessClientProtocolDestContext;
-        memoryFree(protocol);
-        return true;
-    }
-
-    LOGF("JSON Error: VlessClient->settings->protocol supports only \"tcp\", \"udp\", \"udp-associate\", or "
-         "\"dest_context->protocol\"");
-    memoryFree(protocol);
-    return false;
+    return true;
 }
 
 static bool parseDnsBehaviour(vlessclient_tstate_t *ts, const cJSON *settings)
@@ -232,7 +225,12 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
+    if (jsonGetObjectBoolean(settings, "verbose", &ts->verbose) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: VlessClient->settings->verbose must be a boolean");
+        tunnelDestroy(t);
+        return NULL;
+    }
 
     if (! parseUuid(ts, settings) || ! parseTargetAddress(ts, settings) || ! parseTargetPort(ts, settings) ||
         ! parseProtocol(ts, settings) || ! parseDnsBehaviour(ts, settings) || ! parseFirstPayloadTimeout(ts, settings))

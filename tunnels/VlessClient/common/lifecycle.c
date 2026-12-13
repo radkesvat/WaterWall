@@ -23,7 +23,6 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
     carrier_ls->tunnel           = t;
     carrier_ls->kind             = kVlessClientLineKindUdpCarrier;
     carrier_ls->application_line = l;
-    addresscontextCopy(&carrier_ls->target_addr, &ls->target_addr);
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
     vlessclientStartNext(t, carrier, l);

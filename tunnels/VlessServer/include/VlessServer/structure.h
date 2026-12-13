@@ -1,19 +1,8 @@
 #pragma once
 
 #include "FallbackReplay/fallback_replay.h"
-#include "VlessCommon/input.h"
+#include "VlessCommon/protocol.h"
 #include "wwapi.h"
-
-enum
-{
-    kVlessVersion                = 0x00,
-    kVlessCmdTcp                 = 0x01,
-    kVlessCmdUdp                 = 0x02,
-    kVlessAtypIpv4               = 0x01,
-    kVlessAtypDomain             = 0x02,
-    kVlessAtypIpv6               = 0x03,
-    kVlessServerInitialMaxReqLen = 23 + UINT8_MAX
-};
 
 typedef enum vlessserver_line_kind_e
 {
@@ -27,10 +16,8 @@ typedef enum vlessserver_phase_e
     kVlessServerPhaseIdle = 0,
     kVlessServerPhaseWaitInitial,
     kVlessServerPhaseFallback,
-    kVlessServerPhaseTcpConnecting,
-    kVlessServerPhaseTcpEstablished,
-    kVlessServerPhaseUdpConnecting,
-    kVlessServerPhaseUdpEstablished,
+    kVlessServerPhaseTcp,
+    kVlessServerPhaseUdp,
     kVlessServerPhaseClosing
 } vlessserver_phase_t;
 
@@ -49,7 +36,7 @@ typedef enum vlessserver_auth_result_e
 
 typedef struct vlessserver_user_s
 {
-    uint8_t uuid[16];
+    uint8_t uuid[kWwUuidBytesLen];
     char   *username;
 } vlessserver_user_t;
 
@@ -83,7 +70,7 @@ typedef struct vlessserver_lstate_s
      * into pending_up before its separate budget is attached. */
     buffer_reader_t   reader;
     buffer_queue_t    pending_up;
-    uint8_t           header[kVlessServerInitialMaxReqLen];
+    uint8_t           header[kVlessMaxRequestLen];
     buffer_budget_t   upstream_budget;
     buffer_budget_t   response_budget;
     /* Response-header/reentry ordering only; direct ready replies are forwarded. */
@@ -96,15 +83,13 @@ typedef struct vlessserver_lstate_s
     vlessserver_line_kind_t line_kind;
 
     /* Worker-owned dispatch, response and fallback flags share storage. */
-    bool first_payload_seen : 1;
-    bool input_dispatching : 1;
-    bool branch_initializing : 1;
+    bool input_dispatching : 1; // Covers branch Init, receiver Pause replay and the initial body.
     bool client_line_ref_held : 1;
     bool response_sent : 1;
     bool transport_est_sent : 1;
     bool response_dispatching : 1;
-    /* Startup receiver-pressure replay and UDP producer control only. */
-    bool response_paused : 1;
+    bool response_paused : 1;        // Current receiver pressure survives UDP backend replacement.
+    bool pending_receiver_pause : 1; // Pause owed to this branch when Init returns.
     /* Client-side upstream permission: current backend contribution and emitted hold. */
     bool udp_backend_paused : 1;
     bool udp_source_pause_sent : 1;
@@ -115,15 +100,9 @@ enum
     kTunnelStateSize = sizeof(vlessserver_tstate_t),
     kLineStateSize   = sizeof(vlessserver_lstate_t),
 
-    kVlessServerUuidLen                = 16,
-    kVlessServerCanonicalUuidStringLen = 36,
-    kVlessServerResponseLen            = 2,
-    kVlessServerUdpHeaderLen           = kVlessUdpHeaderLen,
-    kVlessServerUdpMaxPacket           = UINT16_MAX,
-    kVlessServerBufferQueueCap         = 8,
-    kVlessServerMaxBufferedBytes       = 2 * 1024 * 1024 + 65537,
-    kVlessServerMaxPendingBytes        = 2 * 1024 * 1024,
-    kVlessServerMaxInputCharge         = 8 * 1024 * 1024,
-
-    kVlessServerMaxFallbackCharge      = 8 * 1024 * 1024,
+    kVlessServerMaxPendingBytes   = 2 * 1024 * 1024,
+    kVlessServerMaxBufferedBytes  = kVlessServerMaxPendingBytes + kVlessMaxUdpFrame,
+    kVlessServerMaxPendingCharge  = 8 * 1024 * 1024,
+    kVlessServerMaxInputCharge    = 8 * 1024 * 1024,
+    kVlessServerMaxFallbackCharge = 8 * 1024 * 1024
 };

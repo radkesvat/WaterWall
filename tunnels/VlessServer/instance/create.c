@@ -109,79 +109,19 @@ static bool vlessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
     return true;
 }
 
-static bool vlessserverAppendUuid(vlessserver_tstate_t *ts, const uint8_t uuid[kVlessServerUuidLen],
-                                  const char *username, const char *path)
-{
-    for (uint32_t i = 0; i < ts->user_count; ++i)
-    {
-        if (memoryEqual(ts->users[i].uuid, uuid, kVlessServerUuidLen))
-        {
-            LOGF("JSON Error: VlessServer->settings->%s duplicates a configured local UUID", path);
-            return false;
-        }
-    }
-
-    size_t new_count = (size_t) ts->user_count + 1U;
-    if (UNLIKELY(ts->user_count == UINT32_MAX || new_count > SIZE_MAX / sizeof(*ts->users)))
-    {
-        LOGF("VlessServer: too many configured users");
-        return false;
-    }
-
-    vlessserver_user_t *users = memoryReAllocate(ts->users, sizeof(*users) * new_count);
-
-    ts->users       = users;
-    char *name_copy = username != NULL ? stringDuplicate(username) : NULL;
-    memoryCopy(ts->users[ts->user_count].uuid, uuid, kVlessServerUuidLen);
-    ts->users[ts->user_count].username = name_copy;
-    ts->user_count                     = (uint32_t) new_count;
-    return true;
-}
-
 static bool vlessserverParseUuidValue(vlessserver_tstate_t *ts, const cJSON *item, const char *path,
                                       const char *username)
 {
-    if (! cJSON_IsString(item) || item->valuestring == NULL || item->valuestring[0] == '\0')
-    {
-        LOGF("JSON Error: VlessServer->settings->%s must be a non-empty UUID string", path);
-        return false;
-    }
-
-    uint8_t uuid[kVlessServerUuidLen] = {0};
-    if (! wwUuidParseString(item->valuestring, uuid))
+    vlessserver_user_t *user = &ts->users[ts->user_count];
+    if (! cJSON_IsString(item) || ! wwUuidParseString(item->valuestring, user->uuid))
     {
         LOGF("JSON Error: VlessServer->settings->%s must be an RFC4122 UUID string", path);
         return false;
     }
 
-    return vlessserverAppendUuid(ts, uuid, username, path);
-}
-
-static const cJSON *vlessserverGetObjectUuidField(const cJSON *item, const char *path, bool *invalid)
-{
-    *invalid                 = false;
-    const cJSON *uuid        = cJSON_GetObjectItemCaseSensitive(item, "uuid");
-    const cJSON *id          = cJSON_GetObjectItemCaseSensitive(item, "id");
-    const cJSON *user_id     = cJSON_GetObjectItemCaseSensitive(item, "user-id");
-    uint32_t     field_count = (uuid != NULL ? 1U : 0U) + (id != NULL ? 1U : 0U) + (user_id != NULL ? 1U : 0U);
-    if (field_count > 1U)
-    {
-        LOGF("JSON Error: VlessServer->settings->%s object must use only one of uuid, id, or user-id", path);
-        *invalid = true;
-        return NULL;
-    }
-
-    if (uuid != NULL)
-    {
-        return uuid;
-    }
-
-    if (id != NULL)
-    {
-        return id;
-    }
-
-    return user_id;
+    user->username = stringDuplicate(username);
+    ++ts->user_count;
+    return true;
 }
 
 static bool vlessserverParseUserEntry(vlessserver_tstate_t *ts, const cJSON *item, const char *path)
@@ -197,17 +137,16 @@ static bool vlessserverParseUserEntry(vlessserver_tstate_t *ts, const cJSON *ite
         return false;
     }
 
-    bool         uuid_invalid = false;
-    const cJSON *uuid         = vlessserverGetObjectUuidField(item, path, &uuid_invalid);
-    if (uuid_invalid)
+    const cJSON *uuid    = cJSON_GetObjectItemCaseSensitive(item, "uuid");
+    const cJSON *id      = cJSON_GetObjectItemCaseSensitive(item, "id");
+    const cJSON *user_id = cJSON_GetObjectItemCaseSensitive(item, "user-id");
+    if ((uuid != NULL) + (id != NULL) + (user_id != NULL) != 1)
     {
+        LOGF("JSON Error: VlessServer->settings->%s object must contain exactly one of uuid, id or user-id", path);
         return false;
     }
     if (uuid == NULL)
-    {
-        LOGF("JSON Error: VlessServer->settings->%s object must contain uuid, id, or user-id", path);
-        return false;
-    }
+        uuid = id != NULL ? id : user_id;
 
     const cJSON *username      = cJSON_GetObjectItemCaseSensitive(item, "username");
     const char  *username_text = NULL;
@@ -224,79 +163,87 @@ static bool vlessserverParseUserEntry(vlessserver_tstate_t *ts, const cJSON *ite
     return vlessserverParseUuidValue(ts, uuid, path, username_text);
 }
 
-static bool vlessserverParseUuidArray(vlessserver_tstate_t *ts, const cJSON *array, const char *path)
-{
-    if (! cJSON_IsArray(array) || cJSON_GetArraySize(array) <= 0)
-    {
-        LOGF("JSON Error: VlessServer->settings->%s must be a non-empty array", path);
-        return false;
-    }
-
-    int    index = 0;
-    cJSON *item  = NULL;
-    cJSON_ArrayForEach(item, array)
-    {
-        char item_path[64] = {0};
-        snprintf(item_path, sizeof(item_path), "%s[%d]", path, index);
-        if (! vlessserverParseUserEntry(ts, item, item_path))
-        {
-            return false;
-        }
-        ++index;
-    }
-
-    return true;
-}
-
 static bool vlessserverParseUsers(vlessserver_tstate_t *ts, const cJSON *settings)
 {
-    const cJSON *uuid = cJSON_GetObjectItemCaseSensitive(settings, "uuid");
-    const cJSON *id   = cJSON_GetObjectItemCaseSensitive(settings, "id");
+    const cJSON *uuid    = cJSON_GetObjectItemCaseSensitive(settings, "uuid");
+    const cJSON *id      = cJSON_GetObjectItemCaseSensitive(settings, "id");
+    const cJSON *uuids   = cJSON_GetObjectItemCaseSensitive(settings, "uuids");
+    const cJSON *users   = cJSON_GetObjectItemCaseSensitive(settings, "users");
+    const cJSON *clients = cJSON_GetObjectItemCaseSensitive(settings, "clients");
     if (uuid != NULL && id != NULL)
     {
         LOGF("JSON Error: VlessServer->settings must use either uuid or id, not both");
         return false;
     }
-    if (uuid == NULL)
-    {
-        uuid = id;
-    }
-
-    if (uuid != NULL && ! vlessserverParseUuidValue(ts, uuid, uuid->string != NULL ? uuid->string : "uuid", NULL))
-    {
-        return false;
-    }
-
-    const cJSON *uuids = cJSON_GetObjectItemCaseSensitive(settings, "uuids");
-    if (uuids != NULL && ! vlessserverParseUuidArray(ts, uuids, "uuids"))
-    {
-        return false;
-    }
-
-    const cJSON *users   = cJSON_GetObjectItemCaseSensitive(settings, "users");
-    const cJSON *clients = cJSON_GetObjectItemCaseSensitive(settings, "clients");
     if (users != NULL && clients != NULL)
     {
         LOGF("JSON Error: VlessServer->settings must use either users or clients, not both");
         return false;
     }
+    if (uuid == NULL)
+        uuid = id;
 
-    if (users != NULL && ! vlessserverParseUuidArray(ts, users, "users"))
+    const cJSON *arrays[] = {uuids, users != NULL ? users : clients};
+    uint64_t     count    = uuid != NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
     {
-        return false;
+        const cJSON *array = arrays[i];
+        if (array == NULL)
+            continue;
+        if (! cJSON_IsArray(array) || array->child == NULL)
+        {
+            LOGF("JSON Error: VlessServer->settings->%s must be a non-empty array", array->string);
+            return false;
+        }
+        const cJSON *item;
+        cJSON_ArrayForEach(item, array)
+        {
+            ++count;
+        }
     }
 
-    if (clients != NULL && ! vlessserverParseUuidArray(ts, clients, "clients"))
-    {
-        return false;
-    }
-
-    if (ts->user_count == 0)
+    if (count == 0)
     {
         LOGF("JSON Error: VlessServer->settings requires at least one uuid, uuids, users, or clients entry");
         return false;
     }
+    if (count > UINT32_MAX || count > SIZE_MAX / sizeof(*ts->users))
+    {
+        LOGF("VlessServer: too many configured users");
+        return false;
+    }
 
+    /* Only the successfully initialized prefix belongs to cleanup on a parse failure. */
+    ts->users = memoryAllocate((size_t) count * sizeof(*ts->users));
+    if (uuid != NULL && ! vlessserverParseUuidValue(ts, uuid, uuid->string, NULL))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
+    {
+        const cJSON *array = arrays[i];
+        const cJSON *item;
+        uint32_t     index = 0;
+        cJSON_ArrayForEach(item, array)
+        {
+            char path[64];
+            snprintf(path, sizeof(path), "%s[%u]", array->string, (unsigned int) index++);
+            if (! vlessserverParseUserEntry(ts, item, path))
+                return false;
+        }
+    }
+
+    assert(ts->user_count == count);
+    if (ts->user_count == 1)
+        return true;
+
+    qsort(ts->users, ts->user_count, sizeof(*ts->users), vlessserverCompareUserUuid);
+    for (uint32_t i = 1; i < ts->user_count; ++i)
+    {
+        if (vlessserverCompareUserUuid(&ts->users[i - 1], &ts->users[i]) == 0)
+        {
+            LOGF("JSON Error: VlessServer->settings duplicates a configured local UUID");
+            return false;
+        }
+    }
     return true;
 }
 
@@ -340,6 +287,59 @@ static bool vlessserverParseAuthMode(vlessserver_tstate_t *ts, tunnel_t *t, node
     return vlessserverCreateUserControllerTunnel(t, node);
 }
 
+static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
+{
+    *out = default_value;
+    if (jsonGetObjectBoolean(settings, key, out) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: VlessServer->settings->%s must be a boolean", key);
+        return false;
+    }
+    return true;
+}
+
+static bool readDelay(const cJSON *settings, const char *key, uint32_t default_ms, uint32_t *out)
+{
+    int64_t value = default_ms;
+    if (jsonGetObjectIntegerInRange(settings, key, 0, UINT32_MAX, &value) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: VlessServer->settings->%s must be an integer in [0, 4294967295]", key);
+        return false;
+    }
+    *out = (uint32_t) value;
+    return true;
+}
+
+static bool vlessserverParseOptions(vlessserver_tstate_t *ts, const cJSON *settings)
+{
+    fallback_replay_config_t *replay = &ts->fallback_replay_config;
+    if (! readBoolean(settings, "connect", true, &ts->allow_connect) ||
+        ! readBoolean(settings, "udp", true, &ts->allow_udp) ||
+        ! readBoolean(settings, "verbose", false, &ts->verbose) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-ms",
+                    kVlessServerDefaultFallbackIntentionalDelayMs,
+                    &replay->delay_ms) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-jitter-ms",
+                    kVlessServerDefaultFallbackIntentionalDelayJitterMs,
+                    &replay->jitter_ms))
+        return false;
+
+    if (! ts->allow_connect && ! ts->allow_udp)
+    {
+        LOGF("JSON Error: VlessServer must enable at least one of connect/udp");
+        return false;
+    }
+    replay->max_batch_bytes  = kVlessServerMaxPendingBytes;
+    replay->compact_ordinary = true;
+    if (replay->delay_ms == 0 && replay->jitter_ms > 0)
+    {
+        LOGD("VlessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
+    }
+    return true;
+}
+
 tunnel_t *vlessserverTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(vlessserver_tstate_t), sizeof(vlessserver_lstate_t));
@@ -379,54 +379,8 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->allow_connect                        = true;
-    ts->allow_udp                            = true;
-    int fallback_intentional_delay_ms        = kVlessServerDefaultFallbackIntentionalDelayMs;
-    int fallback_intentional_delay_jitter_ms = kVlessServerDefaultFallbackIntentionalDelayJitterMs;
-    getBoolFromJsonObjectOrDefault(&ts->allow_connect, settings, "connect", true);
-    getBoolFromJsonObjectOrDefault(&ts->allow_udp, settings, "udp", true);
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_ms,
-                                  settings,
-                                  "fallback-intentional-delay-ms",
-                                  kVlessServerDefaultFallbackIntentionalDelayMs);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_jitter_ms,
-                                  settings,
-                                  "fallback-intentional-delay-jitter-ms",
-                                  kVlessServerDefaultFallbackIntentionalDelayJitterMs);
-
-    if (! ts->allow_connect && ! ts->allow_udp)
-    {
-        LOGF("JSON Error: VlessServer must enable at least one of connect/udp");
-        vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (fallback_intentional_delay_ms < 0)
-    {
-        LOGF("JSON Error: VlessServer->settings->fallback-intentional-delay-ms (number field) : The value was invalid");
-        vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.delay_ms        = (uint32_t) fallback_intentional_delay_ms;
-    ts->fallback_replay_config.max_batch_bytes = kVlessServerMaxPendingBytes;
-    ts->fallback_replay_config.compact_ordinary = true;
-
-    if (fallback_intentional_delay_jitter_ms < 0)
-    {
-        LOGF("JSON Error: VlessServer->settings->fallback-intentional-delay-jitter-ms (number field) : The value was "
-             "invalid");
-        vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.jitter_ms = (uint32_t) fallback_intentional_delay_jitter_ms;
-
-    if (ts->fallback_replay_config.delay_ms == 0 && ts->fallback_replay_config.jitter_ms > 0)
-    {
-        LOGD("VlessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
-    }
-
-    if (! vlessserverParseAuthMode(ts, t, node, settings) || ! vlessserverParseFallbackNode(ts, node, settings))
+    if (! vlessserverParseOptions(ts, settings) || ! vlessserverParseAuthMode(ts, t, node, settings) ||
+        ! vlessserverParseFallbackNode(ts, node, settings))
     {
         vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;

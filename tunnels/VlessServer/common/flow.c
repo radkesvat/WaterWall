@@ -4,16 +4,59 @@
 void vlessserverTryBypassTcp(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->line_kind != kVlessServerLineKindClient ||
-        (ls->phase != kVlessServerPhaseTcpConnecting && ls->phase != kVlessServerPhaseTcpEstablished) ||
-        ! ls->response_sent || ls->input_dispatching || ls->branch_initializing || ls->response_dispatching ||
+    if (ls->phase != kVlessServerPhaseTcp || ! ls->response_sent || ls->input_dispatching || ls->response_dispatching ||
         bufferqueueGetEntryCount(&ls->pending_up) != 0 || bufferqueueGetEntryCount(&ls->pending_down) != 0)
         return;
 
+    assert(ls->line_kind == kVlessServerLineKindClient);
     assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
            bufferreaderEntryCount(&ls->reader) == 0);
     vlessserverLinestateDestroy(ls);
     tunnelBypassLine(t, l);
+}
+
+/* Each Init snapshots receiver pressure. A signal relayed during Init supersedes the snapshot. */
+bool vlessserverReplayReceiverPause(tunnel_t *t, line_t *branch, vlessserver_lstate_t *client)
+{
+    if (! client->pending_receiver_pause)
+        return true;
+
+    client->pending_receiver_pause = false;
+    if (client->phase == kVlessServerPhaseFallback)
+    {
+        vlessserver_tstate_t *ts = tunnelGetState(t);
+        return lineCallWithRef(branch, tunnelUpStreamPause, ts->fallback_tunnel);
+    }
+    return lineCallWithRef(branch, tunnelNextUpStreamPause, t);
+}
+
+/* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
+static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
+{
+    sbuf_t *out = body;
+    if (! sbufIsSplice(body) && sbufGetHeadroom(body) >= kVlessResponseLen)
+    {
+        sbufShiftLeft(out, kVlessResponseLen);
+    }
+    else
+    {
+        buffer_pool_t *pool     = lineGetBufferPool(l);
+        const size_t   body_len = sbufGetLength(body);
+        const uint64_t total    = (uint64_t) kVlessResponseLen + body_len;
+        out                     = bufferpoolTryGetBestFit(pool, total, bufferpoolGetLargeBufferPadding(pool));
+        if (UNLIKELY(out == NULL))
+        {
+            lineReuseBuffer(l, body);
+            return NULL;
+        }
+        sbufReadRangeToMemory(body, sbufGetMutablePtr(out) + kVlessResponseLen, body_len);
+        sbufSetLength(out, total);
+        lineReuseBuffer(l, body);
+    }
+    uint8_t *header = sbufGetMutablePtr(out);
+    header[0]       = kVlessVersion;
+    header[1]       = 0;
+    return out;
 }
 
 bool vlessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted)
@@ -25,7 +68,7 @@ bool vlessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted)
     }
     lineRef(l);
     ls->response_dispatching = true;
-    bool tcp = ls->phase == kVlessServerPhaseTcpConnecting || ls->phase == kVlessServerPhaseTcpEstablished;
+    const bool tcp           = ls->phase == kVlessServerPhaseTcp;
     while (tcp || admitted || ! ls->response_paused)
     {
         sbuf_t *out = bufferqueuePopFront(&ls->pending_down);
@@ -33,40 +76,22 @@ bool vlessserverDrainResponse(tunnel_t *t, line_t *l, bool admitted)
         {
             break;
         }
+        /* Admission covers this reply only. Nested UDP replies must observe any new Pause. */
+        admitted = false;
         if (! ls->response_sent)
         {
-            uint32_t body_len = sbufGetLength(out);
-            if (UNLIKELY(body_len == 0))
+            if (UNLIKELY(sbufGetLength(out) == 0))
             {
                 lineReuseBuffer(l, out);
                 continue;
             }
-            /* Keep the header and complete first reply in one ordinary buffer.
-             * Reuse its advertised headroom when no materialization is needed. */
-            if (! sbufIsSplice(out) && sbufGetHeadroom(out) >= kVlessServerResponseLen)
+            out = vlessserverPrependFirstResponse(l, out);
+            if (UNLIKELY(out == NULL))
             {
-                sbufShiftLeft(out, kVlessServerResponseLen);
+                vlessserverCloseLineBidirectional(t, l);
+                lineUnref(l);
+                return false;
             }
-            else
-            {
-                buffer_pool_t *pool  = lineGetBufferPool(l);
-                uint64_t       total = (uint64_t) kVlessServerResponseLen + body_len;
-                sbuf_t        *first = bufferpoolTryGetBestFit(pool, total, bufferpoolGetLargeBufferPadding(pool));
-                if (UNLIKELY(first == NULL))
-                {
-                    lineReuseBuffer(l, out);
-                    vlessserverCloseLineBidirectional(t, l);
-                    lineUnref(l);
-                    return false;
-                }
-                sbufReadRangeToMemory(out, sbufGetMutablePtr(first) + kVlessServerResponseLen, body_len);
-                sbufSetLength(first, total);
-                lineReuseBuffer(l, out);
-                out = first;
-            }
-            uint8_t *bytes    = sbufGetMutablePtr(out);
-            bytes[0]          = kVlessVersion;
-            bytes[1]          = 0;
             ls->response_sent = true;
         }
         tunnelPrevDownStreamPayload(t, l, out);
@@ -142,8 +167,7 @@ void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate
     line_t *client = l;
     if (ls->line_kind == kVlessServerLineKindUdpRemote)
     {
-        ls->phase = kVlessServerPhaseUdpEstablished;
-        client    = ls->client_line;
+        client = ls->client_line;
         if (UNLIKELY(client == NULL || ! lineIsAlive(client)))
         {
             vlessserverCloseLineBidirectional(t, l);
@@ -153,7 +177,6 @@ void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate
     lineRef(l);
     lineRef(client);
     vlessserver_lstate_t *client_ls = lineGetState(client, t);
-    client_ls->phase                = client == l ? kVlessServerPhaseTcpEstablished : kVlessServerPhaseUdpEstablished;
     if (client == l || ! client_ls->transport_est_sent)
     {
         bool was_dispatching            = client_ls->response_dispatching;

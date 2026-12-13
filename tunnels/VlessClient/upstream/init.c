@@ -21,7 +21,6 @@ void vlessclientTunnelUpStreamInit(tunnel_t *t, line_t *l)
     assert(target->proto_tcp != target->proto_udp);
 
     ls->kind = target->proto_udp ? kVlessClientLineKindUdpApplication : kVlessClientLineKindDirect;
-    addresscontextCopy(&ls->target_addr, target);
 
     if (ts->verbose)
     {

@@ -8,7 +8,7 @@ void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     uint32_t              length = sbufGetLength(buf);
     assert(ls->kind != kVlessClientLineKindUdpCarrier);
     if (UNLIKELY(ls->phase == kVlessClientPhaseClosed ||
-                 (ls->kind == kVlessClientLineKindUdpApplication && length > kVlessClientUdpMaxPacket) ||
+                 (ls->kind == kVlessClientLineKindUdpApplication && length > kVlessMaxUdpBody) ||
                  (ls->kind == kVlessClientLineKindDirect && ! ls->request_sent && length == 0)))
     {
         lineReuseBuffer(l, buf);
@@ -24,7 +24,7 @@ void vlessclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->kind == kVlessClientLineKindUdpApplication)
     {
-        vlessclientWrapUdpPayload(l, &buf);
+        buf = vlessPrependUdpHeader(lineGetBufferPool(l), buf);
     }
     tunnelNextUpStreamPayload(t, next, buf);
 }

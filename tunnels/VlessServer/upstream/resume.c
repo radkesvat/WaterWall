@@ -11,7 +11,8 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
 
     assert(ls->line_kind != kVlessServerLineKindUdpRemote);
 
-    ls->response_paused = false;
+    ls->response_paused        = false;
+    ls->pending_receiver_pause = false;
 
     if (UNLIKELY(ls->phase == kVlessServerPhaseFallback))
     {
@@ -21,7 +22,7 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->phase == kVlessServerPhaseTcpConnecting || ls->phase == kVlessServerPhaseTcpEstablished)
+    if (ls->phase == kVlessServerPhaseTcp)
     {
         tunnelNextUpStreamResume(t, l);
         return;
@@ -35,7 +36,7 @@ void vlessserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
     if (ls->response_paused)
         return;
 
-    if (ls->phase == kVlessServerPhaseUdpConnecting || ls->phase == kVlessServerPhaseUdpEstablished)
+    if (ls->phase == kVlessServerPhaseUdp)
     {
         line_t *remote_l = ls->udp_remote_line;
         if (LIKELY(remote_l != NULL && lineIsAlive(remote_l)))

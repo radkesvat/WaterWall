@@ -46,29 +46,29 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
 
 void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
 {
+    const vlessclient_tstate_t *ts = tunnelGetState(t);
+    vlessclient_lstate_t       *ls = lineGetState(l, t);
+    /* The next transport may replace its destination during Init. */
+    proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->resolve_domains);
+
     lineRef(l);
     if (application != l)
         lineRef(application);
     tunnelNextUpStreamInit(t, l);
-    if (vlessclientAssociationAlive(t, l, application))
+    if (vlessclientAssociationAlive(t, l, application) && ! ls->request_sent)
     {
-        vlessclient_lstate_t *ls   = lineGetState(l, t);
-        wloop_t              *loop = getWorkerLoop(lineGetWID(l));
-        if (! ls->request_sent)
+        wloop_t *loop = getWorkerLoop(lineGetWID(l));
+        firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
+        switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
         {
-            vlessclient_tstate_t *ts = tunnelGetState(t);
-            firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-            switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
-            {
-            case kFirstPayloadWindowArmDue:
-                vlessclientSendDueRequest(t, l);
-                break;
-            case kFirstPayloadWindowArmFailed:
-                vlessclientCloseLine(t, l, kVlessClientCloseInternal);
-                break;
-            case kFirstPayloadWindowArmed:
-                break;
-            }
+        case kFirstPayloadWindowArmDue:
+            vlessclientSendDueRequest(t, l);
+            break;
+        case kFirstPayloadWindowArmFailed:
+            vlessclientCloseLine(t, l, kVlessClientCloseInternal);
+            break;
+        case kFirstPayloadWindowArmed:
+            break;
         }
     }
     if (application != l)

@@ -1,4 +1,4 @@
-add_library(VlessCommon STATIC src/input.c)
+add_library(VlessCommon STATIC src/protocol.c)
 target_include_directories(VlessCommon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(VlessCommon PUBLIC ww)
 if(NOT APPLE)

@@ -9,14 +9,7 @@ void vlessserverTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->line_kind == kVlessServerLineKindUdpRemote)
-    {
-        vlessserverOnSelectedEstablished(t, l, ls);
-        return;
-    }
-
-    if (ls->line_kind == kVlessServerLineKindClient &&
-        (ls->phase == kVlessServerPhaseUdpConnecting || ls->phase == kVlessServerPhaseUdpEstablished))
+    if (ls->line_kind == kVlessServerLineKindClient && ls->phase == kVlessServerPhaseUdp)
     {
         return;
     }

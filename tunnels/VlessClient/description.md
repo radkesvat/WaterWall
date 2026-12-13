@@ -100,6 +100,13 @@ VlessClient -> TlsClient -> TcpConnector
 
 ### Optional JSON Fields
 
+Defaults apply to omitted settings. Supply `protocol` (or `proto`) as a string
+and `verbose` as a JSON boolean. Invalid types cause a configuration error.
+
+For a TCP service that sends a greeting first, set `first-payload-timeout-ms` to
+`0` to send the request as soon as the next Init returns. With the default
+`400`, an earlier application payload sends the request immediately in the same buffer.
+
 - `settings.first-payload-timeout-ms`
   Integer milliseconds from 0 through 4,294,967,295; default 400. Zero disables deliberate waiting.
 
@@ -134,7 +141,8 @@ VlessClient -> TlsClient -> TcpConnector
 Resolving a hostname means looking up its IP address. `VlessClient` can send
 the final target's hostname in the VLESS request, or resolve it locally and
 send the selected IP instead. Local resolution runs only for an unresolved
-hostname when enabled. Literal IPs and already-resolved targets need no lookup.
+hostname when enabled. If the destination already contains both a hostname
+and a resolved IP, enabling local resolution sends that IP without another lookup.
 
 This setting concerns the final target reached through the proxy. The following
 connector selects the proxy server's address and has its own DNS settings.
@@ -341,17 +349,16 @@ prepend two bytes within the advertised 280-byte padding budget. Header parsing 
 movement preserve boundaries and use complete ordinary fallback when padding or pipe
 capacity requires it. Receive extraction preserves full onward padding.
 
-| Retained parser input | Inclusive logical limit |
+| Retained parser input | Inclusive limit |
 | --- | --- |
-| TCP body input retained only for parser reentry ordering | 2,097,152 bytes (2 MiB) |
+| TCP body input retained only for parser reentry ordering | 2 MiB logical bytes and 8 MiB queue charge |
 | TCP response assembly, including active head and cached metadata | 2,097,409 bytes (2 MiB plus 257 bytes) |
 | UDP wire assembly, including active head and cached headers | 2,162,689 bytes (2 MiB plus 65,537 bytes) |
 | UDP body | 0 through 65,535 bytes |
 
-Equality passes; overflow or parser queue refusal closes the association. There is no
-retained decoded-output queue or 1,024-record limit on a synchronous batch. Fragment
-counts do not consume output slots. These are logical protocol limits, independent
-of buffer-pool size, RAM profile, and pipe capacity. Oversized local datagrams are
+Equality passes. Overflow or parser queue refusal closes the association.
+Complete datagrams drain synchronously without a record-count limit.
+Logical byte limits are independent of buffer-pool size, RAM profile and pipe capacity. Oversized local datagrams are
 dropped; malformed received frames close the association. A received length of `0` consumes its two-byte prefix and
 delivers exactly one empty UDP datagram. The association stays open and parsing continues with the next frame in order.
 This differs from [Xray's base VLESS implementation](https://github.com/XTLS/Xray-core/blob/0888beb38a9ba45440557175e71ce21cf8ba3b13/proxy/vless/encoding/addons.go), whose writers drop empty datagrams and whose reader skips zero-length frames.
@@ -359,9 +366,9 @@ Empty-datagram delivery requires a peer that supports it; nonempty framing is un
 Empty datagrams are valid at the [UDP layer (RFC 8085 §5)](https://datatracker.ietf.org/doc/html/rfc8085#section-5).
 
 UDP receive storage is compacted when the active head and queued input exceed
-8 MiB of queue-capacity charge or 1,024 retained buffers. Complete accepted frames
-drain first; incomplete input and nested input settle before returning. Compaction
-preserves byte order and cached headers. These thresholds do not limit how many
+8 MiB of queue-capacity charge. Complete accepted frames
+drain first. Incomplete input and nested input settle before returning. Compaction
+preserves byte order and cached headers. This threshold does not limit how many
 fragments a valid datagram may contain. If compact storage cannot fit the charge
 allowance, the association closes and releases its retained input.
 

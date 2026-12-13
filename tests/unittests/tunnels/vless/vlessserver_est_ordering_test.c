@@ -1,14 +1,8 @@
 /*
- * Covers: vlessserver est ordering; the explicit inputs, callbacks and expected results below define
- * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Cases: testTcpResponseDrainsThroughPause, testEarlyReplyAndEstOrdering, testCloseDuringEst,
- * testBackendFinishDuringEst, testResponseLimit, testPauseBeforeBranchInit, testUdpSplitLengthPrefix Checks: Assertion
- * labels include: VlessServer synthesized Est from pre-Est reply; VlessServer state survives owner Finish; VlessServer
- * lost or duplicated transport Est; VlessServer nested Init/Est input overtook original input Limits: Platform/feature
- * branches remain conditional. Component fixtures do not establish host-network or application-throughput behavior.
- * CTest: waterwall.vlessserver_est_ordering_unit
+ * Exercises VlessServer with synchronous neighbors that reenter from Init, Est and Payload.
+ * Check transport notifications and FIFO ordering across Pause, Resume, backend recreation
+ * and Finish, plus split UDP lengths and exact response queue limits. The fixture uses
+ * pooled lines and no network I/O. Run waterwall.vlessserver_est_ordering_unit.
  */
 #include "VlessServer/internal.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
@@ -23,7 +17,7 @@ static void applicationInput(est_fixture_t *f, char byte)
 {
     vlessserver_lstate_t *ls       = lineGetState(f->line, f->node);
     uint8_t               framed[] = {0, 1, (uint8_t) byte};
-    bool udp = ls->phase == kVlessServerPhaseUdpConnecting || ls->phase == kVlessServerPhaseUdpEstablished;
+    bool                  udp      = ls->phase == kVlessServerPhaseUdp;
     tunnelUpStreamPayload(f->node, f->line, estBytes(f->line, udp ? framed : framed + 2, udp ? 3 : 1));
 }
 
@@ -117,11 +111,14 @@ static void testEarlyReplyAndEstOrdering(bool udp, bool early_reply)
     f.on_init = early_reply ? initReplyThenEst : initEst;
     f.on_est  = nestedFromEst;
     f.on_up   = nestedFromInput;
+    if (early_reply)
+        tunnelUpStreamPause(f.node, f.line); /* The newer Pause during Est supersedes this pending one. */
     sendRequest(&f, &user, udp);
     twfRequire(f.est_count == (udp ? 1U : 2U + early_reply) && f.init_count == 1,
                "VlessServer suppressed repeated TCP Est or duplicated UDP association Est");
     twfRequire(f.up_len == 3 && memoryCompare(f.up, "ABC", 3) == 0,
                "VlessServer nested Init/Est input overtook original input");
+    twfRequire(f.pause_count == 1, "VlessServer replayed a receiver Pause already forwarded during Init");
     size_t first_reply = udp ? 5 : 3;
     if (udp)
     {
@@ -174,6 +171,36 @@ static void pauseFromFirstDrainedReply(est_fixture_t *f, line_t *l)
 {
     f->on_down = NULL;
     tunnelUpStreamPause(f->node, l);
+}
+
+static void queueUdpRepliesThenPause(est_fixture_t *f, line_t *l)
+{
+    tunnelDownStreamPayload(f->node, backendLine(f), estBytes(l, "B", 1));
+    tunnelDownStreamPayload(f->node, backendLine(f), estBytes(l, "C", 1));
+    pauseFromFirstDrainedReply(f, l);
+}
+
+static void testUdpResponsePausesOnReentry(void)
+{
+    est_fixture_t      f;
+    vlessserver_user_t user;
+    setupVless(&f, &user);
+    sendRequest(&f, &user, true);
+
+    f.on_down = queueUdpRepliesThenPause;
+    tunnelDownStreamPayload(f.node, backendLine(&f), estBytes(f.line, "A", 1));
+    const uint8_t expected[] = {0, 0, 0, 1, 'A', 0, 1, 'B', 0, 1, 'C'};
+    twfRequire(f.down_len == 5 && memoryCompare(f.down, expected, f.down_len) == 0,
+               "VlessServer extended the first UDP reply's admission to nested replies through Pause");
+
+    f.on_down = pauseFromFirstDrainedReply;
+    tunnelUpStreamResume(f.node, f.line);
+    twfRequire(f.down_len == 8 && memoryCompare(f.down, expected, f.down_len) == 0,
+               "VlessServer ignored a new Pause while draining UDP replies on Resume");
+    tunnelUpStreamResume(f.node, f.line);
+    twfRequire(f.down_len == sizeof(expected) && memoryCompare(f.down, expected, sizeof(expected)) == 0,
+               "VlessServer lost UDP framing or reply order across Resume");
+    closeFixture(&f);
 }
 
 static void queuePausedReplyFromEst(est_fixture_t *f, line_t *l)
@@ -433,6 +460,7 @@ int main(void)
 {
     testTcpResponseDrainsThroughPause(false);
     testTcpResponseDrainsThroughPause(true);
+    testUdpResponsePausesOnReentry();
     testBackendFinishDuringEst();
     testUdpSplitLengthPrefix(false);
     testUdpSplitLengthPrefix(true);

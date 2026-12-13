@@ -41,7 +41,8 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
                             &ls->upstream_budget,
                             &ls->pending_up) != kFallbackReplayOk)
         goto failed;
-    ls->phase         = kVlessServerPhaseFallback;
+    ls->phase                  = kVlessServerPhaseFallback;
+    ls->pending_receiver_pause = ls->response_paused;
     lineMarkFallback(l);
     if (! lineCallWithRef(l, tunnelUpStreamInit, ts->fallback_tunnel))
         return false;
@@ -50,7 +51,7 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
         return false;
     /* Init has returned; a close during Pause replay must flush the transcript. */
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->response_paused && ! lineCallWithRef(l, tunnelUpStreamPause, ts->fallback_tunnel))
+    if (! vlessserverReplayReceiverPause(t, l, ls))
         return false;
     return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
 failed:

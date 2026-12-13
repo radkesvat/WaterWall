@@ -1,101 +1,77 @@
 #include "internal.h"
 
-enum
+/* Target preparation validates the private destination snapshot before next Init. */
+static size_t requestLength(const address_context_t *target)
 {
-    kVlessVersion    = 0x00,
-    kVlessCmdTcp     = 0x01,
-    kVlessCmdUdp     = 0x02,
-    kVlessAtypIpv4   = 0x01,
-    kVlessAtypDomain = 0x02,
-    kVlessAtypIpv6   = 0x03
-};
+    if (addresscontextIsIpv4(target))
+        return kVlessIpv4RequestLen;
+    if (addresscontextIsIpv6(target))
+        return kVlessIpv6RequestLen;
 
-/* Target preparation validates the address before Init snapshots it for this line. */
-static uint32_t vlessclientAddressLength(const address_context_t *ctx)
-{
-    if (addresscontextIsIpv4(ctx))
-    {
-        return 2 + 1 + 4;
-    }
-    if (addresscontextIsIpv6(ctx))
-    {
-        return 2 + 1 + 16;
-    }
-    assert(addresscontextIsDomain(ctx));
-    return 2U + 1U + 1U + (uint32_t) ctx->domain_len;
+    assert(addresscontextIsDomain(target));
+    return kVlessDomainOffset + target->domain_len;
 }
 
-/* The request uses the destination validated and saved during target preparation. */
-static void vlessclientWriteDestination(uint8_t *ptr, const address_context_t *ctx, size_t *offset)
+static void writeRequest(uint8_t *header, const vlessclient_tstate_t *ts, const address_context_t *target, bool udp)
 {
-    assert(addresscontextHasPort(ctx));
+    assert(addresscontextHasPort(target));
+    header[0] = kVlessVersion;
+    memoryCopy(header + 1, ts->uuid, sizeof(ts->uuid));
+    header[kVlessCredentialLen] = 0; // No request addons.
+    header[kVlessCommandOffset] = udp ? kVlessCmdUdp : kVlessCmdTcp;
 
-    uint16_t port_be = htobe16(ctx->port);
-    memoryCopy(ptr + *offset, &port_be, sizeof(port_be));
-    *offset += sizeof(port_be);
-
-    if (addresscontextIsIpv4(ctx))
+    const uint16_t port = htobe16(target->port);
+    memoryCopy(header + kVlessPortOffset, &port, sizeof(port));
+    if (addresscontextIsIpv4(target))
     {
-        ptr[(*offset)++] = kVlessAtypIpv4;
-        memoryCopy(ptr + *offset, &ctx->ip_address.u_addr.ip4.addr, 4);
-        *offset += 4;
-        return;
+        header[kVlessTypeOffset] = kVlessAtypIpv4;
+        memoryCopy(header + kVlessAddressOffset, &target->ip_address.u_addr.ip4.addr, 4);
     }
-    if (addresscontextIsIpv6(ctx))
+    else if (addresscontextIsIpv6(target))
     {
-        ptr[(*offset)++] = kVlessAtypIpv6;
-        memoryCopy(ptr + *offset, &ctx->ip_address.u_addr.ip6, 16);
-        *offset += 16;
-        return;
+        header[kVlessTypeOffset] = kVlessAtypIpv6;
+        memoryCopy(header + kVlessAddressOffset, &target->ip_address.u_addr.ip6, 16);
     }
-    assert(addresscontextIsDomain(ctx));
-    ptr[(*offset)++] = kVlessAtypDomain;
-    ptr[(*offset)++] = ctx->domain_len;
-    memoryCopy(ptr + *offset, ctx->domain, ctx->domain_len);
-    *offset += ctx->domain_len;
+    else
+    {
+        header[kVlessTypeOffset]    = kVlessAtypDomain;
+        header[kVlessAddressOffset] = target->domain_len;
+        memoryCopy(header + kVlessDomainOffset, target->domain, target->domain_len);
+    }
 }
 
-/* Takes ownership of body on every result; first output is always ordinary. */
+/* Takes ownership of body on every result. The first output is always ordinary. */
 bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls, sbuf_t *body)
 {
-    vlessclient_tstate_t    *ts       = tunnelGetState(t);
-    const address_context_t *target   = &ls->target_addr;
     assert(ls->kind == kVlessClientLineKindDirect || ls->kind == kVlessClientLineKindUdpCarrier);
-    uint32_t       addr_len       = vlessclientAddressLength(target);
-    uint32_t       body_len       = body == NULL ? 0 : sbufGetLength(body);
-    uint32_t       header_len     = 1U + kVlessClientUuidLen + 2U + addr_len;
-    uint32_t       udp_header_len =
-        body != NULL && ls->kind == kVlessClientLineKindUdpCarrier ? kVlessClientUdpHeaderLen : 0U;
-    uint64_t       total          = (uint64_t) header_len + udp_header_len + body_len;
-    buffer_pool_t *pool           = lineGetBufferPool(l);
-    uint16_t       padding        = bufferpoolGetLargeBufferPadding(pool);
-    bool    reuse_body = body != NULL && ! sbufIsSplice(body) && sbufGetHeadroom(body) >= header_len + udp_header_len;
-    sbuf_t *buf     = reuse_body ? body : bufferpoolTryGetBestFit(pool, total, padding);
+    const bool     udp         = ls->kind == kVlessClientLineKindUdpCarrier;
+    const size_t   body_len    = body == NULL ? 0 : sbufGetLength(body);
+    const size_t   request_len = requestLength(&ls->target_addr);
+    const size_t   header_len  = request_len + (udp && body != NULL ? kVlessUdpHeaderLen : 0);
+    const uint64_t total       = (uint64_t) header_len + body_len;
+    assert(header_len <= kVlessClientInitialPadding && (! udp || body_len <= kVlessMaxUdpBody));
+
+    buffer_pool_t *pool    = lineGetBufferPool(l);
+    const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
+    const bool     reuse   = body != NULL && ! sbufIsSplice(body) && sbufGetHeadroom(body) >= header_len;
+    sbuf_t        *buf     = reuse ? body : bufferpoolTryGetBestFit(pool, total, padding);
     if (UNLIKELY(buf == NULL))
     {
         if (body != NULL)
             lineReuseBuffer(l, body);
         return false;
     }
-    if (reuse_body)
-        sbufShiftLeft(buf, header_len + udp_header_len);
-    uint8_t *ptr = sbufGetMutablePtr(buf);
-    size_t   off = 0;
-    ptr[off++]   = kVlessVersion;
-    memoryCopy(ptr + off, ts->uuid, kVlessClientUuidLen);
-    off += kVlessClientUuidLen;
-    ptr[off++]   = 0;
-    ptr[off++]   = ls->kind == kVlessClientLineKindUdpCarrier ? kVlessCmdUdp : kVlessCmdTcp;
-    vlessclientWriteDestination(ptr, target, &off);
-    if (udp_header_len != 0)
+
+    uint8_t *header = reuse ? sbufShiftLeft(buf, header_len) : sbufGetMutablePtr(buf);
+    writeRequest(header, tunnelGetState(t), &ls->target_addr, udp);
+    if (udp && body != NULL)
     {
-        uint16_t length = htobe16((uint16_t) body_len);
-        memoryCopy(ptr + off, &length, sizeof(length));
-        off += sizeof(length);
+        const uint16_t length = htobe16((uint16_t) body_len);
+        memoryCopy(header + request_len, &length, sizeof(length));
     }
-    if (! reuse_body)
+    if (! reuse)
     {
-        sbufSetLength(buf, off);
+        sbufSetLength(buf, header_len);
         if (body != NULL)
         {
             buf = sbufMoveRangeTo(pool, body, buf, body_len, total, padding);
@@ -109,16 +85,4 @@ bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t 
     vlessclientTryBypass(t, l, ls);
     tunnelNextUpStreamPayload(t, l, buf);
     return true;
-}
-
-void vlessclientWrapUdpPayload(line_t *l, sbuf_t **buf_io)
-{
-    sbuf_t  *buf     = *buf_io;
-    uint32_t payload = sbufGetLength(buf);
-    assert(payload <= kVlessClientUdpMaxPacket);
-    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kVlessClientUdpHeaderLen);
-    sbufShiftLeft(buf, kVlessClientUdpHeaderLen);
-    uint16_t length = htobe16((uint16_t) payload);
-    memoryCopy(sbufGetMutablePtr(buf), &length, sizeof(length));
-    *buf_io = buf;
 }
