@@ -31,6 +31,7 @@ bool gnsSettingsParse(gns_settings_t *settings, const cJSON *json, const char *n
         .no_recv_timeout_ms     = kGnsNoRecvTimeoutDefault,
         .timeout_initial_ms     = kGnsTimeoutInitialDefault,
         .send_rate              = kGnsSendRateDefault,
+        .nagle_time_us          = kGnsNagleTimeDefaultUs,
         .send_buffer_limit      = kGnsSendBufferDefault,
         .receive_buffer_limit   = kGnsReceiveBufferDefault,
         .carrier_queue_limit    = kGnsCarrierQueueDefault,
@@ -58,6 +59,7 @@ bool gnsSettingsParse(gns_settings_t *settings, const cJSON *json, const char *n
         ! settingsReadInteger(json, node_type, "timeout-initial-ms", 1, INT_MAX, &settings->timeout_initial_ms) ||
         ! settingsReadInteger(
             json, node_type, "send-rate", kGnsSendRateMinimum, kGnsSendRateMaximum, &settings->send_rate) ||
+        ! settingsReadInteger(json, node_type, "nagle-time-us", 0, kGnsNagleTimeMaximumUs, &settings->nagle_time_us) ||
         ! settingsReadInteger(json,
                               node_type,
                               "send-buffer-limit",

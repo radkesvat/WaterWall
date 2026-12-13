@@ -1269,6 +1269,8 @@ static void caseConstructorErrors(void)
     } cases[] = {
         {"{}", true},
         {"{\"settings\":{}}", true},
+        {"{\"settings\":{\"nagle-time-us\":1000}}", true},
+        {"{\"settings\":{\"nagle-time-us\":false}}", false},
         {"{\"settings\":\"x\"}", false},
         {"{\"settings\":[]}", false},
         {"{\"settings\":null}", false},

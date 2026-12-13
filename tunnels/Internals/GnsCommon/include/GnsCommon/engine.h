@@ -28,6 +28,7 @@ extern "C"
     {
         int32_t packet_size;          /* MTU_PacketSize */
         int32_t send_rate;            /* SendRateMin and SendRateMax, bytes per second */
+        int32_t nagle_time_us;        /* NagleTime */
         int32_t timeout_initial_ms;   /* TimeoutInitial */
         int32_t timeout_connected_ms; /* TimeoutConnected */
         int32_t receive_buffer;       /* RecvBufferSize */

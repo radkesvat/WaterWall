@@ -266,6 +266,7 @@ static bool sessionOpen(gns_session_t *s)
     const gns_engine_options_t options  = {
          .packet_size          = (int32_t) settings->packet_size,
          .send_rate            = (int32_t) settings->send_rate,
+         .nagle_time_us        = (int32_t) settings->nagle_time_us,
          .timeout_initial_ms   = (int32_t) settings->timeout_initial_ms,
          .timeout_connected_ms = (int32_t) settings->no_recv_timeout_ms,
          .receive_buffer       = (int32_t) settings->receive_buffer_limit,

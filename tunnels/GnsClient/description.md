@@ -68,6 +68,7 @@ be an integer in its documented range.
 | --- | --- | --- |
 | `send-mtu` | core `misc.mtu` | IPv4 packet budget for outgoing data datagrams, from `228` to `65535`. See [Sending MTU](#sending-mtu). |
 | `send-rate` | `262144` | Bytes per second that one connection sends, from `1024` to `104857600`. See [Send rate](#send-rate). |
+| `nagle-time-us` | `5000` | How long GNS may batch small writes, from `0` to `20000` microseconds. Zero disables this delay. |
 | `no-recv-timeout-ms` | `30000` | Liveness timeout `T`, from `1` to `2147483647`. Sets the native receive timeout and the maximum wait for acknowledgement progress on outstanding data. |
 | `timeout-initial-ms` | `10000` | Time from session creation through the handshake, from `1` to `2147483647`. This includes time waiting for the carrier to accept writes. |
 | `send-buffer-limit` | `524288` | Accepted but unacknowledged bytes above which the previous node is paused, from `4096` to `134217728`. If the value exceeds half the [send budget](#flow-control-and-memory), WaterWall warns and lowers it to that threshold. The threshold is 9,600,000 bytes when `send-mtu` is at least `1328`. |
@@ -138,6 +139,16 @@ packets are lost. The rate is per connection and per direction.
 
 For comparison, on the same path one `EnetClient` connection carried 13 Mbit/s
 and one `KcpClient` connection 51 to 67 Mbit/s.
+
+## Small writes
+
+GNS can wait up to `nagle-time-us` to combine small writes into one datagram.
+A full packet can go out immediately if the rate allows. TCP `nodelay` on
+another node has no effect on GNS batching.
+
+For interactive traffic, try `1000` (1 ms) or `0` on the sending side.
+Shorter waits can increase packet count and CPU use. Keep the 5 ms default
+when efficient batching matters more than isolated write latency.
 
 ## Other native limits
 

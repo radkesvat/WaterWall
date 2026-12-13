@@ -329,7 +329,7 @@ static void caseServerCloses(void)
 static void caseEcho(void)
 {
     pair_t pair;
-    pairStart(&pair, kFast, kFast);
+    pairStart(&pair, "{\"send-rate\":20000000,\"nagle-time-us\":0}", "{\"send-rate\":20000000,\"nagle-time-us\":1000}");
     pairConnect(&pair);
     pair.server.echo = true;
     pair.server.seed = pair.client.seed; /* the server repeats the client's bytes */

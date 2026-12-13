@@ -29,6 +29,7 @@ static void testDefaults(void)
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.no_recv_timeout_ms, 30000, "no-recv-timeout-ms default changed");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.timeout_initial_ms, 10000, "timeout-initial-ms default changed");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.send_rate, 262144, "send-rate default changed");
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.nagle_time_us, 5000, "nagle-time-us default changed");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.send_buffer_limit, 524288, "send-buffer-limit default changed");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.send_hard_limit, 1048576, "the hard limit is not twice the hold");
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.receive_buffer_limit, 1048576, "receive-buffer-limit default changed");
@@ -102,6 +103,9 @@ static void testRanges(void)
         "{\"timeout-initial-ms\":0}",
         "{\"timeout-initial-ms\":2147483648}",
         "{\"send-rate\":1023}",
+        "{\"nagle-time-us\":-1}",
+        "{\"nagle-time-us\":20001}",
+        "{\"nagle-time-us\":1.5}",
         "{\"send-rate\":104857601}",
         "{\"send-buffer-limit\":4095}",
         "{\"send-buffer-limit\":134217729}",
@@ -124,25 +128,25 @@ static void testRanges(void)
     gns_settings_t low;
     gnsRequire(parse("{\"no-recv-timeout-ms\":1,\"timeout-initial-ms\":1,\"send-rate\":1024,"
                      "\"send-buffer-limit\":4096,\"receive-buffer-limit\":131072,\"carrier-queue-limit\":1,"
-                     "\"close-drain-timeout-ms\":1}",
+                     "\"nagle-time-us\":0,\"close-drain-timeout-ms\":1}",
                      &low),
                "the lowest valid values were refused");
     gnsRequire(low.no_recv_timeout_ms == 1 && low.timeout_initial_ms == 1 && low.send_rate == 1024 &&
                    low.send_buffer_limit == 4096 && low.send_hard_limit == 8192 && low.receive_buffer_limit == 131072 &&
-                   low.receive_messages_limit == 1000 && low.carrier_queue_limit == 1 &&
+                   low.receive_messages_limit == 1000 && low.carrier_queue_limit == 1 && low.nagle_time_us == 0 &&
                    low.close_drain_timeout_ms == 1,
                "the lowest valid values were not stored");
 
     gns_settings_t high;
     gnsRequire(parse("{\"no-recv-timeout-ms\":2147483647,\"timeout-initial-ms\":2147483647,"
                      "\"send-rate\":104857600,\"receive-buffer-limit\":268435456,\"carrier-queue-limit\":65535,"
-                     "\"close-drain-timeout-ms\":2147483647}",
+                     "\"nagle-time-us\":20000,\"close-drain-timeout-ms\":2147483647}",
                      &high),
                "the highest valid values were refused");
     gnsRequire(high.no_recv_timeout_ms == 2147483647U && high.timeout_initial_ms == 2147483647U &&
                    high.send_rate == 104857600U && high.receive_buffer_limit == 268435456U &&
                    high.receive_messages_limit == 1048576U && high.carrier_queue_limit == 65535U &&
-                   high.close_drain_timeout_ms == 2147483647U,
+                   high.nagle_time_us == 20000 && high.close_drain_timeout_ms == 2147483647U,
                "the highest valid values were not stored");
 }
 

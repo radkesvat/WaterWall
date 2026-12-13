@@ -11,7 +11,7 @@ namespace
 
 enum
 {
-    kOptionSlots       = 12,
+    kOptionSlots       = 12,         /* ten common options and two listener options */
     kSendBufferMaximum = 0x10000000, /* the library's largest SendBufferSize */
 };
 
@@ -81,6 +81,7 @@ int fillOptions(SteamNetworkingConfigValue_t *values, const gns_engine_options_t
     values[count++].SetInt32(k_ESteamNetworkingConfig_MTU_PacketSize, options.packet_size);
     values[count++].SetInt32(k_ESteamNetworkingConfig_SendRateMin, options.send_rate);
     values[count++].SetInt32(k_ESteamNetworkingConfig_SendRateMax, options.send_rate);
+    values[count++].SetInt32(k_ESteamNetworkingConfig_NagleTime, options.nagle_time_us);
     values[count++].SetInt32(k_ESteamNetworkingConfig_TimeoutInitial, options.timeout_initial_ms);
     values[count++].SetInt32(k_ESteamNetworkingConfig_TimeoutConnected, options.timeout_connected_ms);
     values[count++].SetInt32(k_ESteamNetworkingConfig_RecvMaxMessageSize, options.receive_message_max);

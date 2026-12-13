@@ -15,6 +15,8 @@ enum
     kGnsSendRateDefault       = 262144, /* GNS's own default, about 2 Mbit/s */
     kGnsSendRateMinimum       = 1024,
     kGnsSendRateMaximum       = 104857600, /* GNS clamps a higher rate to this */
+    kGnsNagleTimeDefaultUs    = 5000,
+    kGnsNagleTimeMaximumUs    = 20000,
     kGnsSendBufferDefault     = 524288,
     kGnsSendBufferMinimum     = 4096,
     kGnsSendBufferMaximum     = 0x08000000,
@@ -43,6 +45,7 @@ typedef struct gns_settings_s
     uint32_t no_recv_timeout_ms;     /* GNS TimeoutConnected */
     uint32_t timeout_initial_ms;     /* GNS TimeoutInitial */
     uint32_t send_rate;              /* bytes per second; GNS SendRateMin and SendRateMax */
+    uint32_t nagle_time_us;          /* native batching delay for small writes */
     uint32_t send_buffer_limit;      /* producer hold threshold for queued plus unacknowledged bytes */
     uint32_t send_hard_limit;        /* pre-write refusal threshold: twice the hold, capped at the send budget */
     uint32_t receive_buffer_limit;   /* GNS RecvBufferSize; the largest accepted message is half of it */
