@@ -5,13 +5,15 @@
 
 enum
 {
-    RTMP_SESSION_APP_MAX    = 127,
-    RTMP_SESSION_STREAM_MAX = 255,
-    RTMP_SESSION_URL_MAX    = 255,
-    RTMP_SESSION_WIRE_MAX   = 4114,
-    RTMP_SESSION_DATA_MAX   = RTMP_WIRE_DATA_MAX,
-    RTMP_SESSION_HIGH_WATER = 512 * 1024,
-    RTMP_SESSION_LOW_WATER  = 256 * 1024,
+    RTMP_SESSION_APP_MAX         = 127,
+    RTMP_SESSION_STREAM_MAX      = 255,
+    RTMP_SESSION_URL_MAX         = 255,
+    RTMP_SESSION_WIRE_MAX        = 4114,
+    RTMP_SESSION_DATA_MAX        = RTMP_WIRE_DATA_MAX,
+    RTMP_SESSION_HIGH_WATER      = 512 * 1024,
+    RTMP_SESSION_LOW_WATER       = 256 * 1024,
+    RTMP_SESSION_PEER_WINDOW_MIN = 64 * 1024,
+    RTMP_SESSION_PEER_WINDOW_MAX = 4 * 1024 * 1024,
 };
 
 typedef struct rtmp_session rtmp_session_t;
@@ -20,7 +22,7 @@ typedef struct rtmp_session rtmp_session_t;
  * no application callbacks. Invalid configuration returns NULL. Any failed
  * start, acceptance, enqueue or step requires the caller to close the stream. */
 rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stream, const char *tc_url,
-                                  size_t block_size);
+                                  size_t block_size, uint32_t peer_bandwidth_window);
 void            rtmpSessionDestroy(rtmp_session_t *session);
 
 bool rtmpSessionStart(rtmp_session_t *session);

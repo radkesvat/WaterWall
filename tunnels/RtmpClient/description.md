@@ -49,6 +49,7 @@ application name `waterwall` and stream name `tunnel`.
 | `app` | `waterwall` | RTMP application name, 1–127 bytes. Must match the server. |
 | `stream` | `tunnel` | Name of the live stream to publish, 1–255 bytes. Must match the server. |
 | `payload-block-size` | `16384` | Maximum application bytes per outgoing message, an integer from 1 to 65,536. Each peer chooses its own value. |
+| `peer-bandwidth-window` | RAM profile | Maximum unacknowledged RTMP bytes the server may send to this node, from 65,536 to 4,194,304. Controls downloads. |
 | `handshake-timeout-ms` | `10000` | Time allowed for session setup, including publication acceptance, in milliseconds from 1 to 2,147,483,647. |
 | `send-stall-timeout-ms` | `30000` | Time that queued application output may wait without progress toward the carrier, in milliseconds from 1 to 2,147,483,647. Idle sessions with empty queues can stay open. |
 
@@ -56,6 +57,20 @@ Use plain JSON integers for all numeric settings. Decimal points, exponents and 
 
 The application and stream names identify the publication. Anyone who knows them can supply the same
 values. Configure authentication separately when the deployment requires it.
+
+### Tuning the receive window
+
+`RtmpClient` advertises `peer-bandwidth-window` to the server. For uploads, set the window on
+`RtmpServer`. The two windows can differ. An explicit byte count overrides the local `misc.ram-profile` default.
+
+| RAM profile | Default window |
+| --- | --- |
+| `minimal`, `ultralow` or 0–2 (S1/S2) | `1048576` (1 MiB) |
+| `client`, `client-larger`, `server` or 3–6 (M1 and above) | `2097152` (2 MiB) |
+
+The sender reserves 8,192 bytes of the window for control traffic. A larger window can improve throughput
+on high-latency links by letting the sender transmit more data while acknowledgements travel back.
+It also raises the amount this node can queue per connection when the application is slow.
 
 ## Usage and troubleshooting
 

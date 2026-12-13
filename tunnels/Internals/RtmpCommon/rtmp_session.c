@@ -242,9 +242,10 @@ static bool sessionCheck(rtmp_session_t *session, bool ok)
 }
 
 rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stream, const char *tc_url,
-                                  size_t block_size)
+                                  size_t block_size, uint32_t peer_bandwidth_window)
 {
-    if (block_size == 0 || block_size > RTMP_SESSION_DATA_MAX)
+    if (block_size == 0 || block_size > RTMP_SESSION_DATA_MAX || peer_bandwidth_window < RTMP_SESSION_PEER_WINDOW_MIN ||
+        peer_bandwidth_window > RTMP_SESSION_PEER_WINDOW_MAX)
         return NULL;
 
     static const ww_rtmp_engine_callbacks_t callbacks = {
@@ -252,13 +253,15 @@ rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stre
         .data  = captureData,
         .event = captureEvent,
     };
-    rtmp_session_t *session           = memoryAllocateZero(sizeof(*session));
-    session->phase                    = server ? kNegotiating : kClientUnstarted;
-    session->server                   = server;
-    session->block_size               = block_size;
-    const buffer_budget_cost_t limits = {kPendingBytes, kPendingCharge};
-    bufferbudgetInit(&session->tx.budget, limits);
-    bufferbudgetInit(&session->rx.budget, limits);
+    rtmp_session_t *session = memoryAllocateZero(sizeof(*session));
+    session->phase          = server ? kNegotiating : kClientUnstarted;
+    session->server         = server;
+    session->block_size     = block_size;
+    /* A reverse ACK can follow a window of data after we pause reads at high water. */
+    const size_t rx_bytes = RTMP_SESSION_HIGH_WATER + peer_bandwidth_window;
+    const size_t rx_limit = rx_bytes > kPendingBytes ? rx_bytes : kPendingBytes;
+    bufferbudgetInit(&session->tx.budget, (buffer_budget_cost_t) {kPendingBytes, kPendingCharge});
+    bufferbudgetInit(&session->rx.budget, (buffer_budget_cost_t) {rx_limit, 2 * rx_limit});
     bufferbudgetInit(&session->control.budget, (buffer_budget_cost_t) {kControlAllowance, 2 * kControlAllowance});
     session->plain.retention        = &session->tx;
     session->startup.retention      = &session->tx;
@@ -266,7 +269,7 @@ rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stre
     session->wire_control.retention = &session->control;
     session->carrier.retention      = &session->rx;
     session->decoded.retention      = &session->rx;
-    session->engine                 = wwRtmpEngineCreate(server, app, stream, tc_url, &callbacks, session);
+    session->engine = wwRtmpEngineCreate(server, app, stream, tc_url, peer_bandwidth_window, &callbacks, session);
     if (session->engine == NULL)
     {
         memoryFree(session);

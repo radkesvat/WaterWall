@@ -5,6 +5,8 @@
 enum
 {
     kRtmpDefaultBlockSize    = 16384,
+    kRtmpSmallPeerWindow     = 1024 * 1024,
+    kRtmpDefaultPeerWindow   = 2 * 1024 * 1024,
     kRtmpDefaultSetupTimeout = 10000,
     kRtmpDefaultSendTimeout  = 30000,
 };
@@ -50,15 +52,22 @@ bool rtmpValidateSettingsObject(const node_t *node)
 
 bool rtmpReadCommonSettings(node_t *node, rtmp_settings_t *parsed)
 {
-    const cJSON *settings    = node->node_settings_json;
-    const char  *role        = node->type;
-    parsed->block_size       = kRtmpDefaultBlockSize;
+    const cJSON *settings = node->node_settings_json;
+    const char  *role     = node->type;
+    parsed->block_size    = kRtmpDefaultBlockSize;
+    parsed->peer_bandwidth_window =
+        RAM_PROFILE >= LARGE_RAM_PROFILE_THRESHOLD ? kRtmpDefaultPeerWindow : kRtmpSmallPeerWindow;
     parsed->setup_timeout_ms = kRtmpDefaultSetupTimeout;
     parsed->send_timeout_ms  = kRtmpDefaultSendTimeout;
 
     return rtmpReadString(settings, "app", "waterwall", parsed->app, sizeof(parsed->app), role) &&
            rtmpReadString(settings, "stream", "tunnel", parsed->stream, sizeof(parsed->stream), role) &&
            rtmpReadInteger(node, "payload-block-size", 1, RTMP_SESSION_DATA_MAX, &parsed->block_size) &&
+           rtmpReadInteger(node,
+                           "peer-bandwidth-window",
+                           RTMP_SESSION_PEER_WINDOW_MIN,
+                           RTMP_SESSION_PEER_WINDOW_MAX,
+                           &parsed->peer_bandwidth_window) &&
            rtmpReadInteger(node, "handshake-timeout-ms", 1, INT32_MAX, &parsed->setup_timeout_ms) &&
            rtmpReadInteger(node, "send-stall-timeout-ms", 1, INT32_MAX, &parsed->send_timeout_ms);
 }

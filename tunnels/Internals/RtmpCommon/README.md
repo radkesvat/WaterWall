@@ -39,14 +39,20 @@ For example, set the client’s URL to `rtmps://rtmp.example.com:1935/waterwall`
 | Maximum inbound application block | 64 KiB |
 | Maximum RTMP message body | 65,552 bytes |
 | Read pressure high and low watermarks | 512 KiB and 256 KiB |
-| Shared queued logical bytes per direction | 1 MiB |
-| Shared retained allocation charge per direction | 2 MiB |
+| Queued transmit bytes | 1 MiB |
+| Queued receive bytes | Greater of 1 MiB and the advertised window plus 512 KiB |
+| Retained allocation charge per direction | Twice that direction's byte limit |
 | Shared queued entries per direction | 1,024 |
 | Separate active control-output allowance | 8 KiB of wire bytes |
-| Peer bandwidth window | 256 KiB advertised, 64 KiB to less than 2 GiB accepted |
+| Advertised `peer-bandwidth-window` | 1 MiB on S1/S2, 2 MiB on M1 and above, configurable from 64 KiB to 4 MiB |
+| Accepted peer credit limits | 64 KiB to less than 2 GiB |
 | Credit reserved for control traffic | 8 KiB |
 
-The direction budgets cover plaintext and encoded output together, and carrier input and decoded output together. The parser separately bounds RTMP reassembly to three chunk streams. A protocol error, a limit refusal, an expired deadline, or loss of the carrier ends the stream. A new transport connection starts a new session.
+Set the window on the receiving node. The server controls uploads and the client controls downloads.
+The receive budget leaves space for data ahead of a reverse ACK when the application is paused.
+The limits apply on demand. A single carrier input buffer can contain up to 1 MiB.
+
+The transmit budget covers plaintext, startup and encoded data together. The receive budget covers carrier input and decoded output together. The parser separately bounds RTMP reassembly to three chunk streams. A protocol error, a limit refusal, an expired deadline, or loss of the carrier ends the stream. A new transport connection starts a new session.
 
 An orderly RTMP close or carrier `Finish` delivers already-decoded bytes to the live application before closing it, including when EOF arrives in the same read as the final data. An application-side `Finish` cancels any unsent application bytes and ends the stream in both directions. Applications that need a final reply must receive it while the stream is open.
 
@@ -60,6 +66,16 @@ Enable `INCLUDE_RTMP_CLIENT` and `INCLUDE_RTMP_SERVER` to build the two node typ
 
 The [dependency notes](patches/README.md) record the engine revision and describe the local adaptations.
 
+### Window selection
+
+In a two-worker Linux loopback test with 25 ms delay each way on the carrier, median upload
+throughput was 38.8, 156.5 and 276.1 Mbps for 256 KiB, 1 MiB and 2 MiB windows respectively.
+Each measurement used three verified 8 MiB uploads after a 1 MiB warm-up, with 16 KiB blocks.
+The 2 MiB window favored throughput under delay. The 1 MiB window kept the receive budget
+smaller and performed well on local connections. Actual rates depend on the path and host.
+
+### Focused checks
+
 ```sh
 cmake --preset linux -DINCLUDE_RTMP_CLIENT=ON -DINCLUDE_RTMP_SERVER=ON
 cmake --build --preset linux -j8
@@ -67,7 +83,7 @@ ctest --preset linux --output-on-failure --no-tests=error -R '^waterwall\.rtmps?
 
 cmake --preset linux-unit-tests -DINCLUDE_RTMP_CLIENT=ON -DINCLUDE_RTMP_SERVER=ON
 cmake --build --preset linux-unit-debug --target rtmp_protocol_test rtmp_pair_test rtmp_engine_test rtmp_lifecycle_test -j8
-ctest --preset linux-unit-debug --output-on-failure --no-tests=error -R '^waterwall\.rtmp_'
+ctest --preset linux-unit-debug --output-on-failure --no-tests=error -R '^waterwall\.rtmp_.*_unit$'
 cmake --build --preset linux-unit-release --target rtmp_protocol_test rtmp_pair_test rtmp_engine_test rtmp_lifecycle_test -j8
-ctest --preset linux-unit-release --output-on-failure --no-tests=error -R '^waterwall\.rtmp_'
+ctest --preset linux-unit-release --output-on-failure --no-tests=error -R '^waterwall\.rtmp_.*_unit$'
 ```

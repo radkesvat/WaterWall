@@ -37,11 +37,9 @@ typedef struct pair_s
     size_t             expected_length[kPeers];
     size_t             received[kPeers];
     uint32_t           timestamp;
-    unsigned           bandwidth_edits;
     negotiation_case_t negotiation;
     bool               accept_publication;
     bool               hold_input[kPeers];
-    bool               minimum_window;
     bool               hold_server_output;
     bool               negotiation_edited;
 } pair_t;
@@ -50,11 +48,12 @@ static pair_t  pair;
 static uint8_t upload[kTransferSize];
 static uint8_t download[kTransferSize];
 
-static void openPair(const char *client_app, const char *client_stream)
+static void openPair(const char *client_app, const char *client_stream, uint32_t window)
 {
     memset(&pair, 0, sizeof(pair));
-    pair.peers[kClient] = rtmpSessionCreate(false, client_app, client_stream, "rtmp://localhost/waterwall", 16384);
-    pair.peers[kServer] = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 65536);
+    pair.peers[kClient] =
+        rtmpSessionCreate(false, client_app, client_stream, "rtmp://localhost/waterwall", 16384, window);
+    pair.peers[kServer] = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 65536, window);
     TEST_REQUIRE(TEST_FAILURE_EXIT, pair.peers[kClient] && pair.peers[kServer], "create RTMP peers");
     TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionStart(pair.peers[kClient]), "start client handshake");
 }
@@ -91,13 +90,6 @@ static bool deliver(size_t peer, size_t fragment, bool *progress)
 
 static void amendWire(size_t peer, uint8_t *wire, size_t n)
 {
-    if (pair.minimum_window && n == 17 && wire[0] == 2 && wire[6] == 5 && wire[7] == 6 && wire[16] == 0)
-    {
-        /* Preserve chunk geometry and absolute ACK accounting. */
-        const uint8_t minimum_window[4] = {0, 1, 0, 0};
-        memcpy(wire + 12, minimum_window, sizeof(minimum_window));
-        ++pair.bandwidth_edits;
-    }
     if (pair.negotiation == kNegotiationNormal || pair.negotiation_edited || (wire[0] & 63) != 3)
         return;
     if (pair.negotiation == kNegotiationDowngradeRequest && peer != kClient)
@@ -219,7 +211,7 @@ static void testStartup(void)
     static const uint8_t request[] = {
         0xff, 0xfe, 0x01, 0x00, '@', 's', 'e', 't', 'D', 'a', 't', 'a', 'F', 'r', 'a', 'm', 'e'};
     static const uint8_t banner[] = {0x00, 'b', 'a', 'n', 'n', 'e', 'r', 0xff};
-    openPair("waterwall", "tunnel");
+    openPair("waterwall", "tunnel", 256 * 1024);
     expectOutput(kClient, banner, sizeof(banner));
     expectOutput(kServer, request, sizeof(request));
     TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], NULL, 0), "empty app buffer");
@@ -256,7 +248,7 @@ static void checkWindowBeforeConnect(bool split)
     static const uint8_t bandwidth[]       = {2, 0, 0, 0, 0, 0, 5, 6, 0, 0, 0, 0, 0, 1, 0, 0, 0};
     static const size_t  handshake_sizes[] = {1537, 3073, 1536}; /* C0/C1, S0/S1/S2, C2. */
     uint8_t              wire[RTMP_SESSION_WIRE_MAX];
-    openPair("waterwall", "tunnel");
+    openPair("waterwall", "tunnel", 256 * 1024);
     for (size_t i = 0; i < 3; ++i)
     {
         const size_t from = i % 2 == 0 ? kClient : kServer;
@@ -321,11 +313,9 @@ static void testDuplexCredit(void)
 {
     fillBytes(upload, sizeof(upload), 0x19350001U);
     fillBytes(download, sizeof(download), 0x19350002U);
-    openPair("waterwall", "tunnel");
+    openPair("waterwall", "tunnel", RTMP_SESSION_PEER_WINDOW_MIN);
     pair.accept_publication = true;
-    pair.minimum_window     = true;
     pump(65536); /* Coalesce startup chunks and handshake/command bytes. */
-    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, pair.bandwidth_edits, 2, "did not negotiate minimum credit in both directions");
     requireComplete();
 
     expectOutput(kClient, download, sizeof(download));
@@ -336,7 +326,7 @@ static void testDuplexCredit(void)
     pump(8191);
     TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionHasTxTail(pair.peers[kClient]), "send credit did not retain the tail");
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 pair.received[kServer] > 0 && pair.received[kServer] < sizeof(upload),
+                 pair.received[kServer] > 0 && pair.received[kServer] < RTMP_SESSION_PEER_WINDOW_MIN,
                  "expected partial delivery with peer ACKs held");
 
     TEST_REQUIRE(
@@ -347,11 +337,46 @@ static void testDuplexCredit(void)
     closePair();
 }
 
+static void testLargeWindowBacklog(void)
+{
+    /* Hold return ACKs and application delivery. Both bursts fit in the
+     * advertised window, even while decoded bytes share space with raw input. */
+    enum
+    {
+        kFirst  = 1024 * 1024 - 8192,
+        kSecond = 512 * 1024
+    };
+    static uint8_t bytes[kFirst + kSecond];
+    fillBytes(bytes, sizeof(bytes), 0x19350003U);
+    openPair("waterwall", "tunnel", 2 * 1024 * 1024);
+    pair.accept_publication = true;
+    pump(65536);
+    requireComplete();
+
+    expectOutput(kServer, bytes, sizeof(bytes));
+    pair.hold_input[kClient] = true;
+    pair.hold_server_output  = true;
+    TEST_REQUIRE(
+        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes, kFirst), "queue full transmit budget");
+    pump(65536);
+    TEST_REQUIRE(
+        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes + kFirst, kSecond), "queue second burst");
+    pump(65536);
+    TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpSessionHasTxTail(pair.peers[kClient]), "large advertised window was ignored");
+    TEST_EQUAL_SIZE(
+        TEST_FAILURE_EXIT, rtmpSessionPendingRx(pair.peers[kServer]), sizeof(bytes), "paused receive backlog");
+    pair.hold_input[kClient] = false;
+    pair.hold_server_output  = false;
+    pump(65536);
+    requireComplete();
+    closePair();
+}
+
 static void testDecodedEntryLimit(void)
 {
     uint8_t bytes[1024];
     fillBytes(bytes, sizeof(bytes), 0x19350004U);
-    openPair("waterwall", "tunnel");
+    openPair("waterwall", "tunnel", 256 * 1024);
     pair.accept_publication = true;
     pump(65536);
 
@@ -371,7 +396,7 @@ static void testDecodedEntryLimit(void)
 
 static void requireNegotiationRejected(const char *app, const char *stream, negotiation_case_t negotiation)
 {
-    openPair(app, stream);
+    openPair(app, stream, 256 * 1024);
     pair.accept_publication = true;
     pair.negotiation        = negotiation;
     bool rejected           = false;
@@ -410,7 +435,7 @@ static void testProfileMismatch(void)
 static void testSessionAdmission(void)
 {
     const uint8_t byte = 0xff;
-    openPair("waterwall", "tunnel");
+    openPair("waterwall", "tunnel", 256 * 1024);
     for (unsigned i = 0; i < 1024; ++i)
         TEST_REQUIRE(TEST_FAILURE_EXIT,
                      rtmpSessionQueueCarrier(pair.peers[kServer], &byte, 1),
@@ -424,7 +449,18 @@ static void testSessionAdmission(void)
                  "entry refusal did not fail the stream");
     closePair();
 
-    openPair("waterwall", "tunnel");
+    /* A 2 MiB receive window adds 2 MiB of headroom above the 512 KiB high watermark. */
+    openPair("waterwall", "tunnel", 2 * 1024 * 1024);
+    for (unsigned i = 0; i < 5; ++i)
+        TEST_REQUIRE(TEST_FAILURE_EXIT,
+                     rtmpSessionQueueCarrier(pair.peers[kServer], upload, 512 * 1024),
+                     "receive byte budget refused too early");
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 ! rtmpSessionQueueCarrier(pair.peers[kServer], &byte, 1),
+                 "receive exceeded high watermark plus window");
+    closePair();
+
+    openPair("waterwall", "tunnel", 256 * 1024);
     TEST_REQUIRE(TEST_FAILURE_EXIT,
                  rtmpSessionQueuePlain(pair.peers[kClient], upload, sizeof(upload)),
                  "transmit byte budget refused too early");
@@ -441,6 +477,7 @@ int main(void)
     TEST_RUN_CASE(testStartup);
     TEST_RUN_CASE(testEarlyBandwidth);
     TEST_RUN_CASE(testDuplexCredit);
+    TEST_RUN_CASE(testLargeWindowBacklog);
     TEST_RUN_CASE(testDecodedEntryLimit);
     TEST_RUN_CASE(testProfileMismatch);
     TEST_RUN_CASE(testSessionAdmission);

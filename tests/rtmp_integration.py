@@ -43,7 +43,13 @@ def write_inputs(root, mode):
     tls = mode == "tls_bidirectional_tcp_loopback"
     udp = mode == "udp_over_tcp_roundtrip"
     scheme = "rtmps" if tls else "rtmp"
+    client = {"tc-url": f"{scheme}://{HOST}:{WIRE_PORT}/waterwall"}
     server = {"payload-block-size": 65536}
+    if tls:
+        # Exercise multiple credit stalls in both directions. The server's
+        # maximum block needs an ACK partway through the client's window.
+        client["peer-bandwidth-window"] = 65536
+        server["peer-bandwidth-window"] = 262144
     if mode == "negotiation_timeout":
         server["handshake-timeout-ms"] = 1000
 
@@ -67,8 +73,7 @@ def write_inputs(root, mode):
     nodes = [
         node("application", "UdpListener" if udp else "TcpListener",
              {"address": HOST, "port": APP_PORT} if udp else tcp(APP_PORT), app_next),
-        node("rtmp-client", "RtmpClient", {"tc-url": f"{scheme}://{HOST}:{WIRE_PORT}/waterwall"},
-             "tls-client" if tls else "carrier-out"),
+        node("rtmp-client", "RtmpClient", client, "tls-client" if tls else "carrier-out"),
         node("carrier-out", "TcpConnector", {**tcp(WIRE_PORT), "fastopen": False}),
         node("carrier-in", "TcpListener", tcp(WIRE_PORT), "tls-server" if tls else "rtmp-server"),
         node("rtmp-server", "RtmpServer", server, server_next),

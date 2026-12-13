@@ -11,6 +11,8 @@ enum
     kPeerCount,
     kHandshakeSize = 1536,
     kAckThreshold  = kRtmpInitialAckWindow / 2,
+    kClientWindow  = 64 * 1024,
+    kServerWindow  = 4 * 1024 * 1024,
 };
 
 typedef struct
@@ -21,6 +23,7 @@ typedef struct
     size_t            received;
     size_t            data_messages;
     uint32_t          stream_id;
+    uint32_t          send_window;
     ww_rtmp_output_e  output_kind;
     bool              publish;
     bool              ready;
@@ -62,7 +65,11 @@ static int captureData(void *context, const void *body, size_t size, uint32_t ti
 static int captureEvent(void *context, ww_rtmp_event_e event, uint32_t value, uint8_t detail)
 {
     engine_peer_t *peer = context;
-    (void) detail;
+    if (event == kRtmpEventBandwidth)
+    {
+        TEST_EQUAL_UINT(TEST_FAILURE_EXIT, detail, 0, "peer bandwidth must be a hard limit");
+        peer->send_window = value;
+    }
     if (event == kRtmpEventPublish)
         peer->publish = true;
     if (event == kRtmpEventReady)
@@ -85,9 +92,10 @@ static const ww_rtmp_engine_callbacks_t callbacks = {
 
 static void openPair(engine_peer_t peers[kPeerCount])
 {
-    peers[kClient].engine =
-        wwRtmpEngineCreate(false, "waterwall", "tunnel", "rtmp://localhost/waterwall", &callbacks, &peers[kClient]);
-    peers[kServer].engine = wwRtmpEngineCreate(true, "waterwall", "tunnel", NULL, &callbacks, &peers[kServer]);
+    peers[kClient].engine = wwRtmpEngineCreate(
+        false, "waterwall", "tunnel", "rtmp://localhost/waterwall", kClientWindow, &callbacks, &peers[kClient]);
+    peers[kServer].engine =
+        wwRtmpEngineCreate(true, "waterwall", "tunnel", NULL, kServerWindow, &callbacks, &peers[kServer]);
     TEST_REQUIRE(TEST_FAILURE_EXIT, peers[kClient].engine && peers[kServer].engine, "create RTMP engines");
     TEST_REQUIRE(TEST_FAILURE_EXIT, wwRtmpEngineStart(peers[kClient].engine) == 0, "start client engine");
 
@@ -112,6 +120,8 @@ static void openPair(engine_peer_t peers[kPeerCount])
                  peers[kClient].ready && peers[kServer].ready && peers[kClient].wire_length == 0 &&
                      peers[kServer].wire_length == 0,
                  "settle RTMP setup");
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, peers[kClient].send_window, kServerWindow, "server limits client output");
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, peers[kServer].send_window, kClientWindow, "client limits server output");
 }
 
 static void closePair(engine_peer_t peers[kPeerCount])
@@ -126,7 +136,7 @@ static void handshakeServer(engine_peer_t *server)
     for (size_t i = 9; i < sizeof(request); ++i)
         request[i] = (uint8_t) i;
 
-    server->engine = wwRtmpEngineCreate(true, "waterwall", "tunnel", NULL, &callbacks, server);
+    server->engine = wwRtmpEngineCreate(true, "waterwall", "tunnel", NULL, kServerWindow, &callbacks, server);
     TEST_REQUIRE(TEST_FAILURE_EXIT, server->engine != NULL, "create server engine");
     TEST_EQUAL_INT(TEST_FAILURE_EXIT, wwRtmpEngineInput(server->engine, request, sizeof(request)), 0, "receive C0/C1");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, server->wire_length, 1 + 2 * kHandshakeSize, "S0/S1/S2 size");

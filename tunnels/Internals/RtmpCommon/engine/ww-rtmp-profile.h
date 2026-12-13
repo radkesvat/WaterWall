@@ -30,7 +30,8 @@ struct ww_rtmp_engine
     uint64_t                   received_bytes;
     uint64_t                   acknowledged_bytes;
     uint32_t                   receive_interval;
-    uint32_t                   advertised_window;
+    uint32_t                   advertised_ack_window;
+    uint32_t                   peer_bandwidth_window;
     uint32_t                   stream_id;
     ww_rtmp_phase_e            phase;
     bool                       is_server;

@@ -416,8 +416,12 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     *ls = (rtmp_lstate_t) {.line = l, .tunnel = t, .loop = getWorkerLoop(lineGetWID(l)), .started_us = getHRTimeUs()};
-    ls->session = rtmpSessionCreate(
-        ts->role == kRtmpServerRole, settings->app, settings->stream, settings->tc_url, settings->block_size);
+    ls->session = rtmpSessionCreate(ts->role == kRtmpServerRole,
+                                    settings->app,
+                                    settings->stream,
+                                    settings->tc_url,
+                                    settings->block_size,
+                                    settings->peer_bandwidth_window);
     if (ls->session == NULL || ! rtmpSetDeadline(ls, kRtmpSetupDeadline, settings->setup_timeout_ms))
     {
         rtmpFail(t, l, "could not initialize the RTMP session");

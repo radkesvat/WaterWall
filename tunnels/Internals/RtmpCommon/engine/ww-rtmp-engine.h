@@ -17,7 +17,7 @@ enum
     kRtmpMaxHandshakeOutput   = 3073,
     kRtmpMaxReassemblyBytes   = 3 * kRtmpMaxMessageSize,
     kRtmpInitialAckWindow     = 32768,
-    kRtmpInitialPeerBandwidth = 262144,
+    kRtmpInitialPeerBandwidth = 262144, /* Send credit until the peer advertises a limit. */
     kRtmpDataChunkStream      = 6,
 };
 
@@ -50,8 +50,10 @@ typedef struct
     int (*received)(void *context, size_t bytes);
 } ww_rtmp_engine_callbacks_t;
 
+/* peer_bandwidth_window limits the peer's outstanding bytes on its way to us. */
 ww_rtmp_engine_t *wwRtmpEngineCreate(bool server, const char *app, const char *stream, const char *tc_url,
-                                     const ww_rtmp_engine_callbacks_t *callbacks, void *context);
+                                     uint32_t peer_bandwidth_window, const ww_rtmp_engine_callbacks_t *callbacks,
+                                     void *context);
 void              wwRtmpEngineDestroy(ww_rtmp_engine_t *engine);
 
 /* Start is only used on the client. Accept is only used after a server Publish event. */

@@ -2,7 +2,7 @@
 
 #include "RtmpServer/interface.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
-#include "rtmp_session.h"
+#include "rtmp_tunnel.h"
 
 static uint64_t now_us = UINT64_C(1000123000);
 
@@ -128,6 +128,17 @@ static void testNumericSettings(void)
         const char *json;
         bool        valid;
     } cases[] = {
+        {"{\"peer-bandwidth-window\":65536,\"payload-block-size\":1,"
+         "\"handshake-timeout-ms\":1,\"send-stall-timeout-ms\":1}",
+         true},
+        {"{\"peer-bandwidth-window\":4194304,\"payload-block-size\":65536,"
+         "\"handshake-timeout-ms\":2147483647,\"send-stall-timeout-ms\":2147483647}",
+         true},
+        {"{\"peer-bandwidth-window\":65535}", false},
+        {"{\"peer-bandwidth-window\":4194305}", false},
+        {"{\"peer-bandwidth-window\":65536.0}", false},
+        {"{\"peer-bandwidth-window\":1e6}", false},
+        {"{\"peer-bandwidth-window\":\"262144\"}", false},
         {"{\"payload-block-size\":16384.0}", false},
         {"{\"payload-block-size\":65537}", false},
         {"{\"handshake-timeout-ms\":0}", false},
@@ -140,6 +151,25 @@ static void testNumericSettings(void)
         twfRequire(node.node_settings_json != NULL, cases[i].json);
         checkSettings(&node, cases[i].valid, cases[i].json);
     }
+    memoryFree(node.type);
+}
+
+static void testPeerWindowDefaults(void)
+{
+    const uint32_t  saved_profile = RAM_PROFILE;
+    node_t          node          = nodeRtmpServerGet();
+    rtmp_settings_t settings      = {0};
+    GSTATE.ram_profile            = kRamProfileS2Memory;
+    twfRequire(rtmpReadCommonSettings(&node, &settings) && settings.peer_bandwidth_window == 1024 * 1024,
+               "small profile did not select a 1 MiB window");
+    GSTATE.ram_profile = kRamProfileM1Memory;
+    twfRequire(rtmpReadCommonSettings(&node, &settings) && settings.peer_bandwidth_window == 2 * 1024 * 1024,
+               "normal profile did not select a 2 MiB window");
+    node.node_settings_json = cJSON_Parse("{\"peer-bandwidth-window\":262144}");
+    twfRequire(rtmpReadCommonSettings(&node, &settings) && settings.peer_bandwidth_window == 256 * 1024,
+               "explicit window did not override the profile");
+    GSTATE.ram_profile = saved_profile;
+    cJSON_Delete(node.node_settings_json);
     memoryFree(node.type);
 }
 
@@ -284,7 +314,7 @@ static void startClient(rtmp_peer_fixture_t *fixture, node_t *metadata)
 {
     est_fixture_t *f = &fixture->flow;
     setupFixture(f, metadata, false);
-    fixture->peer            = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 1024);
+    fixture->peer            = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 1024, 256 * 1024);
     fixture->carrier_writes  = 0;
     fixture->in_backend_init = false;
     twfRequire(fixture->peer != NULL, "could not create server peer");
@@ -456,7 +486,7 @@ static void initServer(rtmp_peer_fixture_t *startup, node_t *metadata, est_injec
 {
     est_fixture_t *f = &startup->flow;
     setupFixture(f, metadata, true);
-    startup->peer            = rtmpSessionCreate(false, "waterwall", "tunnel", "rtmp://localhost/waterwall", 1024);
+    startup->peer = rtmpSessionCreate(false, "waterwall", "tunnel", "rtmp://localhost/waterwall", 1024, 256 * 1024);
     startup->carrier_writes  = 0;
     startup->in_backend_init = false;
     twfRequire(startup->peer != NULL && rtmpSessionStart(startup->peer), "could not start the RTMP peer");
@@ -1119,6 +1149,7 @@ int main(void)
 {
     TEST_RUN_CASE(testClientUrls);
     TEST_RUN_CASE(testNumericSettings);
+    TEST_RUN_CASE(testPeerWindowDefaults);
     TEST_RUN_CASE(testClientStartupPressure);
     TEST_RUN_CASE(testClientBatchesDefaultBlock);
     TEST_RUN_CASE(testReplenishingProducerYields);

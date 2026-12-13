@@ -18,19 +18,22 @@ static bool textFits(const char *value, size_t limit)
 }
 
 ww_rtmp_engine_t *wwRtmpEngineCreate(bool server, const char *app, const char *stream, const char *tc_url,
-                                     const ww_rtmp_engine_callbacks_t *callbacks, void *context)
+                                     uint32_t peer_bandwidth_window, const ww_rtmp_engine_callbacks_t *callbacks,
+                                     void *context)
 {
     assert(callbacks && callbacks->send && callbacks->data && callbacks->event);
+    assert(peer_bandwidth_window != 0);
     if (! textFits(app, kRtmpMaxAppLength) || ! textFits(stream, kRtmpMaxStreamLength) ||
         (! server && ! textFits(tc_url, kRtmpMaxUrlLength)))
         return NULL;
 
-    ww_rtmp_engine_t *engine = memoryAllocateZero(sizeof(*engine));
-    engine->callbacks        = *callbacks;
-    engine->context          = context;
-    engine->phase            = kRtmpAwaitConnect;
-    engine->is_server        = server;
-    engine->started          = server;
+    ww_rtmp_engine_t *engine      = memoryAllocateZero(sizeof(*engine));
+    engine->callbacks             = *callbacks;
+    engine->context               = context;
+    engine->phase                 = kRtmpAwaitConnect;
+    engine->is_server             = server;
+    engine->started               = server;
+    engine->peer_bandwidth_window = peer_bandwidth_window;
     memcpy(engine->app, app, strlen(app) + 1);
     memcpy(engine->stream, stream, strlen(stream) + 1);
 
@@ -132,27 +135,28 @@ static int sendControl(struct rtmp_t *rtmp, const uint8_t *chunk, size_t size, w
 int wwRtmpEngineAdvertiseWindow(ww_rtmp_engine_t *engine, uint32_t window)
 {
     assert(engine->started && window);
-    if (engine->advertised_window == window)
+    if (engine->advertised_ack_window == window)
         return 0;
     uint8_t          chunk[32];
     int              size   = rtmp_window_acknowledgement_size(chunk, sizeof(chunk), window);
     ww_rtmp_output_e kind   = engine->phase == kRtmpActive ? kRtmpOutputUrgent : kRtmpOutputOrdered;
     int              result = sendControl(engine->protocol, chunk, (size_t) size, kind);
     if (result == 0)
-        engine->advertised_window = window;
+        engine->advertised_ack_window = window;
     return result;
 }
 
 int ww_rtmp_profile_advertise(struct rtmp_t *rtmp)
 {
-    if (rtmp->profile->advertised_window == 0)
+    if (rtmp->profile->advertised_ack_window == 0)
     {
         int result = wwRtmpEngineAdvertiseWindow(rtmp->profile, kRtmpInitialAckWindow);
         if (result)
             return result;
     }
     uint8_t chunk[32];
-    int     size = rtmp_set_peer_bandwidth(chunk, sizeof(chunk), kRtmpInitialPeerBandwidth, RTMP_BANDWIDTH_LIMIT_HARD);
+    int     size =
+        rtmp_set_peer_bandwidth(chunk, sizeof(chunk), rtmp->profile->peer_bandwidth_window, RTMP_BANDWIDTH_LIMIT_HARD);
     return sendControl(rtmp, chunk, (size_t) size, kRtmpOutputOrdered);
 }
 

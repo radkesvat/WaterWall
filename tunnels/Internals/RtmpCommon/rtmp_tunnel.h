@@ -24,6 +24,7 @@ typedef struct
     char     stream[RTMP_SESSION_STREAM_MAX + 1];
     char     tc_url[RTMP_SESSION_URL_MAX + 1];
     uint32_t block_size;
+    uint32_t peer_bandwidth_window;
     uint32_t setup_timeout_ms;
     uint32_t send_timeout_ms;
 } rtmp_settings_t;
