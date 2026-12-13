@@ -1,0 +1,39 @@
+{
+  "name": "fec-roundtrip",
+  "nodes": [
+    {
+      "name": "app-in",
+      "type": "UdpListener",
+      "settings": {"address": "127.0.0.1", "port": 26820},
+      "next": "fec-client"
+    },
+    {
+      "name": "fec-client",
+      "type": "FecClient",
+      "settings": {"data-shards": 4, "parity-shards": 2, "flush-interval-ms": 500},
+      "next": "wire-out"
+    },
+    {
+      "name": "wire-out",
+      "type": "UdpConnector",
+      "settings": {"address": "127.0.0.1", "port": 26821}
+    },
+    {
+      "name": "wire-in",
+      "type": "UdpListener",
+      "settings": {"address": "127.0.0.1", "port": 26822},
+      "next": "fec-server"
+    },
+    {
+      "name": "fec-server",
+      "type": "FecServer",
+      "settings": {"data-shards": 4, "parity-shards": 2, "flush-interval-ms": 500},
+      "next": "service-out"
+    },
+    {
+      "name": "service-out",
+      "type": "UdpConnector",
+      "settings": {"address": "127.0.0.1", "port": 26823}
+    }
+  ]
+}

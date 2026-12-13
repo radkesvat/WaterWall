@@ -1,0 +1,38 @@
+{
+  "name": "fec-kcp-roundtrip",
+  "nodes": [
+    {
+      "name": "tester-client",
+      "type": "TesterClient",
+      "next": "kcp-client"
+    },
+    {
+      "name": "kcp-client",
+      "type": "KcpClient",
+      "settings": {"fec": false, "send-mtu": 1468},
+      "next": "fec-client"
+    },
+    {
+      "name": "fec-client",
+      "type": "FecClient",
+      "settings": {"send-mtu": 1500},
+      "next": "fec-server"
+    },
+    {
+      "name": "fec-server",
+      "type": "FecServer",
+      "settings": {"send-mtu": 1500},
+      "next": "kcp-server"
+    },
+    {
+      "name": "kcp-server",
+      "type": "KcpServer",
+      "settings": {"fec": false, "send-mtu": 1468},
+      "next": "tester-server"
+    },
+    {
+      "name": "tester-server",
+      "type": "TesterServer"
+    }
+  ]
+}

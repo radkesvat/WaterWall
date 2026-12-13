@@ -240,6 +240,14 @@ static IMPORTED_TUNNEL_REGISTRATION_BOUNDARY void registerImportedTunnel(node_t 
 #include "UdpOverTcpServer/interface.h"
 #endif
 
+#ifdef INCLUDE_FEC_CLIENT
+#include "FecClient/interface.h"
+#endif
+
+#ifdef INCLUDE_FEC_SERVER
+#include "FecServer/interface.h"
+#endif
+
 #ifdef INCLUDE_KCP_CLIENT
 #include "KcpClient/interface.h"
 #endif
@@ -665,6 +673,14 @@ ww_startup_result_t loadImportedTunnelsIntoCore(void)
 
 #ifdef INCLUDE_UDP_OVER_TCP_SERVER
     USING(UdpOverTcpServer);
+#endif
+
+#ifdef INCLUDE_FEC_CLIENT
+    USING(FecClient);
+#endif
+
+#ifdef INCLUDE_FEC_SERVER
+    USING(FecServer);
 #endif
 
 #ifdef INCLUDE_KCP_CLIENT

@@ -92,7 +92,7 @@ add_subdirectory(benchmarks)
 # Each fragment owns a family of cases. Keep registration explicit and put
 # the public lane targets here so their dependencies are visible together.
 foreach(family IN ITEMS
-    support core api devices dns enet gns halfduplex http-framing http-proxy
+    support core api devices dns enet fec gns halfduplex http-framing http-proxy
     kcp mux packet-bridges ping preconnect quic reverse routing rtmp socks
     stream-codecs tls-reality trojan-vless vmess wireguard-packets
     connection-stripe speed)

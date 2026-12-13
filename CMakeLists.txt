@@ -241,6 +241,8 @@ option(INCLUDE_TCPCONNECTOR             "link TcpConnector staticly to the core"
 option(INCLUDE_UDP_CONNECTOR            "link UdpConnector staticly to the core"                                    TRUE)
 option(INCLUDE_UDP_OVER_TCP_CLIENT      "link UdpOverTcpClient staticly to the core"                                TRUE)
 option(INCLUDE_UDP_OVER_TCP_SERVER      "link UdpOverTcpServer staticly to the core"                                TRUE)
+option(INCLUDE_FEC_CLIENT               "link FecClient statically to the core"                                     TRUE)
+option(INCLUDE_FEC_SERVER               "link FecServer statically to the core"                                     TRUE)
 option(INCLUDE_KCP_CLIENT               "link KcpClient staticly to the core"                                       TRUE)
 option(INCLUDE_KCP_SERVER               "link KcpServer staticly to the core"                                       TRUE)
 option(INCLUDE_ENET_CLIENT              "link EnetClient statically to the core"                                    TRUE)
@@ -989,9 +991,25 @@ if(INCLUDE_UDP_OVER_TCP_SERVER)
   target_link_libraries(${WATERWALL_APPLICATION_TARGET} UdpOverTcpServer)
 endif()
 
+# Standalone datagram FEC and KCP share the Reed-Solomon codec.
+if(INCLUDE_FEC_CLIENT OR INCLUDE_FEC_SERVER OR INCLUDE_KCP_CLIENT OR INCLUDE_KCP_SERVER)
+  add_subdirectory(tunnels/Internals/FecCommon)
+endif()
+
+if(INCLUDE_FEC_CLIENT)
+  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_FEC_CLIENT=1)
+  add_subdirectory(tunnels/FecClient)
+  target_link_libraries(${WATERWALL_APPLICATION_TARGET} FecClient)
+endif()
+
+if(INCLUDE_FEC_SERVER)
+  target_compile_definitions(${WATERWALL_APPLICATION_TARGET} PUBLIC INCLUDE_FEC_SERVER=1)
+  add_subdirectory(tunnels/FecServer)
+  target_link_libraries(${WATERWALL_APPLICATION_TARGET} FecServer)
+endif()
+
 #kcp client
 if(INCLUDE_KCP_CLIENT OR INCLUDE_KCP_SERVER)
-  add_subdirectory(tunnels/Internals/FecCommon/reedsolomon)
   add_subdirectory(tunnels/Internals/KcpCommon)
 endif()
 

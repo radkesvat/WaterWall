@@ -1,0 +1,213 @@
+# FecClient
+
+## Overview
+
+`FecClient` adds forward error correction (FEC) to a UDP path. It sends each
+application datagram immediately and sends extra Reed–Solomon repair packets
+to [FecServer](../FecServer/description.md). On the return path it removes the FEC framing
+and recovers missing replies when enough packets arrive.
+
+Use this pair when an application can use a late datagram but cannot wait for
+a retransmission. Both neighbors must preserve datagram boundaries.
+
+## Typical placement
+
+```text
+Application host    UdpListener -> FecClient -> UdpConnector
+Gateway             UdpListener -> FecServer -> UdpConnector
+```
+
+Only the path between the two FEC nodes carries repair packets.
+`FecClient` encodes application requests and decodes replies. There is no FEC handshake.
+FEC adds no encryption or peer authentication.
+
+## Practical example
+
+### Relay a local UDP application
+
+Save this as `fec-client.json` on the application host and add it to the
+`configs` array in `core.json`. Replace `198.51.100.10` with the gateway's
+address. The [matching server](../FecServer/description.md#practical-example) listens on
+UDP port `19000` and forwards the original datagrams to a service on its
+own `127.0.0.1:20000`.
+
+```json
+{
+  "name": "fec-client",
+  "nodes": [
+    {
+      "name": "app-in",
+      "type": "UdpListener",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 18080
+      },
+      "next": "fec-client"
+    },
+    {
+      "name": "fec-client",
+      "type": "FecClient",
+      "settings": {
+        "data-shards": 10,
+        "parity-shards": 2,
+        "flush-interval-ms": 20,
+        "receive-timeout-ms": 1000,
+        "send-mtu": 1500
+      },
+      "next": "to-gateway"
+    },
+    {
+      "name": "to-gateway",
+      "type": "UdpConnector",
+      "settings": {
+        "address": "198.51.100.10",
+        "port": 19000
+      }
+    }
+  ]
+}
+```
+
+1. Start the UDP service and the gateway, then start the client.
+2. Point the application at UDP `127.0.0.1:18080` on the client host.
+3. For a round-trip check, use a UDP echo service at the gateway's destination.
+   Send a short message and check that the application gets one identical reply.
+   For a single-host test, use `127.0.0.1` as the client's gateway address too.
+
+## Configuration
+
+Set `type` to `"FecClient"`, give the node a unique `name` and set `next` to a
+datagram-capable neighbor. Omit `settings` to use the defaults, or supply a
+JSON object with any of the following fields. Use plain JSON integers.
+Values such as `10.0`, `1e1` and `"10"` fail integer validation.
+
+| Setting | Default | Valid values | Purpose |
+| --- | --- | --- | --- |
+| `data-shards` | `10` | `1..254` | Maximum original datagrams in one block. |
+| `parity-shards` | `2` | `1..254` | Repair datagrams for a full block. The two shard counts must add up to at most `255`. |
+| `flush-interval-ms` | `20` | `1..2147483647` | Time in milliseconds from the first datagram until the sender generates parity for a partial block of requests. |
+| `receive-timeout-ms` | `1000` | `1..2147483647` | Time available to recover an incomplete block of incoming replies, in milliseconds. |
+| `send-mtu` | Core `misc.mtu` (normally `1500`) | `60..65535` | Outgoing IPv4 packet budget in bytes, including UDP and FEC framing. |
+
+**Match both shard counts on the two peers.** A receiver drops packets with
+different counts. Each peer chooses its own timers and outgoing MTU. Keep
+the receive timeout longer than the other peer's flush interval, allowing
+extra time for network jitter and reordering.
+
+## How recovery works
+
+A shard is one data or repair packet. For example, with `data-shards` set
+to `4` and `parity-shards` set to `2`, a full block contains six packets.
+
+1. The sender forwards A, B, C and D as they arrive, then emits two repair packets.
+2. If B and D go missing, the receiver delivers A and C immediately.
+3. With A, C and both repair packets, it reconstructs B and D. If the original
+   B arrives later, the receiver suppresses the duplicate.
+
+Delivery can be out of order. When too few shards arrive, the pair has no
+retransmission mechanism. It still delivers the originals it receives.
+
+### Short bursts and bandwidth
+
+The first datagram starts a timer. Later datagrams do not extend the
+deadline. If the block fills first, parity goes out immediately. Otherwise
+the sender rounds `actual data count × parity-shards / data-shards` up to
+the next whole packet.
+
+| Datagrams in a block with the default 10+2 settings | Repair packets |
+| ---: | ---: |
+| 1 | 1 |
+| 3 | 1 |
+| 6 | 2 |
+| 10 | 2 |
+
+A full block of equal-sized packets adds about 20% in parity plus framing.
+An isolated packet costs a second packet when the timer fires. Repair packets
+are sized for the largest datagram in the block, so mixed sizes can cost more.
+
+If replies work but requests often arrive too late, shorten the client's
+`flush-interval-ms` or reduce `data-shards` on **both** peers. Change the
+server's flush interval to tune recovery of lost replies.
+
+### Packet size and KCP
+
+Allow 20 bytes for IPv4, 8 for UDP and 32 for standalone FEC. With
+`send-mtu` set to `1500`, the maximum original datagram is **1440 bytes**.
+Empty datagrams are supported. Oversized datagrams are dropped without
+splitting. For a 1500-byte IPv6 path, set `send-mtu` to `1480` to leave space
+for the larger IP header. Account for other encapsulation separately.
+
+To protect KCP externally, place FEC on its datagram side.
+
+```text
+TcpListener -> KcpClient -> FecClient -> UdpConnector
+UdpListener -> FecServer -> KcpServer -> TcpConnector
+```
+
+Set `"fec": false` on both [KcpClient](../KcpClient/description.md) and
+[KcpServer](../KcpServer/description.md). For an IPv4 FEC budget of `1500`, set
+`"send-mtu": 1468` on **both KCP nodes** to reserve the extra 32 bytes.
+KCP's built-in FEC uses a different wire format. A standalone FEC node
+requires its standalone peer.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| No replies | Check that the application sends to `18080` and the connector targets the gateway's FEC port `19000`. Check the service separately. |
+| A small request works but a large one disappears | Check the original datagram size against the client's outgoing budget. Check the server's budget for large replies. |
+| Recovery is intermittent | Keep all shards on one path. For weighted destinations, use `"balance-mode": "connection"` in [UdpConnector](../UdpConnector/description.md). |
+| Loss grows after enabling FEC | Check that the link has room for the repair traffic. Reduce parity or the application rate if the link is saturated. |
+
+## Line state and limits
+
+The node borrows each UDP line and keeps separate send and receive state.
+Use **one peer per line**. A new sender ID clears unfinished blocks from the
+previous sender. The receiver ignores packets from the last eight retired IDs.
+
+After receiving a request, `FecServer` includes the client ID in its replies.
+If the client restarts, it discards late packets addressed to its old ID.
+When the server accepts the new client ID, it discards queued output and
+pending repair data from the previous client. If a service sends first, the
+server has no client ID yet. Those early packets have ordinary best-effort
+UDP delivery without this restart protection.
+
+If the UDP line survives a client restart, a delayed service reply to an
+old request can reach `FecServer` after it has accepted the new client ID.
+The server then sends that reply with the **new** ID. If this matters to
+your application, match replies to requests using IDs unique across restarts.
+
+The receiver tracks duplicates across 64 recent blocks. It retains the
+actual data for fewer blocks, depending on `misc.ram-profile` in `core.json`.
+The limits below apply per line.
+
+| RAM profile | Incomplete receive blocks | Retained shard data | Queued output bytes | Output buffer allocation charge |
+| --- | ---: | ---: | ---: | ---: |
+| `minimal`, `ultralow` or `0..2` | 4 | 2 MiB | 2 MiB | 8 MiB |
+| `client`, `client-larger`, `server` or `3..6` | 8 | 8 MiB | 8 MiB | 32 MiB |
+
+The sender keeps up to one partial block per line in addition to these
+limits. Temporary memory for encoding and recovery grows with the shard
+count and the largest datagram in the block.
+
+A block can expire or be evicted under memory pressure. Repair stops for
+that block. Within the 64-block window, a late original can still be
+delivered once if its data was never delivered or reconstructed. The output
+queue accounts for both packet bytes and the storage backing the buffers.
+Recovery is best effort when resources run short.
+
+Finishing the line discards pending partial blocks and cancels outstanding
+timers. The node disables splice for the chain because it needs the datagram
+bytes to compute and apply parity.
+
+## Node metadata
+
+| Property | Value |
+| --- | --- |
+| Node flags | `kNodeFlagBlocksSplice` |
+| `can_have_prev` | `true` |
+| `can_have_next` | `true` |
+| `layer_group` | `kNodeLayer4` |
+| `layer_group_prev_node` | `kNodeLayer4Datagram` |
+| `layer_group_next_node` | `kNodeLayer4Datagram` |
+| `required_padding_left` | `0` bytes |
