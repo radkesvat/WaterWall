@@ -1,4 +1,4 @@
-#include <steam/steamnetworkingtypes.h>
+#include <steam/steamnetworkingsockets.h>
 
 namespace SteamNetworkingSocketsLib
 {
@@ -6,10 +6,15 @@ namespace SteamNetworkingSocketsLib
 void ReallySpewTypeFmt(int type, const char *format, ...);
 } // namespace SteamNetworkingSocketsLib
 
-extern "C" void gnsTestEmitNativeDiagnostics(void)
+static void emitNativeDiagnostics()
 {
     SteamNetworkingSocketsLib::ReallySpewTypeFmt(k_ESteamNetworkingSocketsDebugOutputType_Warning,
                                                  "native GNS fixture warning");
     SteamNetworkingSocketsLib::ReallySpewTypeFmt(k_ESteamNetworkingSocketsDebugOutputType_Error,
                                                  "native GNS fixture error");
+}
+
+extern "C" void gnsTestEnableStartupDiagnostics(bool enabled)
+{
+    SteamNetworkingSockets_SetServiceThreadInitCallback(enabled ? emitNativeDiagnostics : nullptr);
 }

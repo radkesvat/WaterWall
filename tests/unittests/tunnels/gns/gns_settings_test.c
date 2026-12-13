@@ -163,7 +163,7 @@ static void testPacketWindow(void)
     TEST_EQUAL_UINT(TEST_FAILURE_EXIT, settings.send_hard_limit, 1048576, "a limit inside the window was changed");
 }
 
-void gnsTestEmitNativeDiagnostics(void);
+void gnsTestEnableStartupDiagnostics(bool enabled);
 
 static int native_warning_level;
 static int native_error_level;
@@ -190,13 +190,20 @@ static void testNativeDiagnostics(void)
     const logger_handler saved  = loggerGetHandle(logger);
     loggerSetHandler(logger, captureNativeDiagnostics);
     loggerSetLevel(logger, LOG_LEVEL_WARN);
-    gnsRequire(gnsRuntimeAcquire("GnsTest"), "GameNetworkingSockets did not start");
-    gnsTestEmitNativeDiagnostics();
-    gnsRuntimeRelease();
+    /* The service thread emits both diagnostics at startup. The final release joins it before we read the results. */
+    gnsTestEnableStartupDiagnostics(true);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        native_warning_level = 0;
+        native_error_level   = 0;
+        gnsRequire(gnsRuntimeAcquire("GnsTest"), "GameNetworkingSockets did not start");
+        gnsRuntimeRelease();
+        gnsRequire(native_warning_level == LOG_LEVEL_WARN, "a native startup warning was missing or misclassified");
+        gnsRequire(native_error_level == LOG_LEVEL_ERROR, "a native startup error was missing or misclassified");
+    }
+    gnsTestEnableStartupDiagnostics(false);
     loggerSetLevel(logger, LOG_LEVEL_SILENT);
     loggerSetHandler(logger, saved);
-    gnsRequire(native_warning_level == LOG_LEVEL_WARN, "a native warning was missing at the warning log level");
-    gnsRequire(native_error_level == LOG_LEVEL_ERROR, "a native error was missing or had the wrong log level");
 }
 
 int main(void)

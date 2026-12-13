@@ -271,12 +271,12 @@ template <typename predicate_t> void waitFor(predicate_t done, int line)
 
 void startLibrary()
 {
+    SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning, onLibraryOutput);
     SteamNetworkingErrMsg error;
     if (! GameNetworkingSockets_Init(nullptr, error))
     {
         failAt(error, __LINE__);
     }
-    SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning, onLibraryOutput);
     g_status.accepted.store(k_HSteamNetConnection_Invalid);
     g_status.connected.store(0);
     g_status.closed_by_peer.store(0);

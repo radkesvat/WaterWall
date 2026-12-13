@@ -101,6 +101,11 @@ bool gnsEngineAcquire(gns_engine_log_fn log, gns_engine_admit_fn admit, char *er
     {
         g_log   = log;
         g_admit = admit;
+        /* Init starts the service thread, which immediately reads these settings without our lock.
+         * The pinned library exposes its utilities before Init. */
+        SteamNetworkingSockets_SetLockWaitWarningThreshold(kLockWaitWarningUsec);
+        SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning,
+                                                       onLibraryOutput);
         SteamNetworkingErrMsg message;
         if (! GameNetworkingSockets_Init(nullptr, message))
         {
@@ -108,13 +113,11 @@ bool gnsEngineAcquire(gns_engine_log_fn log, gns_engine_admit_fn admit, char *er
             {
                 std::snprintf(error, error_capacity, "%s", message);
             }
+            SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_None, nullptr);
             g_log   = nullptr;
             g_admit = nullptr;
             return false;
         }
-        SteamNetworkingUtils()->SetDebugOutputFunction(k_ESteamNetworkingSocketsDebugOutputType_Warning,
-                                                       onLibraryOutput);
-        SteamNetworkingSockets_SetLockWaitWarningThreshold(kLockWaitWarningUsec);
     }
     ++g_users;
     return true;
