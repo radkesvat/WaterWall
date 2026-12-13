@@ -23,7 +23,7 @@ typedef struct enet_settings_s
     uint32_t host_mtu;               /* ENet host MTU: send_mtu minus 28, capped at ENet's 4096 */
     uint32_t ping_interval_ms;       /* silence after which ENet sends a ping */
     uint32_t no_recv_timeout_ms;     /* unanswered-command deadline, checked on protocol service passes */
-    uint32_t send_buffer_limit;      /* producer hold threshold; the hard cap is twice this */
+    uint32_t send_buffer_limit;      /* pause threshold, driver refuses the next write above twice this */
     uint32_t receive_buffer_limit;   /* native receive allocation threshold; maximum packet payload is half of it */
     uint32_t carrier_queue_limit;    /* outgoing datagrams staged per session before ENet's output is dropped */
     uint32_t close_drain_timeout_ms; /* how long a graceful close may wait for the peer */

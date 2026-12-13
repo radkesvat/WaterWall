@@ -119,7 +119,13 @@ enet_driver_state_t enetDriverState(const enet_driver_t *driver);
 /* Bytes accepted by enetDriverWrite that the peer has not acknowledged yet. */
 size_t enetDriverQueuedBytes(const enet_driver_t *driver);
 
-/* True while the producer should stay paused: set above send_buffer_limit, cleared at or below half of it. */
+/* Use the same thresholds for the native driver and for a session with additional waiting writes. */
+static inline bool enetSendShouldPause(size_t bytes, uint32_t limit, bool paused)
+{
+    return bytes > (paused ? limit / 2U : limit);
+}
+
+/* The driver's own hold, based on unacknowledged bytes alone. */
 bool enetDriverSendHold(const enet_driver_t *driver);
 
 /* Milliseconds until the driver needs enetDriverService again, or ENET_DRIVER_NO_SERVICE. */

@@ -80,7 +80,7 @@ outside the range rejects startup with a message that names the setting.
 | `send-mtu` | core `misc.mtu` | IPv4 packet budget for outgoing datagrams, from `604` to `65535`. See [Sending MTU](#sending-mtu). |
 | `no-recv-timeout-ms` | `30000` | Maximum unanswered-command duration `T`, from `1` to `43200000` (12 hours). Expiration is checked on protocol service passes, independently of retry timing. A carrier without an accepted connection is finished after `T`. |
 | `ping-interval-ms` | `10000` | Silence after which ENet sends a ping, from `1`. It must be smaller than `no-recv-timeout-ms`. |
-| `send-buffer-limit` | `524288` | Accepted but unacknowledged bytes above which the next node is paused, from `4096` to `134217728`. |
+| `send-buffer-limit` | `524288` | Outstanding stream bytes above which the next node is paused, from `4096` to `134217728`. |
 | `receive-buffer-limit` | `1048576` | Admission threshold for queued ENet receive allocations, including payload and bookkeeping, from `131072` to `268435456`. The largest accepted packet payload is half of it. |
 | `carrier-queue-limit` | `256` | Datagrams that one ENet call may hand to the previous node, from `1` to `65535`. |
 | `close-drain-timeout-ms` | `30000` | How long a closing connection may wait for the peer to acknowledge the remaining bytes, from `1` to `2147483647`. |
@@ -156,13 +156,14 @@ up native compatibility.
 
 ### Flow control and memory
 
-- The next node is paused while more than `send-buffer-limit` bytes are accepted
-  but not yet acknowledged by the peer, and resumed at or below half of that. A
-  pause from the previous node also pauses the next node; either reason alone
-  keeps it paused.
-- A payload offered while more than twice `send-buffer-limit` bytes are
-  outstanding is refused, and that connection is closed. A next node that honors
-  Pause does not reach this.
+- `EnetServer` pauses the next node when outstanding stream bytes exceed
+  `send-buffer-limit`. This includes writes waiting for startup or a callback
+  to return, plus bytes already handed to ENet and awaiting acknowledgement.
+  This pause clears at half the limit or less. A pause from the previous node
+  also pauses the next node. Both reasons must clear before it resumes.
+- The ENet driver checks its own outstanding bytes before each write. If it
+  already holds more than twice `send-buffer-limit`, it refuses the write and
+  the connection closes. A single accepted write can cross that threshold.
 - When the next node pauses the upstream direction, `EnetServer` pauses the
   previous node, which stops datagram intake. That also stops acknowledgements:
   a pause longer than the liveness timeout can end the connection.

@@ -47,8 +47,9 @@ struct enet_association_s
     wid_t               wid;
     bool                carrier_established;
     bool                application_established;
-    bool                carrier_paused;
-    bool                application_paused;
+    bool                carrier_paused;     /* carrier asks the stream producer to stop */
+    bool                producer_paused;    /* combined hold last sent to the stream producer */
+    bool                application_paused; /* stream consumer asks the carrier to stop reads */
 };
 
 static void endpointLinestateDestroy(enet_endpoint_lstate_t *ls)
@@ -70,7 +71,7 @@ static bool endpointAdmissionOpen(const enet_endpoint_tstate_t *ts, wid_t wid)
     return ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[wid].quiescing;
 }
 
-/* Session callbacks. They run after the ENet call has returned. */
+/* Session callbacks always run outside the native driver. */
 
 static void associationEmit(void *user, sbuf_t *packet)
 {
@@ -94,15 +95,18 @@ static void associationPayload(void *user, sbuf_t *payload)
     lineUnref(application);
 }
 
-static void associationPressure(void *user, bool paused)
+static void associationPressure(void *user, bool send_hold)
 {
     enet_association_t *a = user;
-    /* The producer stays paused while either reason holds. The carrier's pause is already in force. */
-    assert(a->application != NULL); /* A live application admitted the writes that changed the send hold. */
-    if (a->carrier_paused)
+    assert(a->application != NULL);
+    /* A carrier can pause before the server has a service to notify. Publish the combined state
+     * before calling out, even when the first notification happens inside service Init. */
+    const bool paused = send_hold || a->carrier_paused;
+    if (a->producer_paused == paused)
     {
         return;
     }
+    a->producer_paused               = paused;
     const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
     endpointSignal(a->tunnel, a->application, paused ? ts->output->application_pause : ts->output->application_resume);
 }
@@ -131,8 +135,7 @@ static void serverPromote(enet_association_t *a)
     bool service_alive = lineIsAlive(service);
     if (service_alive && a->carrier_paused)
     {
-        /* The carrier paused before the service existed. Deliver that hold now. */
-        ts->output->application_pause(t, service);
+        associationPressure(a, enetSessionIsPressured(session));
         service_alive = lineIsAlive(service);
     }
     /* An Est first received during Init or Pause already reached this service. */
@@ -417,14 +420,11 @@ void enetEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
-    enet_association_t           *a  = ls->association;
-    const enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    /* Publish the reason first. The producer hears it only while the session's own hold is clear; neither reason
-     * releases the other. */
+    enet_association_t *a = ls->association;
     a->carrier_paused = paused;
-    if (a->application != NULL && ! enetSessionIsPressured(a->session))
+    if (a->application != NULL)
     {
-        endpointSignal(t, a->application, paused ? ts->output->application_pause : ts->output->application_resume);
+        associationPressure(a, enetSessionIsPressured(a->session));
     }
 }
 

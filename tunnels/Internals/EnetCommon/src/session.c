@@ -39,6 +39,7 @@ struct enet_session_s
 
     enet_work_queue_t   work;          /* input not yet given to the driver, oldest first */
     buffer_budget_t     budget;        /* retained input in both directions */
+    size_t              pending_bytes; /* only application bytes in work */
     enet_staged_queue_t output;        /* datagrams ENet produced during the last driver call */
     enet_staged_queue_t inbound;       /* stream bytes ENet delivered during the last driver call */
 
@@ -280,10 +281,33 @@ static bool sessionWrite(enet_session_t *s, const sbuf_t *payload, uint64_t now)
     return false;
 }
 
-/* Hands the results of the last driver call to the owner: connect, then datagrams, then stream bytes, then the
- * end of the session. Any callback can end or quiesce the session, so each step checks again. */
+static void sessionUpdatePressure(enet_session_t *s)
+{
+    const bool paused =
+        enetSendShouldPause(enetSessionQueuedBytes(s), s->config.settings.send_buffer_limit, s->pressure);
+    if (paused == s->pressure || s->closing || s->closed_pending)
+    {
+        return;
+    }
+    s->pressure = paused;
+    if (s->callbacks.pressure != NULL)
+    {
+        s->callbacks.pressure(s->user, paused);
+    }
+}
+
+/* Publish a new hold before a carrier callback can resume the producer. Release only after processing
+ * all output, since a callback may itself add writes or end the session. */
 static void sessionFlush(enet_session_t *s)
 {
+    if (! s->pressure)
+    {
+        sessionUpdatePressure(s);
+        if (s->dead || s->quiesced)
+        {
+            return;
+        }
+    }
     if (s->connected_pending)
     {
         s->connected_pending = false;
@@ -307,11 +331,9 @@ static void sessionFlush(enet_session_t *s)
                                                                      : kEnetSessionProtocolFailure);
         return;
     }
-    const bool hold = enetDriverSendHold(s->driver);
-    if (! s->closing && s->callbacks.pressure != NULL && hold != s->pressure)
+    if (s->pressure)
     {
-        s->pressure = hold;
-        s->callbacks.pressure(s->user, hold);
+        sessionUpdatePressure(s);
     }
 }
 
@@ -360,6 +382,7 @@ static void sessionDrive(enet_session_t *s)
             }
             else
             {
+                s->pending_bytes -= sbufGetLength(event.buffer);
                 taken = sessionWrite(s, event.buffer, now);
             }
             bufferpoolReuseBuffer(s->config.pool, event.buffer);
@@ -397,41 +420,50 @@ static void sessionDrive(enet_session_t *s)
 
 static void sessionSubmit(enet_session_t *s, sbuf_t *buffer, bool wire)
 {
-    enetSessionRetain(s);
     const size_t length = sbufGetLength(buffer);
     /* Ignored input does no protocol work and must leave the armed service deadline alone. */
     if (s->dead || s->quiesced || s->carrier_finishing || (! wire && s->closing) || length == 0 ||
         (wire && length > kEnetDriverHostMtuMax))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
+        return;
     }
-    else
+
+    /* Only pre-start or reentrant submissions retain a buffer while another operation completes. */
+    const bool  must_wait = ! s->started || s->driving;
+    enet_work_t event     = {.buffer = buffer, .wire = wire};
+    if (must_wait && ! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
     {
-        enet_work_t event = {.buffer = buffer, .wire = wire};
-        /* The outer drive consumes and recycles its input before flushing callbacks. Only pre-start
-         * or reentrant submissions keep their buffer while another operation completes. */
-        const bool must_wait = ! s->started || s->driving;
-        if (must_wait && ! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
-        {
-            const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
-            const buffer_budget_cost_t limits = bufferbudgetGetLimits(&s->budget);
-            LOGW("Enet%s: closing session: %s input retention admission refused "
-                 "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu)",
-                 sessionRole(s),
-                 wire ? "carrier" : "nested application",
-                 used.bytes,
-                 (size_t) sbufGetLength(buffer),
-                 limits.bytes);
-            bufferpoolReuseBuffer(s->config.pool, buffer);
-            enetSessionAbort(s, kEnetSessionCapacityFailure);
-        }
-        else
-        {
-            enet_work_queue_t_push_back(&s->work, event);
-            sessionDrive(s);
-        }
+        const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
+        const buffer_budget_cost_t limits = bufferbudgetGetLimits(&s->budget);
+        LOGW("Enet%s: closing session: %s input retention admission refused "
+             "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu)",
+             sessionRole(s),
+             wire ? "carrier" : "nested application",
+             used.bytes,
+             length,
+             limits.bytes);
+        bufferpoolReuseBuffer(s->config.pool, buffer);
+        enetSessionAbort(s, kEnetSessionCapacityFailure);
+        return;
     }
-    enetSessionRelease(s);
+
+    enet_work_queue_t_push_back(&s->work, event);
+    if (! wire)
+    {
+        s->pending_bytes += length;
+    }
+    if (! must_wait)
+    {
+        sessionDrive(s);
+    }
+    else if (! wire && ! s->pressure)
+    {
+        /* Pause a synchronous producer before it can enqueue another write. */
+        enetSessionRetain(s);
+        sessionUpdatePressure(s);
+        enetSessionRelease(s);
+    }
 }
 
 void enetSessionSend(enet_session_t *s, sbuf_t *payload)
@@ -563,7 +595,7 @@ bool enetSessionIsPressured(const enet_session_t *s)
 
 size_t enetSessionQueuedBytes(const enet_session_t *s)
 {
-    return enetDriverQueuedBytes(s->driver);
+    return s->pending_bytes + enetDriverQueuedBytes(s->driver);
 }
 
 uint64_t enetSessionDroppedDatagrams(const enet_session_t *s)

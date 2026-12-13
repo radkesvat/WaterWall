@@ -44,6 +44,7 @@ typedef struct fixture_s
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
     bool            wire_read_paused[2];
+    bool            pulse_on_wire_write[2];
     bool            finish_on_wire_write[2], finished_during_write[2];
     bool            carrier_est_during_service_init;
     bool            fallback;
@@ -209,6 +210,22 @@ static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned dire
     if (! active->finish_on_wire_write[direction])
     {
         queuePacket(direction, packet);
+        if (active->pulse_on_wire_write[direction])
+        {
+            active->pulse_on_wire_write[direction] = false;
+            if (direction == 0)
+            {
+                tunnelPrevDownStreamPause(t, line);
+                enetRequire(lineIsAlive(line), "the transport closed during Pause");
+                tunnelPrevDownStreamResume(t, line);
+            }
+            else
+            {
+                tunnelNextUpStreamPause(t, line);
+                enetRequire(lineIsAlive(line), "the carrier closed during Pause");
+                tunnelNextUpStreamResume(t, line);
+            }
+        }
         return;
     }
 
@@ -763,6 +780,95 @@ static void casePressure(void)
     teardown();
 }
 
+/* A synchronous producer checks for Pause after every 64 KiB write. With the default limit the ninth
+ * write must stop it, even when the session cannot pass the bytes to the driver until we return. */
+static void sendUntilPaused(unsigned direction)
+{
+    const size_t    write_size = 64U * 1024U;
+    const unsigned *pauses     = direction ? &active->service_pauses : &active->app_pauses;
+    for (unsigned i = 0; i < 18 && *pauses == 0; ++i)
+    {
+        sendBytes(direction, write_size);
+    }
+    TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, active->sent[direction], 9U * write_size, "unexpected send hold threshold");
+}
+
+static void appEstWithBurst(tunnel_t *t, line_t *line)
+{
+    appEst(t, line);
+    sendUntilPaused(0);
+}
+
+static void serviceInitWithBurst(tunnel_t *t, line_t *line)
+{
+    serviceInit(t, line);
+    sendUntilPaused(1);
+}
+
+static void caseStartupPressure(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, "{}");
+    fixture.source->fnEstD   = appEstWithBurst;      /* client session has not started yet */
+    fixture.service->fnInitU = serviceInitWithBurst; /* server is delivering its connect event */
+    fixture.hold_wire        = true;
+    openApp();
+    /* A carrier hold predating the service cannot suppress the first Pause inside its Init. */
+    tunnelNextUpStreamPause(fixture.wire, fixture.carrier);
+    fixture.hold_wire = false;
+    enetRequire(pumpUntil(500, serviceOpened) && pumpUntil(3000, transferDone), "startup bytes did not arrive");
+    enetRequire(fixture.service_resumes == 0, "the server lost the carrier's hold during startup");
+    tunnelNextUpStreamResume(fixture.wire, fixture.carrier);
+    enetRequire(fixture.app_pauses == 1 && fixture.service_pauses == 1 && fixture.app_resumes == 1 &&
+                    fixture.service_resumes == 1,
+                "moving waiting writes into the driver toggled pressure");
+    enetRequire(fixture.app_finishes == 0 && fixture.service_finishes == 0, "a startup burst closed the stream");
+    teardown();
+}
+
+static void serviceReplyWithBurst(tunnel_t *t, line_t *line, sbuf_t *payload)
+{
+    servicePayload(t, line, payload);
+    sendUntilPaused(1);
+}
+
+static void casePressureDuringPayload(void)
+{
+    static fixture_t fixture;
+    openPair(&fixture, "{}");
+    fixture.service->fnPayloadU = serviceReplyWithBurst;
+    /* Leave one write unacknowledged. Eight more in a nested reply should now trigger Pause. */
+    fixture.drop_wire = true;
+    sendBytes(1, 64U * 1024U);
+    fixture.drop_wire = false;
+    sendBytes(0, 1);
+    enetRequire(pumpUntil(3000, transferDone), "the nested reply did not survive retransmission");
+    enetRequire(fixture.service_pauses == 1 && fixture.service_resumes == 1,
+                "pressure ignored waiting or unacknowledged bytes");
+    teardown();
+}
+
+static void caseCarrierResumeDuringEmit(void)
+{
+    static fixture_t fixture;
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        openPair(&fixture, "{\"send-buffer-limit\":4096}");
+        fixture.hold_wire                      = true;
+        fixture.pulse_on_wire_write[direction] = true;
+        sendBytes(direction, kChunk);
+        enetRequire(! fixture.pulse_on_wire_write[direction], "the carrier did not pause and resume during output");
+        enetRequire((direction ? fixture.service_pauses : fixture.app_pauses) == 1 &&
+                        (direction ? fixture.service_resumes : fixture.app_resumes) == 0,
+                    "the carrier resumed a producer before its outstanding write was acknowledged");
+        fixture.hold_wire = false;
+        enetRequire(pumpUntil(500, transferDone), "the outstanding write did not arrive");
+        enetRequire((direction ? fixture.service_resumes : fixture.app_resumes) == 1,
+                    "the producer did not resume exactly once after acknowledgement");
+        teardown();
+    }
+}
+
 static void caseAdmissionDeadline(void)
 {
     static fixture_t fixture;
@@ -909,6 +1015,9 @@ int main(void)
         TEST_RUN_CASE(caseCarrierFinishDuringWrite);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
+        TEST_RUN_CASE(caseCarrierResumeDuringEmit);
+        TEST_RUN_CASE(caseStartupPressure);
+        TEST_RUN_CASE(casePressureDuringPayload);
         TEST_RUN_CASE(caseWorkerStop);
         TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseIgnoredInputKeepsServiceDeadline);

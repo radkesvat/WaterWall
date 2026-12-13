@@ -11,7 +11,7 @@
  * node. The driver's sinks only stage; the session hands staged datagrams and stream bytes to the node after the
  * driver call has returned, so a neighbouring tunnel can never reenter ENet.
  *
- * Calls made from inside a callback are queued and run in order by the call that is already driving the session.
+ * Input received inside a callback joins the FIFO. A waiting write can pause its producer immediately.
  * Every call for one session happens on its worker.
  */
 
@@ -57,7 +57,7 @@ enet_session_t *enetSessionCreate(const enet_session_config_t *config, const ene
                                   void *user);
 void            enetSessionRetain(enet_session_t *session);
 void            enetSessionRelease(enet_session_t *session);
-/* Start after the neighbouring Init has safely returned. Nothing is emitted before it. */
+/* Start protocol output after the neighbouring Init has safely returned. */
 void enetSessionStart(enet_session_t *session);
 /* Send takes ownership of application bytes. They are dropped after AppFinish. */
 void enetSessionSend(enet_session_t *session, sbuf_t *payload);
@@ -78,7 +78,8 @@ bool enetSessionIsAlive(const enet_session_t *session);
 bool enetSessionIsConnected(const enet_session_t *session);
 /* Local send hold; published before the pressure callback. */
 bool enetSessionIsPressured(const enet_session_t *session);
+/* Outstanding application bytes, including writes still waiting in the input FIFO. */
+size_t enetSessionQueuedBytes(const enet_session_t *session);
 /* Read-only diagnostics for focused tests. */
-size_t   enetSessionQueuedBytes(const enet_session_t *session);
 uint64_t enetSessionDroppedDatagrams(const enet_session_t *session);
 uint64_t enetSessionCloseDeadline(const enet_session_t *session);
