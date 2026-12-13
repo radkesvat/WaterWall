@@ -1,6 +1,6 @@
 if(TARGET ReverseClient AND UNIX)
   waterwall_add_native_executable(reverseclient_owner_drain_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/reverse/reverseclient_owner_drain_test.c)
-  target_compile_definitions(reverseclient_owner_drain_test PRIVATE WW_IDLE_TABLE_TEST_SEAM=1)
+  target_compile_definitions(reverseclient_owner_drain_test PRIVATE WW_IDLE_TABLE_TEST_SEAM=1 WW_EVENT_MEMORY_TEST_SEAM=1)
   target_include_directories(reverseclient_owner_drain_test PRIVATE
     ${CMAKE_SOURCE_DIR}/tunnels/ReverseClient/include
   )

@@ -4,9 +4,9 @@
 
 void reverseclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
 {
-    reverseclient_tstate_t     *ts   = tunnelGetState(t);
-    reverseclient_pair_t       *pair = ((reverseclient_lstate_t *) lineGetState(l, t))->pair;
-    reverseclient_thread_box_t *box  = &ts->threadlocal_pool[lineGetWID(l)];
+    reverseclient_tstate_t       *ts     = tunnelGetState(t);
+    reverseclient_pair_t         *pair   = ((reverseclient_lstate_t *) lineGetState(l, t))->pair;
+    reverseclient_worker_state_t *worker = &ts->workers[lineGetWID(l)];
 
     lineMarkEstablished(l);
     if (pair->phase != kReverseClientPairConnecting)
@@ -14,14 +14,14 @@ void reverseclientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    assert(box->connecting_cons_count > 0);
-    box->connecting_cons_count--;
-    box->unused_cons_count++;
+    assert(worker->connecting_count > 0);
+    worker->connecting_count--;
+    worker->unused_count++;
     pair->phase = kReverseClientPairUnused;
 
-    LOGI("ReverseClient: connected, wid: %d unused: %u active: %d",
+    LOGD("ReverseClient: connected, wid: %d unused: %u active: %u",
          lineGetWID(l),
-         box->unused_cons_count,
-         atomicLoadRelaxed(&ts->reverse_cons));
-    reverseclientInitiateConnectOnWorker(t, lineGetWID(l));
+         worker->unused_count,
+         atomicLoadU32Relaxed(&ts->active_pairs));
+    reverseclientRefill(t, lineGetWID(l));
 }

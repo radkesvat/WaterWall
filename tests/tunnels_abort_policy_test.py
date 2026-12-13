@@ -158,10 +158,10 @@ MANIFEST = [
      "runtime flow-callback invariant: packet lifecycle anchor upstream fin worker packet line"),
     ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorDownstreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: packet lifecycle anchor downstream fin worker packet line"),
-    ("tunnels/ReverseClient/common/helpers.c", "reverseclientClosePair", 1, "LOGF",
+    ("tunnels/ReverseClient/common/pair.c", "reverseclientDetachDeadline", 1, "LOGF",
      "runtime flow-callback invariant: ReverseClient pair idle-table detachment"),
-    ("tunnels/ReverseClient/downstream/payload.c", "reverseclientTunnelDownStreamPayload", 1, "LOGF",
-     "runtime flow-callback invariant: ReverseClient downstream payload remove starved table"),
+    ("tunnels/ReverseClient/common/pair.c", "reverseclientOpenPair", 1, "LOGF",
+     "runtime flow-callback invariant: duplicate ReverseClient spare deadline"),
     ("tunnels/HalfDuplexServer/common/close.c", "waitingUpload", 1, "LOGF",
      "runtime flow-callback invariant: HalfDuplexServer upload map membership"),
     ("tunnels/HalfDuplexServer/upstream/fin.c", "halfduplexserverTunnelUpStreamFinish", 2, "LOGF",
@@ -493,7 +493,7 @@ RETAINED_NON_ABORT_CALLS = {}
 # Removals the previous line-proximity checker silently accepted. They are
 # re-exercised by name so the regression cannot come back unnoticed.
 MANDATORY_REGRESSION_MUTATIONS = [
-    ("tunnels/ReverseClient/common/helpers.c", "reverseclientClosePair"),
+    ("tunnels/ReverseClient/common/pair.c", "reverseclientDetachDeadline"),
     ("tunnels/MuxClient/common/line_state.c", "muxclientLinestateDestroy"),
     ("tunnels/MuxServer/common/line_state.c", "muxserverLinestateDestroy"),
     ("tunnels/Internals/DomainResolver/instance/api.c", "domainresolverTunnelSetPrepareHook"),

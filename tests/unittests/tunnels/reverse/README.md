@@ -1,44 +1,78 @@
-# ReverseServer splice coverage
+# ReverseClient and ReverseServer coverage
 
-`waterwall.reverseserver_splice_unit` covers split and invalid handshakes, ordinary
-waiting storage in both directions, exact replay, unchanged paired buffers,
-Pause/Resume mapping, reentrant close, incomplete-input cleanup and exact/overflow
-waiting limits with real private-pipe input. Run it in both `linux-unit-debug`
-and `linux-unit-release`, alongside `waterwall.reverseserver_large_wait_unit` and
-`waterwall.worker_context_helpers_unit`; the latter already covers cross-worker splice
-transfer and cancellation. Node-layer units check the internal PipeTunnel's shared
-capability flags and disabled/unsupported/blocked-chain gating.
+## Native tests
 
-`waterwall.reverseserver_workers_{1,2}_splice_{true,false}` runs through the namespace
-harness with external user and reverse socket peers. Consecutive accepts with two
-workers exercise cross-worker pairing. The cases verify exact initial replay,
-bidirectional bulk bytes, positive pipe-to-socket transfers when enabled, no
-successful splice calls when disabled, and shutdown with a paused unpaired source
-and unread socket input. Native units exercise retained application FIFOs directly.
+Run the reverse cases in both `linux-unit-debug` and `linux-unit-release`.
+The [native registrations](../../../cmake/native/reverse.cmake) list the
+targets and platform guards.
 
-Sources: [reverseserver_splice_test.c](reverseserver_splice_test.c), [reverseserver_large_wait_test.c](reverseserver_large_wait_test.c); socket fixture: [reverseserver_splice_integration.py](../../../reverseserver_splice_integration.py).
+- [`waterwall.reverseclient_owner_drain_unit`](reverseclient_owner_drain_test.c)
+  checks the per-worker target, the limit of four simultaneous opens, staggered
+  deadlines and a single delayed retry. Each worker quiesces its local idle
+  table and drains its pairs before destroying the table. Pause during
+  transport Init postpones the handshake until Resume.
+  Nonempty input before the handshake closes the link. A Pause after handshake
+  handoff waits for destination Init, and a newer Resume cancels it. Activation
+  can precede Est. Late and repeated Est must leave active accounting
+  unchanged.
 
-Reverse activation coverage checks silent-user pairing in both arrival orders,
-strict server-only activation range validation, exactly one size-bearing prefix,
-activation-only handoff through Pause at minimum/default/maximum sizes, application
-backlog waiting for Resume, and FIFO/cleanup under reentrant Payload, Resume, Pause
-and Finish during startup. Waiting sources pause after user Est or a complete
-reverse handshake. Cases cover combined consumer holds, replay before source
-Resume, and inclusive/overflow 2 MiB / 1,024-buffer limits while waiting or paired,
-independently of pool profile. Empty application input consumes no entries.
-The client owner suite
-checks fragmented headers/padding, protocol size bounds, malformed and incomplete
-prefix cleanup, pipe-backed prefix consumption with an untouched application
-body, and FIFO/refusal during reentrant destination Init. Its initial body and
-queued input share the 2 MiB / 1,024-buffer budget, including exact/overflow buffer
-limits and oversized initial-body refusal.
-It also covers activation before Est, an Est between prefix fragments, and late
-or repeated Est without repeated protocol work or connection accounting changes.
-Carrier Pause waits for destination Init, a newer Resume cancels it, and replay
-preserves FIFO and cleanup through nested payload or Finish. Active repeated
-Pause/Resume notifications map to the correct half without suppressing duplicates.
+  The same client fixture feeds split, invalid and incomplete prefixes,
+  including pipe-backed padding with an untouched application tail. The initial
+  body and nested input share 2 MiB of logical bytes and 8 MiB of queue charge.
+  One initial dispatch separately limits nested input to 2 MiB and 1,024
+  deliveries. Check FIFO and cleanup on nested Payload or Finish, repeated
+  Pause and Resume, and refusal of oversized initial input.
+- [`waterwall.reverseserver_matching_unit`](reverseserver_matching_test.c)
+  uses three workers and the real PipeTunnel. Two silent users on worker 2 must
+  activate both spares on workers 0 and 1 without further traffic. In the
+  opposite arrival order, two spares compete for one user. The remaining spare
+  must still be able to serve a user on another worker. A local spare arriving
+  during a transfer must leave the reserved demand for the incoming link and
+  stay available for another worker. The last case closes the first spare
+  while its request is in the queue. The waiting user must still activate
+  the spare on the other worker.
+- [`waterwall.reverseserver_splice_unit`](reverseserver_splice_test.c)
+  covers handshake fragmentation and rejection, selection of the oldest user
+  and newest spare, silent users, strict validation of activation sizes and
+  reentrant callbacks. The activation prefix alone crosses Pause. Retained
+  application bytes wait for Resume and keep FIFO order through close. Waiting
+  and startup input use ordinary storage, while paired forwarding preserves
+  buffer identity. Cases exercise both the per-half byte and queue-charge
+  limits. Empty application input consumes no queue entries.
+- [`waterwall.reverseserver_large_wait_unit`](reverseserver_large_wait_test.c)
+  checks the inclusive 2 MiB limit across pool sizes, failure above the limit
+  and direct forwarding of larger ready payloads.
 
-`waterwall.reverse_activation_workers_{1,2}_splice_{true,false}` uses both reverse
-nodes and a loopback greeting server in the namespace harness. Users receive the
-server banner before their first send, then exchange exact bulk data. Server-only
-custom lengths exercise a range absent from the client config.
+For changes to PipeTunnel, include `waterwall.worker_context_helpers_unit`
+for splice transfer and cancellation. The node-layer units check the
+wrapper's capability flags and disabled, unsupported and blocked chains.
+
+## Linux namespace integrations
+
+The [integration registrations](../../../cmake/integration/reverse.cmake)
+run both socket fixtures with one and two workers, each with splice on and
+off. Use the namespace harness and loopback.
+
+- [`waterwall.reverseserver_workers_{1,2}_splice_{true,false}`](../../../reverseserver_splice_integration.py)
+  checks both arrival orders, waiting peers that disconnect during Pause and a
+  FIN behind unread user data. The user bytes must follow activation and
+  precede EOF. Consecutive accepts with two workers exercise migration. The
+  fixture checks bidirectional bytes, pipe-to-socket transfers when enabled, no
+  successful splice calls when disabled, and shutdown with unread data on a
+  paused unpaired source.
+- [`waterwall.reverse_activation_workers_{1,2}_splice_{true,false}`](../../../reverse_activation_integration.py)
+  runs both nodes and a greeting server. One worker rotates a single spare on a
+  shortened deadline and checks that its predecessor leaves CLOSE_WAIT. Two
+  workers use default pool settings and must establish eight spares. Users
+  receive the destination banner before sending, then exchange exact bulk data.
+  A custom activation range is configured only on the server.
+
+## Spare deadline cost
+
+Keep the worker-local table. A Linux Release comparison using the
+[idle table fixture](../../net/idle_table_contract_test.c) held four live
+deadlines on one pinned worker and timed 4,096 remove-and-replace operations
+per sample with the thread CPU clock. Six pairs alternated shared-first and
+local-first. Median CPU time per replacement fell from 38.9 ns to 26.2 ns
+(32.6%), with six local wins. The decision required a 15% reduction and
+five wins. This comparison excludes network I/O, expiry and table teardown.

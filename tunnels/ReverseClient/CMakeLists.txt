@@ -7,7 +7,9 @@ add_library(ReverseClient STATIC
                     instance/start.c
                     instance/stop.c
                     common/handshake.c
-                    common/helpers.c
+                    common/pair.c
+                    common/spare_pool.c
+                    common/activation.c
                     common/line_state.c
                     upstream/init.c
                     upstream/est.c

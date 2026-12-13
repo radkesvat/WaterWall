@@ -2,53 +2,74 @@
 
 #include "loggers/network_logger.h"
 
+void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+{
+    discard context;
+    assert(currentThreadOwnsWorker(wid));
+
+    reverseclient_tstate_t       *ts     = tunnelGetState(t);
+    reverseclient_worker_state_t *worker = &ts->workers[wid];
+    worker->stopping                     = true;
+    wtimerDeleteAndClear(&worker->retry_timer);
+    if (worker->spare_deadlines != NULL)
+    {
+        localidletableQuiesce(worker->spare_deadlines);
+    }
+}
+
 void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
 
-    reverseclient_tstate_t *ts = tunnelGetState(t);
-    if (ts->starved_connections != NULL)
+    reverseclient_tstate_t       *ts     = tunnelGetState(t);
+    reverseclient_worker_state_t *worker = &ts->workers[wid];
+    if (worker->spare_deadlines != NULL)
     {
-        idletableDrainWorkerItems(ts->starved_connections, wid);
+        localidletableDrainItems(worker->spare_deadlines);
     }
-
-    reverseclient_thread_box_t *box = &ts->threadlocal_pool[wid];
-    while (box->owned_pairs != NULL)
+    // Active pairs leave the deadline index but remain in the owner registry.
+    while (worker->owned_pairs != NULL)
     {
-        reverseclientClosePair(box->owned_pairs, kReverseClientCloseInternal);
+        reverseclientClosePair(worker->owned_pairs, kReverseClientCloseInternal);
     }
-    if (UNLIKELY(box->connecting_cons_count != 0 || box->unused_cons_count != 0))
+    if (worker->spare_deadlines != NULL)
     {
-        LOGF("ReverseClient: worker %d stopped with %u connecting and %u unused pair reservation(s)",
+        localidletableDestroy(worker->spare_deadlines);
+        worker->spare_deadlines = NULL;
+    }
+    if (UNLIKELY(worker->connecting_count != 0 || worker->unused_count != 0 || worker->retry_timer != NULL))
+    {
+        LOGF("ReverseClient: worker %d stopped with %u connecting, %u unused and retry_pending=%d",
              (int) wid,
-             (unsigned int) box->connecting_cons_count,
-             (unsigned int) box->unused_cons_count);
+             worker->connecting_count,
+             worker->unused_count,
+             (int) (worker->retry_timer != NULL));
+        abortProgramNow(1);
+    }
+}
+
+void reverseclientVerifyDrained(const reverseclient_tstate_t *ts)
+{
+    for (wid_t wid = 0; wid < getWorkersCount(); wid++)
+    {
+        const reverseclient_worker_state_t *worker = &ts->workers[wid];
+        if (UNLIKELY(worker->owned_pairs != NULL || worker->spare_deadlines != NULL || worker->retry_timer != NULL))
+        {
+            LOGF("ReverseClient: undrained connection pool on worker %d", (int) wid);
+            abortProgramNow(1);
+        }
+    }
+    if (UNLIKELY(atomicLoadU32Relaxed(&ts->active_pairs) != 0))
+    {
+        LOGF("ReverseClient: stop observed %u active reverse pair reservation(s)",
+             atomicLoadU32Relaxed(&ts->active_pairs));
         abortProgramNow(1);
     }
 }
 
 void reverseclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
-    discard                 context;
-    reverseclient_tstate_t *ts = tunnelGetState(t);
-    for (wid_t wid = 0; wid < getWorkersCount(); wid++)
-    {
-        if (UNLIKELY(ts->threadlocal_pool[wid].owned_pairs != NULL))
-        {
-            LOGF("ReverseClient: stop observed an undrained owned pair on worker %d", (int) wid);
-            abortProgramNow(1);
-        }
-    }
-    if (UNLIKELY(atomicLoadRelaxed(&ts->reverse_cons) != 0))
-    {
-        LOGF("ReverseClient: stop observed %u active reverse pair reservation(s)",
-             (unsigned int) atomicLoadRelaxed(&ts->reverse_cons));
-        abortProgramNow(1);
-    }
-    if (ts->starved_connections != NULL)
-    {
-        idletableDestroy(ts->starved_connections);
-        ts->starved_connections = NULL;
-    }
+    discard context;
+    reverseclientVerifyDrained(tunnelGetState(t));
 }
