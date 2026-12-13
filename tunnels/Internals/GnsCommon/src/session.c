@@ -26,7 +26,7 @@ enum
 typedef struct gns_work_s
 {
     sbuf_t                     *buffer;
-    bool                        wire; /* a carrier datagram; otherwise application bytes */
+    bool                        is_datagram; /* a carrier datagram; otherwise application bytes */
     buffer_budget_reservation_t reservation;
 } gns_work_t;
 #define i_type gns_work_queue_t
@@ -72,7 +72,7 @@ struct gns_session_s
     bool                     closing : 1;    /* no more application bytes are accepted */
     bool                     close_sent : 1; /* this side closed the native connection */
     bool                     connected : 1;
-    bool                     pressure : 1;
+    bool                     send_pressure : 1;
 };
 
 static uint64_t sessionDeadline(uint64_t start_us, uint32_t interval_ms)
@@ -84,16 +84,6 @@ static uint64_t sessionDeadline(uint64_t start_us, uint32_t interval_ms)
 static const char *sessionRole(const gns_session_t *s)
 {
     return s->config.client ? "Client" : "Server";
-}
-
-static void sessionDeleteTimer(gns_session_t *s)
-{
-    if (s->timer != NULL)
-    {
-        weventSetUserData(s->timer, NULL);
-        wtimerDelete(s->timer);
-        s->timer = NULL;
-    }
 }
 
 static void sessionDiscardInbound(gns_session_t *s)
@@ -120,7 +110,7 @@ void gnsSessionRelease(gns_session_t *s)
         return;
     }
     assert(s->dead);
-    sessionDeleteTimer(s);
+    wtimerDeleteAndClear(&s->timer);
     while (! gns_work_queue_t_is_empty(&s->work))
     {
         gns_work_t event = gns_work_queue_t_pull_front(&s->work);
@@ -176,7 +166,7 @@ void gnsSessionAbort(gns_session_t *s, gns_session_result_t result)
     if (! s->dead)
     {
         s->dead = true;
-        sessionDeleteTimer(s);
+        wtimerDeleteAndClear(&s->timer);
         sessionTeardown(s);
         s->callbacks.terminal(s->user, result);
     }
@@ -190,7 +180,7 @@ void gnsSessionCarrierFinish(gns_session_t *s)
     {
         /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
         s->carrier_finishing = true;
-        sessionDeleteTimer(s);
+        wtimerDeleteAndClear(&s->timer);
         if (! s->closing)
             sessionReceive(s);
         gnsSessionAbort(s, kGnsSessionAborted);
@@ -418,6 +408,57 @@ static void sessionReceive(gns_session_t *s)
     }
 }
 
+static void sessionUpdateAcknowledgements(gns_session_t *s, const gns_engine_status_t *status)
+{
+    /* Retries move bytes between the native counters. Only acknowledgement reduces their sum. */
+    const uint64_t reading  = (uint64_t) status->queued_bytes + status->unacked_bytes;
+    const bool     progress = reading < s->outstanding;
+    s->outstanding          = reading;
+    s->outstanding_messages = status->outstanding_messages;
+    if (! s->connected || reading == 0)
+    {
+        s->progress_deadline_us = 0;
+        return;
+    }
+    const uint64_t now_us = getHRTimeUs();
+    if (s->progress_deadline_us == 0 || progress)
+    {
+        s->progress_deadline_us = sessionDeadline(now_us, s->config.settings.no_recv_timeout_ms);
+    }
+    else if (now_us >= s->progress_deadline_us)
+    {
+        LOGD("Gns%s: closing session: the peer acknowledged nothing for no-recv-timeout-ms "
+             "(%u, unacknowledged_bytes=%llu)",
+             sessionRole(s),
+             s->config.settings.no_recv_timeout_ms,
+             (unsigned long long) reading);
+        sessionFail(s, kGnsSessionPeerClosed);
+    }
+}
+
+static void sessionUpdatePressure(gns_session_t *s)
+{
+    const uint32_t limit   = s->config.settings.send_buffer_limit;
+    const size_t   waiting = s->outstanding_messages;
+    bool           hold    = s->send_pressure;
+    if (s->outstanding > limit || waiting >= kGnsMessagesHold)
+    {
+        hold = true;
+    }
+    else if (s->outstanding <= limit / 2U && waiting <= kGnsMessagesHold / 2U)
+    {
+        hold = false;
+    }
+    if (hold != s->send_pressure)
+    {
+        s->send_pressure = hold;
+        if (s->callbacks.pressure != NULL)
+        {
+            s->callbacks.pressure(s->user, hold);
+        }
+    }
+}
+
 static void sessionPoll(gns_session_t *s)
 {
     if (s->connection == 0 || s->close_sent)
@@ -457,53 +498,10 @@ static void sessionPoll(gns_session_t *s)
         }
     }
 
-    /* Retries move bytes between the native counters. Only acknowledgement reduces their sum. */
-    const uint64_t reading  = (uint64_t) status.queued_bytes + status.unacked_bytes;
-    const uint64_t now_us   = getHRTimeUs();
-    const bool     progress = reading < s->outstanding;
-    s->outstanding          = reading;
-    s->outstanding_messages = status.outstanding_messages;
-    if (! s->connected || reading == 0)
+    sessionUpdateAcknowledgements(s, &status);
+    if (! s->dead && ! s->closing && ! s->quiesced)
     {
-        s->progress_deadline_us = 0;
-    }
-    else if (s->progress_deadline_us == 0 || progress)
-    {
-        s->progress_deadline_us = sessionDeadline(now_us, s->config.settings.no_recv_timeout_ms);
-    }
-    else if (now_us >= s->progress_deadline_us)
-    {
-        LOGD("Gns%s: closing session: the peer acknowledged nothing for no-recv-timeout-ms "
-             "(%u, unacknowledged_bytes=%llu)",
-             sessionRole(s),
-             s->config.settings.no_recv_timeout_ms,
-             (unsigned long long) reading);
-        sessionFail(s, kGnsSessionPeerClosed);
-        return;
-    }
-
-    if (s->closing)
-    {
-        return;
-    }
-    const uint32_t limit   = s->config.settings.send_buffer_limit;
-    const size_t   waiting = s->outstanding_messages;
-    bool           hold    = s->pressure;
-    if (s->outstanding > limit || waiting >= kGnsMessagesHold)
-    {
-        hold = true;
-    }
-    else if (s->outstanding <= limit / 2U && waiting <= kGnsMessagesHold / 2U)
-    {
-        hold = false;
-    }
-    if (hold != s->pressure)
-    {
-        s->pressure = hold;
-        if (s->callbacks.pressure != NULL)
-        {
-            s->callbacks.pressure(s->user, hold);
-        }
+        sessionUpdatePressure(s);
     }
 }
 
@@ -536,9 +534,37 @@ static bool sessionArmTimer(const gns_session_t *s, wtimer_t *timer)
     return wtimerReset(timer, delay_ms);
 }
 
-/* The serialized driver. One call at a time gives one piece of work to GNS, then takes what GNS has for the
- * session: datagrams for the carrier, stream bytes for the application, and the state of the connection. Work
- * that callbacks add meanwhile is taken by the same loop, in order. */
+static bool sessionProcessInput(gns_session_t *s)
+{
+    gns_work_t event    = gns_work_queue_t_pull_front(&s->work);
+    bool       accepted = true;
+    if (event.is_datagram)
+    {
+        /* GNS drops the datagram if nothing is bound to the endpoint anymore. */
+        discard gns_external_receive(
+            s->endpoint, s->config.client ? NULL : &s->peer, sbufGetRawPtr(event.buffer), sbufGetLength(event.buffer));
+    }
+    else
+    {
+        accepted = sessionWrite(s, event.buffer);
+    }
+    bufferpoolReuseBuffer(s->config.pool, event.buffer);
+    bufferbudgetReservationRelease(&event.reservation);
+    return accepted;
+}
+
+static void sessionBeginLinger(gns_session_t *s)
+{
+    /* Every accepted write is acknowledged. Keep answering late packets within the original deadline. */
+    s->close_sent = true;
+    if (s->connection != 0)
+    {
+        gnsEngineClose(s->connection);
+    }
+    s->linger_deadline_us = min(sessionDeadline(getHRTimeUs(), kGnsSessionCloseLingerMs), s->close_deadline_us);
+}
+
+/* Process one input at a time. Nested callbacks append to the same FIFO. */
 static void sessionDrive(gns_session_t *s)
 {
     if (s->driving || s->dead || s->quiesced || s->carrier_finishing || ! s->started)
@@ -566,29 +592,10 @@ static void sessionDrive(gns_session_t *s)
         {
             break;
         }
-        if (! gns_work_queue_t_is_empty(&s->work))
+        if (! gns_work_queue_t_is_empty(&s->work) && ! sessionProcessInput(s))
         {
-            gns_work_t event = gns_work_queue_t_pull_front(&s->work);
-            bool       taken = true;
-            if (event.wire)
-            {
-                /* A false result means that GNS has nothing bound to the endpoint: the datagram is dropped. */
-                discard gns_external_receive(s->endpoint,
-                                             s->config.client ? NULL : &s->peer,
-                                             sbufGetRawPtr(event.buffer),
-                                             sbufGetLength(event.buffer));
-            }
-            else
-            {
-                taken = sessionWrite(s, event.buffer);
-            }
-            bufferpoolReuseBuffer(s->config.pool, event.buffer);
-            bufferbudgetReservationRelease(&event.reservation);
-            if (! taken)
-            {
-                sessionFail(s, kGnsSessionCapacityFailure);
-                break;
-            }
+            sessionFail(s, kGnsSessionCapacityFailure);
+            break;
         }
         if (s->connection == 0 && ! s->config.client)
         {
@@ -615,13 +622,7 @@ static void sessionDrive(gns_session_t *s)
         }
         if (s->closing && ! s->close_sent && s->outstanding == 0)
         {
-            /* Every accepted payload has reached GNS and is acknowledged, so the close follows them. */
-            s->close_sent = true;
-            if (s->connection != 0)
-            {
-                gnsEngineClose(s->connection);
-            }
-            s->linger_deadline_us = min(sessionDeadline(getHRTimeUs(), kGnsSessionCloseLingerMs), s->close_deadline_us);
+            sessionBeginLinger(s);
             continue;
         }
         if (gnsPortLeave(s->port))
@@ -642,16 +643,16 @@ static void sessionDrive(gns_session_t *s)
     gnsSessionRelease(s);
 }
 
-static void sessionSubmit(gns_session_t *s, sbuf_t *buffer, bool wire)
+static void sessionSubmit(gns_session_t *s, sbuf_t *buffer, bool is_datagram)
 {
     gnsSessionRetain(s);
-    if (s->dead || s->quiesced || s->carrier_finishing || (! wire && s->closing))
+    if (s->dead || s->quiesced || s->carrier_finishing || (! is_datagram && s->closing))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }
     else
     {
-        gns_work_t event = {.buffer = buffer, .wire = wire};
+        gns_work_t event = {.buffer = buffer, .is_datagram = is_datagram};
         /* Only input still waiting for startup or an older drive retains its buffer across work. */
         const bool must_wait = ! s->started || s->driving;
         if (must_wait && ! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
@@ -661,7 +662,7 @@ static void sessionSubmit(gns_session_t *s, sbuf_t *buffer, bool wire)
             LOGW("Gns%s: closing session: %s input retention admission refused "
                  "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu)",
                  sessionRole(s),
-                 wire ? "carrier" : "nested application",
+                 is_datagram ? "carrier" : "nested application",
                  used.bytes,
                  (size_t) sbufGetLength(buffer),
                  limits.bytes);
@@ -719,7 +720,7 @@ void gnsSessionQuiesce(gns_session_t *s)
 {
     assert(currentThreadOwnsWorker(s->config.wid));
     s->quiesced = true;
-    sessionDeleteTimer(s);
+    wtimerDeleteAndClear(&s->timer);
 }
 
 static void sessionTimerCallback(wtimer_t *timer)
@@ -801,7 +802,7 @@ bool gnsSessionIsConnected(const gns_session_t *s)
 
 bool gnsSessionIsPressured(const gns_session_t *s)
 {
-    return s->pressure;
+    return s->send_pressure;
 }
 
 uint64_t gnsSessionOutstandingBytes(const gns_session_t *s)
