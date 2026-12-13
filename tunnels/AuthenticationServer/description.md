@@ -432,6 +432,8 @@ Zero or missing limit values mean unlimited.
 
 The same time fields are also accepted at the top level of the user object. Values are milliseconds since Unix epoch,
 except `expire-after-first-usage-ms`, which is a duration after first usage.
+Omitting `created-at-ms` on import uses the current wall time. An explicit `0` survives database saves, reloads
+and synchronization with clients.
 
 #### `stats` Object
 
@@ -595,10 +597,11 @@ identified by durable ID and the fixed size limit, without logging its text or c
 contents remain intact. An oversized backup cannot restore a missing or malformed primary. Historical snapshots are
 never recovery candidates. A pre-existing backup has no provenance metadata proving when its contents committed.
 
-Normal-history retention keeps the snapshot just successfully written plus the lexically latest other matching
-same-database/same-mode periods that fit the limit. Thus clock reversal cannot prune the new snapshot itself, even at
-limit one. This is period-name ordering, not creation-time ordering. Same-period scheduling is unchanged. Delete failure
-is reported separately from primary success; the successful snapshot slot remains recorded and the next snapshot retries pruning. Unrelated files and corruption archives are excluded.
+Retention considers only files with the exact database and mode prefix followed by a valid `YYYYMMDDHH.json`
+for hourly snapshots or `YYYYMMDD.json` for daily and weekly snapshots. Weekly dates must be Mondays. Copies with
+extra text such as `-copy.json` and corruption archives stay untouched. The newest successful write always survives,
+even if the clock moves backward and the limit is one. Remaining slots keep the lexically latest period names.
+A deletion failure leaves the primary save and history slot committed. The next snapshot retries pruning.
 
 IPv4-mapped IPv6 Allowed-IP ranges retain the IPv6 family: `::ffff:10.0.0.1/128` is distinct from
 IPv4 `10.0.0.1/32` for address lookup and overlap detection. Accepted CIDRs are not converted across families.
@@ -1541,8 +1544,11 @@ acknowledged accounting checkpoint. Sequence and digest are zero at enrollment:
 {"epoch":"<64 hex characters>","sequence":"0","digest":"0000000000000000000000000000000000000000000000000000000000000000"}
 ```
 
-A continuation adds `"cursor":"<64 lowercase hex characters>"` and `"total":"130"`. The cursor encodes the 16-byte
-server instance ID, captured 64-bit configuration revision and 64-bit next collection position, in that order. It refers to the current session's retained snapshot and grants no permission. The request is at most 1024 bytes, uses strict quiet JSON with depth two and
+A continuation adds `"cursor":"<64 lowercase hex characters>"` and `"total":"130"`. The first 16 decoded cursor bytes
+hold the traversal ID returned as `instance`. The captured 64-bit configuration revision and 64-bit next collection
+position follow. Each traversal gets a fresh ID even when sessions share encoded rows. The management API uses a
+separate server instance ID. A cursor from a replaced traversal returns `stale_cursor` and leaves the new snapshot
+intact. The cursor grants no permission. The request is at most 1024 bytes, uses strict quiet JSON with depth two and
 16 values, rejects unknown/duplicate fields, and uses canonical unsigned decimal strings for sequence and total.
 
 Each response has type `3` and this schema (all unsigned 64-bit metadata are decimal strings):

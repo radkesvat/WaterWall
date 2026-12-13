@@ -719,6 +719,12 @@ static void testSnapshotBudgetAndLease(void)
     twfRequire(shared != NULL && sbufReadUI8(shared) == kAuthenticationServerResponseTypeUsers &&
                    sibling.snapshot == ts->sessions[0]->snapshot && ts->snapshot_bytes == charged,
                "identical table capture did not share bounded storage");
+    const size_t header = kAuthenticationServerResponseHeaderSize;
+    page = cJSON_ParseWithLength((const char *) sbufGetRawPtr(shared) + header, sbufGetLength(shared) - header);
+    const cJSON *other_cursor = cJSON_GetObjectItemCaseSensitive(page, "cursor");
+    twfRequire(cJSON_IsString(other_cursor) && strcmp(cursor, other_cursor->valuestring) != 0,
+               "sessions sharing rows also shared a traversal cursor");
+    cJSON_Delete(page);
     lineReuseBuffer(line, shared);
     authenticationserverSnapshotRelease(ts, &sibling);
     twfRequire(ts->snapshot_bytes == charged, "one snapshot reference freed another session's rows");
@@ -727,6 +733,40 @@ static void testSnapshotBudgetAndLease(void)
     twfRequire(ts->snapshot_bytes == 0 && ts->sessions[0]->snapshot == NULL, "expired snapshot retained storage");
     pageRequest(request, cursor, 0, true);
     producerResponse(kAuthenticationServerRequestTypeGetUsersPage, request, strlen(request), "stale_cursor");
+    teardown();
+}
+
+static void testReplacedProducerCursor(void)
+{
+    setup();
+    producerSession();
+    authenticationserver_tstate_t *ts = tunnelGetState(server);
+    user_t                         row;
+    twfRequire(userCreate(&row, "snapshot"), "snapshot account failed");
+    userSetId(&row, 1);
+    twfRequire(usersAddUser(&ts->store.users, &row), "snapshot account insertion failed");
+    userDestroy(&row);
+
+    char request[512];
+    pageRequest(request, NULL, 0, false);
+    cJSON *first = producerResponse(kAuthenticationServerRequestTypeGetUsersPage, request, strlen(request), NULL);
+    /* A different producer can change statistics without changing this
+     * session's checkpoint, the configuration revision or the table size. */
+    userAddTraffic(usersGetAt(&ts->store.users, 0), 1, 0);
+    authenticationserverBumpStatsRevision(server);
+    cJSON *second = producerResponse(kAuthenticationServerRequestTypeGetUsersPage, request, strlen(request), NULL);
+    twfRequire(pageValue(first, "stats-revision") != pageValue(second, "stats-revision"),
+               "replacement did not capture new statistics");
+
+    pageRequest(request, cJSON_GetObjectItemCaseSensitive(first, "cursor")->valuestring, 1, true);
+    producerResponse(kAuthenticationServerRequestTypeGetUsersPage, request, strlen(request), "stale_cursor");
+    pageRequest(request, cJSON_GetObjectItemCaseSensitive(second, "cursor")->valuestring, 1, true);
+    cJSON *validation = producerResponse(kAuthenticationServerRequestTypeGetUsersPage, request, strlen(request), NULL);
+    twfRequire(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(validation, "validated")) && ts->snapshot_bytes == 0,
+               "stale validation disturbed the replacement traversal");
+    cJSON_Delete(validation);
+    cJSON_Delete(second);
+    cJSON_Delete(first);
     teardown();
 }
 
@@ -1224,6 +1264,7 @@ int main(void)
     testGeometricConstruction();
     testSessionAtEnvelopeEntry();
     testProducerParserBudgets();
+    testReplacedProducerCursor();
     testSnapshotBudgetAndLease();
     testProducerPages();
     testCanonicalProducerLookups();

@@ -10,6 +10,7 @@ add_library(AuthenticationServer STATIC
                     common/line_state.c
                     common/protocol.c
                     common/session.c
+                    common/snapshot.c
                     common/sync.c
                     common/status.c
                     common/audit_config.c

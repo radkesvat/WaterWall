@@ -40,6 +40,8 @@ typedef struct authenticationserver_session_s
     authenticationserver_snapshot_t    *snapshot;
     uint64_t                            snapshot_last_page_ms;
     uint64_t                            snapshot_sequence;
+    uint8_t                             traversal_id[16];
+
     uint8_t     token[64];
     char       *client_name;
     authenticationserver_auth_client_t *accounting_client;
