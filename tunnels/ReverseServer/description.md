@@ -91,7 +91,7 @@ Configure this range only on ReverseServer.
 - `reverse-secret-length` and `reverse-secret` must match the peer
   `ReverseClient` and any `SniffRouter` reverse detector in front of it.
 - It is tightly coupled to `ReverseClient` through the shared handshake format.
-- Unpaired halves can be buffered temporarily, but large buffered payloads are dropped once they exceed the per-half limit.
+- If waiting data exceeds either buffering limit, the server closes the waiting connection.
 
 ## Implementation details
 
@@ -133,6 +133,11 @@ When payload arrives from the reverse side before pairing:
 
 #### Local-side waiting behavior
 
+Within each worker, the oldest waiting user gets the newest available
+reverse link. For example, if users A and B arrive in that order on the
+same worker and a link becomes available, A gets it. Workers have separate
+queues, so users on different workers may connect in a different order.
+
 A local/user half enters the waiting list during Init and attempts pairing without
 waiting for application data. Early payload is retained under the existing waiting
 limit until an authenticated reverse peer is available. An existing application
@@ -141,6 +146,11 @@ After Est, an unpaired user source is paused. A fully authenticated reverse sour
 is also held while unpaired. Pairing sends activation and drains eligible older
 bytes before releasing these holds. Consumer Pause keeps its source held; clearing
 a waiting hold never overrides it. Holds and consumer pressure survive migration.
+
+When a waiting TCP peer closes with no unread input, `TcpListener` can
+report EOF while paused. The server removes that half from matching.
+If data precedes the peer's FIN, the listener preserves it and delivers
+the data before EOF when reading resumes.
 
 #### Variable-size activation
 
@@ -191,18 +201,25 @@ payloads continue to use direct forwarding.
 
 #### Cross-worker pairing
 
-A newly initialized user notifies the worker of an already waiting reverse peer, so either arrival order can pair without new payload. Notifications carry no foreign line pointer.
+Matching starts when a user arrives or a reverse link completes its
+handshake. If a worker has no local match, it can request a link from
+another worker. If that worker has already assigned its last spare, the
+request continues through the remaining workers once. The user can stay
+silent throughout the search.
 
-`ReverseServer` keeps waiting lists per worker. If a reverse-side half arrives on a worker that has no local peer waiting, the tunnel can move that reverse-side line to another worker using an internal pipe tunnel layer and then complete the pairing there.
-
-This is an implementation detail, but it matters because it allows reverse links and local peers to be matched even when they are not created on the same worker thread.
+Local and remote spares count against the same waiting demand. If a
+reverse link is already on its way through PipeTunnel for the only waiting
+user, a new local spare stays available for another worker. This matters
+because each link can move only once.
 
 #### Buffering limits
 
-Each half has one application FIFO with inclusive limits of **2 MiB logical bytes
-and 1,024 buffers**, independent of the RAM profile. Waiting data and retained
-startup replay share that budget. Empty TCP input consumes no entries; handshake
-comparison state and the separate activation prefix are protocol metadata.
+Each half has one application FIFO with inclusive limits of **2 MiB of
+logical payload and 8 MiB of queue charge**, independent of the RAM profile.
+Waiting data and startup replay share this budget. Each activation or replay
+dispatch also limits cumulative nested input to 2 MiB and 1,024 deliveries.
+Empty input consumes no entries. Handshake state and the separate activation
+prefix are outside the application budget.
 
 A refused admission closes the waiting half, or both halves if already paired.
 Ready direct payloads do not acquire a backlog or inherit its size limit.
@@ -244,5 +261,3 @@ Source-backed metadata:
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `0` bytes |
-
-Application retention uses the same 2 MiB / 1,024-buffer limits in every RAM profile.

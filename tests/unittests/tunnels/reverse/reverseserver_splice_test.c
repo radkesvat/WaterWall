@@ -1,6 +1,6 @@
 /*
  * Covers: reverseserver splice.
- * Cases: pairing, activation through Pause, reentrant startup, waiting cleanup and settings
+ * Cases: waiting order and cleanup, pairing, activation through Pause, reentrant startup and settings
  * CTest: waterwall.reverseserver_splice_unit
  */
 #include "ReverseServer/interface.h"
@@ -88,6 +88,13 @@ static void receive(tunnel_t *t, line_t *line, sbuf_t *buf)
     }
 }
 
+static line_t *createTcpLine(reverse_fixture_t *f)
+{
+    line_t *line = twfLinePoolCreateLine(&f->lines);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    return line;
+}
+
 static void setup(reverse_fixture_t *f)
 {
     memoryZero(f, sizeof(*f));
@@ -98,7 +105,7 @@ static void setup(reverse_fixture_t *f)
     f->prev->fnPayloadD = f->next->fnPayloadU = receive;
     f->prev->fnFinD = f->next->fnFinU = ownerFinish;
     f->reverse                        = tunnelCreate(
-        NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_thread_box_t), sizeof(reverseserver_lstate_t));
+        NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_worker_state_t), sizeof(reverseserver_lstate_t));
     twfRequire(f->reverse != NULL, "construct reverse fixture");
     f->reverse->fnFinU = reverseserverTunnelUpStreamFinish;
     f->reverse->fnFinD = reverseserverTunnelDownStreamFinish;
@@ -109,10 +116,8 @@ static void setup(reverse_fixture_t *f)
     ts->handshake_length       = sizeof(handshake);
     ts->activation_min_size = ts->activation_max_size = 64;
     twfLinePoolSetup(&f->lines, f->reverse->lstate_size, 4);
-    f->u = twfLinePoolCreateLine(&f->lines);
-    f->d = twfLinePoolCreateLine(&f->lines);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->u), IP_PROTO_TCP);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->d), IP_PROTO_TCP);
+    f->u = createTcpLine(f);
+    f->d = createTcpLine(f);
     lineRef(f->u);
     lineRef(f->d);
     reverseserverTunnelUpStreamInit(f->reverse, f->d);
@@ -327,7 +332,7 @@ static void testFragmentedHandshakeRejection(bool splice, uint32_t mismatch_offs
         reverseserver_lstate_t *ls = lineGetState(f.d, f.reverse);
         reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
         twfRequire(ls->handshake_read == i + 1 && ls->phase == kReverseHalfOpening && ! ls->source_paused &&
-                       atomicLoad(&ts->threadlocal_pool[0].reverse_links.count) == 0,
+                       atomicLoad(&ts->workers[0].reverse_links.count) == 0,
                    "partial handshake was admitted, paused or lost its received offset");
         reverseserverTunnelUpStreamPayload(f.reverse, f.d, payload("", 0, false, 0));
         twfRequire(lineIsAlive(f.d) && f.activation_count == 0 && f.prev_trace.prev_finish == 0,
@@ -518,7 +523,7 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
     twfRequireEqualU32(f.next_trace.next_finish, ! from_user && ! peer_closed ? 1 : 0, "user Finish count changed");
     twfRequire(! lineIsAlive(destination), "paired close retained its destination line");
     reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
-    twfRequire(ts->threadlocal_pool[0].drains == NULL, "paired close retained a worker drain");
+    twfRequire(ts->workers[0].drains == NULL, "paired close retained a worker drain");
     twfRequireNoLeakedBuffers();
     teardown(&f);
 }
@@ -654,6 +659,88 @@ static void testWaitingPause(void)
     twfRequireEqualText(f.next_trace.seq, "EUR", "pairing did not release the user waiting hold once");
     twfRequireEqualText(f.prev_trace.seq, "eur", "pairing did not release the reverse waiting hold once");
     twfRequire(f.activation_count == 1, "waiting Pause blocked activation");
+    teardown(&f);
+}
+
+static void admitSecondUserDuringReversePause(tunnel_t *t, line_t *line)
+{
+    twfRequire(t == fixture->prev && line == fixture->d, "waiting Pause reached the wrong reverse link");
+    reverseserverTunnelDownStreamInit(fixture->reverse, fixture->second);
+}
+
+static void secondUserPayloadDuringEst(tunnel_t *t, line_t *line)
+{
+    twfRequire(t == fixture->next && line == fixture->second, "unexpected user Est");
+    reverseserverTunnelDownStreamPayload(fixture->reverse, line, payload("second", 6, false, 0));
+}
+
+static void testOldestUserFirst(bool nested_init, bool nested_payload)
+{
+    twfSetCase("oldest waiting user keeps priority through tail removal and nested Init or Payload");
+    reverse_fixture_t f;
+    setup(&f);
+    initUser(&f);
+    reverseserverTunnelDownStreamPayload(f.reverse, f.u, payload("first", 5, false, 0));
+    f.second = createTcpLine(&f);
+    lineRef(f.second);
+
+    if (nested_init)
+    {
+        f.prev->fnPauseD = admitSecondUserDuringReversePause;
+        if (nested_payload)
+            f.next->fnEstU = secondUserPayloadDuringEst;
+    }
+    else
+    {
+        line_t *departing = createTcpLine(&f);
+        reverseserverTunnelDownStreamInit(f.reverse, departing);
+        reverseserverTunnelDownStreamFinish(f.reverse, departing);
+        twfRequireLineStateZeroed(departing, f.reverse, "departing user remained linked");
+        lineDestroy(departing);
+        reverseserverTunnelDownStreamInit(f.reverse, f.second);
+    }
+
+    reverseserverTunnelUpStreamPayload(f.reverse, f.d, payload(handshake, sizeof(handshake), false, 0));
+    twfRequire(f.activation_count == 1 && f.downstream_length == 5 && memoryEqual(f.downstream, "first", 5),
+               "a newer user took the oldest user's reverse link");
+    twfRequire(lineIsAlive(f.second), "the second user closed while the first was pairing");
+    const reverseserver_lstate_t   *second = lineGetState(f.second, f.reverse);
+    const reverseserver_tstate_t   *ts     = tunnelGetState(f.reverse);
+    const reverseserver_waitlist_t *users  = &ts->workers[0].users;
+    twfRequire(users->head == second && users->tail == second && second->phase == kReverseHalfWaiting &&
+                   second->source_paused,
+               "the second user should still be waiting");
+    if (nested_payload)
+        requireOrdinaryPending(f.second, "second", 6);
+
+    reverseserverTunnelDownStreamFinish(f.reverse, f.second);
+    lineDestroy(f.second);
+    twfRequire(users->head == NULL && users->tail == NULL, "empty waiting queue retained a user");
+    twfRequireLineStateZeroed(f.second, f.reverse, "second user retained its place after Finish");
+    twfRequireOwnedLineReclaimed(f.second, "second user");
+    teardown(&f);
+}
+
+static void testNewestReverseLinkFirst(void)
+{
+    twfSetCase("a new user gets the most recently authenticated spare");
+    reverse_fixture_t f;
+    setup(&f);
+    const uint8_t older[] = {1, 2, 3, 'a'};
+    const uint8_t newer[] = {1, 2, 3, 'b'};
+    reverseserverTunnelUpStreamPayload(f.reverse, f.d, payload(older, sizeof(older), false, 0));
+    f.second = createTcpLine(&f);
+    lineRef(f.second);
+    reverseserverTunnelUpStreamInit(f.reverse, f.second);
+    reverseserverTunnelUpStreamPayload(f.reverse, f.second, payload(newer, sizeof(newer), false, 0));
+    initUser(&f);
+    twfRequire(f.activation_count == 1 && f.upstream_length == 1 && f.upstream[0] == 'b',
+               "newest reverse link did not serve the user");
+    requireOrdinaryPending(f.d, "a", 1);
+    reverseserverTunnelUpStreamFinish(f.reverse, f.second);
+    lineDestroy(f.second);
+    twfRequire(! lineIsAlive(f.u) && lineIsAlive(f.d), "closing the new spare affected the wrong peer");
+    twfRequireOwnedLineReclaimed(f.second, "second reverse link");
     teardown(&f);
 }
 
@@ -800,8 +887,7 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
     twfSetCase("a draining half must not match another connection after reentrant Est or Pause");
     reverse_fixture_t f;
     setup(&f);
-    f.second = twfLinePoolCreateLine(&f.lines);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.second), IP_PROTO_TCP);
+    f.second = createTcpLine(&f);
     if (reverse_survives)
     {
         f.prev->fnPauseD = closeFirstPairWhileMatching;
@@ -816,9 +902,9 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
         initUser(&f);
     }
     reverseserver_tstate_t     *ts  = tunnelGetState(f.reverse);
-    reverseserver_thread_box_t *box = &ts->threadlocal_pool[0];
-    twfRequire(atomicLoad(&box->users.count) == (unsigned) reverse_survives &&
-                   atomicLoad(&box->reverse_links.count) == (unsigned) ! reverse_survives,
+    reverseserver_worker_state_t *worker = &ts->workers[0];
+    twfRequire(atomicLoad(&worker->users.count) == (unsigned) reverse_survives &&
+                   atomicLoad(&worker->reverse_links.count) == (unsigned) ! reverse_survives,
                "draining half consumed a second waiting connection");
     twfRequire(f.activation_count == 1 && f.upstream_length == 0 && f.downstream_length == 0,
                "another connection received the first pair's bytes");
@@ -836,7 +922,7 @@ static void testDrainingHalfCannotMatchAgain(bool reverse_survives, bool during_
     else
         reverseserverTunnelUpStreamFinish(f.reverse, f.second);
     lineDestroy(f.second);
-    twfRequire(atomicLoad(&box->users.count) == 0 && atomicLoad(&box->reverse_links.count) == 0,
+    twfRequire(atomicLoad(&worker->users.count) == 0 && atomicLoad(&worker->reverse_links.count) == 0,
                "waiting list retained a connection");
     teardown(&f);
 }
@@ -888,6 +974,10 @@ int main(void)
 {
     twfRequire(globalstateInitializeSecureRandom() && frandGlobalInit(), "random initialization failed");
     testWaitingPause();
+    testOldestUserFirst(false, false);
+    testOldestUserFirst(true, false);
+    testOldestUserFirst(true, true);
+    testNewestReverseLinkFirst();
     testDrainingHalfCannotMatchAgain(true, false);
     testDrainingHalfCannotMatchAgain(false, false);
     testDrainingHalfCannotMatchAgain(false, true);

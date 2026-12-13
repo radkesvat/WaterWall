@@ -556,8 +556,39 @@ static sbuf_t *nioGetOrdinaryReadBuffer(wio_t *io, bool control_io)
     }
 }
 
+static void checkPausedTcpEOF(wio_t *io)
+{
+    char      byte;
+    const int result = recv(wioGetFD(io), &byte, 1, MSG_PEEK);
+    if (result > 0)
+    {
+        // The socket stays readable until Resume. Stop watching to avoid spinning.
+        discard wioReadStop(io);
+        return;
+    }
+    if (result == 0)
+    {
+        wioHandleReadEOF(io);
+        return;
+    }
+    const int error = socketERRNO();
+#ifdef OS_WIN
+    if (error == WSAEWOULDBLOCK || error == WSAEINTR)
+#else
+    if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)
+#endif
+        return;
+    io->error = error;
+    wioClose(io);
+}
+
 static void nio_read(wio_t *io)
 {
+    if (io->read_flags & WIO_READ_WATCH_EOF)
+    {
+        checkPausedTcpEOF(io);
+        return;
+    }
     // printd("nio_read fd=%d\n", wioGetFD(io));
     int nread = 0;
     int err   = 0;
@@ -858,6 +889,7 @@ int wioConnect(wio_t *io)
 
 int wioRead(wio_t *io)
 {
+    io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     if (io->closed)
     {
         wloge("wioRead called but fd[%d] already closed!", wioGetFD(io));

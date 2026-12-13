@@ -4,8 +4,13 @@ add_library(ReverseServer STATIC
                     instance/destroy.c
                     instance/api.c
                     instance/node.c
-                    common/helpers.c
+                    common/activation.c
+                    common/close_drain.c
+                    common/flow_control.c
                     common/line_state.c
+                    common/matching.c
+                    common/pair.c
+                    common/waitlist.c
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c

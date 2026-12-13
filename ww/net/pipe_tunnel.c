@@ -1178,6 +1178,16 @@ static void pipeTunnelLogWIDViolation(const char *reason, tunnel_t *parent_tunne
          workerWIDForLog(wid_to));
 }
 
+bool pipeIsCompanion(tunnel_t *child, line_t *line)
+{
+    assert(lineIsOnCurrentWorker(line));
+    tunnel_t *wrapper = getParentTunnel(child);
+    if (wrapper == NULL || wrapper->onChain != pipetunnelDefaultOnChain)
+        return false;
+    const pipetunnel_line_state_t *state = lineGetState(line, wrapper);
+    return state->role == kPipeLineOwned;
+}
+
 bool pipeTo(tunnel_t *t, line_t *line, wid_t wid_to)
 {
     tunnel_t                *parent = getParentTunnel(t);

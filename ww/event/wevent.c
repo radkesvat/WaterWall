@@ -392,11 +392,25 @@ void wioSetPeerWriteShutdownDetection(wio_t *io, bool enabled)
 void wioPauseTcpRead(wio_t *io)
 {
     assert(io->io_type == WIO_TYPE_TCP);
+    io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
 #ifdef EVENT_IOCP
     /* Withdrawing interest would cancel a WSARecv that may already own bytes. */
     io->iocp_read_paused = 1;
 #else
     discard wioReadStop(io);
+#endif
+}
+
+void wioPauseTcpReadWatchingEOF(wio_t *io)
+{
+    assert(io->io_type == WIO_TYPE_TCP);
+    // Pause can arrive during Init, before the first read was armed.
+    if (wioRead(io) != 0)
+        return;
+    io->read_flags |= WIO_READ_WATCH_EOF;
+#ifdef EVENT_IOCP
+    // Retain a completed data receive until Resume. An empty receive can finish now.
+    io->iocp_read_paused = 1;
 #endif
 }
 

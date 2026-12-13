@@ -18,6 +18,12 @@ if(TARGET ReverseClient AND UNIX)
 endif()
 
 if(TARGET ReverseServer)
+  waterwall_add_native_executable(reverseserver_matching_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/reverse/reverseserver_matching_test.c
+    INCLUDES ${CMAKE_SOURCE_DIR}/tunnels/ReverseClient/include
+    LIBRARIES ReverseServer ww)
+  add_waterwall_unit_test(waterwall.reverseserver_matching_unit reverseserver_matching_test "unit;tunnels;reverse;worker;tsan")
+
   waterwall_add_native_executable(reverseserver_splice_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/reverse/reverseserver_splice_test.c)
   target_link_libraries(reverseserver_splice_test PRIVATE ReverseServer ww)
   target_include_directories(reverseserver_splice_test PRIVATE ${CMAKE_SOURCE_DIR}/tunnels/ReverseClient/include)

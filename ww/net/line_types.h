@@ -59,6 +59,7 @@ typedef struct line_s
     line_refc_t       refc;
     bool              alive;
     wid_t             wid;
+    bool              watch_paused_eof; // A waiting source still needs transport closure notifications.
     uint64_t          active_tunnels_mask[kTunnelMaskWordCount]; // Cleared bits permanently bypass callbacks.
     line_user_auth_t  user_auths[kLineMaxUsers];
     uint8_t           user_count;

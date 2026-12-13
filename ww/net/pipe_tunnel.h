@@ -35,6 +35,10 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  */
 bool pipeTo(tunnel_t *t, line_t *l, wid_t wid_to);
 
+/** A companion can serve local traffic, but cannot be piped a second time.
+ * Called by the wrapped child on the line's worker. */
+bool pipeIsCompanion(tunnel_t *child, line_t *line);
+
 /**
  * Replay one saved upstream payload on the borrowed line's worker immediately
  * after a successful pipeTo() or a true return from the preceding replay.

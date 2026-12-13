@@ -855,7 +855,7 @@ static void dispatch_recv(wio_t *io, woverlapped_t *record)
     }
 
     const bool is_dgram = (io->io_type & WIO_TYPE_SOCK_DGRAM) != 0 || (io->io_type & WIO_TYPE_SOCK_RAW) != 0;
-    if (io->iocp_read_paused && record->error == 0)
+    if (io->iocp_read_paused && record->error == 0 && (record->bytes != 0 || ! (io->read_flags & WIO_READ_WATCH_EOF)))
     {
         assert(io->io_type == WIO_TYPE_TCP && io->iocp_held_recv == NULL);
         io->iocp_held_recv = record;
@@ -1525,6 +1525,7 @@ error:
 
 int wioRead(wio_t *io)
 {
+    io->read_flags &= ~(uint32_t) WIO_READ_WATCH_EOF;
     assert(io->loop->bufpool != NULL);
     // Restore read interest first so a restart re-enables the one-shot/stopped
     // read even when an uncancelled receive is still live.

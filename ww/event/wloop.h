@@ -467,6 +467,9 @@ WW_EXPORT int wioRead(wio_t *io);
 /** Suspend TCP producer reads for flow control. On IOCP, an already submitted
  * receive can complete while paused. wioRead() resumes delivery in order. */
 WW_EXPORT void wioPauseTcpRead(wio_t *io);
+/** While a TCP source waits for a peer, report EOF if no unread bytes precede it.
+ * Preserve any data for wioRead(). Arming the watch can close the socket. */
+WW_EXPORT void wioPauseTcpReadWatchingEOF(wio_t *io);
 #define wioReadStart(io) wioRead(io)
 #define wioReadStop(io)  wioDel(io, WW_READ)
 

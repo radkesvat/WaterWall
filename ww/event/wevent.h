@@ -25,6 +25,7 @@
 #define WIO_READ_ONCE         0x1
 #define WIO_READ_UNTIL_LENGTH 0x2
 #define WIO_READ_UNTIL_DELIM  0x4
+#define WIO_READ_WATCH_EOF    0x8
 
 #define WEVENT_FLAGS                                                                                                   \
     unsigned destroy : 1;                                                                                              \

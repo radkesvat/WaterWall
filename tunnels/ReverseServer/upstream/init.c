@@ -2,20 +2,21 @@
 
 #include "loggers/network_logger.h"
 
-void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *d)
+void reverseserverTunnelUpStreamInit(tunnel_t *t, line_t *reverse_line)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(d);
+    address_context_t *destination = lineGetDestinationAddressContext(reverse_line);
     if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
-        tunnelPrevDownStreamFinish(t, d);
+        tunnelPrevDownStreamFinish(t, reverse_line);
         return;
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
-    reverseserver_lstate_t *dls = lineGetState(d, t);
+    reverseserver_lstate_t *reverse_state = lineGetState(reverse_line, t);
 
-    reverseserverLinestateInitialize(dls, NULL, d);
+    reverseserverLinestateInitialize(reverse_state, NULL, reverse_line);
+    reverse_state->migrated = pipeIsCompanion(t, reverse_line);
 
-    tunnelPrevDownStreamEst(t, d);
+    tunnelPrevDownStreamEst(t, reverse_line);
 }

@@ -41,8 +41,8 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
     receiveApplication  = prev->fnPayloadD;
     activation_received = false;
     prev->fnPayloadD    = stripActivation;
-    tunnel_t *reverse = tunnelCreate(
-        NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_thread_box_t), sizeof(reverseserver_lstate_t));
+    tunnel_t *reverse   = tunnelCreate(
+        NULL, sizeof(reverseserver_tstate_t) + sizeof(reverseserver_worker_state_t), sizeof(reverseserver_lstate_t));
     tunnelBind(prev, reverse);
     tunnelBind(reverse, next);
     reverseserver_tstate_t *ts          = tunnelGetState(reverse);
@@ -103,10 +103,11 @@ static void runCase(uint32_t large, uint32_t length, bool local_first, bool avai
         for (uint32_t i = 0; i < length; ++i)
             twfRequire(capture[i] == (uint8_t) i, "paired forwarding reordered bytes");
     }
-    reverseserver_lstate_t *uls = lineGetState(u, reverse), *dls = lineGetState(d, reverse);
-    if (dls->d)
+    reverseserver_lstate_t *user_state    = lineGetState(u, reverse);
+    reverseserver_lstate_t *reverse_state = lineGetState(d, reverse);
+    if (reverse_state->reverse_line)
         reverseserverTunnelUpStreamFinish(reverse, d);
-    if (uls->u)
+    if (user_state->user_line)
         reverseserverTunnelDownStreamFinish(reverse, u);
     twfRequireLineStateZeroed(u, reverse, "local cleanup leaked state");
     twfRequireLineStateZeroed(d, reverse, "reverse cleanup leaked state");

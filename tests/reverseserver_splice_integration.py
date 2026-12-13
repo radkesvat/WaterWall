@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Waiting users pair with authenticated reverse peers, including cross-worker pairing. Fixed
-secret/handshake bytes, replay/opaque echo and an unpaired half with paused socket input during shutdown143; endpoint
-splice in both modes. Requires strace/network namespaces. CTest:
+"""Exercise reverse pairing and splice across workers, including a FIN while paused
+with and without unread input, and shutdown with an unpaired half. Requires
+strace/network namespaces. CTest:
 waterwall.reverseserver_workers_1_splice_false, waterwall.reverseserver_workers_1_splice_true,
 waterwall.reverseserver_workers_2_splice_false, waterwall.reverseserver_workers_2_splice_true."""
 import json
@@ -96,6 +96,16 @@ def run(binary, workers, enabled):
                 # accepts also exercise the idle-peer notification across WIDs.
                 for user_first in (False, True):
                     first_port, second_port = (27982, 27981) if user_first else (27981, 27982)
+                    # The next arrival would consume this disconnected half if
+                    # the listener disabled EOF detection while paused.
+                    with socket.create_connection(("127.0.0.1", second_port), timeout=5) as leaving:
+                        if user_first:
+                            leaving.sendall(handshake)
+                        leaving.shutdown(socket.SHUT_WR)
+                        try:
+                            require(leaving.recv(1) == b"", "unpaired connection received unexpected data")
+                        except socket.timeout as error:
+                            raise AssertionError(f"paused listener on {second_port} missed EOF") from error
                     with socket.create_connection(("127.0.0.1", first_port), timeout=5) as first:
                         if not user_first:
                             first.sendall(handshake)
@@ -110,6 +120,18 @@ def run(binary, workers, enabled):
                             require(exact(user, 14) == b"SSH-2.0-test\r\n", "silent user missed greeting")
                             user.shutdown(socket.SHUT_RDWR)
                             require(peer.recv(1) == b"", "activation emitted more than once")
+                # FIN behind unread bytes must not discard the waiting user.
+                old_log_length = len((root / "stdout.log").read_text())
+                with socket.create_connection(("127.0.0.1", 27982), timeout=5) as user:
+                    wait_user_accept(old_log_length, time.monotonic() + 5)
+                    body = b"sent before pairing"
+                    user.sendall(body)
+                    user.shutdown(socket.SHUT_WR)
+                    with socket.create_connection(("127.0.0.1", 27981), timeout=5) as peer:
+                        peer.sendall(handshake)
+                        activation(peer)
+                        require(exact(peer, len(body)) == body, "paused FIN lost user data")
+                        require(peer.recv(1) == b"", "paused FIN must follow the complete body")
                 # Keep an unpaired source paused with unread socket input during owner drain.
                 old_log_length = len((root / "stdout.log").read_text())
                 with socket.create_connection(("127.0.0.1", 27982), timeout=5) as waiting:

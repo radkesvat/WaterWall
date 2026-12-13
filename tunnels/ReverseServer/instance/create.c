@@ -8,7 +8,7 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
     int wc = getWorkersCount();
 
     tunnel_t *t = tunnelCreate(node,
-                               sizeof(reverseserver_tstate_t) + (wc * sizeof(reverseserver_thread_box_t)),
+                               sizeof(reverseserver_tstate_t) + (wc * sizeof(reverseserver_worker_state_t)),
                                sizeof(reverseserver_lstate_t));
     if (! t)
     {
@@ -63,8 +63,9 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
     ts->activation_max_size = (uint32_t) activation_max;
     for (int i = 0; i < wc; ++i)
     {
-        atomic_init(&ts->threadlocal_pool[i].users.count, 0);
-        atomic_init(&ts->threadlocal_pool[i].reverse_links.count, 0);
+        atomic_init(&ts->workers[i].users.count, 0);
+        atomic_init(&ts->workers[i].reverse_links.count, 0);
+        atomic_init(&ts->workers[i].incoming, 0);
     }
     if (! reverseclientHandshakeBuildFromSettings(
             settings, "ReverseServer", &ts->handshake_bytes, &ts->handshake_length))

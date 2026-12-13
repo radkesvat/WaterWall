@@ -1,22 +1,19 @@
 #include "structure.h"
 
-void reverseserverTunnelDownStreamPayload(tunnel_t *t, line_t *u, sbuf_t *buf)
+void reverseserverTunnelDownStreamPayload(tunnel_t *t, line_t *user_line, sbuf_t *buf)
 {
-    reverseserver_lstate_t *uls = lineGetState(u, t);
-    if (uls->phase == kReverseHalfPaired)
+    reverseserver_lstate_t *user_state = lineGetState(user_line, t);
+    if (user_state->phase == kReverseHalfPaired)
     {
-        reverseserverForwardPairedPayload(t, u, buf);
+        reverseserverForwardPairedPayload(t, user_line, buf);
         return;
     }
-    if (uls->phase != kReverseHalfWaiting)
+    if (user_state->phase != kReverseHalfWaiting)
     {
-        lineReuseBuffer(u, buf);
+        lineReuseBuffer(user_line, buf);
         return;
     }
-    if (! reverseserverRetainPayload(t, u, buf))
+    if (! reverseserverRetainPayload(t, user_line, buf))
         return;
-    reverseserver_tstate_t     *ts  = tunnelGetState(t);
-    reverseserver_thread_box_t *box = &ts->threadlocal_pool[lineGetWID(u)];
-    if (box->reverse_links.head != NULL)
-        reverseserverPair(t, u, box->reverse_links.head->d);
+    reverseserverMatchUser(t, user_line);
 }
