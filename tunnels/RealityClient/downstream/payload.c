@@ -4,7 +4,7 @@ void realityclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityclient_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->terminal_closing)
+    if (ls->phase == kRealityClientPhaseTerminal)
     {
         lineReuseBuffer(l, buf);
         return;

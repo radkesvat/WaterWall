@@ -4,7 +4,10 @@ add_library(RealityClient STATIC
     instance/api.c
     instance/node.c
     instance/chain.c
-    common/helpers.c
+    common/close.c
+    common/handshake.c
+    common/handoff.c
+    common/record.c
     common/line_state.c
     upstream/init.c
     upstream/est.c

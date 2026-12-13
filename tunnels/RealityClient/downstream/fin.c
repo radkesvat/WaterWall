@@ -2,5 +2,6 @@
 
 void realityclientTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    realityclientHandleDownstreamFinish(t, l);
+    realityclientLinestateDestroy(lineGetState(l, t));
+    tunnelPrevDownStreamFinish(t, l);
 }

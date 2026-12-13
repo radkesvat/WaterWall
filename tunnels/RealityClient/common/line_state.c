@@ -2,13 +2,12 @@
 
 void realityclientLinestateInitialize(realityclient_lstate_t *ls, buffer_pool_t *pool)
 {
-    *ls = (realityclient_lstate_t) {
-        .read_stream    = bufferstreamCreate(pool, kRealityClientMaxFramePrefixSize),
-        .handoff_stream = bufferstreamCreate(pool, 0),
-        .pending_up     = bufferqueueCreate(2),
-        .phase          = kRealityClientPhaseTlsHandshake,
-    };
-    bufferbudgetInit(&ls->pending_budget, (buffer_budget_cost_t) {kRealityClientPendingBytes, 8U * 1024U * 1024U});
+    *ls = (realityclient_lstate_t) {.phase = kRealityClientPhaseTlsHandshake};
+    bufferstreamInitEmpty(&ls->read_stream, pool, kRealityClientMaxFramePrefixSize);
+    bufferstreamInitEmpty(&ls->handoff_stream, pool, 0);
+    bufferqueueInitEmpty(&ls->pending_up);
+    bufferbudgetInit(&ls->pending_budget,
+                     (buffer_budget_cost_t) {kRealityClientPendingBytes, kRealityClientPendingCharge});
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_budget);
 }
 
