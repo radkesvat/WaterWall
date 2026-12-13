@@ -288,7 +288,7 @@ void authenticationclientStatusSnapshot(tunnel_t *t, bool include_accounting, si
     out->push_in_flight             = ts->push_in_flight;
     out->pull_requested             = ts->pull_requested;
     out->pull_required              = ts->pull_required;
-    out->push_requested             = ts->push_requested;
+    out->push_requested             = ts->push_requested || ts->push_after_id != 0;
     out->first_usage_push_requested = ts->first_usage_push_requested;
     out->first_usage_push_deferred  = ts->first_usage_push_deferred;
     out->catchup_capture_needed     = ts->catchup_capture_needed;

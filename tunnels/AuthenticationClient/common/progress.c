@@ -32,7 +32,6 @@ static void syncProgress(wtimer_t *timer)
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     ts->progress_timer                = NULL;
     authenticationclientResumeSync(t);
-    authenticationclientScheduleSyncProgress(t);
 }
 
 void authenticationclientScheduleSyncProgress(tunnel_t *t)
@@ -40,15 +39,15 @@ void authenticationclientScheduleSyncProgress(tunnel_t *t)
     assert(currentThreadOwnsWorker(0));
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
-    const uint64_t now       = wloopNowMonotonicMS(getWorkerLoop(0));
-    const bool     reporting = ! ts->pull_required && (ts->push_requested || ts->pending_batch != NULL ||
-                                                   ts->catchup_capture_needed || authenticationclientHasCatchup(ts));
-    const bool     needed    = ts->started && ! ts->stopping && ! ts->continuity_error && ts->authenticated &&
+    const uint64_t now         = wloopNowMonotonicMS(getWorkerLoop(0));
+    const bool     has_reports = ts->push_requested || ts->push_after_id != 0 || ts->pending_batch != NULL ||
+                             ts->catchup_capture_needed || authenticationclientHasCatchup(ts);
+    const bool reporting = ! ts->pull_required && has_reports;
+    const bool needed    = ts->started && ! ts->stopping && ! ts->continuity_error && ts->authenticated &&
                         ts->write_admitted && ! ts->write_paused && ts->pending_count < ts->max_pending_requests &&
-                        (wloopNowMonotonicMS(getWorkerLoop(0)) >= authenticationclientRetryNotBeforeLocked(ts)) &&
-                        ! ts->auth_in_flight && ! ts->pull_in_flight && ! ts->push_in_flight &&
-                        (ts->pull_requested || ts->pull_required || ts->staging.active || ts->push_requested ||
-                         ts->pending_batch != NULL || ts->catchup_capture_needed || authenticationclientHasCatchup(ts));
+                        now >= authenticationclientRetryNotBeforeLocked(ts) && ! ts->auth_in_flight &&
+                        ! ts->pull_in_flight && ! ts->push_in_flight &&
+                        (ts->pull_requested || ts->pull_required || ts->staging.active || has_reports);
     uint32_t delay = ! reporting && now < ts->pull_retry_not_before_ms
                          ? (uint32_t) min(ts->pull_retry_not_before_ms - now, (uint64_t) UINT32_MAX)
                          : 1U;
@@ -65,7 +64,7 @@ void authenticationclientScheduleSyncProgress(tunnel_t *t)
         return;
     /* Independent of optional jobs; nonzero delay also bounds retry and
      * synchronous fixture/reentrant transports to one continuation per turn. */
-    ts->progress_timer = wtimerAdd(getWorkerLoop(0), syncProgress, delay, 1);
+    ts->progress_timer = wtimerAddDeadline(getWorkerLoop(0), syncProgress, delay);
     if (ts->progress_timer != NULL)
         weventSetUserData(ts->progress_timer, t);
     else

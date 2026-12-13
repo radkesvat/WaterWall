@@ -24,7 +24,7 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 
 // ---------------------------------------------------------------------------
-// wtimerAdd injection
+// Ordinary timer and exact synchronization deadline injection
 // ---------------------------------------------------------------------------
 
 static bool g_timer_fails = false;
@@ -39,6 +39,14 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
         return NULL;
     }
     return __real_wtimerAdd(loop, cb, timeout_ms, repeat);
+}
+
+wtimer_t *__real_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms);
+wtimer_t *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms);
+
+wtimer_t *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb cb, uint32_t delay_ms)
+{
+    return g_timer_fails ? NULL : __real_wtimerAddDeadline(loop, cb, delay_ms);
 }
 
 // ---------------------------------------------------------------------------

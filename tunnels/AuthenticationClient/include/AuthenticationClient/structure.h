@@ -204,8 +204,10 @@ typedef struct authenticationclient_tstate_s
     uint64_t local_stats_revision;
     uint64_t local_revision_generation;
 
-    uint32_t last_pull_sync_ms;
-    uint32_t last_push_sync_ms;
+    /* Worker 0 owns the two periodic deadlines and the current reporting pass. */
+    uint64_t next_pull_sync_ms;
+    uint64_t next_push_sync_ms;
+    uint64_t push_after_id; /* Nonzero while an ordinary batch has an unsent suffix. */
 
     /* Historical monotonic facts, retained across reconnects. Zero is valid. */
     uint64_t                       last_auth_success_ms, last_pull_success_ms, last_ack_success_ms;

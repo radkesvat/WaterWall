@@ -12,8 +12,6 @@ static bool authenticationclientEntryOwed(const authenticationclient_accounting_
 static user_ud_t authenticationclientOwedTraffic(authenticationclient_tstate_t    *ts,
                                                  const user_accounting_snapshot_t *snapshot);
 
-static bool authenticationclientCreateUsageBatch(tunnel_t *t);
-
 uint64_t authenticationclientCounterDelta(uint64_t current, uint64_t baseline)
 {
     return current > baseline ? current - baseline : 0;
@@ -268,12 +266,20 @@ bool authenticationclientCaptureCatchup(tunnel_t *t)
         entries = memoryReAllocate(entries, owed * sizeof(*entries));
     authenticationclientInstallDebt(ts, entries, owed);
     rwlockWriteUnlock(&ts->users_lock);
+    /* This capture covers the whole table, including an unfinished online pass. */
+    ts->push_after_id               = 0;
     ts->catchup_capture_needed      = false;
     ts->catchup_retry_not_before_ms = 0;
     return true;
 }
 
-static bool authenticationclientCreateUsageBatch(tunnel_t *t)
+static int compareSnapshotIds(const void *left, const void *right)
+{
+    const user_accounting_snapshot_t *a = left, *b = right;
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+static bool authenticationclientCreateUsageBatch(tunnel_t *t, bool catchup)
 {
     authenticationclient_tstate_t *ts       = tunnelGetState(t);
     user_accounting_snapshot_t    *snapshot = NULL;
@@ -284,20 +290,27 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t)
         rwlockReadUnlock(&ts->users_lock);
         return false;
     }
+    /* A post-ACK refresh may reorder or remove accounts. Use durable IDs to
+     * finish a bounded pass without revisiting a busy prefix after each ACK. */
+    const uint64_t after = catchup ? 0 : ts->push_after_id;
+    if (! catchup && total > kAuthenticationClientMaxBatchEntries)
+        qsort(snapshot, total, sizeof(*snapshot), compareSnapshotIds);
+
     /* Fixed maximum geometry; ordinary allocation is fatal on heap OOM. */
     authenticationclient_accounting_entry_t *entries =
         memoryAllocate(kAuthenticationClientMaxBatchEntries * sizeof(*entries));
-    cJSON     *root = cJSON_CreateObject(), *array = cJSON_CreateArray();
-    discard    cJSON_AddStringToObject(root, "epoch", ts->accounting_epoch);
-    discard    jsonAddUint64ToObject(root, "sequence", ts->next_batch_sequence);
-    discard    cJSON_AddItemToObject(root, "users", array);
-    size_t     count        = 0;
-    const bool catchup      = authenticationclientHasCatchup(ts);
-    bool       more_entries = false;
+    cJSON   *root = cJSON_CreateObject(), *array = cJSON_CreateArray();
+    discard  cJSON_AddStringToObject(root, "epoch", ts->accounting_epoch);
+    discard  jsonAddUint64ToObject(root, "sequence", ts->next_batch_sequence);
+    discard  cJSON_AddItemToObject(root, "users", array);
+    size_t   count        = 0;
+    uint64_t resume_after = 0;
     for (size_t i = 0; i < total; ++i)
     {
-        const user_accounting_snapshot_t              *current = &snapshot[i];
-        const authenticationclient_accounting_entry_t *owed    = authenticationclientCatchupEntry(ts, current->id);
+        const user_accounting_snapshot_t *current = &snapshot[i];
+        if (current->id <= after)
+            continue;
+        const authenticationclient_accounting_entry_t *owed = authenticationclientCatchupEntry(ts, current->id);
         if (owed != NULL && owed->detached)
             continue;
         if (catchup)
@@ -323,7 +336,8 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t)
         assert(observation != 0);
         if (count == kAuthenticationClientMaxBatchEntries)
         {
-            more_entries = ! catchup;
+            if (! catchup)
+                resume_after = entries[count - 1].id;
             break;
         }
         entries[count++] = (authenticationclient_accounting_entry_t) {
@@ -337,14 +351,12 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t)
     }
     rwlockReadUnlock(&ts->users_lock);
     memoryFree(snapshot);
-    if (more_entries)
-    {
-        mutexLock(&ts->control_mutex);
-        ts->push_requested = true;
-        mutexUnlock(&ts->control_mutex);
-    }
     char *text = count != 0 ? cJSON_PrintUnformatted(root) : NULL;
     cJSON_Delete(root);
+    /* An empty suffix can result from account removal. A published batch
+     * always replays before the cursor can be consumed by a new attempt. */
+    if (! catchup && count == 0)
+        ts->push_after_id = 0;
     if (text == NULL ||
         stringLength(text) > kAuthenticationClientMaxMessagePayload - kAuthenticationClientRequestHeaderSize)
     {
@@ -353,6 +365,8 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t)
         return false;
     }
     /* Publish both immutable owners before any transport callback. */
+    if (! catchup)
+        ts->push_after_id = resume_after;
     ts->pending_entries       = entries;
     ts->pending_entries_count = count;
     ts->pending_batch         = text;
@@ -360,34 +374,15 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t)
     return true;
 }
 
-bool authenticationclientSendPushUserStats(tunnel_t *t)
+bool authenticationclientSendUsageBatch(tunnel_t *t, bool catchup)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    mutexLock(&ts->control_mutex);
-    ts->push_requested = true;
-    const bool allowed = authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypePushUserStats);
-    if (allowed)
-        ts->push_requested = false;
-    mutexUnlock(&ts->control_mutex);
-    if (! allowed)
+    if (ts->pending_batch == NULL && ! authenticationclientCreateUsageBatch(t, catchup))
         return false;
-    if (ts->pending_batch == NULL && ! authenticationclientCreateUsageBatch(t))
-    {
-        authenticationclientScheduleSyncProgress(t);
-        return false; /* Empty batch, or refusal: baseline and traffic stay intact. */
-    }
-    const bool sent = authenticationclientSendRequest(t,
-                                                      kAuthenticationClientRequestTypePushUserStats,
-                                                      (const uint8_t *) ts->pending_batch,
-                                                      ts->pending_batch_length);
-    if (! sent)
-    {
-        mutexLock(&ts->control_mutex);
-        ts->push_requested = true;
-        mutexUnlock(&ts->control_mutex);
-        authenticationclientScheduleSyncProgress(t);
-    }
-    return sent;
+    return authenticationclientSendRequest(t,
+                                           kAuthenticationClientRequestTypePushUserStats,
+                                           (const uint8_t *) ts->pending_batch,
+                                           ts->pending_batch_length);
 }
 
 bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data, uint32_t length)

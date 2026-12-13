@@ -42,7 +42,7 @@ void authenticationclientDeferPull(tunnel_t *t, authenticationclient_failure_t f
 bool authenticationclientRejectMissingBatch(tunnel_t *t, const uint8_t *data, uint32_t length);
 bool authenticationclientIdDetachedLocked(authenticationclient_tstate_t *ts, uint64_t id);
 
-bool authenticationclientSendPushUserStats(tunnel_t *t);
+bool authenticationclientSendUsageBatch(tunnel_t *t, bool catchup);
 
 void authenticationclientResumeSync(tunnel_t *t);
 

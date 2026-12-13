@@ -2,16 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static bool authenticationclientShouldSendGetAllUsers(tunnel_t *t, bool pull_due);
-
-static uint32_t authenticationclientSmallestNonZero(uint32_t a, uint32_t b);
-
-static uint32_t authenticationclientSyncInterval(authenticationclient_tstate_t *ts);
-
-static bool authenticationclientSyncJobDue(uint32_t now_ms, uint32_t *last_attempt_ms, uint32_t interval_ms);
-
-static bool authenticationclientUsersLoaded(tunnel_t *t);
-
 bool authenticationclientRequestMayBeSentLocked(authenticationclient_tstate_t *ts, uint8_t request_type)
 {
     if (UNLIKELY(ts->stopping || ts->continuity_error || ! ts->write_admitted || ts->write_paused ||
@@ -43,46 +33,25 @@ bool authenticationclientRequestMayBeSentLocked(authenticationclient_tstate_t *t
     return true;
 }
 
-static bool authenticationclientShouldSendGetAllUsers(tunnel_t *t, bool pull_due)
+/* Start a requested traversal only when its first page can be admitted.
+ * A later explicit request must survive the active traversal's installation. */
+static bool startRequestedPull(tunnel_t *t)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-
-    uint64_t remote_config_revision     = 0;
-    uint64_t remote_revision_generation = 0;
-
     mutexLock(&ts->control_mutex);
-    remote_config_revision     = ts->remote_config_revision;
-    remote_revision_generation = ts->remote_revision_generation;
+    const bool allowed = ! ts->staging.active &&
+                         authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypeGetUsersPage);
+    if (allowed)
+        ts->pull_requested = false;
     mutexUnlock(&ts->control_mutex);
-
-    uint64_t local_config_revision     = 0;
-    uint64_t local_revision_generation = 0;
-    bool     users_loaded              = false;
-
-    rwlockReadLock(&ts->users_lock);
-    local_config_revision     = ts->local_config_revision;
-    local_revision_generation = ts->local_revision_generation;
-    users_loaded              = ts->users_loaded;
-    rwlockReadUnlock(&ts->users_lock);
-
-    if (! users_loaded)
-    {
+    if (! allowed)
+        return false;
+    if (authenticationclientSendUsersPage(t))
         return true;
-    }
-    if (remote_revision_generation == 0)
-    {
-        return pull_due;
-    }
-    if (local_revision_generation == 0)
-    {
-        return true;
-    }
-    if (remote_config_revision != local_config_revision)
-    {
-        return true;
-    }
-
-    return pull_due;
+    mutexLock(&ts->control_mutex);
+    ts->pull_requested = true;
+    mutexUnlock(&ts->control_mutex);
+    return false;
 }
 
 bool authenticationclientSendGetAllUsers(tunnel_t *t)
@@ -90,75 +59,82 @@ bool authenticationclientSendGetAllUsers(tunnel_t *t)
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     ts->pull_requested = true;
-    if (ts->staging.active)
-    {
-        mutexUnlock(&ts->control_mutex);
-        return false; /* An explicit new pull coalesces behind the current traversal. */
-    }
-    const bool allowed = authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypeGetUsersPage);
-    if (allowed)
-        ts->pull_requested = false;
     mutexUnlock(&ts->control_mutex);
-    if (! allowed)
-        return false;
-    const bool sent = authenticationclientSendUsersPage(t);
+    const bool sent = startRequestedPull(t);
     if (! sent)
-    {
-        mutexLock(&ts->control_mutex);
-        ts->pull_requested = true;
-        mutexUnlock(&ts->control_mutex);
         authenticationclientScheduleSyncProgress(t);
-    }
     return sent;
 }
 
-void authenticationclientResumeSync(tunnel_t *t)
+/* A replay, a captured debt pass and the unsent suffix of an online pass
+ * already own their work. Only a fresh ordinary scan consumes new demand. */
+static bool tryReport(tunnel_t *t)
+{
+    authenticationclient_tstate_t *ts      = tunnelGetState(t);
+    const bool                     catchup = authenticationclientHasCatchup(ts);
+    mutexLock(&ts->control_mutex);
+    const bool fresh   = ts->pending_batch == NULL && ! catchup && ts->push_after_id == 0;
+    const bool allowed = (! fresh || ts->push_requested) &&
+                         authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypePushUserStats);
+    if (allowed && fresh)
+        ts->push_requested = false;
+    mutexUnlock(&ts->control_mutex);
+    return allowed && authenticationclientSendUsageBatch(t, catchup);
+}
+
+/* Worker 0 chooses one step. Publish demand before dispatch: an adjacent
+ * peer can acknowledge and complete the resulting refresh before we return. */
+static bool driveSync(tunnel_t *t)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     const bool authenticated = ts->authenticated;
     const bool pull          = ts->pull_requested;
-    const bool required_pull = ts->pull_required || ts->staging.active;
-    const bool push          = ts->push_requested;
-    const bool retry_pull =
-        ts->pull_deferred && pull && wloopNowMonotonicMS(getWorkerLoop(0)) >= ts->pull_retry_not_before_ms;
+    const bool required      = ts->pull_required || (ts->pull_deferred && pull &&
+                                                wloopNowMonotonicMS(getWorkerLoop(0)) >= ts->pull_retry_not_before_ms);
+    /* A nonfinal page yields to its already scheduled continuation. */
+    const bool continue_page =
+        ts->staging.active && (ts->staging.complete || ts->progress_timer == NULL) &&
+        authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypeGetUsersPage);
     mutexUnlock(&ts->control_mutex);
+
+    bool reported = false;
     if (! authenticated)
         discard authenticationclientSendAuthenticate(t);
     else if (ts->pending_batch != NULL)
-        discard authenticationclientSendPushUserStats(t);
+        reported = tryReport(t);
     else if (ts->staging.active)
     {
-        mutexLock(&ts->control_mutex);
-        /* The published continuation owns the next page. Reentrant Resume and
-         * explicit demand must not undo the yield after a synchronous reply. */
-        const bool allowed =
-            (ts->staging.complete || ts->progress_timer == NULL) &&
-            authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypeGetUsersPage);
-        mutexUnlock(&ts->control_mutex);
-        if (allowed)
+        if (continue_page)
             discard authenticationclientSendUsersPage(t);
     }
-    else if (required_pull || retry_pull)
-        discard authenticationclientSendGetAllUsers(t);
-    else if (ts->catchup_capture_needed && ! authenticationclientCaptureCatchup(t))
-        authenticationclientScheduleSyncProgress(t);
-    else if (authenticationclientHasCatchup(ts))
-    {
-        discard authenticationclientSendPushUserStats(t);
-        authenticationclientScheduleSyncProgress(t);
-    }
+    else if (required)
+        discard startRequestedPull(t);
     else
     {
-        /* Ordinary pulls coalesce behind a waiting push. Every successful push
-         * requires a refresh, so both jobs progress even when both stay due. */
-        if (push && authenticationclientSendPushUserStats(t))
-            return;
-        /* An empty/refused batch must not swallow an already requested pull. */
-        if (pull)
-            discard authenticationclientSendGetAllUsers(t);
+        if (! ts->catchup_capture_needed || authenticationclientCaptureCatchup(t))
+            reported = tryReport(t);
+        /* An ACK requests its own refresh. Empty scans and a backed-off
+         * debt capture must still let the periodic pull run. */
+        if (! reported && pull)
+            discard startRequestedPull(t);
     }
     authenticationclientScheduleSyncProgress(t);
+    return reported;
+}
+
+void authenticationclientResumeSync(tunnel_t *t)
+{
+    discard driveSync(t);
+}
+
+bool authenticationclientSendPushUserStats(tunnel_t *t)
+{
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    mutexLock(&ts->control_mutex);
+    ts->push_requested = true;
+    mutexUnlock(&ts->control_mutex);
+    return driveSync(t);
 }
 
 void authenticationclientPingTimerCallback(wtimer_t *timer)
@@ -205,134 +181,70 @@ void authenticationclientPingTimerCallback(wtimer_t *timer)
     }
 }
 
-static uint32_t authenticationclientSmallestNonZero(uint32_t a, uint32_t b)
+/* Deadlines use monotonic milliseconds (microseconds / 1000). A disabled
+ * job stays out of the minimum and never advances. */
+static bool takeDueJob(uint64_t now, uint64_t *deadline, uint32_t interval)
 {
-    if (a == 0)
-    {
-        return b;
-    }
-    if (b == 0 || a < b)
-    {
-        return a;
-    }
-    return b;
-}
-
-static uint32_t authenticationclientSyncInterval(authenticationclient_tstate_t *ts)
-{
-    return authenticationclientSmallestNonZero(ts->pull_interval_ms, ts->push_interval_ms);
-}
-
-static bool authenticationclientSyncJobDue(uint32_t now_ms, uint32_t *last_attempt_ms, uint32_t interval_ms)
-{
-    if (interval_ms == 0)
-    {
+    if (now < *deadline)
         return false;
-    }
-    if ((uint32_t) (now_ms - *last_attempt_ms) < interval_ms)
-    {
-        return false;
-    }
-
-    *last_attempt_ms = now_ms;
+    assert(interval != 0);
+    /* Missed periods coalesce into one request without shifting the cadence. */
+    *deadline = now + interval - ((now - *deadline) % interval);
     return true;
-}
-
-static bool authenticationclientUsersLoaded(tunnel_t *t)
-{
-    authenticationclient_tstate_t *ts           = tunnelGetState(t);
-    bool                           users_loaded = false;
-
-    rwlockReadLock(&ts->users_lock);
-    users_loaded = ts->users_loaded;
-    rwlockReadUnlock(&ts->users_lock);
-
-    return users_loaded;
 }
 
 bool authenticationclientStartSyncTimer(tunnel_t *t)
 {
-    authenticationclient_tstate_t *ts               = tunnelGetState(t);
-    const uint32_t                 sync_interval_ms = authenticationclientSyncInterval(ts);
-
-    if (sync_interval_ms == 0 || ts->sync_timer != NULL)
-    {
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->sync_timer != NULL || (ts->pull_interval_ms == 0 && ts->push_interval_ms == 0))
         return true;
-    }
-
-    const uint32_t now_ms = getTickMS();
-    ts->last_pull_sync_ms = now_ms;
-    ts->last_push_sync_ms = now_ms;
-
-    ts->sync_timer = wtimerAdd(getWorkerLoop(0), authenticationclientSyncTimerCallback, sync_interval_ms, INFINITE);
-    if (UNLIKELY(ts->sync_timer == NULL))
+    const uint64_t now    = authenticationclientLocalTimeMS();
+    ts->next_pull_sync_ms = ts->pull_interval_ms ? now + ts->pull_interval_ms : UINT64_MAX;
+    ts->next_push_sync_ms = ts->push_interval_ms ? now + ts->push_interval_ms : UINT64_MAX;
+    const uint32_t delay  = (uint32_t) (min(ts->next_pull_sync_ms, ts->next_push_sync_ms) - now);
+    ts->sync_timer        = wtimerAddDeadline(getWorkerLoop(0), authenticationclientSyncTimerCallback, delay);
+    if (ts->sync_timer == NULL)
     {
         authenticationclientRequiredWorkFailed(t, "sync timer");
         return false;
     }
     weventSetUserData(ts->sync_timer, t);
-
-    if (ts->verbose)
-    {
-        LOGD("AuthenticationClient: sync timer enabled every %u ms", (unsigned int) sync_interval_ms);
-    }
-
     return true;
 }
 
 void authenticationclientSyncTimerCallback(wtimer_t *timer)
 {
     tunnel_t *t = weventGetUserdata(timer);
-    if (UNLIKELY(t == NULL))
-    {
+    if (t == NULL)
         return;
-    }
-
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-
-    if (UNLIKELY(authenticationclientCloseTimedOutControlLine(t)))
+    const uint64_t                 now      = authenticationclientLocalTimeMS();
+    const bool                     push_due = takeDueJob(now, &ts->next_push_sync_ms, ts->push_interval_ms);
+    const bool                     pull_due = takeDueJob(now, &ts->next_pull_sync_ms, ts->pull_interval_ms);
+    const uint64_t                 next     = min(ts->next_pull_sync_ms, ts->next_push_sync_ms);
+    if (! wtimerReset(timer, (uint32_t) (next - now)))
     {
+        ts->sync_timer = NULL;
+        authenticationclientRequiredWorkFailed(t, "sync timer reset");
         return;
     }
-
-    const uint32_t now_ms   = getTickMS();
-    const bool     push_due = authenticationclientSyncJobDue(now_ms, &ts->last_push_sync_ms, ts->push_interval_ms);
-    const bool     pull_due = authenticationclientSyncJobDue(now_ms, &ts->last_pull_sync_ms, ts->pull_interval_ms);
-
-    if (ts->verbose)
-    {
-        LOGD("AuthenticationClient: sync timer tick push-due=%s pull-due=%s",
-             boolToTrueFalse(push_due),
-             boolToTrueFalse(pull_due));
-    }
-
-    if (push_due)
-    {
-        discard authenticationclientSendPushUserStats(t);
-    }
-
-    if (ts->pull_interval_ms == 0 && authenticationclientUsersLoaded(t))
-    {
+    if ((! push_due && ! pull_due) || authenticationclientCloseTimedOutControlLine(t))
         return;
-    }
 
-    const bool should_pull = authenticationclientShouldSendGetAllUsers(t, pull_due);
-    if (ts->verbose)
-    {
-        LOGD("AuthenticationClient: sync timer pull decision send=%s", boolToTrueFalse(should_pull));
-    }
-
-    if (! should_pull)
-    {
-        return;
-    }
-
-    ts->last_pull_sync_ms = now_ms;
     mutexLock(&ts->control_mutex);
-    const bool traversal_active = ts->staging.active;
+    rwlockReadLock(&ts->users_lock);
+    const bool changed =
+        ts->pull_interval_ms != 0 && ts->remote_revision_generation != 0 &&
+        (ts->local_revision_generation == 0 || ts->remote_config_revision != ts->local_config_revision);
+    const bool pull = ! ts->staging.active && (pull_due || ! ts->users_loaded || changed);
+    rwlockReadUnlock(&ts->users_lock);
+    ts->push_requested |= push_due;
+    ts->pull_requested |= pull;
     mutexUnlock(&ts->control_mutex);
-    /* Periodic demand joins the current traversal. Only explicit requests
-     * latch a subsequent traversal while the active cache still looks old. */
-    if (! traversal_active)
-        discard authenticationclientSendGetAllUsers(t);
+    if (ts->verbose)
+        LOGD("AuthenticationClient: periodic synchronization push=%s pull=%s",
+             boolToTrueFalse(push_due),
+             boolToTrueFalse(pull));
+    if (push_due || pull)
+        authenticationclientResumeSync(t);
 }

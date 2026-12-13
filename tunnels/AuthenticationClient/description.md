@@ -125,11 +125,12 @@ usage reporting continues from the last installed baseline.
 `push-interval-ms` enables periodic `PushUserStats`. A value of `0` disables periodic pushes. Other tunnels can still
 ask for a push through the internal API.
 
-When pull or push is enabled, one `sync_timer` runs at the shortest enabled pull/push interval. Each sync tick checks
-which jobs are due and attempts `PushUserStats` first. `GetUsersPage` starts a traversal when configuration revisions differ or the pull cadence is due.
-Statistics revision differences follow the configured cadence; response-envelope revisions can be newer than the retained snapshot.
-Periodic ticks during a traversal join it. An explicit `authenticationclientRequestPull()` during a traversal instead
-coalesces into one later traversal; installation preserves that explicit demand.
+One `sync_timer` tracks separate, exact monotonic deadlines for pulls and pushes. A late wakeup combines missed periods
+into one request per job and keeps future deadlines on the original schedule. When both jobs are due, the client tries
+`PushUserStats` first. The refresh after its ACK also satisfies the due pull. If there is no usage to send, the pull proceeds.
+With periodic pulls enabled, a configuration revision change can also trigger a pull. Statistics changes alone follow
+the configured schedule. Periodic pulls join an active traversal. Explicit `authenticationclientRequestPull()` calls
+during that traversal reserve one additional traversal.
 
 `reconnect-interval-ms` controls reconnect delay after the control transport closes. A value of `0` queues a retry for a later loop turn. Repeated retry requests preserve the first positive deadline. Credential rejection has a minimum one-second delay and participates in exponential backoff, even when the configured reconnect interval is zero.
 
@@ -440,18 +441,21 @@ Changing these limits requires ordinary configuration restart; restarting does n
 
 Initial request data is an object with `epoch`, exact decimal-string `sequence` and 64-lowercase-hex `digest` for the
 last matching usage ACK. Enrollment uses sequence `"0"` and 64 zero digest digits. Continuations add `cursor` and decimal
-`total`. A cursor has 64 lowercase hex digits: instance ID (32), configuration revision (16), next position (16).
-It grants no permission. Every request rechecks the producer token, pull permission and live accounting checkpoint.
+`total`. The 64 lowercase hex digits of `cursor` encode the traversal ID (32), configuration revision (16) and next
+position (16). The page's `instance` is that 16-byte traversal ID. Each traversal gets its own ID even when sessions
+share snapshot rows. The management API uses a separate server instance ID. The cursor grants no permission. Each request
+rechecks the producer token, pull permission and live accounting checkpoint.
 
 Each page contains `instance`, `config-revision`, `stats-revision`, `total`, `position`, `count`, `cursor`, `complete`,
 `validated`, `epoch`, `sequence`, `digest`, `server-time-ms`, `accounting-time-ms` and credential-bearing `users`.
 Every 64-bit numeric field is an exact decimal string. Positions are contiguous and each nonempty ordinary page advances.
 The empty database produces one complete empty data page. After the last data page (`complete:true`, `validated:false`),
-the client sends its terminal cursor/total with `validate:true`. The server checks the configuration/checkpoint again
-under its state lock and returns `validated:true`, zero count and empty users. The server retains a bounded immutable
-snapshot for the traversal; current configuration edits do not invalidate it. Snapshot budget or idle-expiry refusal
-can require retry. Snapshot configuration/statistics revisions stay fixed and may be older than the enclosing response's
-live revision hints. Each page carries fresh paired clock samples for its own receipt-time projection.
+the client sends its terminal cursor/total with `validate:true`. Under its state lock the server rechecks the traversal,
+captured revision and producer checkpoint, then returns `validated:true`, zero count and empty users.
+The server retains a bounded immutable snapshot for the traversal. Configuration edits leave the captured data intact.
+Budget limits or idle expiry can require a retry. The snapshot's fixed configuration and statistics revisions can
+precede the live revisions in the response envelope. Each page carries fresh paired clock samples for its own
+receipt-time projection.
 
 A failed traversal discards staging and retries with backoff on the same authenticated connection. With an installed
 cache, new usage batches may run between attempts against the unchanged baseline; no batch crosses an active traversal.
@@ -559,6 +563,8 @@ and SHA-256 digest, or the server proves the exact attempt did not commit. Send 
 and transport/session loss preserve both owners.
 Retries use the same bytes with a fresh correlation ID and the current token. Batches contain at most 4096 entries;
 only represented users/directions advance on ACK. Sequence numbers never wrap, and empty batches are not sent.
+When more than 4096 accounts need reporting while connected, the next batch continues after the last durable ID
+sent. This gives waiting accounts a turn even when earlier accounts keep producing traffic.
 ID, sequence and first-use timestamp are nonzero. Both byte deltas may be zero for an unacknowledged observation,
 including when counters saturate. ACK marks only included observations acknowledged; it retains their local origin
 and elapsed age. Later positive reports still carry the same producer timestamp.
@@ -610,6 +616,7 @@ and automatically drains sendable obligations in bounded batches, requesting a r
 intervals zero. A nonzero worker-0 progress timer yields between catch-up steps and retries resource refusals; failure
 to establish required scheduling requests orderly shutdown. Quiescence detaches the timer and does not rearm it.
 The capture is finite under continuing traffic and survives aggregate counter rebasing from other producers.
+Catch-up leaves independent push requests and first-use reports pending until the client can process them.
 Captured relative debt remains reportable even if a saturating rebase hides it in the visible counters. Post-cut
 traffic follows normal push settings and the first-use trigger. Another disconnect retains both the immutable pending
 batch and outstanding relative catch-up debt. After replay/refresh, recapture merges that debt with visible unacknowledged
@@ -732,9 +739,8 @@ All protocol timers live on worker 0, the same worker as the owned control line:
 
 `ping_timer` submits eligible `Ping` or `Authenticate` requests on the initialized control line.
 
-`sync_timer` drives both user-table pull and stats push using the shortest enabled pull/push interval. Each tick checks
-the independent pull/push cadence, queues `PushUserStats` first when due, then queues `GetUsersPage` when revisions
-differ or the pull cadence is due. Periodic ticks join an active traversal; explicit pull requests retain one later traversal.
+`sync_timer` wakes for the earlier of the enabled pull and push deadlines. Each deadline advances by whole multiples
+of its own interval, so a delayed callback does not shift the schedule.
 
 `reconnect_timer` preserves the first positive retry deadline, rechecking actual monotonic due time. Zero-delay
 retries use queued work, never recursive opening from Finish. A mutex-protected latch is published before queue

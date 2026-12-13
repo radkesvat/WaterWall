@@ -680,12 +680,60 @@ static void deliverHeldRequest(void)
     drainPageProgress();
 }
 
+static void testPeriodicDeadlines(void)
+{
+    setup(1);
+    start(0);
+    traffic(0, 1);
+    pump(0); /* Settle first use so the next bytes wait for a periodic push. */
+    require(pushes == 1, "initial first-use report did not settle");
+    pump(45); /* A coalesced one-second timer would first fire 45 ms early. */
+    authenticationclient_tstate_t *ts = state(0);
+    ts->pull_interval_ms              = 1000;
+    ts->push_interval_ms              = 1700;
+    require(authenticationclientStartSyncTimer(clients[0]), "periodic timer creation failed");
+    const unsigned before = pulls;
+    traffic(0, 2);
+    pump(955);
+    require(pulls == before && pushes == 1, "periodic work ran before its deadline");
+    pump(45);
+    require(pulls == before + 1 && pushes == 1, "early timer wake lost the first pull interval");
+    pump(700);
+    require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 3,
+            "unequal push interval waited for the next pull tick");
+    const unsigned after_ack = pulls;
+    pump(301); /* Dispatch the second pull one millisecond late. */
+    pump(999);
+    require(pulls == after_ack + 2, "late callback skipped the next periodic deadline");
+    teardown();
+}
+
+static void testPeriodicPushSharesSynchronousRefresh(void)
+{
+    setup(1);
+    start(0);
+    traffic(0, 1);
+    pump(0);
+    authenticationclient_tstate_t *ts = state(0);
+    ts->pull_interval_ms = ts->push_interval_ms = 1000;
+    require(authenticationclientStartSyncTimer(clients[0]), "periodic timer creation failed");
+    const unsigned before     = pulls;
+    const uint64_t generation = atomicLoadU64(&ts->users_generation);
+    traffic(0, 2);
+    pump(1000);
+    require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 3 && local(0, true) == 3,
+            "periodic push did not settle");
+    require(pulls == before + 1 && atomicLoadU64(&ts->users_generation) == generation + 1,
+            "one tick refreshed twice after a synchronous usage ACK");
+    teardown();
+}
+
 static void testRecurringPullDoesNotStarvePush(void)
 {
     setup(1);
     start(0);
     authenticationclient_tstate_t *ts = state(0);
-    ts->pull_interval_ms = ts->push_interval_ms = 1000;
+    ts->pull_interval_ms = ts->push_interval_ms = 100;
     require(authenticationclientStartSyncTimer(clients[0]), "sync timer creation failed");
     hold_pull = true;
     authenticationclientRequestPull(clients[0]);
@@ -694,8 +742,7 @@ static void testRecurringPullDoesNotStarvePush(void)
     {
         require(held_request != NULL && ts->pull_in_flight, "delayed pull was not outstanding");
         traffic(0, 10);
-        ts->last_pull_sync_ms = ts->last_push_sync_ms = getTickMS() - 1000;
-        authenticationclientSyncTimerCallback(ts->sync_timer);
+        pump(ts->pull_interval_ms);
         require(! ts->pull_requested && ts->push_requested && pushes == i,
                 "periodic pull duplicated a traversal or lost the waiting push");
         hold_pull = true;
@@ -757,7 +804,7 @@ static void testPeriodicAndExplicitPullCoalescing(void)
             setup(257);
             start(0);
             authenticationclient_tstate_t *ts = state(0);
-            ts->pull_interval_ms              = 1000;
+            ts->pull_interval_ms              = 100;
             require(authenticationclientStartSyncTimer(clients[0]), "periodic pull timer creation failed");
             const uint64_t generation = atomicLoadU64(&ts->users_generation);
             const unsigned traversals = pulls;
@@ -774,8 +821,7 @@ static void testPeriodicAndExplicitPullCoalescing(void)
                     "periodic coalescing traversal did not hold its publication barrier");
             for (unsigned tick = 0; tick < 5; ++tick)
             {
-                ts->last_pull_sync_ms = getTickMS() - 1000;
-                authenticationclientSyncTimerCallback(ts->sync_timer);
+                pump(ts->pull_interval_ms);
                 require(! ts->pull_requested && pulls == traversals + 1 && ts->pending_batch == NULL,
                         "periodic tick latched another traversal or crossed the usage barrier");
             }
@@ -783,8 +829,7 @@ static void testPeriodicAndExplicitPullCoalescing(void)
             {
                 requestPull(clients[0]);
                 requestPull(clients[0]);
-                ts->last_pull_sync_ms = getTickMS() - 1000;
-                authenticationclientSyncTimerCallback(ts->sync_timer);
+                pump(ts->pull_interval_ms);
                 require(ts->pull_requested, "periodic tick erased explicit pull demand");
             }
             deliverHeldRequest();
@@ -2037,6 +2082,44 @@ static void testConcurrentAndSubsets(void)
     requireSyncPhase("idle");
     teardown();
 }
+
+static void testOnlineBatchFairness(void)
+{
+    const uint64_t last = 42 + kAuthenticationClientMaxBatchEntries;
+    setup(kAuthenticationClientMaxBatchEntries + 1);
+    start(0);
+    authenticationclient_tstate_t *ts     = state(0);
+    user_handle_t                  handle = {.generation = atomicLoadU64(&ts->users_generation)};
+    for (handle.user_id = 42; handle.user_id <= last; ++handle.user_id)
+        require(authenticationclientUserAddTraffic(clients[0], &handle, 1, 0), "online first-use traffic failed");
+    hold_push = true;
+    pump(0);
+    require(held_request != NULL && ts->pending_entries_count == kAuthenticationClientMaxBatchEntries,
+            "first online batch did not fill");
+
+    /* Every account in the first batch becomes due again before its ACK. */
+    for (handle.user_id = 42; handle.user_id < last; ++handle.user_id)
+        require(authenticationclientUserAddTraffic(clients[0], &handle, 1, 0), "online repeat traffic failed");
+    hold_push = true;
+    deliverHeldRequest();
+    pump(1);
+    require(held_request != NULL && pushes == 2 && ts->pending_entries_count == 1 &&
+                ts->pending_entries[0].id == last && authTestPeerStats(server, last).traffic.u == 0,
+            "online overflow did not start a second batch");
+    hold_pull = true;
+    deliverHeldRequest();
+    require(authTestPeerSequence(server, 0) == 2 && authTestPeerStats(server, last).traffic.u == 1,
+            "busy accounts displaced the unsent account from the second batch");
+    deliverHeldRequest();
+    pump(10);
+    require(pushes == 2 && local(0, false) == 2 && local(0, true) == 1, "online pass chased new traffic");
+    requestPush(clients[0]);
+    require(pushes == 3 && authTestPeerStats(server, 42).traffic.u == 2 &&
+                authTestPeerStats(server, last).traffic.u == 1,
+            "next reporting pass lost or repeated traffic");
+    teardown();
+}
+
 static void testBatchConstructionRefusal(void)
 {
     for (unsigned kind = 0; kind < 1; ++kind)
@@ -3525,6 +3608,30 @@ static void testStatsRefusalRecovery(void)
     teardown(); /* Quiescence must cancel an outstanding refusal retry. */
 }
 
+static void testFirstUseDuringPausedCatchup(void)
+{
+    setup(2);
+    start(0);
+    disconnect(0);
+    traffic(0, 10);
+    pump(10);
+    authenticationclient_tstate_t *ts = state(0);
+    require(ts->catchup_entries_count == 1 && ts->progress_timer != NULL && pushes == 0,
+            "reconnect did not yield after capturing the first account");
+    authenticationclientTunnelDownStreamPause(clients[0], ts->control_line);
+    user_handle_t other = {.generation = atomicLoadU64(&ts->users_generation), .user_id = 43};
+    require(authenticationclientUserAddTraffic(clients[0], &other, 7, 0), "second account first use failed");
+    pump(1);
+    require(pushes == 0 && ts->push_requested, "paused first use was not retained");
+    authenticationclientTunnelDownStreamResume(clients[0], ts->control_line);
+    for (unsigned i = 0; i < 4; ++i)
+        pump(1);
+    require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 10 &&
+                authTestPeerStats(server, 43).traffic.u == 7 && ts->pending_batch == NULL,
+            "catch-up consumed a later first-use request without reporting it");
+    teardown();
+}
+
 static void testFirstUseDeferredByPull(void)
 {
     setup(128);
@@ -4080,6 +4187,29 @@ static void testOrphanLedgerBudget(void)
     teardown();
 }
 
+static void testPeriodicPullDuringCaptureBackoff(void)
+{
+    setup(1);
+    start(0);
+    authenticationclient_tstate_t *ts = state(0);
+    /* A table installation fits, but capturing debt also needs a snapshot. */
+    ts->sync_max_bytes = 2 * sizeof(*ts->catchup_entries);
+    disconnect(0);
+    pump(10);
+    const uint64_t retry = ts->catchup_retry_not_before_ms;
+    require(ts->catchup_capture_needed && ! ts->pull_deferred && retry > authenticationclientLocalTimeMS(),
+            "capture-only refusal did not back off");
+    const uint64_t generation = atomicLoadU64(&ts->users_generation);
+    ts->pull_interval_ms      = 100;
+    require(authenticationclientStartSyncTimer(clients[0]), "periodic timer creation failed");
+    pump(100);
+    require(atomicLoadU64(&ts->users_generation) == generation + 1 && ! ts->pull_requested &&
+                ts->catchup_capture_needed && ts->progress_timer != NULL &&
+                ts->progress_timer->next_timeout / 1000 >= retry,
+            "capture backoff blocked a periodic pull or started short polling");
+    teardown();
+}
+
 static void testFailedPullDoesNotStopReporting(void)
 {
     setup(2);
@@ -4123,6 +4253,7 @@ int main(void)
     testOrphanDebtAndProvedBatchRejection();
     testFailedPullDoesNotStopReporting();
     testOrphanLedgerBudget();
+    testPeriodicPullDuringCaptureBackoff();
     testOrphanFirstUseAge();
     testMalformedPagesAndBackoff();
     testPerPageClockInstallation();
@@ -4143,6 +4274,7 @@ int main(void)
     testStatusSnapshot();
     testStatusTimeoutHistory();
     testStatsRefusalRecovery();
+    testFirstUseDuringPausedCatchup();
     testFirstUseDeferredByPull();
     testSharedBandwidthReservations();
     testOfflineFirstUseDeadline();
@@ -4172,12 +4304,15 @@ int main(void)
     testEditDuringAccounting();
     testStrictTrafficBatches();
     testLossAndOrdering();
+    testPeriodicDeadlines();
+    testPeriodicPushSharesSynchronousRefresh();
     testRecurringPullDoesNotStarvePush();
     testPeriodicAndExplicitPullCoalescing();
     testRequiredPullBeforeQueuedPush();
     testEmptyPushDoesNotDropPull();
     testRejectionsAndContinuity();
     testConcurrentAndSubsets();
+    testOnlineBatchFairness();
     testBatchConstructionRefusal();
     userTestRuntimeCleanup();
     networkloggerDestroy();
