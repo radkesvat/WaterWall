@@ -11,9 +11,11 @@ void realityserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    if (ls->mode == kRealityServerModeVisitor)
+    /* The record that selected Visitor may still have a coalesced tail.
+     * Append reentrant input behind it before taking the direct path. */
+    if (ls->mode == kRealityServerModeVisitor && bufferstreamGetLength(&ls->read_stream) == 0)
     {
-        lineCallWithRefWithBuf(l, tunnelUpStreamPayload, ts->destination_tunnel, buf);
+        tunnelUpStreamPayload(ts->destination_tunnel, l, buf);
         return;
     }
 

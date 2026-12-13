@@ -84,12 +84,20 @@ The authenticated TLS 1.3 handoff requires a coordinated client/server upgrade f
 
 ### Behavior
 
-Pause and Resume are advisory and repeatable. RealityServer forwards them to the selected live branch:
-`destination` before authorization and protected `next` afterward. The handoff cutoff and Finish guards
-suppress callbacks toward a retired branch. Ready records do not wait for Resume. After sending the TLS 1.3
-handoff ACK, RealityServer releases any frontend read Pause left by the cover branch so the frontend can
-deliver CONFIRM. A Pause from protected `next` during reentrant initialization continues to hold frontend
-reads. The node stays active in both modes.
+The server forwards every transport `Est` from the active branch, including repeats.
+It relays `Pause` and `Resume` independently in each direction.
+
+- A frontend `Pause` applies to the visitor and stays pending for protected `next`.
+  If still current after protected `Init`, the server forwards it once before the first
+  application payload. An earlier `Resume` cancels it. Ready data can still flow during `Pause`.
+- A visitor `Pause` stops frontend reads. The server releases that hold after protected
+  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. A protected branch that also
+  paused reads keeps them stopped until it sends `Resume`.
+
+Input received during protected startup waits behind earlier wire bytes. A nested downstream
+write waits for the current write to finish. Each direction allows up to 2 MiB of such input
+and 8 MiB of allocation charge. Exceeding either limit closes the connection.
+The node stays active in both modes.
 Authorized traffic needs record cryptography and sequencing, while visitor traffic needs destination routing
 and branch cleanup, so neither mode can use permanent bypass.
 

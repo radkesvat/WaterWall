@@ -3,20 +3,14 @@
 #include "RealityCommon/reality_v2.h"
 #include "wwapi.h"
 
-enum realityserver_mode_e
+typedef enum realityserver_mode_e
 {
     kRealityServerModePending,
     kRealityServerModeHandoffAwaitBoundary,
     kRealityServerModeHandoffAwaitConfirm,
     kRealityServerModeAuthorized,
     kRealityServerModeVisitor,
-};
-
-enum realityserver_algorithm_e
-{
-    kRealityServerAlgorithmChaCha20Poly1305 = kDvsFirstOption,
-    kRealityServerAlgorithmAes256Gcm        = kDvsSecondOption,
-};
+} realityserver_mode_t;
 
 enum realityserver_gcm_nonce_policy_e
 {
@@ -29,8 +23,7 @@ enum realityserver_gcm_nonce_policy_e
 typedef struct realityserver_tstate_s
 {
     uint32_t algorithm;
-    uint32_t kdf_iterations;
-    uint32_t sniffing_attempts;
+    uint32_t max_sniffing_attempts;
     uint8_t  tls12_gcm_server_nonce_policy;
     uint8_t  root_key[kRealityV2KeySize];
 
@@ -107,6 +100,13 @@ typedef struct realityserver_tls_record_boundary_tracker_s
     bool     failed;
 } realityserver_tls_record_boundary_tracker_t;
 
+typedef struct realityserver_backlog_s
+{
+    buffer_queue_t              queue;
+    buffer_budget_t             budget;
+    buffer_budget_reservation_t active;
+} realityserver_backlog_t;
+
 typedef struct realityserver_lstate_s
 {
     buffer_stream_t                             read_stream;
@@ -127,42 +127,56 @@ typedef struct realityserver_lstate_s
     uint64_t                                    client_tls_sequence_base;
     uint64_t                                    server_tls_sequence_base;
     uint64_t                                    server_gcm_counter_next;
-    uint32_t                                    sniffing_attempts;
-    uint32_t                                    handoff_tail_records;
-    uint32_t                                    handoff_tail_bytes;
-    uint8_t                                     mode;
-    uint8_t                                     server_gcm_nonce_policy;
-    uint8_t                                     tls13_pre_request_cover_records_remaining;
-    bool                                        session_keys_ready;
-    bool                                        protected_init_sent;
-    bool                                        destination_init_sent;
-    bool                                        destination_up_finished;
-    uint32_t                                    destination_downstream_forward_depth;
-    bool                                        destination_downstream_cutoff;
-    bool                                        handoff_request_authenticated;
-    bool                                        handoff_ack_sent;
-    bool                                        handoff_ack_dispatching;
-    bool                                        frontend_read_paused;
-    bool                                        protected_read_paused;
-    bool                                        prev_est_sent;
-    bool                                        prev_finished;
-    bool                                        next_finished;
-    bool                                        terminal_closing;
+
+    /* Upstream startup stages later wire bytes behind the first decoded record. */
+    buffer_budget_cost_t startup_input;
+    /* Allocated only if downstream input reenters an active send. */
+    realityserver_backlog_t *backlog;
+
+    uint32_t             failed_candidates;
+    uint32_t             handoff_tail_records;
+    uint32_t             handoff_tail_bytes;
+    realityserver_mode_t mode;
+    uint8_t              server_gcm_nonce_policy;
+    uint8_t              tls13_pre_request_cover_records_remaining;
+    bool                 session_keys_ready : 1;
+    bool                 protected_init_sent : 1;
+    bool                 starting_protected : 1;
+    bool                 pending_protected_pause : 1;
+    bool                 destination_init_sent : 1;
+    bool                 destination_up_finished : 1;
+    bool                 forwarding_cover : 1;
+    bool                 sending_downstream : 1;
+    bool                 destination_downstream_cutoff : 1;
+    bool                 handoff_request_authenticated : 1;
+    bool                 handoff_ack_sent : 1;
+    bool                 handoff_ack_dispatching : 1;
+    bool                 frontend_read_paused : 1;
+    bool                 protected_read_paused : 1;
+    bool                 prev_finished : 1;
+    bool                 next_finished : 1;
+    bool                 terminal_closing : 1;
 } realityserver_lstate_t;
+
+static inline bool realityserverDownstreamIsOpen(const realityserver_lstate_t *ls)
+{
+    return ! ls->terminal_closing && (ls->mode == kRealityServerModeAuthorized ||
+                                      (! ls->destination_downstream_cutoff && ! ls->destination_up_finished));
+}
 
 enum realityserver_frame_e
 {
-    kRealityServerTlsHeaderSize                       = 5,
+    kRealityServerTlsHeaderSize                       = kRealityV2TlsRecordHeaderSize,
     kRealityServerTlsChangeCipherSpec                 = 0x14,
     kRealityServerTlsAlert                            = 0x15,
     kRealityServerTlsHandshake                        = 0x16,
     kRealityServerTlsApplicationData                  = 0x17,
     kRealityServerTlsVersionMajor                     = 0x03,
     kRealityServerTlsVersionMinor                     = 0x03,
-    kRealityServerTagSize                             = kRealityV2TagSize,
     kRealityServerMaxFramePrefixSize                  = kRealityServerTlsHeaderSize + kRealityV2MaxVisiblePrefixSize,
     kRealityServerMaxTlsRecordBody                    = kRealityV2MaxTlsRecordBody,
-    kRealityServerDefaultKdfIterations                = 12000,
+    kRealityServerPendingBytes                        = 2U * 1024U * 1024U,
+    kRealityServerPendingCharge                       = 8U * 1024U * 1024U,
     kRealityServerDefaultSniffingAttempts             = 8,
     kRealityServerTls13PreRequestCoverRecordAllowance = 1,
     kRealityServerMaxHandoffTailRecords               = 8,
@@ -203,6 +217,7 @@ void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void realityserverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool);
+void realityserverResetDownstream(realityserver_lstate_t *ls);
 void realityserverLinestateDestroy(realityserver_lstate_t *ls);
 void realityserverTunnelstateDestroy(realityserver_tstate_t *ts);
 
@@ -230,20 +245,20 @@ bool realityserverResolveGcmNoncePolicy(uint8_t                                 
                                         uint8_t *resolved_policy, uint64_t *counter_next);
 bool realityserverFreezeTlsCamouflage(realityserver_tstate_t *ts, realityserver_lstate_t *ls);
 
-WCRYPTO_MUST_USE wcrypto_status_t realityserverEncryptAead(uint32_t algorithm, unsigned char *dst, size_t dst_capacity,
-                                                           const unsigned char *src, size_t src_len,
-                                                           const unsigned char *ad, size_t ad_len,
-                                                           const unsigned char *nonce, const unsigned char *key);
-WCRYPTO_MUST_USE wcrypto_status_t realityserverDecryptAead(uint32_t algorithm, unsigned char *dst, size_t dst_capacity,
-                                                           const unsigned char *src, size_t src_len,
-                                                           const unsigned char *ad, size_t ad_len,
-                                                           const unsigned char *nonce, const unsigned char *key);
-bool                              realityserverEncryptAndSendDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool                              realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
-bool realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8_t *data, size_t len);
-bool realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l);
-void realityserverCloseLineBidirectional(tunnel_t *t, line_t *l);
-void realityserverFailAuthenticated(tunnel_t *t, line_t *l);
-void realityserverHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert);
-void realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l);
-void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l);
+sbuf_t *realityserverEncryptFrame(tunnel_t *t, line_t *l, uint8_t record_kind, const uint8_t *plaintext,
+                                  uint32_t plaintext_len);
+bool    realityserverDecryptFrame(const realityserver_tstate_t *ts, realityserver_lstate_t *ls, sbuf_t *buf,
+                                  reality_v2_record_descriptor_t descriptor, uint8_t *alert);
+bool    realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool    realityserverStartProtected(tunnel_t *t, line_t *l);
+bool    realityserverHandleTls13PendingRecord(tunnel_t *t, line_t *l, sbuf_t *record);
+bool    realityserverHandleTls13HandoffRecord(tunnel_t *t, line_t *l, sbuf_t *record);
+bool    realityserverForwardFailedCandidate(tunnel_t *t, line_t *l, sbuf_t *record);
+bool    realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool    realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8_t *data, size_t len);
+bool    realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l);
+void    realityserverCloseLineBidirectional(tunnel_t *t, line_t *l);
+void    realityserverFailAuthenticated(tunnel_t *t, line_t *l);
+void    realityserverHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert);
+void    realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l);
+void    realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l);

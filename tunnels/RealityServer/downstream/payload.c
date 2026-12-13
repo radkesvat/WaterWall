@@ -1,218 +1,197 @@
 #include "structure.h"
 
-static sbuf_t *realityserverCopyCoverBytes(buffer_pool_t *pool, const uint8_t *data, uint32_t len)
+#include "loggers/network_logger.h"
+
+/* A direct synchronous input has no reservation. A queued input stays charged
+ * for its allocation until the last byte is consumed or transferred. */
+static void realityserverPublishRemainder(realityserver_lstate_t *ls, size_t remaining)
 {
-    sbuf_t *prefix;
-    if (len <= bufferpoolGetSmallBufferSize(pool))
-    {
-        prefix = bufferpoolGetSmallBuffer(pool);
-    }
-    else if (len <= bufferpoolGetLargeBufferSize(pool))
-    {
-        prefix = bufferpoolGetLargeBuffer(pool);
-    }
-    else
-    {
-        prefix = sbufCreateWithPadding(len, bufferpoolGetLargeBufferPadding(pool));
-    }
-
-    prefix = sbufReserveSpace(prefix, len);
-    sbufSetLength(prefix, len);
-    memoryCopyLarge(sbufGetMutablePtr(prefix), data, len);
-    return prefix;
-}
-
-static bool realityserverForwardCoverDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    realityserver_lstate_t *ls = lineGetState(l, t);
-    assert(! ls->destination_downstream_cutoff);
-    if (ls->destination_downstream_forward_depth == UINT32_MAX)
-    {
-        lineReuseBuffer(l, buf);
-        realityserverCloseLineBidirectional(t, l);
-        return false;
-    }
-
-    ++ls->destination_downstream_forward_depth;
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, buf) || ! ls->destination_init_sent)
-    {
-        return false;
-    }
-
-    assert(ls->destination_downstream_forward_depth != 0);
-    --ls->destination_downstream_forward_depth;
-    return true;
-}
-
-static void realityserverHandlePendingDestinationPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    const uint8_t *data = sbufGetRawPtr(buf);
-    uint32_t       len  = sbufGetLength(buf);
-
-    if (len == 0)
-    {
-        if (! realityserverForwardCoverDownstream(t, l, buf))
-        {
-            return;
-        }
-        realityserverSendHandoffAckAtBoundary(t, l);
+    if (ls->backlog == NULL || ls->backlog->active.budget == NULL)
         return;
-    }
-
-    uint32_t offset = 0;
-    while (offset < len)
-    {
-        realityserver_lstate_t *ls = lineGetState(l, t);
-        if (ls->mode == kRealityServerModeVisitor)
-        {
-            sbuf_t *remaining = realityserverCopyCoverBytes(pool, data + offset, len - offset);
-            bufferpoolReuseBuffer(pool, buf);
-            realityserverForwardCoverDownstream(t, l, remaining);
-            return;
-        }
-        if (ls->mode != kRealityServerModePending)
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return;
-        }
-
-        size_t consumed    = 0;
-        bool   boundary_ok = realityserverTlsRecordBoundaryTrackerFeed(
-            &ls->destination_record_boundary, data + offset, len - offset, true, &consumed);
-        uint32_t chunk_len = boundary_ok ? (uint32_t) consumed : len - offset;
-        if (chunk_len == 0)
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            realityserverCloseLineBidirectional(t, l);
-            return;
-        }
-
-        if (! realityserverObserveDownstreamHandshake(t, l, data + offset, chunk_len))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return;
-        }
-
-        ls = lineGetState(l, t);
-        if (ls->mode == kRealityServerModeVisitor)
-        {
-            sbuf_t *remaining = realityserverCopyCoverBytes(pool, data + offset, len - offset);
-            bufferpoolReuseBuffer(pool, buf);
-            realityserverForwardCoverDownstream(t, l, remaining);
-            return;
-        }
-
-        sbuf_t *prefix = realityserverCopyCoverBytes(pool, data + offset, chunk_len);
-        offset += chunk_len;
-        if (! realityserverForwardCoverDownstream(t, l, prefix))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return;
-        }
-
-        ls = lineGetState(l, t);
-        if (! boundary_ok || ls->destination_record_boundary.failed)
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
-            {
-                realityserverCloseLineBidirectional(t, l);
-            }
-            return;
-        }
-        if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            realityserverSendHandoffAckAtBoundary(t, l);
-            return;
-        }
-    }
-
-    bufferpoolReuseBuffer(pool, buf);
+    if (remaining == 0)
+        bufferbudgetReservationRelease(&ls->backlog->active);
+    else
+        bufferbudgetReservationSetBytes(&ls->backlog->active, remaining);
 }
 
-static void realityserverHandleBoundaryDestinationPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static bool realityserverSendPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_lstate_t *ls   = lineGetState(l, t);
     buffer_pool_t          *pool = lineGetBufferPool(l);
-    uint32_t                len  = sbufGetLength(buf);
-
-    if (ls->destination_record_boundary.failed)
+    while (buf != NULL)
     {
-        bufferpoolReuseBuffer(pool, buf);
-        realityserverCloseLineBidirectional(t, l);
-        return;
-    }
+        const uint32_t chunk = min(sbufGetLength(buf), (uint32_t) kRealityV2MaxPlaintextFragment);
+        sbuf_t *frame = realityserverEncryptFrame(t, l, kRealityV2RecordKindApplicationData, sbufGetRawPtr(buf), chunk);
+        if (frame == NULL)
+        {
+            LOGW("RealityServer: failed to encrypt downstream payload");
+            bufferpoolReuseBuffer(pool, buf);
+            realityserverCloseLineBidirectional(t, l);
+            return false;
+        }
 
-    if (realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary))
+        const size_t remaining = sbufGetLength(buf) - chunk;
+        if (remaining == 0)
+        {
+            bufferpoolReuseBuffer(pool, buf);
+            buf = NULL;
+        }
+        else
+            sbufShiftRight(buf, chunk);
+        realityserverPublishRemainder(ls, remaining);
+        tunnelPrevDownStreamPayload(t, l, frame);
+        if (! lineIsAlive(l) || ! ls->sending_downstream)
+        {
+            if (buf != NULL)
+                bufferpoolReuseBuffer(pool, buf);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool realityserverForwardCover(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    realityserver_lstate_t *ls = lineGetState(l, t);
+    assert(! ls->destination_downstream_cutoff && ! ls->forwarding_cover);
+    ls->forwarding_cover = true;
+    tunnelPrevDownStreamPayload(t, l, buf);
+    if (! lineIsAlive(l) || ! ls->forwarding_cover)
+        return false;
+    ls->forwarding_cover = false;
+    return true;
+}
+
+static bool realityserverSendCover(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    realityserver_lstate_t                      *ls       = lineGetState(l, t);
+    buffer_pool_t                               *pool     = lineGetBufferPool(l);
+    realityserver_tls_record_boundary_tracker_t *boundary = &ls->destination_record_boundary;
+
+    /* Only the current record can cross a TLS 1.3 handoff. Recheck the
+     * selected branch after each prefix, including for coalesced input. */
+    while (buf != NULL)
     {
-        bufferpoolReuseBuffer(pool, buf);
-        realityserverSendHandoffAckAtBoundary(t, l);
-        return;
-    }
+        const size_t len   = sbufGetLength(buf);
+        size_t       count = len;
+        if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
+        {
+            if (realityserverTlsRecordBoundaryTrackerIsAtBoundary(boundary))
+            {
+                bufferpoolReuseBuffer(pool, buf);
+                realityserverPublishRemainder(ls, 0);
+                return realityserverSendHandoffAckAtBoundary(t, l);
+            }
+            if (! realityserverTlsRecordBoundaryTrackerFeed(boundary, sbufGetRawPtr(buf), len, true, &count))
+            {
+                bufferpoolReuseBuffer(pool, buf);
+                realityserverCloseLineBidirectional(t, l);
+                return false;
+            }
+            if (count == 0)
+            {
+                bufferpoolReuseBuffer(pool, buf);
+                realityserverPublishRemainder(ls, 0);
+                return true;
+            }
+            sbufSetLength(buf, count);
+        }
+        else if (ls->mode == kRealityServerModePending && len != 0)
+        {
+            if (! realityserverTlsRecordBoundaryTrackerFeed(boundary, sbufGetRawPtr(buf), len, true, &count))
+                count = len;
+            if (! realityserverObserveDownstreamHandshake(t, l, sbufGetRawPtr(buf), count))
+            {
+                bufferpoolReuseBuffer(pool, buf);
+                return false;
+            }
+            if (ls->mode == kRealityServerModeVisitor)
+                count = len;
+        }
 
-    size_t consumed = 0;
-    if (! realityserverTlsRecordBoundaryTrackerFeed(
-            &ls->destination_record_boundary, sbufGetRawPtr(buf), len, true, &consumed))
-    {
-        bufferpoolReuseBuffer(pool, buf);
-        realityserverCloseLineBidirectional(t, l);
-        return;
-    }
+        sbuf_t *prefix = buf;
+        if (count < sbufGetLength(buf))
+        {
+            prefix = bufferpoolGetBestFit(pool, count, bufferpoolGetLargeBufferPadding(pool));
+            sbufWriteBuf(prefix, buf, count);
+            sbufSetLength(prefix, count);
+            sbufShiftRight(buf, count);
+        }
+        else
+            buf = NULL;
 
-    if (consumed == 0)
-    {
-        bufferpoolReuseBuffer(pool, buf);
-        return;
-    }
+        realityserverPublishRemainder(ls, buf != NULL ? sbufGetLength(buf) : 0);
+        if (! realityserverForwardCover(t, l, prefix))
+        {
+            if (buf != NULL)
+                bufferpoolReuseBuffer(pool, buf);
+            return false;
+        }
 
-    sbuf_t *prefix = buf;
-    if (consumed < len)
-    {
-        prefix = realityserverCopyCoverBytes(pool, sbufGetRawPtr(buf), (uint32_t) consumed);
-        bufferpoolReuseBuffer(pool, buf);
+        if (ls->mode == kRealityServerModeHandoffAwaitBoundary)
+        {
+            if (buf != NULL)
+            {
+                bufferpoolReuseBuffer(pool, buf);
+                realityserverPublishRemainder(ls, 0);
+            }
+            if (! realityserverTlsRecordBoundaryTrackerIsAtBoundary(boundary))
+                return true;
+            return realityserverSendHandoffAckAtBoundary(t, l);
+        }
     }
-
-    if (! realityserverForwardCoverDownstream(t, l, prefix))
-    {
-        return;
-    }
-
-    realityserverSendHandoffAckAtBoundary(t, l);
+    return true;
 }
 
 void realityserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->terminal_closing)
+    if (! realityserverDownstreamIsOpen(ls) || (ls->mode == kRealityServerModeAuthorized && sbufGetLength(buf) == 0))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    switch (ls->mode)
+    if (ls->sending_downstream)
     {
-    case kRealityServerModeAuthorized:
-        realityserverEncryptAndSendDownstream(t, l, buf);
+        if (ls->backlog == NULL)
+        {
+            ls->backlog = memoryAllocateZero(sizeof(*ls->backlog));
+            bufferqueueInitEmpty(&ls->backlog->queue);
+            bufferbudgetInit(&ls->backlog->budget,
+                             (buffer_budget_cost_t) {kRealityServerPendingBytes, kRealityServerPendingCharge});
+            bufferqueueAttachBudget(&ls->backlog->queue, &ls->backlog->budget);
+        }
+        if (! bufferqueueTryPushBack(&ls->backlog->queue, &buf))
+        {
+            lineReuseBuffer(l, buf);
+            realityserverCloseLineBidirectional(t, l);
+        }
         return;
-    case kRealityServerModeVisitor:
+    }
+    if (ls->mode == kRealityServerModeVisitor)
+    {
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
-    case kRealityServerModePending:
-        realityserverHandlePendingDestinationPayload(t, l, buf);
-        return;
-    case kRealityServerModeHandoffAwaitBoundary:
-        realityserverHandleBoundaryDestinationPayload(t, l, buf);
-        return;
-    case kRealityServerModeHandoffAwaitConfirm:
-        assert(ls->destination_downstream_cutoff);
-        lineReuseBuffer(l, buf);
-        return;
-    default:
-        assert(false);
-        lineReuseBuffer(l, buf);
-        return;
     }
+
+    /* One reference covers the direct send and any nested FIFO drain.
+     * Each callout checks both line life and the active branch. */
+    lineRef(l);
+    ls->sending_downstream = true;
+    do
+    {
+        const bool sent = ls->mode == kRealityServerModeAuthorized ? realityserverSendPlaintext(t, l, buf)
+                                                                   : realityserverSendCover(t, l, buf);
+        if (! sent || ! ls->sending_downstream)
+        {
+            lineUnref(l);
+            return;
+        }
+        if (ls->backlog == NULL)
+            break;
+        buf = bufferqueuePopFrontReserved(&ls->backlog->queue, &ls->backlog->active);
+    } while (buf != NULL);
+    ls->sending_downstream = false;
+    lineUnref(l);
 }

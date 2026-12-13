@@ -2,9 +2,9 @@
 
 void realityserverTunnelDownStreamPause(tunnel_t *t, line_t *l)
 {
-    realityserver_lstate_t *ls = lineGetState(l, t);
+    realityserver_lstate_t *ls           = lineGetState(l, t);
     const bool              is_protected = ls->mode == kRealityServerModeAuthorized;
-    if (ls->terminal_closing || (! is_protected && (ls->destination_downstream_cutoff || ls->destination_up_finished)))
+    if (! realityserverDownstreamIsOpen(ls))
     {
         return;
     }

@@ -11,7 +11,8 @@
  * client Finished fixture verifies that the one-shot pre-request cover allowance is initialized only
  * after TLS 1.3 key derivation, consumed before re-entrant destination forwarding, never reset, and
  * leaves the minimum configured sniffing budget available for later failed candidates; TLS 1.2
- * accounting remains unchanged.
+ * accounting remains unchanged. Reentrant callbacks check the order of application and visitor
+ * bytes and the transfer of Pause, Resume and Est across branch changes.
  * Setup: Auxiliary translation unit; linked into its owning suite with the same feature/seam
  * definitions. The suite driver owns initialization and teardown.
  * Cases: testServerCoalescedRecords, testServerTerminalReentry, testServerUnauthenticatedCloseModes,
@@ -32,6 +33,16 @@
 #include "buffer_pool_internal.h"
 #include "reality_close_lifecycle_test.h"
 #include "reality_tls_binding_fixture.h"
+
+typedef struct server_sizing_context_s
+{
+    const uint8_t *expected_payload;
+    uint32_t       expected_payload_len;
+    uint32_t       recovered_payload_len;
+    uint32_t       record_count;
+    bool           kill_after_first_record;
+    sbuf_t        *nested_payload;
+} server_sizing_context_t;
 
 typedef struct server_lifecycle_context_s
 {
@@ -72,6 +83,8 @@ typedef struct server_lifecycle_context_s
     sbuf_t        *frontend_confirm;
     sbuf_t        *frontend_application;
     sbuf_t        *held_output;
+
+    server_sizing_context_t sizing;
 } server_lifecycle_context_t;
 
 typedef struct server_lifecycle_fixture_s
@@ -484,7 +497,7 @@ static void serverFixtureInitialize(server_lifecycle_fixture_t *fixture)
                                      fixture->medium_master,
                                      fixture->small_master,
                                      8,
-                                     8192,
+                                     LARGE_BUFFER_SIZE_RAM_HIGH,
                                      MEDIUM_BUFFER_SIZE_RAM_HIGH,
                                      1024,
                                      8192,
@@ -509,9 +522,13 @@ static void serverFixtureInitialize(server_lifecycle_fixture_t *fixture)
                   "failed to create server lifecycle tunnels");
     tunnelBind(fixture->prev, fixture->reality);
     tunnelBind(fixture->reality, fixture->next);
-    fixture->reality->fnFinU = realityserverTunnelUpStreamFinish;
-    fixture->reality->fnFinD = realityserverTunnelDownStreamFinish;
+    fixture->reality->fnFinU     = realityserverTunnelUpStreamFinish;
+    fixture->reality->fnFinD     = realityserverTunnelDownStreamFinish;
+    fixture->reality->fnPayloadU = realityserverTunnelUpStreamPayload;
     fixture->reality->fnPayloadD = realityserverTunnelDownStreamPayload;
+    fixture->reality->fnPauseU   = realityserverTunnelUpStreamPause;
+    fixture->reality->fnResumeU  = realityserverTunnelUpStreamResume;
+    fixture->reality->fnEstD     = realityserverTunnelDownStreamEst;
 
     fixture->context = (server_lifecycle_context_t) {
         .reality                 = fixture->reality,
@@ -535,7 +552,7 @@ static void serverFixtureInitialize(server_lifecycle_fixture_t *fixture)
     fixture->line = realityFixtureCreateLine(&fixture->lines, fixture->reality->lstate_size);
 
     realityserver_tstate_t *ts = tunnelGetState(fixture->reality);
-    ts->algorithm              = kRealityServerAlgorithmChaCha20Poly1305;
+    ts->algorithm              = kRealityV2AlgorithmChaCha20Poly1305;
     realityserver_lstate_t *ls = lineGetState(fixture->line, fixture->reality);
     realityserverLinestateInitialize(ls, fixture->pool);
     ls->mode                = kRealityServerModeAuthorized;
@@ -714,7 +731,7 @@ static void prepareServerPendingProfile(server_lifecycle_fixture_t *fixture, uin
     ls->tls_capture.binding.tls_version = tls_version;
     ls->record_profile                  = *profile;
     ts->tls12_gcm_server_nonce_policy   = kRealityServerGcmNoncePolicyAuto;
-    ts->sniffing_attempts               = kRealityServerDefaultSniffingAttempts;
+    ts->max_sniffing_attempts           = kRealityServerDefaultSniffingAttempts;
     ls->tls13_pre_request_cover_records_remaining =
         tls_version == kRealityV2Tls13 ? kRealityServerTls13PreRequestCoverRecordAllowance : 0;
 
@@ -1494,8 +1511,7 @@ static void testServerTls13NestedDestinationPayloadCompletesBoundary(void)
         fixture.reality, fixture.line, serverBufferFromBytes(&fixture, first_record, first_part_len));
 
     requireServer(fixture.context.request_on_cover_payload == NULL &&
-                      fixture.context.destination_payload_on_cover_payload == NULL &&
-                      ls->destination_downstream_forward_depth == 0 &&
+                      fixture.context.destination_payload_on_cover_payload == NULL && ! ls->forwarding_cover &&
                       ls->mode == kRealityServerModeHandoffAwaitConfirm && ls->handoff_request_authenticated &&
                       ls->handoff_ack_sent && ls->destination_downstream_cutoff && ls->c2s_recv_seq == 1 &&
                       ls->s2c_send_seq == 1 && fixture.context.handoff_ack_records == 1 &&
@@ -1750,7 +1766,7 @@ static void testServerTls13MinimumSniffingAllowsRealFinished(void)
     realityserverLinestateDestroy(ls);
     realityserverLinestateInitialize(ls, fixture.pool);
     ls->destination_init_sent = true;
-    ts->sniffing_attempts     = 1;
+    ts->max_sniffing_attempts = 1;
 
     uint32_t client_hello_len = serverTlsRecordLength(handshake->client_flight,
                                                       handshake->client_flight_len,
@@ -1769,7 +1785,7 @@ static void testServerTls13MinimumSniffingAllowsRealFinished(void)
                       ls->session_keys_ready && ls->tls_capture.binding.tls_version == kRealityV2Tls13 &&
                       ls->tls13_pre_request_cover_records_remaining ==
                           kRealityServerTls13PreRequestCoverRecordAllowance &&
-                      ls->sniffing_attempts == 0,
+                      ls->failed_candidates == 0,
                   "server did not initialize the TLS 1.3 pre-request cover allowance");
 
     uint32_t protected_handshake_records = 0;
@@ -1798,7 +1814,7 @@ static void testServerTls13MinimumSniffingAllowsRealFinished(void)
         if (record[0] == kRealityServerTlsApplicationData)
         {
             requireServer(ls->mode == kRealityServerModePending && ls->tls13_pre_request_cover_records_remaining == 0 &&
-                              ls->sniffing_attempts == 0 && ls->c2s_recv_seq == 0 &&
+                              ls->failed_candidates == 0 && ls->c2s_recv_seq == 0 &&
                               fixture.context.matched_destination_payloads == 1,
                           "real TLS 1.3 client Finished consumed the configured sniffing budget");
             fixture.context.expected_destination_payload     = NULL;
@@ -1807,7 +1823,7 @@ static void testServerTls13MinimumSniffingAllowsRealFinished(void)
         else
         {
             requireServer(ls->tls13_pre_request_cover_records_remaining == allowance_before &&
-                              ls->sniffing_attempts == 0,
+                              ls->failed_candidates == 0,
                           "non-candidate TLS handshake traffic consumed the cover allowance");
         }
         offset += record_len;
@@ -1848,7 +1864,7 @@ static void testServerTls13CandidateAllowanceIsSingleUse(void)
     prepareServerPendingProfile(&fixture, kRealityV2Tls13, &profile);
     realityserver_tstate_t *ts = tunnelGetState(fixture.reality);
     realityserver_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
-    ts->sniffing_attempts      = 1;
+    ts->max_sniffing_attempts  = 1;
 
     const uint32_t body_len  = kRealityV2ControlMaxTlsRecordBody + 1U;
     const uint32_t frame_len = kRealityV2TlsRecordHeaderSize + body_len;
@@ -1860,7 +1876,7 @@ static void testServerTls13CandidateAllowanceIsSingleUse(void)
     fixture.context.expected_destination_payload_len = frame_len;
     requireServer(realityserverProcessUpstream(fixture.reality, fixture.line, first) &&
                       ls->mode == kRealityServerModePending && ls->tls13_pre_request_cover_records_remaining == 0 &&
-                      ls->sniffing_attempts == 0 && ls->c2s_recv_seq == 0,
+                      ls->failed_candidates == 0 && ls->c2s_recv_seq == 0,
                   "server charged the first TLS 1.3 cover candidate to the configured budget");
 
     sbuf_t *second = buildServerTls13GenericCandidate(&fixture, body_len, 0x52);
@@ -1868,7 +1884,7 @@ static void testServerTls13CandidateAllowanceIsSingleUse(void)
     fixture.context.expected_destination_payload = expected[1];
     requireServer(realityserverProcessUpstream(fixture.reality, fixture.line, second) &&
                       ls->mode == kRealityServerModeVisitor && ls->tls13_pre_request_cover_records_remaining == 0 &&
-                      ls->sniffing_attempts == 1 && ls->c2s_recv_seq == 0 &&
+                      ls->failed_candidates == 1 && ls->c2s_recv_seq == 0 &&
                       fixture.context.destination_upstream_records == 2 &&
                       fixture.context.matched_destination_payloads == 2 && strcmp(fixture.context.events, "TT") == 0,
                   "server did not charge the second TLS 1.3 candidate after the allowance");
@@ -1897,7 +1913,7 @@ static void testServerTls13NonCandidateDoesNotConsumeAllowance(void)
             fixture.reality, fixture.line, serverBufferFromBytes(&fixture, ccs, sizeof(ccs))) &&
             ls->mode == kRealityServerModePending &&
             ls->tls13_pre_request_cover_records_remaining == kRealityServerTls13PreRequestCoverRecordAllowance &&
-            ls->sniffing_attempts == 0 && ls->c2s_recv_seq == 0 && fixture.context.destination_upstream_records == 1 &&
+            ls->failed_candidates == 0 && ls->c2s_recv_seq == 0 && fixture.context.destination_upstream_records == 1 &&
             fixture.context.matched_destination_payloads == 1,
         "server consumed the TLS 1.3 cover allowance for a non-candidate CCS record");
 
@@ -1935,7 +1951,7 @@ static void testServerTls13NonRequestControlsStayPending(void)
         requireServer(realityserverProcessUpstream(fixture.reality, fixture.line, control) &&
                           ls->mode == kRealityServerModePending && ! ls->handoff_request_authenticated &&
                           ! ls->handoff_ack_sent && ! ls->protected_init_sent && ls->c2s_recv_seq == 0 &&
-                          ls->s2c_send_seq == 0 && ls->sniffing_attempts == 0 &&
+                          ls->s2c_send_seq == 0 && ls->failed_candidates == 0 &&
                           ls->tls13_pre_request_cover_records_remaining == 0 &&
                           fixture.context.destination_upstream_records == 1 &&
                           fixture.context.matched_destination_payloads == 1 && strcmp(fixture.context.events, "T") == 0,
@@ -1975,7 +1991,7 @@ static void testServerTls13FailedRequestIsByteExactFallback(void)
                           ls->mode == kRealityServerModePending && ! ls->handoff_request_authenticated &&
                           ! ls->handoff_ack_sent && ! ls->protected_init_sent && ls->c2s_recv_seq == 0 &&
                           ls->s2c_send_seq == 0 && ls->tls13_pre_request_cover_records_remaining == 0 &&
-                          ls->sniffing_attempts == (allowance == 0 ? 1U : 0U) &&
+                          ls->failed_candidates == (allowance == 0 ? 1U : 0U) &&
                           fixture.context.destination_upstream_records == 1 &&
                           fixture.context.matched_destination_payloads == 1 && strcmp(fixture.context.events, "T") == 0,
                       "server mutated or misaccounted a failed HANDOFF_REQUEST trial");
@@ -1985,7 +2001,7 @@ static void testServerTls13FailedRequestIsByteExactFallback(void)
     }
 }
 
-static void testServerTls12CandidateBudgetIsUnchanged(void)
+static void testServerTls12CandidateBudget(bool authorize_during_forward)
 {
     server_lifecycle_fixture_t fixture;
     serverFixtureInitialize(&fixture);
@@ -1997,7 +2013,7 @@ static void testServerTls12CandidateBudgetIsUnchanged(void)
     prepareServerPendingProfile(&fixture, kRealityV2Tls12, &profile);
     realityserver_tstate_t *ts = tunnelGetState(fixture.reality);
     realityserver_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
-    ts->sniffing_attempts      = 1;
+    ts->max_sniffing_attempts  = 1;
 
     const uint8_t plaintext[] = {0x71};
     sbuf_t       *candidate   = buildServerInboundRecord(
@@ -2010,12 +2026,29 @@ static void testServerTls12CandidateBudgetIsUnchanged(void)
     fixture.context.expected_destination_payload     = expected;
     fixture.context.expected_destination_payload_len = expected_len;
 
+    if (authorize_during_forward)
+    {
+        const uint8_t application                      = 0x5a;
+        fixture.context.request_on_destination_payload = buildServerInboundRecord(
+            &fixture, kRealityV2Tls12, &profile, kRealityV2RecordKindApplicationData, &application, 1, 0);
+    }
+
     requireServer(realityserverProcessUpstream(fixture.reality, fixture.line, candidate) &&
-                      ls->mode == kRealityServerModeVisitor && ls->tls13_pre_request_cover_records_remaining == 0 &&
-                      ls->sniffing_attempts == 1 && ls->c2s_recv_seq == 0 &&
+                      ls->tls13_pre_request_cover_records_remaining == 0 && ls->failed_candidates == 1 &&
                       fixture.context.destination_upstream_records == 1 &&
                       fixture.context.matched_destination_payloads == 1,
                   "server changed TLS 1.2 failed-candidate budget accounting");
+    if (authorize_during_forward)
+    {
+        requireServer(ls->mode == kRealityServerModeAuthorized && ls->c2s_recv_seq == 1 &&
+                          strcmp(fixture.context.events, "TFIA") == 0,
+                      "a stale TLS 1.2 budget decision overrode reentrant authorization");
+    }
+    else
+    {
+        requireServer(ls->mode == kRealityServerModeVisitor && ls->c2s_recv_seq == 0,
+                      "TLS 1.2 did not switch to visitor at its failed-candidate limit");
+    }
 
     realityserverLinestateDestroy(ls);
     serverFixtureDestroy(&fixture);
@@ -2093,7 +2126,7 @@ static void testServerTls13PendingBudgetCannotOverwriteReentrantHandoff(void)
     prepareServerPendingProfile(&fixture, kRealityV2Tls13, &profile);
     realityserver_tstate_t *ts                                        = tunnelGetState(fixture.reality);
     realityserver_lstate_t *ls                                        = lineGetState(fixture.line, fixture.reality);
-    ts->sniffing_attempts                                             = 1;
+    ts->max_sniffing_attempts                                         = 1;
     fixture.context.require_allowance_consumed_on_destination_payload = true;
     fixture.context.request_on_destination_payload =
         buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffRequest, 0);
@@ -2116,7 +2149,7 @@ static void testServerTls13PendingBudgetCannotOverwriteReentrantHandoff(void)
     requireServer(realityserverProcessUpstream(fixture.reality, fixture.line, record) &&
                       fixture.context.request_on_destination_payload == NULL &&
                       ls->mode == kRealityServerModeHandoffAwaitConfirm && ls->handoff_request_authenticated &&
-                      ls->handoff_ack_sent && ls->destination_downstream_cutoff && ls->sniffing_attempts == 0 &&
+                      ls->handoff_ack_sent && ls->destination_downstream_cutoff && ls->failed_candidates == 0 &&
                       ls->tls13_pre_request_cover_records_remaining == 0 && ls->c2s_recv_seq == 1 &&
                       ls->s2c_send_seq == 1 && fixture.context.destination_upstream_records == 1 &&
                       fixture.context.handoff_ack_records == 1 && strcmp(fixture.context.events, "TK") == 0,
@@ -2137,6 +2170,282 @@ static void prepareServerTls13ReentryFixture(server_lifecycle_fixture_t *fixture
     serverFixtureAddDestination(fixture);
     fixture->prev->fnPayloadD = serverHandoffPrevPayload;
     prepareServerPendingProfile(fixture, kRealityV2Tls13, &profile);
+}
+
+static void serverQueueVisitorBeforeRequest(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    sbuf_t                     *request = context->request_on_cover_payload;
+    context->request_on_cover_payload   = NULL;
+    serverHandoffPrevPayload(t, l, buf);
+    if (request != NULL)
+    {
+        requireServer(lineIsAlive(l), "nested visitor output closed the line before handoff");
+        tunnelUpStreamPayload(context->reality, l, request);
+    }
+}
+
+static void testServerNestedVisitorOutput(bool authorize_during_output)
+{
+    testCaseSet("RealityServer keeps an older visitor suffix ahead of nested output");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls13ReentryFixture(&fixture);
+    /* A and B arrive together. Forwarding A reenters the server with C. */
+    const uint8_t  records[]  = {0x17, 0x03, 0x03, 0, 1, 'A', 0x17, 0x03, 0x03, 0, 1, 'B', 0x17, 0x03, 0x03, 0, 1, 'C'};
+    const uint32_t record_len = kRealityV2TlsRecordHeaderSize + 1U;
+    const uint32_t first_two  = 2U * record_len;
+    fixture.context.destination_payload_on_cover_payload =
+        serverBufferFromBytes(&fixture, records + first_two, sizeof(records) - first_two);
+    if (authorize_during_output)
+    {
+        /* Authorize before returning from A. Neither B nor C belongs to the protected stream. */
+        fixture.prev->fnPayloadD = serverQueueVisitorBeforeRequest;
+        fixture.context.request_on_cover_payload =
+            buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffRequest, 0);
+        fixture.context.frontend_confirm = buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffConfirm, 1);
+        fixture.context.confirm_on_ack   = true;
+    }
+    tunnelPrevDownStreamPayload(fixture.destination, fixture.line, serverBufferFromBytes(&fixture, records, first_two));
+
+    const uint32_t expected = authorize_during_output ? record_len : sizeof(records);
+    requireServer(lineIsAlive(fixture.line) && fixture.context.destination_payload_on_cover_payload == NULL &&
+                      fixture.context.cover_downstream_bytes == expected &&
+                      memoryEqual(fixture.context.cover_downstream, records, expected),
+                  "nested visitor output overtook an older record or escaped handoff");
+    if (authorize_during_output)
+        TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "cKFI", "visitor output leaked after cutoff");
+    serverKillLineFromPrevious(&fixture.context, fixture.line);
+    serverFixtureDestroy(&fixture);
+}
+
+static void serverRecordApplicationBytes(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    for (size_t i = 0; i < sbufGetLength(buf); ++i)
+        serverEvent(serverContext(t), (char) sbufGetRawPtr(buf)[i]);
+    lineReuseBuffer(l, buf);
+}
+
+static sbuf_t *serverTls12ApplicationByte(server_lifecycle_fixture_t *fixture, uint8_t byte, uint64_t sequence)
+{
+    realityserver_lstate_t *ls = lineGetState(fixture->line, fixture->reality);
+    return buildServerInboundRecord(
+        fixture, kRealityV2Tls12, &ls->record_profile, kRealityV2RecordKindApplicationData, &byte, 1, sequence);
+}
+
+static void prepareServerTls12ReentryFixture(server_lifecycle_fixture_t *fixture)
+{
+    const reality_v2_record_profile_t profile = {.profile_id = kRealityV2RecordProfileTls12ChaCha};
+    serverFixtureInitialize(fixture);
+    serverFixtureAddDestination(fixture);
+    prepareServerPendingProfile(fixture, kRealityV2Tls12, &profile);
+    fixture->next->fnPayloadU = serverRecordApplicationBytes;
+}
+
+static void serverReceiveVisitorTail(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    sbuf_t                     *later   = context->frontend_application;
+    if (later != NULL)
+    {
+        context->frontend_application = NULL;
+        sbufShiftRight(buf, kRealityV2TlsRecordHeaderSize);
+    }
+    serverRecordApplicationBytes(t, l, buf);
+    if (later != NULL)
+        tunnelUpStreamPayload(context->reality, l, later);
+}
+
+static void testServerTls12VisitorTailOrdering(void)
+{
+    testCaseSet("RealityServer preserves the coalesced visitor tail when TLS 1.2 tracking stops");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls12ReentryFixture(&fixture);
+    fixture.destination->fnPayloadU = serverReceiveVisitorTail;
+    /* Shorter than a protected record. A selects the visitor and B already
+     * follows it in the reader when the destination causes C to arrive. */
+    const uint8_t input[]                = {0x17, 3, 3, 0, 1, 'A', 'B'};
+    const uint8_t later                  = 'C';
+    fixture.context.frontend_application = serverBufferFromBytes(&fixture, &later, 1);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, serverBufferFromBytes(&fixture, input, sizeof(input)));
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "ABC", "visitor input bypassed the older tail");
+    serverKillLineFromPrevious(&fixture.context, fixture.line);
+    serverFixtureDestroy(&fixture);
+}
+
+static void serverReplyAndFinishDuringInit(tunnel_t *t, line_t *l)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    sbuf_t                     *reply   = context->held_output;
+    context->held_output                = NULL;
+    serverEvent(context, 'I');
+    if (lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, reply))
+        tunnelPrevDownStreamFinish(t, l);
+}
+
+static void serverAuthorizeDuringCover(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    realityserver_lstate_t     *ls      = lineGetState(l, context->reality);
+    if (ls->terminal_closing)
+    {
+        serverPrevPayload(t, l, buf);
+        return;
+    }
+    lineReuseBuffer(l, buf);
+    if (ls->mode == kRealityServerModeAuthorized)
+    {
+        serverEvent(context, 'R');
+        return;
+    }
+    serverEvent(context, 'c');
+    sbuf_t *first                 = context->frontend_application;
+    context->frontend_application = NULL;
+    tunnelUpStreamPayload(context->reality, l, first);
+}
+
+static void testServerTls12ReplyBeforeFinish(void)
+{
+    testCaseSet("RealityServer starts the protected writer independently of the retired visitor");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls12ReentryFixture(&fixture);
+    fixture.prev->fnPayloadD                = serverAuthorizeDuringCover;
+    fixture.next->fnInitU                   = serverReplyAndFinishDuringInit;
+    fixture.context.expected_alert_type     = 0x15;
+    fixture.context.expected_alert_body_len = 18;
+    fixture.context.frontend_application    = serverTls12ApplicationByte(&fixture, 'A', 0);
+    const uint8_t reply                     = 'R';
+    fixture.context.held_output             = serverBufferFromBytes(&fixture, &reply, 1);
+    /* One complete protected TLS 1.2 record precedes the branch switch. */
+    const uint8_t cover[22] = {0x17, 3, 3, 0, 17};
+    tunnelPrevDownStreamPayload(
+        fixture.destination, fixture.line, serverBufferFromBytes(&fixture, cover, sizeof(cover)));
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "cFIRPD", "protected reply was lost before Finish");
+    requireServer(! lineIsAlive(fixture.line), "immediate reply did not settle the frontend line");
+    serverFixtureDestroy(&fixture);
+}
+
+static void serverSubmitInputDuringInit(tunnel_t *t, line_t *l)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    sbuf_t                     *nested  = context->frontend_application;
+    context->frontend_application       = NULL;
+    serverEvent(context, 'I');
+    if (lineCallWithRefWithBuf(l, tunnelUpStreamPayload, context->reality, nested))
+        serverEvent(context, 'i');
+}
+
+static void serverCloseDuringPause(tunnel_t *t, line_t *l)
+{
+    serverEvent(serverContext(t), 'p');
+    serverKillLineFromPrevious(serverContext(t), l);
+}
+
+static void testServerTls12ProtectedStartup(bool close_during_pause)
+{
+    testCaseSet("RealityServer replays Pause before the first TLS 1.2 payload and nested input");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls12ReentryFixture(&fixture);
+    fixture.next->fnInitU = serverSubmitInputDuringInit;
+    if (close_during_pause)
+        fixture.next->fnPauseU = serverCloseDuringPause;
+    tunnelNextUpStreamPause(fixture.prev, fixture.line);
+    tunnelNextUpStreamPause(fixture.prev, fixture.line);
+
+    sbuf_t *first  = serverTls12ApplicationByte(&fixture, 'A', 0);
+    sbuf_t *second = serverTls12ApplicationByte(&fixture, 'B', 1);
+    sbufAppendBytesInPlace(first, sbufGetRawPtr(second), sbufGetLength(second));
+    lineReuseBuffer(fixture.line, second);
+    fixture.context.frontend_application = serverTls12ApplicationByte(&fixture, 'C', 2);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, first);
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT,
+                    fixture.context.events,
+                    close_during_pause ? "FIipU" : "FIipABC",
+                    "protected input escaped Init, bypassed Pause replay or changed order");
+    if (close_during_pause)
+        requireServer(! lineIsAlive(fixture.line), "frontend close during Pause did not settle the line");
+    else
+        serverKillLineFromPrevious(&fixture.context, fixture.line);
+    serverFixtureDestroy(&fixture);
+}
+
+static void testServerTls12ReleasesCoverPressure(bool pause_in_protected_init)
+{
+    testCaseSet("RealityServer releases only retired visitor pressure during TLS 1.2 authorization");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls12ReentryFixture(&fixture);
+    server_lifecycle_context_t *context = &fixture.context;
+    context->pause_on_protected_init    = pause_in_protected_init;
+    realityserverTunnelDownStreamPause(fixture.reality, fixture.line);
+    context->frontend_application = serverTls12ApplicationByte(&fixture, 'B', 1);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, serverTls12ApplicationByte(&fixture, 'A', 0));
+    if (pause_in_protected_init)
+    {
+        requireServer(context->frontend_paused && strcmp(context->events, "qFIqA") == 0,
+                      "visitor retirement cleared protected pressure or withheld admitted data");
+        realityserverTunnelDownStreamResume(fixture.reality, fixture.line);
+        TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, context->events, "qFIqAsB", "protected Resume did not restart input");
+    }
+    else
+    {
+        requireServer(strcmp(context->events, "qFIsAB") == 0 || strcmp(context->events, "qFIAsB") == 0,
+                      "visitor retirement left the frontend paused or let resumed input overtake the first payload");
+    }
+    requireServer(! context->frontend_paused && context->frontend_application == NULL,
+                  "TLS 1.2 frontend did not resume");
+    serverKillLineFromPrevious(context, fixture.line);
+    serverFixtureDestroy(&fixture);
+}
+
+static void serverResumeDuringInit(tunnel_t *t, line_t *l)
+{
+    serverEvent(serverContext(t), 'I');
+    tunnelUpStreamResume(serverContext(t)->reality, l);
+}
+
+static void testServerTls13CancelPauseAndRepeatEst(bool resume_during_init)
+{
+    testCaseSet("RealityServer cancels pending Pause and relays repeated Est from both live branches");
+    server_lifecycle_fixture_t fixture;
+    prepareServerTls13ReentryFixture(&fixture);
+    fixture.destination->fnPauseU  = serverNextPause;
+    fixture.destination->fnResumeU = serverNextResume;
+    tunnelPrevDownStreamEst(fixture.destination, fixture.line);
+    tunnelPrevDownStreamEst(fixture.destination, fixture.line);
+    tunnelNextUpStreamPause(fixture.prev, fixture.line);
+    if (resume_during_init)
+        fixture.next->fnInitU = serverResumeDuringInit;
+    else
+        tunnelNextUpStreamResume(fixture.prev, fixture.line);
+
+    requireServer(
+        lineCallWithRefWithBuf(fixture.line,
+                               tunnelNextUpStreamPayload,
+                               fixture.prev,
+                               buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffRequest, 0)) &&
+            lineCallWithRefWithBuf(fixture.line,
+                                   tunnelNextUpStreamPayload,
+                                   fixture.prev,
+                                   buildServerInboundControl(&fixture, kRealityV2RecordKindHandoffConfirm, 1)),
+        "handoff closed during Pause cancellation");
+    tunnelPrevDownStreamEst(fixture.next, fixture.line);
+    tunnelPrevDownStreamEst(fixture.next, fixture.line);
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT,
+                    fixture.context.events,
+                    resume_during_init ? "eepKFIree" : "eeprKFIee",
+                    "a cancelled Pause was replayed or a live branch's Est was suppressed");
+
+    /* A two-byte TLS 1.3 application record has the same wire length as an alert. */
+    const uint8_t           bytes[] = {'A', 'B'};
+    realityserver_lstate_t *ls      = lineGetState(fixture.line, fixture.reality);
+    fixture.next->fnPayloadU        = serverRecordApplicationBytes;
+    const size_t before             = fixture.context.events_len;
+    sbuf_t      *application        = buildServerInboundRecord(
+        &fixture, kRealityV2Tls13, &ls->record_profile, kRealityV2RecordKindApplicationData, bytes, sizeof(bytes), 2);
+    tunnelNextUpStreamPayload(fixture.prev, fixture.line, application);
+    requireServer(lineIsAlive(fixture.line) && strcmp(fixture.context.events + before, "AB") == 0,
+                  "short application data was mistaken for a TLS 1.3 alert");
+    serverKillLineFromPrevious(&fixture.context, fixture.line);
+    serverFixtureDestroy(&fixture);
 }
 
 /* A frontend borrower can retain its final output while Reality and its right
@@ -2290,13 +2599,13 @@ static void testServerTls13ReleasesCoverPressure(bool finish_in_record, bool pau
     if (pause_in_protected_init)
     {
         requireServer(context->frontend_paused && ls->protected_init_sent && context->frontend_application != NULL &&
-                          strcmp(context->events, "cqcKIq") == 0,
+                          strcmp(context->events, "cqcKIqp") == 0,
                       "ACK completion released pressure re-established during protected Init");
         realityserverTunnelDownStreamResume(fixture.reality, fixture.line);
     }
     TEST_EQUAL_TEXT(TEST_FAILURE_EXIT,
                     context->events,
-                    pause_in_protected_init ? "cqcKIqsA" : "cqcKsIA",
+                    pause_in_protected_init ? "cqcKIqpsA" : (finish_in_record ? "cqcKsIpA" : "cqcKsIA"),
                     "retired cover pressure withheld frontend Resume or changed handoff order");
     requireServer(context->handoff_ack_records == 1 && ls->mode == kRealityServerModeAuthorized &&
                       ls->destination_up_finished && ! context->frontend_paused && context->frontend_confirm == NULL &&
@@ -2424,7 +2733,7 @@ static void testServerTls13DestinationCallbacksStaySuppressed(void)
         "server rejected REQUEST during cutoff callback injection");
     realityserver_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
     requireServer(ls->mode == kRealityServerModeHandoffAwaitConfirm && ls->destination_downstream_cutoff &&
-                      ls->destination_up_finished && ! ls->protected_init_sent && ! ls->prev_est_sent &&
+                      ls->destination_up_finished && ! ls->protected_init_sent &&
                       fixture.context.destination_callbacks_injected == 5 &&
                       fixture.context.cover_downstream_bytes == 0 && strcmp(fixture.context.events, "K") == 0,
                   "destination callbacks escaped while the downstream cutoff was active");
@@ -2468,7 +2777,7 @@ static void testServerTls13DestinationCallbacksStaySuppressed(void)
         "server rejected CONFIRM while the visitor was live");
     ls = lineGetState(fixture.line, fixture.reality);
     requireServer(ls->mode == kRealityServerModeAuthorized && ls->destination_up_finished && ls->protected_init_sent &&
-                      ! fixture.context.expect_authorization_destination_finish && ! ls->prev_est_sent &&
+                      ! fixture.context.expect_authorization_destination_finish &&
                       fixture.context.cover_downstream_bytes == 0 && strcmp(fixture.context.events, "KFI") == 0,
                   "authorization did not finish the visitor before initializing the protected branch");
 
@@ -2588,7 +2897,18 @@ void realityTestServerCloseLifecycle(void)
     testServerTls13NonCandidateDoesNotConsumeAllowance();
     testServerTls13NonRequestControlsStayPending();
     testServerTls13FailedRequestIsByteExactFallback();
-    testServerTls12CandidateBudgetIsUnchanged();
+    testServerTls12CandidateBudget(false);
+    testServerTls12CandidateBudget(true);
+    testServerTls12VisitorTailOrdering();
+    testServerTls12ReplyBeforeFinish();
+    testServerTls12ProtectedStartup(false);
+    testServerTls12ProtectedStartup(true);
+    testServerTls12ReleasesCoverPressure(false);
+    testServerTls12ReleasesCoverPressure(true);
+    testServerTls13CancelPauseAndRepeatEst(false);
+    testServerTls13CancelPauseAndRepeatEst(true);
+    testServerNestedVisitorOutput(false);
+    testServerNestedVisitorOutput(true);
     testServerTls13DuplicateConfirmDoesNotReinitializeNext();
     testServerTls13PendingForwardReentrantFinishKillsLine();
     testServerTls13PendingBudgetCannotOverwriteReentrantHandoff();
@@ -2603,22 +2923,11 @@ void realityTestServerCloseLifecycle(void)
     testServerTls13HandoffTailBound();
 }
 
-typedef struct server_sizing_context_s
-{
-    tunnel_t      *reality;
-    buffer_pool_t *pool;
-    const uint8_t *expected_payload;
-    uint32_t       expected_payload_len;
-    uint32_t       recovered_payload_len;
-    uint32_t       body_lengths[3];
-    uint32_t       record_count;
-    bool           kill_after_first_record;
-} server_sizing_context_t;
-
 static void serverSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    server_sizing_context_t *context    = *(server_sizing_context_t **) tunnelGetState(t);
-    realityserver_lstate_t  *ls         = lineGetState(l, context->reality);
+    server_lifecycle_context_t *frontend   = serverContext(t);
+    server_sizing_context_t    *context    = &frontend->sizing;
+    realityserver_lstate_t     *ls         = lineGetState(l, frontend->reality);
     const uint8_t           *record     = sbufGetRawPtr(buf);
     uint32_t                 record_len = sbufGetLength(buf);
     requireServer(record_len >= kRealityV2TlsRecordHeaderSize, "server sizing capture received a truncated TLS record");
@@ -2636,9 +2945,11 @@ static void serverSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
                       record[0] == descriptor.outer_content_type && record[1] == 0x03 && record[2] == 0x03 &&
                       ((((uint32_t) record[3] << 8) | record[4]) == layout.wire_body_len),
                   "server sizing capture observed the wrong native record body length");
-    requireServer(context->record_count < sizeof(context->body_lengths) / sizeof(context->body_lengths[0]),
-                  "server sizing capture emitted too many records");
-    context->body_lengths[context->record_count] = layout.wire_body_len;
+    buffer_pool_fit_t fit;
+    requireServer(
+        bufferpoolQueryBestFit(frontend->pool, record_len, bufferpoolGetLargeBufferPadding(frontend->pool), &fit) &&
+            sbufGetAllocationCharge(buf) == fit.allocation_charge && sbufGetHeadroom(buf) >= fit.left_padding,
+        "server record did not use the smallest suitable padded buffer");
 
     const uint8_t *visible_prefix = record + kRealityV2TlsRecordHeaderSize;
     if (descriptor.profile.profile_id == kRealityV2RecordProfileTls12Gcm)
@@ -2678,125 +2989,114 @@ static void serverSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     context->recovered_payload_len += payload_len;
     ++context->record_count;
-    bufferpoolReuseBuffer(context->pool, buf);
+    lineReuseBuffer(l, buf);
+    if (context->nested_payload != NULL)
+    {
+        sbuf_t *nested          = context->nested_payload;
+        context->nested_payload = NULL;
+        if (! lineCallWithRefWithBuf(l, tunnelDownStreamPayload, frontend->reality, nested))
+            return;
+    }
     if (context->kill_after_first_record)
     {
-        l->alive = false;
+        serverKillLineFromPrevious(frontend, l);
     }
 }
 
 static void runServerSizingCase(uint16_t tls_version, const reality_v2_record_profile_t *profile, uint32_t input_len,
-                                bool kill_after_first_record)
+                                uint32_t nested_len, bool kill_after_first_record)
 {
-    master_pool_t *large_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *small_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *medium_master = masterpoolCreateWithCapacity(8);
-    master_pool_t *splice_master = masterpoolCreateWithCapacity(8);
-    buffer_pool_t *pool          = bufferpoolCreate(
-        large_master, medium_master, small_master, 8, 65536, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, 65536, 65536);
-    bufferpoolUpdateAllocationPaddings(pool,
-                                       kRealityServerMaxFramePrefixSize,
-                                       kRealityServerMaxFramePrefixSize,
-                                       kRealityServerMaxFramePrefixSize,
-                                       kRealityServerMaxFramePrefixSize);
-    buffer_pool_t  *shortcut[1]         = {pool};
-    buffer_pool_t **saved_shortcuts     = GSTATE.shortcut_buffer_pools;
-    const bool      saved_initialized   = GSTATE.flag_initialized;
-    const uint32_t  saved_workers_count = GSTATE.workers_count;
-    GSTATE.flag_initialized             = true;
-    GSTATE.workers_count                = 1;
-    GSTATE.shortcut_buffer_pools        = shortcut;
-
-    tunnel_t *capture = tunnelCreate(NULL, sizeof(server_sizing_context_t *), 0);
-    tunnel_t *reality = tunnelCreate(NULL, sizeof(realityserver_tstate_t), sizeof(realityserver_lstate_t));
-    requireServer(capture != NULL && reality != NULL, "failed to create server sizing tunnels");
-    tunnelBind(capture, reality);
-    capture->fnPayloadD = serverSizingCapture;
-
-    line_t *line = memoryAllocateCacheAlignedZero(sizeof(line_t) + reality->lstate_size);
-    requireServer(line != NULL, "failed to allocate server sizing line");
-    atomic_init(&line->refc, 1);
-    memorySet(line->active_tunnels_mask, 0xFF, sizeof(line->active_tunnels_mask));
-    line->alive = true;
-    line->wid   = 0;
-
-    realityserver_tstate_t *ts = tunnelGetState(reality);
-    ts->algorithm              = kRealityServerAlgorithmChaCha20Poly1305;
-    realityserver_lstate_t *ls = lineGetState(line, reality);
-    realityserverLinestateInitialize(ls, pool);
+    server_lifecycle_fixture_t fixture;
+    serverFixtureInitialize(&fixture);
+    fixture.prev->fnPayloadD            = serverSizingCapture;
+    realityserver_lstate_t *ls          = lineGetState(fixture.line, fixture.reality);
     ls->record_profile                  = *profile;
     ls->tls_capture.binding.tls_version = tls_version;
-    ls->session_keys_ready              = true;
-    ls->mode                            = kRealityServerModeAuthorized;
     ls->server_gcm_nonce_policy         = kRealityServerGcmNoncePolicySequence;
     ls->server_tls_sequence_base        = 10;
-    memorySet(ls->session_id, 0x64, sizeof(ls->session_id));
-    memorySet(ls->s2c_key, 0x75, sizeof(ls->s2c_key));
-    memorySet(ls->s2c_iv, 0x86, sizeof(ls->s2c_iv));
 
-    sbuf_t *input = bufferpoolGetLargeBuffer(pool);
-    requireServer(input_len <= sbufGetWritableCapacity(input), "server sizing input does not fit the test buffer");
-    input = sbufReserveSpace(input, input_len);
-    sbufSetLength(input, input_len);
-    uint8_t *input_bytes    = sbufGetMutablePtr(input);
-    uint8_t *expected_bytes = memoryAllocate(input_len);
-    requireServer(expected_bytes != NULL, "failed to allocate server sizing expected payload");
-    for (uint32_t i = 0; i < input_len; ++i)
-    {
-        input_bytes[i]    = (uint8_t) (i * 31U + 11U);
-        expected_bytes[i] = input_bytes[i];
-    }
+    /* The nested case adds a short callback while the first of two full records is in flight. */
+    const uint32_t total          = input_len + nested_len;
+    uint8_t       *expected_bytes = memoryAllocate(total);
+    for (uint32_t i = 0; i < total; ++i)
+        expected_bytes[i] = (uint8_t) (i * 31U + 11U);
+    sbuf_t                  *input   = serverBufferFromBytes(&fixture, expected_bytes, input_len);
+    server_sizing_context_t *context = &fixture.context.sizing;
+    context->expected_payload        = expected_bytes;
+    context->expected_payload_len    = total;
+    context->kill_after_first_record = kill_after_first_record;
+    if (nested_len != 0)
+        context->nested_payload = serverBufferFromBytes(&fixture, expected_bytes + input_len, nested_len);
 
-    server_sizing_context_t context = {
-        .reality                 = reality,
-        .pool                    = pool,
-        .expected_payload        = expected_bytes,
-        .expected_payload_len    = input_len,
-        .kill_after_first_record = kill_after_first_record,
-    };
-    *(server_sizing_context_t **) tunnelGetState(capture) = &context;
-
-    bool     sent             = realityserverEncryptAndSendDownstream(reality, line, input);
-    uint32_t expected_records = (input_len + kRealityV2MaxPlaintextFragment - 1U) / kRealityV2MaxPlaintextFragment;
+    bool sent = lineCallWithRefWithBuf(fixture.line, tunnelPrevDownStreamPayload, fixture.next, input);
     if (kill_after_first_record)
     {
-        requireServer(! sent && context.record_count == 1 &&
-                          context.recovered_payload_len == kRealityV2MaxPlaintextFragment,
+        requireServer(! sent && ! lineIsAlive(fixture.line) && context->record_count == 1 &&
+                          context->recovered_payload_len == kRealityV2MaxPlaintextFragment &&
+                          strcmp(fixture.context.events, "U") == 0,
                       "server sizing sender did not stop immediately when the line died");
-        line->alive = true;
     }
     else
     {
-        requireServer(sent && context.record_count == expected_records && context.recovered_payload_len == input_len,
+        uint32_t expected_records = (total + kRealityV2MaxPlaintextFragment - 1U) / kRealityV2MaxPlaintextFragment;
+        requireServer(sent && context->record_count == expected_records && context->recovered_payload_len == total,
                       "server sizing sender emitted the wrong chunk sequence");
-        if (input_len == 32768)
-        {
-            requireServer(context.record_count == 2, "server 32768-byte callback emitted a tiny third record");
-        }
+        serverKillLineFromPrevious(&fixture.context, fixture.line);
+    }
+    memoryFree(expected_bytes);
+    serverFixtureDestroy(&fixture);
+}
+
+static void serverSubmitOversizedOutput(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    server_lifecycle_context_t *context = serverContext(t);
+    sbuf_t                     *nested  = context->sizing.nested_payload;
+    requireServer(nested != NULL, "server sent output after a nested admission refusal");
+    context->sizing.nested_payload = NULL;
+    serverEvent(context, 'W');
+    lineReuseBuffer(l, buf);
+    tunnelDownStreamPayload(context->reality, l, nested);
+}
+
+static void testServerNestedInputRefusal(bool during_init, bool charge_limit)
+{
+    testCaseSet("RealityServer closes both sides on nested input overflow");
+    server_lifecycle_fixture_t fixture;
+    if (during_init)
+    {
+        prepareServerTls12ReentryFixture(&fixture);
+        fixture.next->fnInitU = serverSubmitInputDuringInit;
+    }
+    else
+    {
+        serverFixtureInitialize(&fixture);
+        fixture.prev->fnPayloadD = serverSubmitOversizedOutput;
     }
 
-    realityserverLinestateDestroy(ls);
-    memoryFree(expected_bytes);
-    requireServer(atomicLoadU32(&line->refc) == 1, "server sizing line reference leaked");
-    memoryFreeAligned(line);
-    tunnelDestroy(capture);
-    tunnelDestroy(reality);
-    GSTATE.shortcut_buffer_pools = saved_shortcuts;
-    GSTATE.workers_count         = saved_workers_count;
-    GSTATE.flag_initialized      = saved_initialized;
-    bufferpoolDestroy(pool);
-    masterpoolMakeEmpty(large_master);
-    masterpoolMakeEmpty(small_master);
-    masterpoolMakeEmpty(medium_master);
-    masterpoolMakeEmpty(splice_master);
-    masterpoolDestroy(large_master);
-    masterpoolDestroy(small_master);
-    masterpoolDestroy(medium_master);
-    masterpoolDestroy(splice_master);
+    /* A small payload can still exceed the retained allocation budget. */
+    const size_t capacity = charge_limit ? kRealityServerPendingCharge : kRealityServerPendingBytes + 1U;
+    sbuf_t      *nested   = bufferpoolGetBestFit(fixture.pool, capacity, 0);
+    sbufSetLength(nested, charge_limit ? 1 : capacity);
+    memoryZero(sbufGetMutablePtr(nested), sbufGetLength(nested));
+    if (during_init)
+    {
+        fixture.context.frontend_application = nested;
+        tunnelNextUpStreamPayload(fixture.prev, fixture.line, serverTls12ApplicationByte(&fixture, 'A', 0));
+    }
+    else
+    {
+        fixture.context.sizing.nested_payload = nested;
+        const uint8_t first                   = 'A';
+        tunnelPrevDownStreamPayload(fixture.next, fixture.line, serverBufferFromBytes(&fixture, &first, 1));
+    }
+    requireServer(! lineIsAlive(fixture.line) && strcmp(fixture.context.events, during_init ? "FIUD" : "WUD") == 0,
+                  "nested input overflow did not close the protected branch before its owner");
+    serverFixtureDestroy(&fixture);
 }
 
 void realityTestServerRecordSizing(void)
 {
+    testCaseSet("RealityServer preserves record order, sizing and pooled allocation charge");
     static const struct
     {
         uint16_t                    tls_version;
@@ -2807,13 +3107,19 @@ void realityTestServerRecordSizing(void)
         {kRealityV2Tls12, {kRealityV2RecordProfileTls12Gcm, kRealityV2Tls12GcmPrefixSize, 0, 0}},
         {kRealityV2Tls12, {kRealityV2RecordProfileTls12Cbc, kRealityV2Tls12CbcPrefixSize, 16, 20}},
     };
-    static const uint32_t input_lengths[] = {1, 16383, 16384, 16385, 32768, 32769};
+    static const uint32_t input_lengths[] = {1, 4096, 16383, 16384, 16385, 32768, 32769};
     for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
     {
         for (size_t j = 0; j < sizeof(input_lengths) / sizeof(input_lengths[0]); ++j)
         {
-            runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, input_lengths[j], false);
+            runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, input_lengths[j], 0, false);
         }
-        runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, 32768, true);
+        runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, 32768, 0, true);
+        runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, 32768, 8, false);
+        runServerSizingCase(profiles[i].tls_version, &profiles[i].profile, 32768, 8, true);
     }
+    testServerNestedInputRefusal(false, false);
+    testServerNestedInputRefusal(false, true);
+    testServerNestedInputRefusal(true, false);
+    testServerNestedInputRefusal(true, true);
 }

@@ -4,7 +4,10 @@ add_library(RealityServer STATIC
     instance/api.c
     instance/node.c
     instance/chain.c
-    common/helpers.c
+    common/close.c
+    common/handoff.c
+    common/record.c
+    common/receive.c
     common/line_state.c
     common/tls_binding.c
     upstream/init.c

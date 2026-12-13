@@ -10,6 +10,7 @@ void realityserverTunnelUpStreamResume(tunnel_t *t, line_t *l)
         return;
     }
 
+    ls->pending_protected_pause = false;
     if (ls->mode == kRealityServerModeAuthorized)
     {
         tunnelNextUpStreamResume(t, l);

@@ -2,10 +2,9 @@
 
 void realityserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
-    realityserver_lstate_t *ls                     = lineGetState(l, t);
-    bool                    cutoff_complete        = ls->mode == kRealityServerModeHandoffAwaitConfirm;
-    bool                    final_record_in_flight = ls->mode == kRealityServerModeHandoffAwaitBoundary &&
-                                  ls->destination_downstream_forward_depth != 0 &&
+    realityserver_lstate_t *ls              = lineGetState(l, t);
+    bool                    cutoff_complete = ls->mode == kRealityServerModeHandoffAwaitConfirm;
+    bool final_record_in_flight = ls->mode == kRealityServerModeHandoffAwaitBoundary && ls->forwarding_cover &&
                                   realityserverTlsRecordBoundaryTrackerIsAtBoundary(&ls->destination_record_boundary);
     if (cutoff_complete || final_record_in_flight)
     {
