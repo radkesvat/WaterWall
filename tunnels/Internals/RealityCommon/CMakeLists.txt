@@ -1,4 +1,6 @@
 add_library(RealityCommon STATIC
+    config.c
+    record.c
     reality_v2.c
 )
 

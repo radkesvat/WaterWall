@@ -47,6 +47,12 @@ enum reality_v2_tls_version_e
     kRealityV2Tls13 = 0x0304,
 };
 
+enum reality_v2_algorithm_e
+{
+    kRealityV2AlgorithmChaCha20Poly1305 = kDvsFirstOption,
+    kRealityV2AlgorithmAes256Gcm        = kDvsSecondOption,
+};
+
 enum reality_v2_direction_e
 {
     kRealityV2DirectionClientToServer = 0x01,
@@ -127,6 +133,11 @@ typedef struct reality_v2_session_material_s
     uint8_t c2s_iv[kRealityV2IvSize];
     uint8_t s2c_iv[kRealityV2IvSize];
 } reality_v2_session_material_t;
+
+/* Borrows the credential strings during this call. Only the derived key and algorithm are retained. */
+bool realityV2Configure(const cJSON *settings, const char *node_type, uint32_t *algorithm,
+                        uint8_t root_key[kRealityV2KeySize]);
+bool realityV2ReadCount(const cJSON *item, uint32_t default_value, uint32_t minimum, uint32_t maximum, uint32_t *value);
 
 /* Returns the crypto status and clears the output on failure when present. */
 WCRYPTO_MUST_USE wcrypto_status_t realityV2DeriveRootKey(const char *password, const char *salt, uint32_t iterations,

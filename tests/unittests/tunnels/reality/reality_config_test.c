@@ -1,5 +1,5 @@
 /*
- * Covers: reality config.
+ * Covers shared Reality settings, default key material and root-key limits.
  * CTest: waterwall.reality_config_unit
  */
 #include "RealityCommon/reality_v2.h"
@@ -65,6 +65,28 @@ int main(void)
                  expected_root_key,
                  sizeof(expected_root_key),
                  "Reality root-key derivation changed for a valid configuration");
+
+    uint32_t algorithm;
+    cJSON   *settings = cJSON_Parse("{\"password\":\"reality-root-vector\"}");
+    require(settings != NULL && realityV2Configure(settings, "RealityClient", &algorithm, root_key),
+            "minimal Reality settings were rejected");
+    require(algorithm == kRealityV2AlgorithmChaCha20Poly1305, "default Reality algorithm changed");
+    requireEqual(root_key, expected_root_key, sizeof(expected_root_key), "default Reality salt or KDF count changed");
+    cJSON_Delete(settings);
+
+    settings = cJSON_Parse("{\"password\":\"p\",\"kdf-iterations\":1,\"method\":\"AES-256-GCM\"}");
+    require(settings != NULL, "invalid algorithm alias fixture");
+    const bool aes_available = wCryptoAes256GcmIsAvailable();
+    require(realityV2Configure(settings, "RealityServer", &algorithm, root_key) == aes_available,
+            "method alias ignored AES-GCM availability");
+    if (aes_available)
+        require(algorithm == kRealityV2AlgorithmAes256Gcm, "method alias failed to select AES-GCM");
+    cJSON_AddStringToObject(settings, "algorithm", "chacha20poly1305");
+    require(realityV2Configure(settings, "RealityServer", &algorithm, root_key) &&
+                algorithm == kRealityV2AlgorithmChaCha20Poly1305,
+            "algorithm did not take precedence over method");
+    cJSON_Delete(settings);
+
     memset(root_key, 0, sizeof(root_key));
     wCryptoGlobalCleanup();
     return 0;
