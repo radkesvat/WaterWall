@@ -142,6 +142,35 @@ api_result_t authenticationserverApiRenderMeasured(const node_api_call_context_t
     return (api_result_t) {.result_code = kApiResultOk, .buffer = buffer};
 }
 
+const char *authenticationserverApiReserveAck(const node_api_call_context_t *context, size_t capacity,
+                                              authenticationserver_commit_budget_t *budget, sbuf_t **ack)
+{
+    buffer_pool_t    *pool = getCurrentWorkerBufferPool();
+    buffer_pool_fit_t fit;
+    if (context->max_response_body_size < capacity || ! bufferpoolQueryBestFit(pool, capacity, 0, &fit))
+        return "response_too_large";
+
+    if (context->working_memory_allowance < kAuthenticationServerApiScratchCharge)
+        return "resource_limit";
+    const size_t available = context->working_memory_allowance - kAuthenticationServerApiScratchCharge;
+    const size_t retained  = budget != NULL ? budget->retained : 0;
+    if (retained > available || fit.allocation_charge > available - retained)
+        return "resource_limit";
+
+    /* Reset has no owned preparation or commit scratch. It checks its deadline
+     * in the request parser and again when rendering the ACK under the lock. */
+    if (budget != NULL)
+    {
+        budget->allowance = available - retained - fit.allocation_charge;
+        if (budget->required > budget->allowance)
+            return "resource_limit";
+        if (authenticationserverApiExpired(context->deadline_ms))
+            return "timeout";
+    }
+    *ack = bufferpoolGetBestFit(pool, capacity, 0);
+    return NULL;
+}
+
 const char *authenticationserverApiPrepareAck(sbuf_t *buffer, size_t capacity, uint64_t deadline, uint64_t id,
                                               const uint8_t instance[16], uint64_t revision)
 {

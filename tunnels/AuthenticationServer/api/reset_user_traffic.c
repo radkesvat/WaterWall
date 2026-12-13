@@ -46,24 +46,15 @@ api_result_t authenticationserverApiResetUserTraffic(tunnel_t *t, sbuf_t *messag
     authenticationserver_api_request_t request;
     const char                        *error =
         authenticationserverApiParse(message, context, kAuthenticationServerApiResetUserTraffic, &request);
+    sbuf_t *ack = NULL;
+    if (error == NULL)
+        error = authenticationserverApiReserveAck(context, kAuthenticationServerUpdateAckCap, NULL, &ack);
     if (error == NULL)
     {
-        buffer_pool_t    *pool = getCurrentWorkerBufferPool();
-        buffer_pool_fit_t fit;
-        if (context->max_response_body_size < kAuthenticationServerUpdateAckCap ||
-            ! bufferpoolQueryBestFit(pool, kAuthenticationServerUpdateAckCap, 0, &fit))
-            error = "response_too_large";
-        else if (context->working_memory_allowance < kAuthenticationServerApiScratchCharge ||
-                 fit.allocation_charge > context->working_memory_allowance - kAuthenticationServerApiScratchCharge)
-            error = "resource_limit";
-        else
-        {
-            sbuf_t *ack = bufferpoolGetBestFit(pool, kAuthenticationServerUpdateAckCap, 0);
-            error       = resetUserTraffic(t, &request, context, ack);
-            if (error == NULL)
-                return (api_result_t) {.result_code = kApiResultOk, .buffer = ack};
-            bufferpoolReuseBuffer(pool, ack);
-        }
+        error = resetUserTraffic(t, &request, context, ack);
+        if (error == NULL)
+            return (api_result_t) {.result_code = kApiResultOk, .buffer = ack};
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ack);
     }
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserverAuditRecordApi(

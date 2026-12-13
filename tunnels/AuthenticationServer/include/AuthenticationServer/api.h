@@ -27,6 +27,13 @@ typedef struct authenticationserver_api_request_s
     bool     has_cursor;
 } authenticationserver_api_request_t;
 
+typedef struct authenticationserver_commit_budget_s
+{
+    size_t retained;  /* Owned preparation still live when reserving the ACK. */
+    size_t required;  /* Minimum scratch needed by the typed commit. */
+    size_t allowance; /* Output, including required scratch. */
+} authenticationserver_commit_budget_t;
+
 typedef struct authenticationserver_user_view_s
 {
     uint64_t             config_revision, stats_revision, accounting_time_ms;
@@ -87,6 +94,8 @@ api_result_t authenticationserverApiResetUserTraffic(tunnel_t *, sbuf_t *, const
 
 bool         authenticationserverApiUnsignedDecimal(const char *text, uint64_t *value);
 void         authenticationserverWipeJsonStrings(cJSON *json);
+const char  *authenticationserverApiReserveAck(const node_api_call_context_t *context, size_t capacity,
+                                               authenticationserver_commit_budget_t *budget, sbuf_t **ack);
 const char  *authenticationserverApiPrepareAck(sbuf_t *buffer, size_t capacity, uint64_t deadline, uint64_t id,
                                                const uint8_t instance[16], uint64_t revision);
 api_result_t authenticationserverApiRenderMeasured(const node_api_call_context_t *context, size_t retained_charge,
