@@ -29,7 +29,7 @@ This pair is useful when you want stream semantics on top of a datagram path.
 
 ## Minimal practical example
 
-These are node fragments; define the referenced neighboring nodes in the surrounding configuration.
+Define the neighboring nodes referenced by this fragment in the surrounding configuration.
 
 ### Configuration Example
 
@@ -38,12 +38,7 @@ These are node fragments; define the referenced neighboring nodes in the surroun
   "name": "kcp-client",
   "type": "KcpClient",
   "settings": {
-    "fec": true,
-    "fec-data-shards": 10,
-    "fec-parity-shards": 3,
-    "kcp-send-window": 8192,
-    "kcp-recv-window": 8192,
-    "no-recv-timeout-ms": 30000
+    "fec": false
   },
   "next": "udp-path-node"
 }
@@ -66,79 +61,69 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 #### `settings`
 
-There are no required tunnel-specific settings.
+`settings` is optional. If it is absent or not an object, the node uses defaults.
 
 ### Optional `settings` Fields
 
-- `send-mtu` `(integer)`
-  IPv4-based outgoing packet budget in bytes: `118..65535` without FEC, or `126..65535` with FEC. Receiving uses independent protocol limits.
-  Default: core `misc.mtu` (normally `1500`)
+Use plain JSON integers for numeric settings and `true` or `false` for booleans.
+A value such as `10.0`, `1e1` or `"10"` fails integer validation. FEC shard counts
+apply only when `fec` is enabled. Both peers must then agree on the counts.
 
-- `fec` `(boolean)`
-  Enables Reed-Solomon forward error correction around the KCP datagrams.
-  If omitted or `false`, session-identified KCP datagrams are sent without FEC.
+| Field | Default | Valid values | Purpose |
+| --- | --- | --- | --- |
+| `send-mtu` | Core `misc.mtu` (normally `1500`) | `118..65535` without FEC, `126..65535` with FEC | Outgoing IPv4 packet budget in bytes. Receive limits are independent. |
+| `fec` | `false` | Boolean | Enable Reed-Solomon error correction. |
+| `fec-data-shards` | `10` | `1..254` | Data packets per FEC block. |
+| `fec-parity-shards` | `3` | `1..254`, total shards at most `255` | Repair packets per complete block. |
+| `kcp-nodelay` | `true` | Boolean | Enable KCP's low-delay retransmission mode. |
+| `kcp-interval-ms` | `10` | `10..5000` | Regular update interval while KCP has work. |
+| `kcp-resend` | `2` | `0..2147483647` | Fast retransmit threshold. `0` disables fast retransmit. |
+| `kcp-ack-batch` | `16` at 10 ms when the negotiated drain exceeds 10 ms, otherwise `1` | `0..kcp-recv-window` | Pending ACKs that trigger a flush. The default is capped at the configured receive window. |
+| `kcp-no-congestion-control` | `true` | Boolean | Set to `false` to enable KCP congestion control. |
+| `kcp-send-window` | Up to `1024` | `1..2147483647` | Local limit on segments in flight. |
+| `kcp-recv-window` | `1024` | `1..2147483647` | Values below `128` log a warning and use `128` segments. KCP advertises at most `65535` free segments. |
+| `kcp-initial-cwnd` | `min(32, kcp-send-window)` | `1..min(65535, kcp-send-window)` | Initial sending limit in segments when congestion control is enabled. |
+| `kcp-rx-minrto-ms` | `30` | `1..60000` | Minimum retransmission timeout, including the first timeout. Fast retransmit can occur sooner. |
+| `kcp-send-buffer-limit` | `0` | `0..2147483647` | Soft backpressure threshold in segments. `0` uses the send window plus the peer's advertised window plus `10`, capped at `2147483647`. |
+| `ping-interval-ms` | `10000` | `1..2147483646` | Time after the last valid receive before sending a keepalive. |
+| `no-recv-timeout-ms` | `30000` | Above `ping-interval-ms`, at most `2147483647` | Receive-idle timeout and handshake deadline. |
+| `close-drain-timeout-ms` | `30000` | `1..2147483647` | Both peers use the smaller value for draining and ACK retention. |
 
-- `fec-data-shards` `(number)`
-  Number of source shards per FEC block when `fec` is enabled.
-  Default: `10`
+### Choosing windows and ACK timing
 
-- `fec-parity-shards` `(number)`
-  Number of parity shards per FEC block when `fec` is enabled.
-  Default: `3`
+By default, the sender budgets up to 1024 datagrams or 1.5 MiB per flight,
+whichever is smaller. Divide `1572864` by `send-mtu`, round down and cap at
+1024. With FEC, multiply by the data fraction of a complete block, round down
+again and keep at least one segment. At MTU 1500 the default is 1024 without
+FEC, 787 with 10+3 and 682 with 4+2. Explicit `kcp-send-window` values
+override this estimate. Very large bursts can fill a direct pair's 2 MiB
+nested-input queue and close the session.
 
-- `kcp-nodelay` `(boolean)`
-  Enables KCP nodelay mode.
-  Default: `true`
+Estimate the window in each direction from the target payload rate and the
+round-trip time (RTT). At 100 Mbit/s and 50 ms, the sender needs about
+625,000 bytes in flight. With `send-mtu` of 1500 and FEC off, a full segment
+carries 1407 application bytes. Round `625000 / 1407` up to **445 segments**.
+Allow extra room for smaller writes and delayed ACKs. Check both the sender's
+`kcp-send-window` and the receiver's `kcp-recv-window`. Larger windows permit
+bigger bursts and can increase memory use per active session.
 
-- `kcp-interval-ms` `(number)`
-  KCP update interval in milliseconds.
-  Default: `10`
+On a shared path, set `kcp-no-congestion-control` to `false` on each sender so
+KCP can reduce its sending window after loss. Leaving it `true` bypasses
+`kcp-initial-cwnd` and suits a path where you already control the sending rate.
 
-- `kcp-resend` `(number)`
-  KCP fast-resend threshold.
-  Default: `2`
+Each receiver chooses its own `kcp-ack-batch`. Batching reduces reverse traffic
+on bulk transfers. A partial batch can wait one update interval, adding to the
+RTT measured when the ACK arrives. KCP counts fast retransmit evidence at most
+once per incoming KCP packet, so grouping ACKs can delay recovery.
 
-- `kcp-ack-batch` `(integer)`
-  Each peer chooses its own threshold in the range `0..kcp-recv-window`. `1` flushes after every valid input datagram. A larger value flushes when that many ACKs are pending. `0` leaves ordinary data ACKs for the next `kcp-interval-ms` update.
-  Batching packs ACKs into fewer datagrams and can save CPU on bulk transfers. An ACK can wait up to one update interval, which increases measured RTT. Fast retransmit can also take longer because KCP counts duplicate acknowledgments once per received datagram. With batching enabled, ACK-only input can leave newly unblocked data waiting for the next update.
-  The receiver immediately acknowledges a keepalive PING, including a retransmission. On the first peer CLOSE, it retires the application and immediately sends the ACK. It also acknowledges duplicate CLOSE packets immediately while outgoing data drains. During ACK-only retention, every valid input triggers a flush.
-  Default: `1`
+- Choose `1` for sparse requests or short drain deadlines. Every valid input datagram triggers a flush.
+- Choose a larger value to flush when that many ACKs are pending. The next update can send a smaller batch.
+- Choose `0` to leave ordinary data ACKs to the next update or control flush.
 
-- `kcp-no-congestion-control` `(boolean)`
-  Disables KCP congestion control for higher-throughput UDP paths.
-  Default: `true`
-
-- `kcp-send-window` `(number)`
-  KCP send window in segments.
-  Default: `8192`
-
-- `kcp-recv-window` `(number)`
-  Local KCP receive window in segments. The available window advertised to the peer is capped at 65535 segments.
-  Default: `8192`
-
-- `kcp-initial-cwnd` `(number)`
-  Initial KCP congestion window in segments. If omitted, it defaults to half of `kcp-send-window`.
-  Default with the built-in send window: `4096`
-
-- `kcp-rx-minrto-ms` `(number)`
-  Minimum KCP retransmission timeout in milliseconds.
-  Default: `30`
-
-- `kcp-send-buffer-limit` `(number)`
-  Backpressure threshold for queued KCP packets. `0` derives the limit from local send window + remote window + `10`, capped at `2147483647`.
-  Default: `0`
-
-- `ping-interval-ms` `(number)`
-  Time since the last valid session packet before sending an internal ping.
-  Default: `10000`
-
-- `close-drain-timeout-ms` `(integer)`
-  Finite close send/retention interval. Default: `30000`; range: `1..2147483647`.
-  Both peers negotiate the smaller setting; increasing it requires both endpoints to allow it.
-
-- `no-recv-timeout-ms` `(number)`
-  Time since the last valid session packet before closing the session. Must be greater than `ping-interval-ms`.
-  Default: `30000`
+With batching, newly available send capacity can wait until the next update.
+The receiver immediately acknowledges PING and CLOSE, including duplicates.
+It retires the application before acknowledging the first CLOSE. Every valid
+input triggers a flush during ACK-only retention.
 
 ## Usage and troubleshooting
 
@@ -195,20 +180,7 @@ for their remaining fragments.
 
 #### Default KCP settings
 
-The implementation exposes KCP tuning in JSON. The higher-throughput defaults are:
-
-- `kcp-nodelay = true`
-- `kcp-interval-ms = 10`
-- `kcp-resend = 2`
-- `kcp-ack-batch = 1`
-- `kcp-no-congestion-control = true`
-- `kcp-send-window = 8192`
-- `kcp-recv-window = 8192`
-- `kcp-initial-cwnd = 4096`
-- `kcp-rx-minrto-ms = 30`
-- `kcp-send-buffer-limit = 0` (derived from KCP windows)
-- `ping-interval-ms = 10000`
-- `no-recv-timeout-ms = 30000`
+See the [settings table](#optional-settings-fields) for defaults and how they depend on other options.
 
 #### Sending MTU
 
@@ -250,7 +222,11 @@ operator headroom. No family-dependent adjustment occurs.
 
 #### Optional FEC layer
 
-When `fec` is enabled, the tunnel wraps each outbound KCP datagram in a Reed-Solomon FEC packet and emits parity packets after each configured data-shard block.
+The sender emits data immediately and generates parity only when a block fills.
+A short final block may never get parity. With ten data packets and three repair
+packets of similar size, parity adds about 30% to a full block, plus FEC headers.
+The decoder remembers recently completed blocks so late parity cannot reconstruct
+their data again. Direct duplicate packets still reach KCP for acknowledgment.
 
 On receive, it:
 
@@ -271,6 +247,12 @@ On the send side, `KcpClient` breaks the stream into KCP-friendly chunks and for
 On the receive side, it feeds incoming packet payloads into KCP, drains completed KCP data, strips the 1-byte flag, and forwards reconstructed stream payload downstream to the previous node.
 
 #### Close and timeout behavior
+
+A local Finish requests an immediate flush of accepted data as soon as the
+session is ready and the send window permits. The fixed deadline still applies
+during the handshake. Allow time for data ACKs, any retransmissions and the
+CLOSE exchange. An idle session with no KCP work sleeps until a keepalive,
+receive timeout or new input.
 
 Application Finish immediately detaches and clears the borrowed application state. Its owner may destroy that line as soon as Finish returns. The owned transport and stable session continue draining previously accepted KCP output for the negotiated interval `D = min(client setting, server setting)`.
 

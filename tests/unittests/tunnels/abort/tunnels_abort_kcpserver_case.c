@@ -14,14 +14,14 @@ static void discardWire(void *user, sbuf_t *packet)
 
 int tunnelsAbortKcpServerMtuCase(void)
 {
-    const kcp_config_t    config               = {.send_mtu               = 10,
-                                                  .kcp_nodelay            = true,
-                                                  .kcp_interval_ms        = 10,
-                                                  .kcp_resend             = 2,
-                                                  .kcp_send_window        = 128,
-                                                  .kcp_recv_window        = 128,
-                                                  .close_drain_timeout_ms = 30000,
-                                                  .pool                   = (buffer_pool_t *) (uintptr_t) 1};
+    const kcp_config_t    config               = {.options = {.send_mtu               = 10,
+                                                              .kcp_nodelay            = true,
+                                                              .kcp_interval_ms        = 10,
+                                                              .kcp_resend             = 2,
+                                                              .kcp_send_window        = 128,
+                                                              .kcp_recv_window        = 128,
+                                                              .close_drain_timeout_ms = 30000},
+                                                  .pool    = (buffer_pool_t *) (uintptr_t) 1};
     const kcp_callbacks_t callbacks            = {.emit = discardWire};
     const uint8_t         nonce[kKcpNonceSize] = {1};
     discard               kcpSessionCreate(&config, &callbacks, NULL, false, nonce, nonce, NULL);

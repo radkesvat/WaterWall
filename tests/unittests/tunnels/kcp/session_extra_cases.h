@@ -250,6 +250,18 @@ static void caseAckBatch(bool fec, unsigned direction)
             "kcp-ack-batch 32 did not retransmit the dropped data datagrams");
 }
 
+/* Keep both first KCP updates on the same tick. The server would otherwise
+ * have one idle interval between CONFIRM and the client receiving READY. */
+static endpoint_t *establishOnSameTick(void)
+{
+    endpoint_t *ep = openApp();
+    for (unsigned i = 0; i < 4; ++i)
+        flushWire();
+    require(ep->service && ep->client_session && ep->server_session && kcpSessionIsReady(ep->client_session),
+            "synchronous handshake did not finish in four handoffs");
+    return ep;
+}
+
 static void caseAckBatchFirstClose(bool fec, unsigned ack_batch, bool draining)
 {
     testCaseSet(draining ? "kcp-ack-batch acknowledges first CLOSE while sending data drains"
@@ -259,8 +271,7 @@ static void caseAckBatchFirstClose(bool fec, unsigned ack_batch, bool draining)
     snprintf(extra, sizeof(extra), ",\"kcp-ack-batch\":%u", ack_batch);
     fixture_t fixture;
     setupWithSettings(&fixture, fec, close_ms, close_ms, 1500, 1500, extra);
-    endpoint_t *ep = openApp();
-    established(ep);
+    endpoint_t *ep = establishOnSameTick();
 
     advance(1);
     if (draining)
@@ -292,8 +303,7 @@ static void caseAckBatchRetention(bool fec)
     testCaseSet("kcp-ack-batch still acknowledges each duplicate CLOSE during ACK-only retention");
     fixture_t fixture;
     setupWithSettings(&fixture, fec, 3000, 3000, 1500, 1500, ",\"kcp-ack-batch\":32");
-    endpoint_t *ep = openApp();
-    established(ep);
+    endpoint_t *ep = establishOnSameTick();
     sendBytes(ep, 0, 4096);
     closeApp(ep);
     pump(1800);
@@ -317,8 +327,7 @@ static void caseAckBatchDuplicateCloseDuringDrain(bool fec, unsigned ack_batch)
     snprintf(extra, sizeof(extra), ",\"kcp-ack-batch\":%u", ack_batch);
     fixture_t fixture;
     setupWithSettings(&fixture, fec, 5, 5, 1500, 1500, extra);
-    endpoint_t *ep = openApp();
-    established(ep);
+    endpoint_t *ep = establishOnSameTick();
     advance(1);
     sendBytes(ep, 1, 1);
 
@@ -338,8 +347,193 @@ static void caseAckBatchDuplicateCloseDuringDrain(bool fec, unsigned ack_batch)
     teardown();
 }
 
+static void caseFinishBeforeNextUpdate(bool fec, unsigned direction, bool long_interval)
+{
+    testCaseSet("local Finish flushes the last byte even when the update interval exceeds the drain deadline");
+    fixture_t fixture;
+    if (long_interval)
+        setupWithSettings(&fixture, fec, 100, 100, 1500, 1500, ",\"kcp-interval-ms\":1000,\"ping-interval-ms\":1000");
+    else
+        setup(&fixture, fec, direction ? 1000 : 5, direction ? 5 : 1000, 1500);
+    endpoint_t    *ep     = establishOnSameTick();
+    kcp_session_t *sender = direction ? ep->server_session : ep->client_session;
+    sendBytes(ep, direction, 1);
+    if (direction)
+        closeService(ep);
+    else
+        closeApp(ep);
+    line_t *source = direction ? ep->service : ep->app;
+    require(! lineIsAlive(source), "local Finish left the source line alive during the drain");
+    requireStateZero(source, direction ? fixture.server : fixture.client);
+
+    /* No timer tick. Deliver DATA and its ACK before letting CLOSE cross the wire. */
+    flushDirection(direction);
+    require(ep->received[direction] == 1 && fixture.close_transmissions == 0,
+            "Finish did not flush DATA immediately or sent CLOSE before the DATA ACK");
+    flushDirection(1 - direction);
+    require(fixture.close_transmissions == 1, "the final DATA ACK did not trigger exactly one CLOSE");
+    flushDirection(direction);
+    flushDirection(1 - direction);
+    require(ep->received_at_finish[direction] == 1 && kcpSessionCloseConfirmed(sender),
+            "the last byte and CLOSE did not settle before the next update");
+    teardown();
+}
+
+static void caseAckBetweenUpdates(bool fec, unsigned direction)
+{
+    testCaseSet("an ACK between updates samples its actual arrival time");
+    fixture_t fixture;
+    setupWithSettings(&fixture, fec, 1000, 1000, 1500, 1500, ",\"kcp-interval-ms\":10,\"kcp-ack-batch\":1");
+    endpoint_t   *ep     = establishOnSameTick();
+    const ikcpcb *sender = kcpSessionControlBlock(direction ? ep->server_session : ep->client_session);
+    sendBytes(ep, direction, 1);
+    advance(10); /* Send DATA and hold the ACK in the fixture. */
+    require(sender->nsnd_buf == 1 && fixture.saved_ack, "expected one segment awaiting its first ACK");
+    advance(7);
+    require(ikcp_waitsnd(sender) == 0 && sender->rx_srtt == 7, "the first RTT sample missed the 7 ms ACK delay");
+    teardown();
+}
+
+static void caseInitialRetryTimeout(unsigned direction)
+{
+    testCaseSet("the first timeout respects kcp-rx-minrto-ms before any RTT sample");
+    fixture_t fixture;
+    setupWithSettings(&fixture,
+                      false,
+                      1000,
+                      1000,
+                      1500,
+                      1500,
+                      ",\"kcp-rx-minrto-ms\":500,\"kcp-nodelay\":true,\"kcp-interval-ms\":10,"
+                      "\"kcp-ack-batch\":1,\"ping-interval-ms\":1000");
+    endpoint_t   *ep       = establishOnSameTick();
+    const ikcpcb *sender   = kcpSessionControlBlock(direction ? ep->server_session : ep->client_session);
+    fixture.drop_kind      = kKcpWirePacket;
+    fixture.drop_direction = 1 - direction;
+    fixture.drop_remaining = 1;
+    sendBytes(ep, direction, 1);
+    advance(10);
+    require(fixture.dropped == 1 && ep->received[direction] == 1, "fixture did not drop the first data ACK");
+    advance(499);
+    require(sender->xmit == 0, "KCP retried before the configured minimum timeout");
+    advance(1);
+    flushDirection(1 - direction);
+    require(sender->xmit == 1 && ikcp_waitsnd(sender) == 0 && ep->received[direction] == 1,
+            "the 500 ms retry did not settle the original segment exactly once");
+    teardown();
+}
+
+static void caseInitialCongestionWindow(unsigned direction)
+{
+    testCaseSet("the configured congestion window can grow after one lossless flight");
+    fixture_t fixture;
+    setupWithSettings(
+        &fixture,
+        false,
+        1000,
+        1000,
+        1500,
+        1500,
+        ",\"kcp-no-congestion-control\":false,\"kcp-initial-cwnd\":16,\"kcp-interval-ms\":10,\"kcp-ack-batch\":1");
+    endpoint_t   *ep     = establishOnSameTick();
+    const ikcpcb *sender = kcpSessionControlBlock(direction ? ep->server_session : ep->client_session);
+    require(sender->cwnd == 16 && ! sender->nocwnd, "the requested initial congestion window was not applied");
+    sendBytes(ep, direction, 16 * (sender->mss - 1)); /* One byte per segment carries the DATA flag. */
+    advance(10);
+    require(sender->nsnd_buf == 16, "expected a full first congestion window");
+    flushDirection(1 - direction);
+    require(ikcp_waitsnd(sender) == 0 && sender->cwnd > 16, "ACKs had to rebuild the initial window's byte credit");
+    teardown();
+}
+
+static void caseDefaultBidirectionalFlight(bool fec, unsigned mtu)
+{
+    testCaseSet("simultaneous direct transfers fit the nested input budget with default windows");
+    fixture_t fixture;
+    setup(&fixture, fec, 3000, 3000, mtu);
+    fixture.direct = true;
+    endpoint_t *ep = openApp();
+    established(ep);
+    /* Let both ends learn the peer window before submitting a full flight. */
+    sendBytes(ep, 0, 1);
+    sendBytes(ep, 1, 1);
+    pump(50);
+    const size_t size = 3U * 1024 * 1024;
+    sendBytes(ep, 0, size);
+    sendBytes(ep, 1, size);
+    pump(1000);
+    require(lineIsAlive(ep->app) && lineIsAlive(ep->service) && ep->received[0] == size + 1 &&
+                ep->received[1] == size + 1,
+            "bidirectional traffic exhausted nested input or stalled");
+    teardown();
+}
+
+static void caseDefaultAckRecovery(void)
+{
+    testCaseSet("default ACK grouping supports fast retransmit on a short flight");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t   *ep       = establishOnSameTick();
+    const ikcpcb *sender   = kcpSessionControlBlock(ep->client_session);
+    const size_t  length   = 48U * (sender->mss - 1);
+    fixture.drop_kind      = kKcpWirePacket;
+    fixture.drop_direction = 0;
+    fixture.drop_remaining = 1;
+    const unsigned before  = fixture.emitted[1];
+    sendBytes(ep, 0, length);
+    closeApp(ep);
+    flushDirection(0);
+    require(fixture.dropped == 1 && ep->received[0] == 0, "missing first segment did not block ordered delivery");
+    const unsigned replies = fixture.emitted[1] - before;
+    flushDirection(1);
+    advance(10);
+    require(ep->received[0] == length && sender->xmit == 0, "short flight missed fast retransmit before timeout");
+    require(replies == 2, "47 received segments should trigger two full ACK batches before the interval");
+    pump(100);
+    require(kcpSessionCloseConfirmed(ep->client_session), "short loss recovery did not confirm CLOSE");
+    teardown();
+}
+
+static void caseIdleWakeup(void)
+{
+    testCaseSet("idle KCP sleeps until work arrives and still flushes a partial ACK batch");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t   *ep      = establishOnSameTick();
+    const ikcpcb *sender  = kcpSessionControlBlock(ep->client_session);
+    const IUINT32 initial = sender->current;
+    pump(50);
+    require(sender->current == initial && ! fixture.count_packets, "idle session kept running periodic KCP updates");
+    sendBytes(ep, 0, 1);
+    flushDirection(0);
+    flushDirection(1);
+    require(ep->received[0] == 1 && ikcp_waitsnd(sender) == 0, "idle pair did not wake on data");
+    sendBytes(ep, 0, 1);
+    closeApp(ep);
+    flushDirection(0);
+    require(kcpSessionControlBlock(ep->server_session)->ackcount == 1, "expected a partial ACK batch");
+    pump(50);
+    require(ep->received[0] == 2 && kcpSessionCloseConfirmed(ep->client_session), "a partial ACK batch lost its timer");
+    teardown();
+}
+
 static void kcpExtraCases(void)
 {
+    /* A 4124-byte IPv4 budget fills a 4 KiB sbuf exactly after IP and UDP.
+     * One more byte selects a 32 or 64 KiB allocation for each full datagram. */
+    static const unsigned mtus[] = {1500, 4124, 4125, 5000, 9000};
+    for (size_t i = 0; i < ARRAY_SIZE(mtus); ++i)
+    {
+        caseDefaultBidirectionalFlight(false, mtus[i]);
+        caseDefaultBidirectionalFlight(true, mtus[i]);
+    }
+    caseDefaultAckRecovery();
+    caseIdleWakeup();
+    for (unsigned direction = 0; direction < 2; ++direction)
+    {
+        caseInitialRetryTimeout(direction);
+        caseInitialCongestionWindow(direction);
+    }
     for (unsigned fec = 0; fec < 2; ++fec)
     {
         caseAckBatchFirstClose(fec != 0, 0, false);
@@ -349,7 +543,12 @@ static void kcpExtraCases(void)
         caseAckBatchDuplicateCloseDuringDrain(fec != 0, 0);
         caseAckBatchDuplicateCloseDuringDrain(fec != 0, 32);
         for (unsigned direction = 0; direction < 2; ++direction)
+        {
+            caseFinishBeforeNextUpdate(fec != 0, direction, true);
+            caseFinishBeforeNextUpdate(fec != 0, direction, false);
+            caseAckBetweenUpdates(fec != 0, direction);
             caseAckBatch(fec != 0, direction);
+        }
     }
     casePendingChallengeBound();
     caseTrafficCannotExtendDeadline(false);

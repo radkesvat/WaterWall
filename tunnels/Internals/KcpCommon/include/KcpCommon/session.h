@@ -1,5 +1,6 @@
 #pragma once
 
+#include "KcpCommon/settings.h"
 #include "ikcp.h"
 #include "ww_fec.h"
 #include "wwapi.h"
@@ -7,23 +8,22 @@
 /* Explicit network-order envelope. Never cast datagrams to a C structure. */
 enum
 {
-    kKcpWireMagic         = 0x57574b43U, /* WWKC */
-    kKcpEnvelopeSize      = 40,
-    kKcpSettingsSize      = 8,
-    kKcpNonceSize         = 16,
-    kKcpHello             = 1,
-    kKcpChallenge         = 2,
-    kKcpConfirm           = 3,
-    kKcpReady             = 4,
-    kKcpWirePacket        = 5,
-    kKcpWireFec           = 6,
-    kKcpFrameData         = 0,
-    kKcpFramePing         = 0xf0,
-    kKcpFrameClose        = 0xff,
-    kKcpDefaultCloseMs    = 30000,
-    kKcpHandshakeRetryMs  = 250,
-    kKcpMaximumSessions   = 64,
-    kKcpMaximumPacketSize = 64000,
+    kKcpWireMagic        = 0x57574b43U, /* WWKC */
+    kKcpSettingsSize     = 8,
+    kKcpNonceSize        = 16,
+    kKcpHello            = 1,
+    kKcpChallenge        = 2,
+    kKcpConfirm          = 3,
+    kKcpReady            = 4,
+    kKcpWirePacket       = 5,
+    kKcpWireFec          = 6,
+    kKcpFrameData        = 0,
+    kKcpFramePing        = 0xf0,
+    kKcpFrameClose       = 0xff,
+    kKcpHandshakeRetryMs = 250,
+    kKcpMaximumSessions  = 64,
+    kKcpInputByteLimit   = 2 * 1024 * 1024,
+    kKcpInputChargeLimit = 8 * 1024 * 1024,
 };
 
 typedef struct kcp_settings_s
@@ -49,9 +49,11 @@ bool     kcpSettingsEqual(const kcp_settings_t *a, const kcp_settings_t *b);
 bool     kcpNonceIsZero(const uint8_t nonce[kKcpNonceSize]);
 void     kcpNonceGenerate(uint8_t nonce[kKcpNonceSize]);
 uint64_t kcpDeadline(uint64_t start, uint32_t interval);
-/* Returns NULL only for unrepresentable packet geometry. */
-bool    kcpWireEncode(uint8_t *packet, size_t capacity, uint8_t kind, const uint8_t client[kKcpNonceSize],
-                      const uint8_t server[kKcpNonceSize], const uint8_t *body, size_t body_len);
+bool     kcpWireEncode(uint8_t *packet, size_t capacity, uint8_t kind, const uint8_t client[kKcpNonceSize],
+                       const uint8_t server[kKcpNonceSize], const uint8_t *body, size_t body_len);
+/* Consumes a nested carrier datagram. Only the returned buffer remains owned. */
+WW_MUST_USE sbuf_t *kcpCompactWireInput(buffer_pool_t *pool, sbuf_t *packet);
+/* Buffer constructors return NULL only for unrepresentable packet geometry. */
 sbuf_t *kcpWireCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kKcpNonceSize],
                       const uint8_t server[kKcpNonceSize], const uint8_t *body, size_t body_len);
 sbuf_t *kcpControlCreate(buffer_pool_t *pool, uint8_t kind, const uint8_t client[kKcpNonceSize],
@@ -72,23 +74,7 @@ typedef enum kcp_result_e
 
 typedef struct kcp_config_s
 {
-    uint16_t       send_mtu; /* Outgoing IPv4 + UDP + envelope + optional FEC + KCP budget. */
-    bool           fec_enabled;
-    uint8_t        fec_data_shards;
-    uint8_t        fec_parity_shards;
-    bool           kcp_nodelay;
-    bool           kcp_no_congestion_control;
-    int            kcp_interval_ms;
-    int            kcp_resend;
-    int            kcp_ack_batch;
-    int            kcp_send_window;
-    int            kcp_recv_window;
-    int            kcp_initial_cwnd;
-    int            kcp_rx_minrto_ms;
-    int            kcp_send_buffer_limit;
-    uint32_t       ping_interval_ms;
-    uint32_t       no_recv_timeout_ms;
-    uint32_t       close_drain_timeout_ms;
+    kcp_options_t  options;
     buffer_pool_t *pool;               /* Owner worker, outlives the session. */
     wloop_t       *loop;               /* NULL permits deterministic explicit Tick calls. */
     uint64_t (*now)(void *clock_user); /* NULL uses loop's monotonic clock. */
@@ -107,7 +93,6 @@ typedef struct kcp_callbacks_s
     void (*destroy_user)(void *user);
 } kcp_callbacks_t;
 
-int kcpProtocolMtu(const kcp_config_t *config);
 /* Create owns one reference. False client means pre-negotiated server session. */
 kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_t *callbacks, void *user, bool client,
                                 const uint8_t client_nonce[kKcpNonceSize], const uint8_t server_nonce[kKcpNonceSize],

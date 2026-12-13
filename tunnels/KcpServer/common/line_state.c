@@ -41,10 +41,8 @@ static void pendingExpired(wtimer_t *timer)
     }
     else
     {
-        carrier->pending       = false;
-        carrier->pending_timer = NULL;
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
+        carrier->pending = false;
+        wtimerDeleteAndClear(&carrier->pending_timer);
         if (carrier->sessions == NULL)
         {
             kcpserverCarrierClose(carrier, true);
@@ -55,15 +53,14 @@ static void pendingExpired(wtimer_t *timer)
 
 bool kcpserverArmPending(kcpserver_carrier_t *carrier, uint64_t deadline)
 {
-    uint64_t now              = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(carrier->line)));
+    uint64_t now              = wloopNowMonotonicMS(getWorkerLoop(carrier->wid));
     uint32_t delay            = (uint32_t) min(deadline > now ? deadline - now : 1, (uint64_t) UINT32_MAX);
     carrier->pending_deadline = deadline;
     if (carrier->pending_timer != NULL)
     {
         return wtimerReset(carrier->pending_timer, max(1U, delay));
     }
-    carrier->pending_timer =
-        wtimerAdd(getWorkerLoop(lineGetWID(carrier->line)), pendingExpired, max(1U, delay), INFINITE);
+    carrier->pending_timer = wtimerAdd(getWorkerLoop(carrier->wid), pendingExpired, max(1U, delay), INFINITE);
     if (carrier->pending_timer == NULL)
     {
         return false;
@@ -99,10 +96,10 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
     lineRef(l);
     bufferqueueInitEmpty(&carrier->input);
     bufferbudgetInit(&carrier->input_budget,
-                     (buffer_budget_cost_t) {.bytes = 2U * 1024U * 1024U, .charge = 8U * 1024U * 1024U});
+                     (buffer_budget_cost_t) {.bytes = kKcpInputByteLimit, .charge = kKcpInputChargeLimit});
     bufferqueueAttachBudget(&carrier->input, &carrier->input_budget);
     uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
-    if (! kcpserverArmPending(carrier, kcpDeadline(now, ts->no_recv_timeout_ms)))
+    if (! kcpserverArmPending(carrier, kcpDeadline(now, ts->options.no_recv_timeout_ms)))
     {
         carrier->active = false;
         bufferqueueDestroy(&carrier->input);
@@ -118,4 +115,73 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
     worker->carriers = carrier;
     *ls              = (kcpserver_lstate_t) {.kind = kKcpServerCarrier, .carrier = carrier};
     return true;
+}
+
+void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
+{
+    assert(carrier->active);
+    kcpserverCarrierRetain(carrier);
+    carrier->active            = false;
+    carrier->pending           = false;
+    tunnel_t           *t      = carrier->tunnel;
+    line_t             *line   = carrier->line;
+    kcpserver_tstate_t *ts     = tunnelGetState(t);
+    kcpserver_worker_t *worker = &ts->workers[carrier->wid];
+    if (carrier->prev != NULL)
+    {
+        carrier->prev->next = carrier->next;
+    }
+    else
+    {
+        assert(worker->carriers == carrier);
+        worker->carriers = carrier->next;
+    }
+    if (carrier->next != NULL)
+    {
+        carrier->next->prev = carrier->prev;
+    }
+    carrier->prev = carrier->next = NULL;
+    wtimerDeleteAndClear(&carrier->pending_timer);
+    bufferqueueDestroy(&carrier->input);
+    bufferbudgetAssertEmpty(&carrier->input_budget);
+    kcpserverLinestateDestroy(lineGetState(line, t));
+    /* Abort every engine and detach every service before calling either neighbor.
+     * A service peer can still Finish a sibling while the notifications run. */
+    line_t *services[kKcpMaximumSessions];
+    size_t  count = 0;
+    while (carrier->sessions != NULL)
+    {
+        kcpserver_session_t *session = carrier->sessions;
+        if (session->service != NULL && session->init_entered)
+        {
+            line_t *service  = session->service;
+            session->service = NULL;
+            lineRef(service);
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            *ls                    = (kcpserver_lstate_t) {.kind = kKcpServerRetiringService};
+            assert(count < ARRAY_SIZE(services));
+            services[count++] = service;
+        }
+        kcpSessionAbort(session->engine, kKcpAborted);
+    }
+    /* The carrier's UDP owner closes its read admission before service Finish. */
+    if (notify_owner)
+    {
+        tunnelPrevDownStreamFinish(t, line);
+    }
+    for (size_t i = 0; i < count; ++i)
+    {
+        line_t *service = services[i];
+        if (lineIsAlive(service))
+        {
+            kcpserver_lstate_t *ls = lineGetState(service, t);
+            assert(ls->kind == kKcpServerRetiringService);
+            kcpserverLinestateDestroy(ls);
+            tunnelNextUpStreamFinish(t, service);
+            lineDestroy(service);
+        }
+        lineUnref(service);
+    }
+    kcpserverCarrierRelease(carrier); // Published carrier/root ownership.
+    kcpserverCarrierRelease(carrier); // Call-local guard.
 }

@@ -14,8 +14,7 @@ if(TARGET KcpClient AND TARGET KcpServer)
     waterwall_add_native_executable(${kcp_test} SUPPORT SOURCES
       "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/${kcp_test}.c"
       "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/session_fixture.c"
-      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/settings_geometry_client.c"
-      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/settings_geometry_server.c")
+      "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/kcp/settings_geometry_cases.c")
     target_link_libraries(${kcp_test} PRIVATE KcpClient KcpServer KcpCommon ww)
     if(TARGET UdpConnector)
       target_link_libraries(${kcp_test} PRIVATE UdpConnector)

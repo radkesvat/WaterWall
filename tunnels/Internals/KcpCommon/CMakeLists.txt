@@ -6,7 +6,7 @@ add_library(kcp_fec OBJECT fec/ww_fec.cc fec/fec.cc)
 target_include_directories(kcp_fec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/fec)
 target_link_libraries(kcp_fec PUBLIC FecCodec PRIVATE waterwall_runtime_options)
 
-add_library(KcpCommon STATIC src/wire.c src/session.c
+add_library(KcpCommon STATIC src/settings.c src/wire.c src/session.c
     $<TARGET_OBJECTS:kcp_protocol> $<TARGET_OBJECTS:kcp_fec>)
 target_include_directories(KcpCommon PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/kcp ${CMAKE_CURRENT_SOURCE_DIR}/fec)

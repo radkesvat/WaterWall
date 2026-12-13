@@ -374,6 +374,8 @@ static void appResume(tunnel_t *t, line_t *line)
 enum
 {
     kServicePressureNone,
+    kServicePressureFillSibling,
+    kServicePressureFinishCarrier,
     kServicePressureNestedPayload,
     kServicePressureFinishOnPause,
     kServicePressureFinishOnResume
@@ -390,6 +392,20 @@ static void servicePause(tunnel_t *t, line_t *line)
     {
         active->resume_during_pause = false;
         tunnelNextUpStreamResume(active->wire, active->carrier);
+    }
+    if (active->service_pressure_action == kServicePressureFillSibling)
+    {
+        active->service_pressure_action = kServicePressureNone;
+        require(active->count == 2, "sibling pressure requires exactly two services");
+        endpoint_t *sibling = ep == &active->endpoints[0] ? &active->endpoints[1] : &active->endpoints[0];
+        sendBytes(sibling, 1, 70001);
+    }
+    if (active->service_pressure_action == kServicePressureFinishCarrier)
+    {
+        tunnelNextUpStreamFinish(active->wire, active->carrier);
+        require(lineIsAlive(active->carrier), "Pause reentry destroyed the borrowed server carrier");
+        lineDestroy(active->carrier);
+        return;
     }
     if (active->service_pressure_action == kServicePressureFinishOnPause)
     {
@@ -473,8 +489,6 @@ static void serviceInit(tunnel_t *t, line_t *line)
     checkMetadata(line, active->carrier, false);
     lineRef(line);
     ++active->service_inits;
-    if (active->resume_during_init)
-        tunnelNextUpStreamResume(active->wire, active->carrier);
     require(lineGetWID(line) == 0, "service line moved workers");
     if (active->repeat_est)
         active->reverse_est_reentry_service = line;
@@ -490,6 +504,8 @@ static void serviceInit(tunnel_t *t, line_t *line)
         sendBytes(ep, 1, 130001);
     if (active->pause_during_init)
         tunnelNextUpStreamPause(active->wire, active->carrier);
+    if (active->resume_during_init)
+        tunnelNextUpStreamResume(active->wire, active->carrier);
     if (active->early_service_finish)
         closeService(ep);
 }
@@ -1794,6 +1810,36 @@ static void caseSharedCarrierPressureReentry(void)
     teardown();
 }
 
+static void caseSiblingPressureDuringRelay(void)
+{
+    testCaseSet("first service Pause fills its sibling's KCP queue before the shared Pause reaches it");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 1500);
+    endpoint_t *a = openApp();
+    established(a);
+    endpoint_t *b = openApp();
+    established(b);
+    fixture.service_pressure_action = kServicePressureFillSibling;
+    carrierPressure(a, true, true);
+    endpoint_t *busy = a->sent[1] ? a : b;
+    endpoint_t *idle = busy == a ? b : a;
+    require(kcpSessionIsPressured(busy->server_session) && busy->pauses[1] == 1 && idle->pauses[1] == 1,
+            "local pressure acquired during carrier Pause suppressed a sibling's initial Pause");
+    carrierPressure(a, true, false);
+    require(busy->resumes[1] == 0 && idle->resumes[1] == 1, "carrier Resume ignored the sibling's KCP hold");
+    pump(500);
+    require(busy->received[1] == 70001 && busy->resumes[1] == 1, "ACK progress did not release the sibling");
+
+    fixture.service_pressure_action = kServicePressureFinishCarrier;
+    carrierPressure(a, true, true);
+    require(a->pauses[1] + b->pauses[1] == 3 && a->service_finishes == 1 && b->service_finishes == 1 &&
+                ! lineIsAlive(a->service) && ! lineIsAlive(b->service),
+            "carrier loss during Pause did not retire both services and cancel the remaining relay");
+    requireStateZero(a->service, fixture.server);
+    requireStateZero(b->service, fixture.server);
+    teardown();
+}
+
 static void caseAssociationReadiness(carrier_est_phase_t phase)
 {
     testCaseSet(phase == kEstOnCarrierInit   ? "KCP readiness before service Init maps once per association"
@@ -2177,31 +2223,66 @@ static void caseDeferredPressure(bool fec)
 
 static void caseDeferredCombinedPressure(bool fec)
 {
-    for (unsigned repeat_pause = 0; repeat_pause < 2; ++repeat_pause)
+    static const struct
     {
-        testCaseSet(repeat_pause ? "Init output and repeated carrier Pause preserve deferred application hold"
-                                 : "Init output receives deferred carrier Pause despite local KCP pressure");
+        const char *name;
+        bool        pre_paused, pause_during_init, resume_during_init;
+    } cases[] = {
+        {"deferred carrier Pause survives local pressure during Init", true, false, false},
+        {"repeated carrier Pause during Init preserves one deferred Pause", true, true, false},
+        {"carrier Resume during Init leaves local pressure active", true, false, true},
+        {"carrier Pause during Init does not repeat the local Pause", false, true, false},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet(cases[i].name);
         fixture_t fixture;
         setup(&fixture, fec, 1000, 1000, 1500);
         fixture.early_service_output = true;
-        fixture.pause_during_init    = repeat_pause != 0;
+        fixture.pause_during_init    = cases[i].pause_during_init;
+        fixture.resume_during_init   = cases[i].resume_during_init;
         endpoint_t *ep               = openApp();
-        carrierPressure(ep, true, true);
+        if (cases[i].pre_paused)
+            carrierPressure(ep, true, true);
         established(ep);
         require(ikcp_waitsnd(kcpSessionControlBlock(ep->server_session)) > 2,
                 "service Init output did not establish local KCP pressure");
         require(ep->pauses[1] == 1 && ep->resumes[1] == 0 && ep->paused[1],
-                "Init output suppressed the initial application Pause for an already-paused carrier");
+                "combined Init pressure lost or repeated the initial service Pause");
         pump(500);
         require(ep->received[1] == 130001 && ikcp_waitsnd(kcpSessionControlBlock(ep->server_session)) < 2,
                 "deferred combined pressure stopped Init payload or ACK progress");
-        require(ep->resumes[1] == 0 && ep->paused[1],
-                "ACK progress released the deferred application hold while the carrier remained paused");
-        carrierPressure(ep, true, false);
+        if (! cases[i].resume_during_init)
+        {
+            require(ep->resumes[1] == 0 && ep->paused[1],
+                    "ACK progress released the deferred application hold while the carrier remained paused");
+            carrierPressure(ep, true, false);
+        }
         require(ep->resumes[1] == 1 && ! ep->paused[1],
                 "clearing both deferred pressure holds did not resume the service reader");
         teardown();
     }
+}
+
+static void caseDeferredPauseFinish(bool fec)
+{
+    testCaseSet("service Finish during deferred local Pause cancels remembered Est and drains Init output");
+    fixture_t fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    fixture.first_carrier_est       = kEstOnCarrierInit;
+    fixture.early_service_output    = true;
+    fixture.resume_during_init      = true;
+    fixture.service_pressure_action = kServicePressureFinishOnPause;
+    endpoint_t *ep                  = openApp();
+    carrierPressure(ep, true, true);
+    pump(500);
+    require(ep->pauses[1] == 1 && fixture.service_pressure_closes == 1 && ! lineIsAlive(ep->service),
+            "deferred Pause did not synchronously retire the service");
+    requireStateZero(ep->service, fixture.server);
+    require(ep->resumes[1] == 0 && ep->service_establishments == 0 && ep->service_finishes == 0,
+            "retired service received a pressure, Est or Finish callback");
+    require(ep->received_at_finish[1] == 130001 && ep->app_finishes == 1, "deferred Pause lost accepted Init output");
+    teardown();
 }
 #include "receive_cases.h"
 #include "session_extra_cases.h"
@@ -2486,6 +2567,7 @@ int kcpSessionCases(const char *selection)
                 caseHandshakeLoss(fec != 0, kind, kind % 2 == 0);
             caseDeferredPressure(fec != 0);
             caseDeferredCombinedPressure(fec != 0);
+            caseDeferredPauseFinish(fec != 0);
             caseLargeFlight(fec != 0, false);
             caseLargeFlight(fec != 0, true);
             caseZeroWindowReopen(fec != 0);
@@ -2519,14 +2601,14 @@ int kcpSessionCases(const char *selection)
         caseAdvisorySignals();
         caseSharedCarrierPressure();
         caseSharedCarrierPressureReentry();
+        caseSiblingPressureDuringRelay();
         caseAssociationReadiness(kEstOnCarrierInit);
         caseAssociationReadiness(kEstOnServiceInit);
         caseAssociationReadiness(kEstOnServicePause);
         caseServiceRetiredDuringInitReadiness();
         caseCapacity();
         kcpExtraCases();
-        kcpClientSettingsGeometryCases();
-        kcpServerSettingsGeometryCases();
+        kcpSettingsGeometryCases();
         caseFullReceiveWindow();
         caseWirePrimitives();
     }

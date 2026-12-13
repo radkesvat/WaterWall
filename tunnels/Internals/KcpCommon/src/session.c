@@ -23,6 +23,15 @@ typedef struct kcp_packet_s
 #define i_key  kcp_packet_t
 #include "stc/deque.h"
 
+typedef enum kcp_send_phase_e
+{
+    kSendingData,
+    kWaitingForCloseAck,
+    kSendConfirmed,
+    kPeerDrainComplete,
+    kSendExpired,
+} kcp_send_phase_t;
+
 struct kcp_session_s
 {
     kcp_config_t       config;
@@ -49,6 +58,8 @@ struct kcp_session_s
     uint64_t           send_deadline;
     uint64_t           retention_deadline;
     uint64_t           current_now;
+    uint64_t           next_update;
+    kcp_send_phase_t   send_phase;
     bool               client : 1;
     bool               started : 1;
     bool               ready : 1;
@@ -61,14 +72,15 @@ struct kcp_session_s
     bool               closing : 1;
     bool               local_finish : 1;
     bool               peer_closed : 1;
-    bool               close_enqueued : 1;
-    bool               send_settled : 1;
-    bool               confirmed : 1;
-    bool               send_completed : 1;
     bool               pressure : 1;
     bool               ping_sent : 1;
     bool               output_failed : 1;
 };
+
+static bool sendSettled(const kcp_session_t *s)
+{
+    return s->send_phase != kSendingData && s->send_phase != kWaitingForCloseAck;
+}
 
 static uint64_t sessionNow(kcp_session_t *s)
 {
@@ -77,16 +89,20 @@ static uint64_t sessionNow(kcp_session_t *s)
                                     : s->current_now;
 }
 
-int kcpProtocolMtu(const kcp_config_t *c)
-{
-    return min((int) c->send_mtu - 20 - 8 - kKcpEnvelopeSize - (c->fec_enabled ? kKcpFecOuterHeaderSize : 0),
-               kKcpMaximumPacketSize);
-}
-
 void kcpSessionRetain(kcp_session_t *s)
 {
     assert(s != NULL && s->references > 0);
     ++s->references;
+}
+
+static void discardOutput(kcp_session_t *s)
+{
+    while (! kcp_packet_queue_t_is_empty(&s->output))
+    {
+        kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
+        memoryFree(packet.bytes);
+    }
+    s->output_bytes = 0;
 }
 
 void kcpSessionRelease(kcp_session_t *s)
@@ -97,11 +113,7 @@ void kcpSessionRelease(kcp_session_t *s)
         return;
     }
     assert(s->dead);
-    if (s->timer != NULL)
-    {
-        weventSetUserData(s->timer, NULL);
-        wtimerDelete(s->timer);
-    }
+    wtimerDeleteAndClear(&s->timer);
     while (! kcp_work_queue_t_is_empty(&s->work))
     {
         kcp_work_t event = kcp_work_queue_t_pull_front(&s->work);
@@ -109,11 +121,7 @@ void kcpSessionRelease(kcp_session_t *s)
         bufferpoolReuseBuffer(s->config.pool, event.buffer);
     }
     kcp_work_queue_t_drop(&s->work);
-    while (! kcp_packet_queue_t_is_empty(&s->output))
-    {
-        kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
-        memoryFree(packet.bytes);
-    }
+    discardOutput(s);
     kcp_packet_queue_t_drop(&s->output);
     bufferbudgetAssertEmpty(&s->budget);
     kcpFecEncoderDestroy(&s->encoder);
@@ -132,12 +140,7 @@ void kcpSessionAbort(kcp_session_t *s, kcp_result_t result)
     if (! s->dead)
     {
         s->dead = true;
-        if (s->timer != NULL)
-        {
-            weventSetUserData(s->timer, NULL);
-            wtimerDelete(s->timer);
-            s->timer = NULL;
-        }
+        wtimerDeleteAndClear(&s->timer);
         if (s->callbacks.terminal != NULL)
         {
             s->callbacks.terminal(s->user, result);
@@ -187,30 +190,31 @@ static bool stagePacket(kcp_session_t *s, uint8_t kind, const uint8_t *body, siz
 static bool stageOuter(void *user, const uint8_t *packet, size_t length)
 {
     kcp_session_t *s = user;
-    return stagePacket(s, s->config.fec_enabled ? kKcpWireFec : kKcpWirePacket, packet, length);
+    return stagePacket(s, s->config.options.fec_enabled ? kKcpWireFec : kKcpWirePacket, packet, length);
 }
 
 static bool beginOutputBatch(kcp_session_t *s)
 {
     assert(kcp_packet_queue_t_is_empty(&s->output) && s->output_bytes == 0);
-    /* One driver batch performs update plus an optional explicit flush.
+    /* Budget conservatively for both update and an explicit flush.
      * Each call can emit at most the existing flight plus one send-window of
      * queued PUSHes, ackcount ACKs and two probes. Every datagram contains at
      * least one such segment. FEC completes at most ceil(packet_count/data)
      * parity blocks, including a previously partial block. This bounds exact
      * owned wire copies without capping KCP's configured window or queued data. */
-    const uint64_t window    = min(s->kcp->snd_wnd, s->kcp->rmt_wnd);
-    const uint64_t pushes    = (uint64_t) s->kcp->nsnd_buf + min((uint64_t) s->kcp->nsnd_que, window);
-    const uint64_t records   = 2U * (pushes + s->kcp->ackcount + 2U);
-    const uint64_t mtu       = (uint64_t) kcpProtocolMtu(&s->config);
-    const uint64_t raw_bytes = 2U * (pushes * mtu + (uint64_t) s->kcp->ackcount * 24U + 48U);
-    const uint64_t parity =
-        s->config.fec_enabled
-            ? ((records + s->config.fec_data_shards - 1U) / s->config.fec_data_shards) * s->config.fec_parity_shards
-            : 0;
+    const kcp_options_t *options   = &s->config.options;
+    const uint64_t       window    = min(s->kcp->snd_wnd, s->kcp->rmt_wnd);
+    const uint64_t       pushes    = (uint64_t) s->kcp->nsnd_buf + min((uint64_t) s->kcp->nsnd_que, window);
+    const uint64_t       records   = 2U * (pushes + s->kcp->ackcount + 2U);
+    const uint64_t       mtu       = (uint64_t) s->kcp->mtu;
+    const uint64_t       raw_bytes = 2U * (pushes * mtu + ((uint64_t) s->kcp->ackcount + 2U) * kKcpSegmentHeaderSize);
+    const uint64_t       parity =
+        options->fec_enabled
+                  ? ((records + options->fec_data_shards - 1U) / options->fec_data_shards) * options->fec_parity_shards
+                  : 0;
     const uint64_t packets = records + parity;
     const uint64_t bytes   = raw_bytes +
-                           records * (kKcpEnvelopeSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0)) +
+                           records * (kKcpEnvelopeSize + (options->fec_enabled ? kKcpFecOuterHeaderSize : 0)) +
                            parity * (mtu + kKcpEnvelopeSize + kKcpFecOuterHeaderSize);
     if (packets > SIZE_MAX || bytes > SIZE_MAX)
     {
@@ -232,30 +236,38 @@ static uint32_t readLE32(const uint8_t *p)
     return p[0] | ((uint32_t) p[1] << 8U) | ((uint32_t) p[2] << 16U) | ((uint32_t) p[3] << 24U);
 }
 
+/* KCP commands PUSH, ACK, WASK and WINS are consecutive on the wire. */
+enum
+{
+    kKcpPush           = 81,
+    kKcpWindowTell     = 84,
+    kKcpCommandOffset  = 4,
+    kKcpFragmentOffset = 5,
+    kKcpLengthOffset   = 20,
+};
+
 static bool validKcp(const uint8_t *packet, size_t size, bool *has_ping)
 {
-    if (size < 24)
-    {
+    if (size == 0)
         return false;
-    }
+
     while (size != 0)
     {
-        if (size < 24 || readLE32(packet) != 0 || packet[4] < 81 || packet[4] > 84)
-        {
+        if (size < kKcpSegmentHeaderSize || readLE32(packet) != 0)
             return false;
-        }
-        const uint32_t length = readLE32(packet + 20);
-        if (length > size - 24 || (packet[4] != 81 && length != 0))
-        {
+
+        const uint8_t  command = packet[kKcpCommandOffset];
+        const uint32_t length  = readLE32(packet + kKcpLengthOffset);
+        if (command < kKcpPush || command > kKcpWindowTell || length > size - kKcpSegmentHeaderSize ||
+            (command != kKcpPush && length != 0))
             return false;
-        }
+
         /* Only PUSH carries a payload. A PING is one byte with no following fragments. */
-        if (length == 1 && packet[5] == 0 && packet[24] == kKcpFramePing)
-        {
+        if (length == 1 && packet[kKcpFragmentOffset] == 0 && packet[kKcpSegmentHeaderSize] == kKcpFramePing)
             *has_ping = true;
-        }
-        packet += 24 + length;
-        size -= 24 + length;
+
+        packet += kKcpSegmentHeaderSize + length;
+        size -= kKcpSegmentHeaderSize + length;
     }
     return true;
 }
@@ -285,37 +297,22 @@ static bool inputKcp(void *user, const uint8_t *packet, size_t size)
 static int outputKcp(const char *data, int length, ikcpcb *kcp, void *user)
 {
     discard        kcp;
-    kcp_session_t *s      = user;
-    const uint8_t *packet = (const uint8_t *) data;
-    uint8_t        filtered[kKcpMaximumPacketSize];
-    size_t         output_size = 0;
-    if (s->send_settled)
+    kcp_session_t *s           = user;
+    const uint8_t *packet      = (const uint8_t *) data;
+    size_t         output_size = (size_t) length;
+    if (sendSettled(s))
     {
-        /* A duplicate CLOSE can make flush combine ACK and expired PUSH. Preserve
-         * KCP's ACK/probe segments, removing each PUSH before FEC sees the packet. */
-        size_t remaining = (size_t) length;
-        while (remaining >= 24)
+        /* ikcp_flush emits all ACKs and window probes (header only) before
+         * any PUSH. After expiry keep only that control prefix, even for FEC. */
+        output_size = 0;
+        while (output_size + kKcpSegmentHeaderSize <= (size_t) length &&
+               packet[output_size + kKcpCommandOffset] != kKcpPush)
         {
-            const size_t segment = 24U + readLE32(packet + 20);
-            assert(segment <= remaining);
-            if (packet[4] != 81)
-            {
-                memoryCopyLarge(filtered + output_size, packet, segment);
-                output_size += segment;
-            }
-            packet += segment;
-            remaining -= segment;
+            assert(readLE32(packet + output_size + kKcpLengthOffset) == 0);
+            output_size += kKcpSegmentHeaderSize;
         }
-        assert(remaining == 0);
         if (output_size == 0)
-        {
             return 0;
-        }
-        packet = filtered;
-    }
-    else
-    {
-        output_size = (size_t) length;
     }
     bool ok = s->encoder != NULL ? kcpFecEncodePacket(s->encoder, packet, output_size, stageOuter, s)
                                  : stageOuter(s, packet, output_size);
@@ -331,16 +328,6 @@ static void beginClose(kcp_session_t *s, uint64_t now)
         s->send_deadline = kcpDeadline(now, s->settings.close_ms);
     }
     s->dirty = true;
-}
-
-static void discardOutput(kcp_session_t *s)
-{
-    while (! kcp_packet_queue_t_is_empty(&s->output))
-    {
-        kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
-        memoryFree(packet.bytes);
-    }
-    s->output_bytes = 0;
 }
 
 static bool expire(kcp_session_t *s, uint64_t now);
@@ -375,40 +362,43 @@ static bool expire(kcp_session_t *s, uint64_t now)
     if (s->client && ! s->ready && now >= s->handshake_deadline)
     {
         LOGW("KcpClient: closing session: handshake deadline expired "
-             "(overdue_ms=%" PRIu64 ", no-recv-timeout-ms=%u)",
+             "(overdue_ms=%" PRIu64 ", no-recv-timeout-ms=%d)",
              now - s->handshake_deadline,
-             s->config.no_recv_timeout_ms);
+             s->config.options.no_recv_timeout_ms);
         kcpSessionAbort(s, kKcpHandshakeTimeout);
         return true;
     }
     if (s->closing)
     {
-        if (! s->send_settled && now >= s->send_deadline)
+        if (! sendSettled(s) && now >= s->send_deadline)
         {
-            s->send_settled = true;
+            s->send_phase = kSendExpired;
             kcpFecEncoderDiscardPending(s->encoder);
             discardOutput(s);
         }
-        if (s->send_settled && (s->retention_deadline == 0 || now >= s->retention_deadline))
+        if (sendSettled(s) && (s->retention_deadline == 0 || now >= s->retention_deadline))
         {
-            if (! s->confirmed && ! s->send_completed)
+            if (s->send_phase == kSendExpired)
                 LOGW("Kcp%s: close delivery unconfirmed at fixed deadline "
                      "(elapsed_ms=%" PRIu64 ", negotiated_close_drain_ms=%u, pending_segments=%u)",
                      s->client ? "Client" : "Server",
                      now - s->close_started,
                      s->settings.close_ms,
                      (unsigned) ikcp_waitsnd(s->kcp));
-            kcpSessionAbort(s, s->confirmed ? kKcpConfirmed : s->send_completed ? kKcpPeerDrained : kKcpUnconfirmed);
+            const kcp_result_t result = s->send_phase == kSendConfirmed       ? kKcpConfirmed
+                                        : s->send_phase == kPeerDrainComplete ? kKcpPeerDrained
+                                                                              : kKcpUnconfirmed;
+            kcpSessionAbort(s, result);
             return true;
         }
     }
-    else if (s->ready && now >= kcpDeadline(s->last_recv, s->config.no_recv_timeout_ms))
+    else if (s->ready && now >= kcpDeadline(s->last_recv, s->config.options.no_recv_timeout_ms))
     {
         LOGW("Kcp%s: closing session: receive idle deadline expired "
-             "(idle_ms=%" PRIu64 ", no-recv-timeout-ms=%u)",
+             "(idle_ms=%" PRIu64 ", no-recv-timeout-ms=%d)",
              s->client ? "Client" : "Server",
              now - s->last_recv,
-             s->config.no_recv_timeout_ms);
+             s->config.options.no_recv_timeout_ms);
         kcpSessionAbort(s, kKcpIdleTimeout);
         return true;
     }
@@ -430,6 +420,16 @@ static bool matchingNonces(const kcp_session_t *s, const kcp_wire_t *wire)
 {
     return memoryCompare(s->client_nonce, wire->client_nonce, kKcpNonceSize) == 0 &&
            memoryCompare(s->server_nonce, wire->server_nonce, kKcpNonceSize) == 0;
+}
+
+static void markReady(kcp_session_t *s)
+{
+    /* Only the negotiated deadline is authoritative. A partial batch must
+     * not consume the peer's entire close budget under automatic tuning. */
+    if (s->config.options.default_ack_batch && s->settings.close_ms <= s->kcp->interval)
+        s->config.options.kcp_ack_batch = 1;
+    s->ready = true;
+    s->dirty = true;
 }
 
 static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
@@ -473,25 +473,24 @@ static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
         kcp_settings_t accepted;
         if (kcpSettingsDecode(wire.body, wire.body_len, &accepted) && kcpSettingsEqual(&accepted, &s->settings))
         {
-            s->ready     = true;
             s->last_recv = now;
-            s->dirty     = true;
+            markReady(s);
         }
         return;
     }
-    if (! s->ready || wire.kind != (s->config.fec_enabled ? kKcpWireFec : kKcpWirePacket))
+    if (! s->ready || wire.kind != (s->config.options.fec_enabled ? kKcpWireFec : kKcpWirePacket))
     {
         return;
     }
     /* Each peer chooses its own sending budget. Receive against the protocol
      * maximum, not this endpoint's potentially smaller outgoing packet size. */
-    if (wire.body_len > (size_t) kKcpMaximumPacketSize + (s->config.fec_enabled ? kKcpFecOuterHeaderSize : 0))
+    if (wire.body_len > (size_t) kKcpMaximumPacketSize + (s->config.options.fec_enabled ? kKcpFecOuterHeaderSize : 0))
     {
         return;
     }
-    if (s->config.fec_enabled)
+    if (s->config.options.fec_enabled)
     {
-        if (wire.body_len < 24U + kKcpFecOuterHeaderSize)
+        if (wire.body_len < kKcpSegmentHeaderSize + kKcpFecOuterHeaderSize)
         {
             return;
         }
@@ -507,6 +506,9 @@ static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
             return;
         }
     }
+    /* ikcp_input samples RTT from current. Updating the clock must not run a
+     * periodic flush ahead of the ACKs (including any recovered by FEC). */
+    s->kcp->current  = (IUINT32) now;
     const bool valid = s->decoder != NULL ? kcpFecDecodePacket(s->decoder, wire.body, wire.body_len, inputKcp, s)
                                           : inputKcp(s, wire.body, wire.body_len);
     if (valid)
@@ -516,9 +518,8 @@ static void processWire(kcp_session_t *s, sbuf_t *buffer, uint64_t now)
         s->dirty     = true;
         /* Ordinary input follows kcp-ack-batch. ACK-only retention has no interval update,
          * so every valid input flushes there, including window probes. */
-        const int ack_batch = s->config.kcp_ack_batch;
-        if (ack_batch == 1 || (s->closing && s->send_settled) ||
-            (ack_batch > 1 && s->kcp->ackcount >= (IUINT32) ack_batch))
+        const int ack_batch = s->config.options.kcp_ack_batch;
+        if (ack_batch == 1 || sendSettled(s) || (ack_batch > 1 && s->kcp->ackcount >= (IUINT32) ack_batch))
         {
             s->flush = true;
         }
@@ -537,31 +538,42 @@ static void sendRecord(kcp_session_t *s, const char *record, int length)
 
 static void processApplication(kcp_session_t *s, sbuf_t *buffer)
 {
-    if (s->send_settled)
+    if (sendSettled(s))
     {
         return;
     }
-    const size_t   chunk_size = (size_t) kcpProtocolMtu(&s->config) - 24U - 1U;
-    const uint8_t *data       = sbufGetRawPtr(buffer);
-    size_t         remaining  = sbufGetLength(buffer);
-    uint8_t        frame[kKcpMaximumPacketSize];
-    frame[0] = kKcpFrameData;
-    while (remaining > 0)
+    /* ikcp_send copies the record synchronously. Each consumed chunk leaves
+     * headroom for the next flag, even if the original buffer had none. */
+    const size_t chunk_size = s->kcp->mss - kKcpFrameHeaderSize;
+    while (sbufGetLength(buffer) != 0)
     {
-        size_t chunk = min(remaining, chunk_size);
-        memoryCopyLarge(frame + 1, data, chunk);
-        sendRecord(s, (const char *) frame, (int) chunk + 1);
-        remaining -= chunk;
-        data += chunk;
+        const size_t chunk  = min(sbufGetLength(buffer), chunk_size);
+        const int    length = (int) chunk + kKcpFrameHeaderSize;
+        if (sbufGetHeadroom(buffer) >= kKcpFrameHeaderSize)
+        {
+            uint8_t *frame = sbufShiftLeft(buffer, kKcpFrameHeaderSize);
+            frame[0]       = kKcpFrameData;
+            sendRecord(s, (const char *) frame, length);
+            sbufShiftRight(buffer, length);
+        }
+        else
+        {
+            uint8_t *frame = memoryAllocate(length);
+            frame[0]       = kKcpFrameData;
+            memoryCopyLarge(frame + kKcpFrameHeaderSize, sbufGetRawPtr(buffer), chunk);
+            sendRecord(s, (const char *) frame, length);
+            memoryFree(frame);
+            sbufShiftRight(buffer, chunk);
+        }
     }
     s->dirty = true;
 }
 
-static void receiveRecords(kcp_session_t *s, uint64_t now)
+static void receiveRecords(kcp_session_t *s)
 {
     while (! s->dead && ! s->quiesced)
     {
-        now = sessionNow(s);
+        const uint64_t now = sessionNow(s);
         if (expire(s, now))
         {
             return;
@@ -615,7 +627,7 @@ static void receiveRecords(kcp_session_t *s, uint64_t now)
                  * acknowledges this CLOSE, including on direct-pair reentry. */
                 beginClose(s, now);
                 s->peer_closed = true;
-                if (! s->confirmed)
+                if (s->send_phase != kSendConfirmed)
                 {
                     s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
                 }
@@ -646,7 +658,7 @@ static void receiveRecords(kcp_session_t *s, uint64_t now)
 
 static void closeProgress(kcp_session_t *s, uint64_t now)
 {
-    if (! s->closing || s->send_settled || ! s->ready || ! kcp_work_queue_t_is_empty(&s->work))
+    if (! s->closing || sendSettled(s) || ! s->ready || ! kcp_work_queue_t_is_empty(&s->work))
     {
         return;
     }
@@ -654,24 +666,25 @@ static void closeProgress(kcp_session_t *s, uint64_t now)
     {
         return;
     }
-    if (s->local_finish && ! s->close_enqueued)
+    if (s->local_finish && s->send_phase == kSendingData)
     {
         const uint8_t close = kKcpFrameClose;
-        s->close_enqueued   = true;
         sendRecord(s, (const char *) &close, 1);
-        s->dirty = true;
-        s->flush = true;
+        s->send_phase = kWaitingForCloseAck;
+        s->dirty      = true;
+        s->flush      = true;
+        return;
+    }
+
+    kcpFecEncoderDiscardPending(s->encoder);
+    if (s->send_phase == kWaitingForCloseAck)
+    {
+        s->send_phase         = kSendConfirmed;
+        s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
     }
     else
     {
-        s->send_settled   = true;
-        s->send_completed = true;
-        kcpFecEncoderDiscardPending(s->encoder);
-        if (s->close_enqueued)
-        {
-            s->confirmed          = true;
-            s->retention_deadline = kcpDeadline(now, s->settings.close_ms);
-        }
+        s->send_phase = kPeerDrainComplete;
     }
 }
 
@@ -681,11 +694,13 @@ static void reconcilePressure(kcp_session_t *s)
     {
         return;
     }
-    const uint64_t inferred = (uint64_t) s->kcp->snd_wnd + s->kcp->rmt_wnd + 10U;
-    const int      limit    = s->config.kcp_send_buffer_limit > 0 ? s->config.kcp_send_buffer_limit
-                              : inferred > INT_MAX                ? INT_MAX
-                                                                  : (int) inferred;
-    const int      queued   = ikcp_waitsnd(s->kcp);
+    int limit = s->config.options.kcp_send_buffer_limit;
+    if (limit == 0)
+    {
+        const uint64_t inferred = (uint64_t) s->kcp->snd_wnd + s->kcp->rmt_wnd + 10U;
+        limit                   = (int) min(inferred, (uint64_t) INT_MAX);
+    }
+    const int queued = ikcp_waitsnd(s->kcp);
     if ((! s->pressure && queued > limit) || (s->pressure && queued < limit))
     {
         s->pressure = ! s->pressure;
@@ -693,10 +708,9 @@ static void reconcilePressure(kcp_session_t *s)
     }
 }
 
-static uint64_t nextKcpUpdate(const kcp_session_t *s, uint64_t now)
+static bool hasKcpWork(const ikcpcb *kcp)
 {
-    const IUINT32 current = (IUINT32) now;
-    return kcpDeadline(now, ikcp_check(s->kcp, current) - current);
+    return kcp->nsnd_que != 0 || kcp->nsnd_buf != 0 || kcp->ackcount != 0 || kcp->probe != 0 || kcp->rmt_wnd == 0;
 }
 
 static void armTimer(kcp_session_t *s, uint64_t now)
@@ -706,79 +720,107 @@ static void armTimer(kcp_session_t *s, uint64_t now)
         return;
     }
     uint64_t next;
-    if (s->closing && s->send_settled)
+    if (sendSettled(s))
     {
         next = s->retention_deadline;
     }
     else if (! s->ready)
     {
         next = min(s->retry_at, s->handshake_deadline);
+        if (s->closing)
+            next = min(next, s->send_deadline);
     }
     else
     {
-        next = nextKcpUpdate(s, now);
-        if (! s->closing)
-        {
-            next = min(next, kcpDeadline(s->last_recv, s->config.no_recv_timeout_ms));
-            if (! s->ping_sent)
-                next = min(next, kcpDeadline(s->last_recv, s->config.ping_interval_ms));
-        }
-    }
-    if (s->closing && ! s->send_settled)
-    {
-        next = min(next, s->send_deadline);
+        next = s->closing ? s->send_deadline : kcpDeadline(s->last_recv, s->config.options.no_recv_timeout_ms);
+        if (! s->closing && ! s->ping_sent)
+            next = min(next, kcpDeadline(s->last_recv, s->config.options.ping_interval_ms));
+        /* Idle sessions need only ping/expiry. New input runs the driver immediately. */
+        if (hasKcpWork(s->kcp))
+            next = min(next, s->next_update);
     }
     uint64_t delay = next > now ? next - now : 1U;
     wtimerReset(s->timer, delay > UINT32_MAX ? UINT32_MAX : (uint32_t) delay);
 }
 
+static void consumeWork(kcp_session_t *s)
+{
+    while (! s->dead && ! s->quiesced && ! kcp_work_queue_t_is_empty(&s->work))
+    {
+        const uint64_t now = sessionNow(s);
+        if (expire(s, now))
+            return;
+        const kcp_work_t *front = kcp_work_queue_t_front(&s->work);
+        if (front->wire && ! s->client && ! s->ready)
+            return;
+
+        kcp_work_t event = kcp_work_queue_t_pull_front(&s->work);
+        if (event.wire)
+            processWire(s, event.buffer, now);
+        else
+            processApplication(s, event.buffer);
+        bufferpoolReuseBuffer(s->config.pool, event.buffer);
+        bufferbudgetReservationRelease(&event.reservation);
+        if (s->ready && event.wire)
+            receiveRecords(s);
+        if (! kcp_packet_queue_t_is_empty(&s->output))
+            return;
+    }
+}
+
+static void updateKcp(kcp_session_t *s, uint64_t now)
+{
+    if (! s->closing && ! s->ping_sent && now >= kcpDeadline(s->last_recv, s->config.options.ping_interval_ms))
+    {
+        const uint8_t ping = kKcpFramePing;
+        sendRecord(s, (const char *) &ping, 1);
+        s->ping_sent = true;
+        s->flush     = true;
+    }
+    /* Duplicate CLOSEs need prompt ACKs even when reverse data is still draining. */
+    const bool flush = s->flush || ((s->peer_closed || sendSettled(s)) && s->kcp->ackcount != 0);
+    s->dirty         = false;
+    s->flush         = false;
+    if (! flush && (sendSettled(s) || now < s->next_update))
+        return;
+
+    if (! beginOutputBatch(s))
+    {
+        kcpSessionAbort(s, kKcpCapacityFailure);
+        return;
+    }
+    ikcpcb       *kcp            = s->kcp;
+    const IUINT32 current        = (IUINT32) now;
+    const IUINT32 previous_flush = kcp->ts_flush;
+    const bool    first_update   = ! kcp->updated;
+    ikcp_update(kcp, current);
+    /* A periodic update already flushes everything. Otherwise a retransmission
+     * may be due between ticks, or a control record may require an early flush. */
+    const bool flushed = first_update || previous_flush != kcp->ts_flush;
+    if (! flushed && (flush || (kcp->nsnd_buf != 0 && ikcp_check(kcp, current) == current)))
+        ikcp_flush(kcp);
+
+    /* Only a flush can schedule a new retransmission. An intervening ACK can
+     * remove one, so this cached deadline can wake us early but never late. */
+    s->next_update = kcpDeadline(now, ikcp_check(kcp, current) - current);
+}
+
 static void drive(kcp_session_t *s)
 {
     if (s->driving || s->dead || s->quiesced)
-    {
         return;
-    }
+
     kcpSessionRetain(s);
     s->driving = true;
     for (;;)
     {
-        uint64_t now = sessionNow(s);
-        if (expire(s, now))
-        {
-            break;
-        }
-        while (! s->dead && ! s->quiesced && ! kcp_work_queue_t_is_empty(&s->work))
-        {
-            now = sessionNow(s);
-            if (expire(s, now))
-                break;
-            const kcp_work_t *front = kcp_work_queue_t_front(&s->work);
-            if (front->wire && ! s->client && ! s->ready)
-                break;
-            kcp_work_t event = kcp_work_queue_t_pull_front(&s->work);
-            if (event.wire)
-                processWire(s, event.buffer, now);
-            else
-                processApplication(s, event.buffer);
-            bufferpoolReuseBuffer(s->config.pool, event.buffer);
-            bufferbudgetReservationRelease(&event.reservation);
-            if (! s->dead && s->ready)
-                receiveRecords(s, now);
-            if (s->dead || s->quiesced || expire(s, sessionNow(s)) || ! kcp_packet_queue_t_is_empty(&s->output))
-                break;
-        }
-        if (s->dead || s->quiesced)
+        consumeWork(s);
+        const uint64_t now = sessionNow(s);
+        if (s->dead || s->quiesced || expire(s, now))
             break;
         if (s->ready)
-        {
-            receiveRecords(s, now);
-            if (s->dead || s->quiesced)
-                break;
-            now = sessionNow(s);
-            if (expire(s, now))
-                break;
             closeProgress(s, now);
-        }
+
         /* Nested ACK/input work is consumed between handoffs to release its
          * sbuf budget. The immutable older output batch retains FIFO priority;
          * no new update/flush may append another library batch before it drains. */
@@ -794,40 +836,10 @@ static void drive(kcp_session_t *s)
             stageHandshake(s);
             s->retry_at = kcpDeadline(now, kKcpHandshakeRetryMs);
         }
-        if (s->started && s->ready && ! s->closing && ! s->ping_sent &&
-            now >= kcpDeadline(s->last_recv, s->config.ping_interval_ms))
-        {
-            const uint8_t ping = kKcpFramePing;
-            sendRecord(s, (const char *) &ping, 1);
-            s->ping_sent = true;
-            s->dirty     = true;
-            s->flush     = true;
-        }
-        /* Duplicate CLOSEs queue ACKs even while reverse data is still draining. */
-        const bool flush_close_acks = (s->peer_closed || s->send_settled) && s->kcp->ackcount != 0;
-        /* Input can reach the driver just before timer dispatch. Run due work
-         * here as well so an ignored packet cannot keep resetting its wakeup. */
-        if (s->started && s->ready &&
-            (s->dirty || flush_close_acks || (! s->send_settled && now >= nextKcpUpdate(s, now))))
-        {
-            assert(kcp_packet_queue_t_is_empty(&s->output));
-            if (! beginOutputBatch(s))
-            {
-                kcpSessionAbort(s, kKcpCapacityFailure);
-                break;
-            }
-            const IUINT32 current = (IUINT32) now;
-            s->dirty              = false;
-            ikcp_update(s->kcp, current);
-            /* ikcp_update handles periodic flushes. If ikcp_check still returns
-             * the current tick, an outstanding segment is due for retransmission. */
-            if (s->flush || flush_close_acks ||
-                (! s->send_settled && s->kcp->nsnd_buf != 0 && ikcp_check(s->kcp, current) == current))
-            {
-                s->flush = false;
-                ikcp_flush(s->kcp);
-            }
-        }
+        if (s->started && s->ready)
+            updateKcp(s, now);
+        if (s->dead)
+            break;
         if (s->output_failed)
         {
             kcpSessionAbort(s, kKcpCapacityFailure);
@@ -859,6 +871,8 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
     }
     else
     {
+        if (wire && s->driving)
+            buffer = kcpCompactWireInput(s->config.pool, buffer);
         kcp_work_t event = {.buffer = buffer, .wire = wire};
         if (! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
         {
@@ -926,6 +940,8 @@ void kcpSessionAppFinish(kcp_session_t *s, void (*before_drain)(void *user))
     {
         s->local_finish = true;
         beginClose(s, sessionNow(s));
+        /* The next periodic update can fall after the negotiated deadline. */
+        s->flush = true;
         before_drain(s->user);
         drive(s);
     }
@@ -949,8 +965,7 @@ void kcpSessionSetReady(kcp_session_t *s)
     kcpSessionRetain(s);
     if (! s->dead && ! s->quiesced)
     {
-        s->ready = true;
-        s->dirty = true;
+        markReady(s);
         drive(s);
     }
     kcpSessionRelease(s);
@@ -962,7 +977,7 @@ void kcpSessionTick(kcp_session_t *s, uint64_t now)
     s->current_now = now;
     if (! s->dead && ! s->quiesced && s->started)
     {
-        s->dirty = ! s->send_settled;
+        s->dirty = ! sendSettled(s);
         drive(s);
     }
     kcpSessionRelease(s);
@@ -971,12 +986,7 @@ void kcpSessionTick(kcp_session_t *s, uint64_t now)
 void kcpSessionQuiesce(kcp_session_t *s)
 {
     s->quiesced = true;
-    if (s->timer != NULL)
-    {
-        weventSetUserData(s->timer, NULL);
-        wtimerDelete(s->timer);
-        s->timer = NULL;
-    }
+    wtimerDeleteAndClear(&s->timer);
 }
 
 static void timerCallback(wtimer_t *timer)
@@ -991,16 +1001,17 @@ kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_
                                 const kcp_settings_t *accepted)
 {
     assert(config != NULL && callbacks != NULL && callbacks->emit != NULL && config->pool != NULL);
-    assert(kcpProtocolMtu(config) >= 50 && config->close_drain_timeout_ms > 0);
+    const kcp_options_t *options = &config->options;
+    assert(kcpProtocolMtu(options) >= kKcpMinimumPacketSize && options->close_drain_timeout_ms > 0);
     kcp_session_t *s = memoryAllocate(sizeof(*s));
     *s               = (kcp_session_t) {.config     = *config,
                                         .callbacks  = *callbacks,
                                         .user       = user,
                                         .references = 1,
                                         .client     = client,
-                                        .settings   = {.close_ms      = config->close_drain_timeout_ms,
-                                                       .data_shards   = config->fec_enabled ? config->fec_data_shards : 0,
-                                                       .parity_shards = config->fec_enabled ? config->fec_parity_shards : 0}};
+                                        .settings   = {.close_ms      = options->close_drain_timeout_ms,
+                                                       .data_shards   = options->fec_data_shards,
+                                                       .parity_shards = options->fec_parity_shards}};
     if (accepted != NULL)
     {
         s->settings = *accepted;
@@ -1008,35 +1019,39 @@ kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_
     memoryCopy(s->client_nonce, client_nonce, kKcpNonceSize);
     memoryCopy(s->server_nonce, server_nonce, kKcpNonceSize);
     s->last_recv          = sessionNow(s);
-    s->handshake_deadline = kcpDeadline(s->last_recv, config->no_recv_timeout_ms);
+    s->handshake_deadline = kcpDeadline(s->last_recv, options->no_recv_timeout_ms);
     s->retry_at           = s->last_recv;
-    bufferbudgetInit(&s->budget, (buffer_budget_cost_t) {.bytes = 2U * 1024U * 1024U, .charge = 8U * 1024U * 1024U});
+    bufferbudgetInit(&s->budget, (buffer_budget_cost_t) {.bytes = kKcpInputByteLimit, .charge = kKcpInputChargeLimit});
     s->kcp = ikcp_create(0, s);
     ikcp_setoutput(s->kcp, outputKcp);
     ikcp_nodelay(s->kcp,
-                 config->kcp_nodelay ? 1 : 0,
-                 config->kcp_interval_ms,
-                 config->kcp_resend,
-                 config->kcp_no_congestion_control ? 1 : 0);
-    ikcp_wndsize(s->kcp, config->kcp_send_window, config->kcp_recv_window);
-    const int mtu_result = ikcp_setmtu(s->kcp, kcpProtocolMtu(config));
+                 options->kcp_nodelay ? 1 : 0,
+                 options->kcp_interval_ms,
+                 options->kcp_resend,
+                 options->kcp_no_congestion_control ? 1 : 0);
+    ikcp_wndsize(s->kcp, options->kcp_send_window, options->kcp_recv_window);
+    const int mtu_result = ikcp_setmtu(s->kcp, kcpProtocolMtu(options));
     if (mtu_result != 0)
     {
         LOGF("Kcp: KCP rejected validated packet geometry");
         abortProgramNow(1);
     }
-    s->kcp->cwnd      = (IUINT32) config->kcp_initial_cwnd;
-    s->kcp->rx_minrto = config->kcp_rx_minrto_ms;
-    if (config->fec_enabled)
+    s->kcp->cwnd = (IUINT32) options->kcp_initial_cwnd;
+    /* Seed congestion credit in bytes as well as segments. Validated CWND
+     * and MSS each fit in 16 bits, so their product fits in KCP's incr. */
+    s->kcp->incr      = s->kcp->cwnd * s->kcp->mss;
+    s->kcp->rx_minrto = options->kcp_rx_minrto_ms;
+    s->kcp->rx_rto    = max(s->kcp->rx_rto, s->kcp->rx_minrto);
+    if (options->fec_enabled)
     {
-        s->encoder = kcpFecEncoderCreate(config->fec_data_shards, config->fec_parity_shards);
-        s->decoder = kcpFecDecoderCreate(config->fec_data_shards, config->fec_parity_shards);
+        s->encoder = kcpFecEncoderCreate(options->fec_data_shards, options->fec_parity_shards);
+        s->decoder = kcpFecDecoderCreate(options->fec_data_shards, options->fec_parity_shards);
     }
     if (config->loop != NULL)
     {
-        s->timer = wtimerAdd(config->loop, timerCallback, (uint32_t) config->kcp_interval_ms, INFINITE);
+        s->timer = wtimerAdd(config->loop, timerCallback, (uint32_t) options->kcp_interval_ms, INFINITE);
     }
-    if ((config->fec_enabled && (s->encoder == NULL || s->decoder == NULL)) ||
+    if ((options->fec_enabled && (s->encoder == NULL || s->decoder == NULL)) ||
         (config->loop != NULL && s->timer == NULL))
     {
         s->callbacks.destroy_user = NULL;
@@ -1089,5 +1104,5 @@ uint64_t kcpSessionRetentionDeadline(const kcp_session_t *s)
 }
 bool kcpSessionCloseConfirmed(const kcp_session_t *s)
 {
-    return s->confirmed;
+    return s->send_phase == kSendConfirmed;
 }

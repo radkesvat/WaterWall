@@ -1,4 +1,3 @@
 #pragma once
 
-void kcpClientSettingsGeometryCases(void);
-void kcpServerSettingsGeometryCases(void);
+void kcpSettingsGeometryCases(void);

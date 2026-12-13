@@ -15,33 +15,16 @@ typedef struct kcpserver_worker_s
 
 typedef struct kcpserver_tstate_s
 {
-    uint16_t            send_mtu; // Immutable configured packet budget.
+    kcp_options_t       options;
     atomic_bool         stopping;
-    bool                fec_enabled;
-    uint8_t             fec_data_shards;
-    uint8_t             fec_parity_shards;
-    bool                kcp_nodelay;
-    bool                kcp_no_congestion_control;
-    int                 kcp_interval_ms;
-    int                 kcp_resend;
-    int                 kcp_ack_batch;
-    int                 kcp_send_window;
-    int                 kcp_recv_window;
-    int                 kcp_initial_cwnd;
-    int                 kcp_rx_minrto_ms;
-    int                 kcp_send_buffer_limit;
-    uint32_t            ping_interval_ms;
-    uint32_t            no_recv_timeout_ms;
-    uint32_t            close_drain_timeout_ms;
     wid_t               workers_count;
     kcpserver_worker_t *workers;
-
 } kcpserver_tstate_t;
 
 typedef enum kcpserver_line_kind_e
 {
-    kKcpServerCarrier = 1, // Borrowed normal UDP-facing line.
-    kKcpServerService = 2, // Owned normal application-facing line.
+    kKcpServerCarrier = 1,     // Borrowed normal UDP-facing line.
+    kKcpServerService = 2,     // Owned normal application-facing line.
     kKcpServerRetiringService, // Carrier is gone; only exact-line Finish remains.
 } kcpserver_line_kind_t;
 
@@ -60,7 +43,7 @@ struct kcpserver_session_s
     kcp_session_t       *engine;
     line_t              *service; // Creator reference; detached before Finish callouts.
     bool                 init_entered;
-    bool                 carrier_pause_delivered;
+    bool                 service_paused; // Last combined pressure delivered to this service.
     bool                 carrier_read_held;
     bool                 carrier_est_delivered;
     bool                 service_est_delivered;
@@ -94,59 +77,6 @@ struct kcpserver_carrier_s
     bool                 transport_paused;
 };
 
-enum
-{
-    kTunnelStateSize                 = sizeof(kcpserver_tstate_t),
-    kLineStateSize                   = sizeof(kcpserver_lstate_t),
-    kFrameHeaderLength               = 1,
-    kFrameFlagData                   = 0x00,
-    kFrameFlagPing                   = 0xF0,
-    kFrameFlagClose                  = 0xFF,
-    kKcpServerFecDefaultDataShards   = 10,
-    kKcpServerFecDefaultParityShards = 3,
-    // the smallest MTU ikcp_setmtu() accepts; anything below it is rejected with -1
-    kKcpServerKcpMinimumMtu  = 50,
-    kKcpServerIpv4HeaderSize = 20,
-    kKcpServerUdpHeaderSize  = 8,
-    kKcpServerKcpHeaderSize  = 24,
-    kKcpServerKcpMaximumMtu  = kKcpMaximumPacketSize,
-};
-
-enum kcpserver_kcpsettings_e
-{
-    kKcpServerKcpNodelayDefault             = 1,
-    kKcpServerKcpIntervalDefault            = 10,
-    kKcpServerKcpResendDefault              = 2,
-    kKcpServerKcpAckBatchDefault            = 1,
-    kKcpServerKcpNoCongestionControlDefault = 1,
-    kKcpServerKcpSendWindowDefault          = 8192,
-    kKcpServerKcpRecvWindowDefault          = 8192,
-    kKcpServerKcpInitialCwndDefault         = 4096,
-    kKcpServerKcpRxMinRtoDefault            = 30,
-    kKcpServerKcpSendBufferLimitDefault     = 0,
-    kKcpServerPingintervalMsDefault         = 10000,
-    kKcpServerNoRecvTimeOutDefault          = 30000,
-    kKcpServerCloseDrainTimeOutDefault      = kKcpDefaultCloseMs,
-};
-
-static inline uint32_t kcpserverGetOuterFecOverhead(const kcpserver_tstate_t *ts)
-{
-    assert(ts != NULL);
-    return ts->fec_enabled ? kKcpFecOuterHeaderSize : 0;
-}
-
-static inline int kcpserverGetKcpMtu(const kcpserver_tstate_t *ts)
-{
-    const int budget = (int) ts->send_mtu - kKcpServerIpv4HeaderSize - kKcpServerUdpHeaderSize - kKcpEnvelopeSize -
-                       (int) kcpserverGetOuterFecOverhead(ts);
-    return min(budget, kKcpServerKcpMaximumMtu);
-}
-
-static inline int kcpserverGetKcpWriteMtu(const kcpserver_tstate_t *ts)
-{
-    return kcpserverGetKcpMtu(ts) - kKcpServerKcpHeaderSize - kFrameHeaderLength;
-}
-
 WW_EXPORT tunnel_t    *kcpserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t kcpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 void                   kcpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -171,8 +101,20 @@ void                   kcpserverCarrierRelease(kcpserver_carrier_t *carrier);
 void                   kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner);
 void                   kcpserverFinishService(kcpserver_session_t *session);
 void                   kcpserverCarrierInput(kcpserver_carrier_t *carrier, sbuf_t *buf);
+void                   kcpserverPromoteSession(kcpserver_carrier_t *carrier);
 void kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const uint8_t client[kKcpNonceSize],
                              const uint8_t server[kKcpNonceSize], const kcp_settings_t *settings);
 
 bool kcpserverArmPending(kcpserver_carrier_t *carrier, uint64_t deadline);
-void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool pressure);
+
+void kcpserverSetCarrierReadHold(kcpserver_session_t *session, bool held);
+void kcpserverRelayToCarrier(kcpserver_carrier_t *carrier, TunnelFlowRoutineEst callback);
+void kcpserverSessionPressure(void *user, bool paused);
+void kcpserverStartService(kcpserver_session_t *session);
+typedef enum kcpserver_relay_e
+{
+    kKcpRelayPressure,
+    kKcpRelayEst,
+} kcpserver_relay_t;
+
+void kcpserverRelayToServices(kcpserver_carrier_t *carrier, kcpserver_relay_t relay);

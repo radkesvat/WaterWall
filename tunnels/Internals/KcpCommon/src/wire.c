@@ -36,6 +36,24 @@ uint64_t kcpDeadline(uint64_t start, uint32_t interval)
     return start > UINT64_MAX - interval ? UINT64_MAX : start + interval;
 }
 
+sbuf_t *kcpCompactWireInput(buffer_pool_t *pool, sbuf_t *packet)
+{
+    /* A direct peer can return a whole flight before the current handoff unwinds.
+     * Share the charge above the byte limit across that flight. A 4097-byte
+     * datagram would otherwise retain an entire 32 or 64 KiB pool allocation. */
+    const size_t slack = (kKcpInputChargeLimit - kKcpInputByteLimit) / kKcpDefaultMaxDatagrams;
+    const size_t size  = sbufGetLength(packet);
+    if (size < kKcpEnvelopeSize || size > kKcpEnvelopeSize + kKcpMaximumPacketSize + kKcpFecOuterHeaderSize ||
+        sbufGetAllocationCharge(packet) <= size + slack)
+        return packet;
+
+    /* The decoder consumes these ordinary bytes locally, without a prepend. */
+    sbuf_t *compact = sbufCreate(size);
+    sbufAppendBytesInPlace(compact, sbufGetRawPtr(packet), size);
+    bufferpoolReuseBuffer(pool, packet);
+    return compact;
+}
+
 bool kcpSettingsDecode(const uint8_t *body, size_t size, kcp_settings_t *settings)
 {
     if (body == NULL || size != kKcpSettingsSize || body[6] != 0 || body[7] != 0)

@@ -20,7 +20,7 @@ node_t nodeKcpServerGet(void)
              .node_manager_config   = NULL,
              .instance              = NULL,
              .flags                 = kNodeFlagBlocksSplice,
-             .required_padding_left = 1, // kFrameHeaderLength in structure.h
+             .required_padding_left = kKcpFrameHeaderSize,
              .layer_group           = kNodeLayer4,
              .layer_group_next_node = kNodeLayer4Stream,
              .layer_group_prev_node = kNodeLayer4Datagram,
