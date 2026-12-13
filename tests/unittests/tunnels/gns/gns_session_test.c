@@ -12,6 +12,18 @@
 
 #include "gns_runtime.h"
 
+#ifdef GNS_SESSION_TEST_WRAP
+static unsigned timer_resets;
+
+bool __real_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
+bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
+bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
+{
+    ++timer_resets;
+    return __real_wtimerReset(timer, timeout_ms);
+}
+#endif
+
 enum
 {
     kWireSlots = 8192,
@@ -471,10 +483,16 @@ static void caseMessagesAcknowledged(void)
     pairStart(&pair, kPatient, kPatient);
     pairConnect(&pair);
     pair.client.hold = true;
+#ifdef GNS_SESSION_TEST_WRAP
+    timer_resets = 0;
+#endif
     for (int i = 0; i < kGnsMessagesHold; ++i)
     {
         endSend(&pair.client, 1);
     }
+#ifdef GNS_SESSION_TEST_WRAP
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, timer_resets, 0, "a burst postponed an already scheduled wakeup");
+#endif
     pairUntil(&pair, pair.client.pressured, "thousands of unacknowledged messages did not hold the producer");
     pair.client.hold = false;
     pairUntil(&pair, ! pair.client.pressured, "acknowledged messages did not release the producer");

@@ -59,6 +59,7 @@ struct gns_session_s
     buffer_budget_t          budget;      /* bounds what work may retain */
     uint64_t                 outstanding; /* queued plus unacknowledged bytes: last reading plus later writes */
     size_t                   outstanding_messages; /* native queued and retained messages, plus later writes */
+    uint64_t                 timer_deadline_us;    /* requested wakeup of the armed one-shot */
     uint64_t                 connect_deadline_us;
     uint64_t                 close_deadline_us;
     uint64_t                 linger_deadline_us;
@@ -505,7 +506,7 @@ static void sessionPoll(gns_session_t *s)
     }
 }
 
-static bool sessionArmTimer(const gns_session_t *s, wtimer_t *timer)
+static bool sessionArmTimer(gns_session_t *s, wtimer_t *timer)
 {
     const uint64_t now_us = getHRTimeUs();
     uint64_t       deadline_us =
@@ -529,7 +530,13 @@ static bool sessionArmTimer(const gns_session_t *s, wtimer_t *timer)
             deadline_us = min(deadline_us, s->progress_deadline_us);
         }
     }
-    /* Round the remaining time upward. The periodic status poll bounds the delay. */
+    /* Keep an earlier wakeup. A due one-shot has left the owner slot and always needs a reset. */
+    if (s->timer != NULL && s->timer_deadline_us <= deadline_us)
+    {
+        return true;
+    }
+    s->timer_deadline_us = deadline_us;
+    /* Round up to avoid firing before the deadline. */
     const uint32_t delay_ms = deadline_us <= now_us ? 1U : (uint32_t) ((deadline_us - now_us + 999U) / 1000U);
     return wtimerReset(timer, delay_ms);
 }
@@ -778,6 +785,7 @@ gns_session_t *gnsSessionCreate(const gns_session_config_t *config, const gns_se
     s->endpoint               = config->client ? gns_external_endpoint_create_connect(&s->address, gnsPortSend, s->port)
                                                : gns_external_endpoint_create_listen(&s->address, gnsPortSend, s->port);
     const uint32_t initial_ms = min(config->settings.timeout_initial_ms, (uint32_t) kGnsSessionPollConnectingMs);
+    s->timer_deadline_us      = sessionDeadline(getHRTimeUs(), initial_ms);
     s->timer                  = wtimerAddDeadline(config->loop, sessionTimerCallback, initial_ms);
     if (s->endpoint == NULL || s->timer == NULL)
     {

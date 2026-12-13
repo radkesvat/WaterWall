@@ -75,6 +75,10 @@ if(TARGET GnsCommon)
   waterwall_add_native_executable(gns_session_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/gns/gns_session_test.c
     LIBRARIES GnsCommon ww)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(gns_session_test PRIVATE GNS_SESSION_TEST_WRAP)
+    target_link_options(gns_session_test PRIVATE "-Wl,--wrap=wtimerReset")
+  endif()
   add_waterwall_unit_test(waterwall.gns_session_unit gns_session_test
     "unit;tunnels;gns;session;pressure;close" 300)
   set_property(TEST waterwall.gns_session_unit APPEND PROPERTY
