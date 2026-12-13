@@ -43,6 +43,7 @@ typedef struct fixture_s
     unsigned        service_inits, service_finishes, service_ests, service_pauses, service_resumes;
     unsigned        transport_finishes, carrier_finishes, carrier_ests;
     unsigned        wire_pauses[2], wire_resumes[2]; /* 0 = on the transport, 1 = on the carrier */
+    unsigned        payload_calls[2];
     bool            wire_read_paused[2];
     bool            pulse_on_wire_write[2];
     bool            finish_on_wire_write[2], finished_during_write[2];
@@ -69,6 +70,9 @@ static uint8_t patternByte(size_t offset)
 
 static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
 {
+    ++active->payload_calls[direction];
+    enetRequire(sbufGetHeadroom(payload) >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)),
+                "a decoded payload lost its left padding");
     const uint8_t *bytes = sbufGetRawPtr(payload);
     for (size_t i = 0; i < sbufGetLength(payload); ++i)
     {
@@ -869,6 +873,29 @@ static void caseCarrierResumeDuringEmit(void)
     }
 }
 
+static void caseRecoveredBurst(void)
+{
+    static fixture_t fixture;
+    openPair(&fixture, "{}");
+    /* Delay the first datagram so all bytes become ready together. */
+    fixture.hold_wire = true;
+    for (unsigned i = 0; i < 1000; ++i)
+    {
+        sendBytes(0, 1);
+    }
+    enetRequire(fixture.count_packets == 1000, "expected one datagram per write");
+    packet_t first    = fixture.queue[0];
+    fixture.queue[0]  = fixture.queue[--fixture.count_packets];
+    fixture.hold_wire = false;
+    flushWire();
+    enetRequire(fixture.received[0] == 0, "stream data escaped before the missing datagram");
+    fixture.queue[fixture.count_packets++] = first;
+    flushWire();
+    enetRequire(transferDone(), "gap recovery delayed or lost decoded bytes");
+    TEST_EQUAL_UINT(TEST_FAILURE_EXIT, fixture.payload_calls[0], 1, "tiny messages used separate payload buffers");
+    teardown();
+}
+
 static void caseAdmissionDeadline(void)
 {
     static fixture_t fixture;
@@ -1015,6 +1042,7 @@ int main(void)
         TEST_RUN_CASE(caseCarrierFinishDuringWrite);
         TEST_RUN_CASE(casePressure);
         TEST_RUN_CASE(caseAdmissionDeadline);
+        TEST_RUN_CASE(caseRecoveredBurst);
         TEST_RUN_CASE(caseCarrierResumeDuringEmit);
         TEST_RUN_CASE(caseStartupPressure);
         TEST_RUN_CASE(casePressureDuringPayload);

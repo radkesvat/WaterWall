@@ -194,8 +194,10 @@ up native compatibility.
 - When the peer disconnects, bytes that arrived before the disconnect are
   delivered first and the previous node then receives Finish. Bytes that were
   still unsent locally are discarded; ENet has no half-close.
-- When the next node finishes the carrier, the connection ends at once and the
-  previous node receives Finish.
+- When the next node finishes the carrier, `EnetClient` retires its owned
+  carrier immediately. During normal operation it delivers any already decoded
+  bytes to the attached application in order before sending Finish to the
+  previous node.
 - A connect request that gets no answer ends by the same liveness timeout.
 - At shutdown every connection ends without waiting for a drain.
 

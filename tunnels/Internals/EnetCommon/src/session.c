@@ -121,7 +121,18 @@ static uint8_t *sessionDatagramSink(void *user, size_t length)
 
 static void sessionStreamSink(void *user, const uint8_t *data, size_t length)
 {
-    enet_session_t *s       = user;
+    enet_session_t *s = user;
+    /* Recovering a missing datagram can release many small messages at once. Reuse space only in
+     * this driver's current batch, so ordinary delivery never waits for the next message. */
+    if (! enet_staged_queue_t_is_empty(&s->inbound) &&
+        length <= sbufGetTailroom(*enet_staged_queue_t_back(&s->inbound)))
+    {
+        sbuf_t *tail = enet_staged_queue_t_pull_back(&s->inbound);
+        sbufAppendBytesInPlace(tail, data, length);
+        enet_staged_queue_t_push_back(&s->inbound, tail);
+        return;
+    }
+
     const size_t    largest = bufferpoolGetLargeBufferSize(s->config.pool);
     const uint16_t  padding = bufferpoolGetLargeBufferPadding(s->config.pool);
     /* The stream has no message boundaries, so a large native message becomes several pool-sized buffers. Each

@@ -198,8 +198,10 @@ up native compatibility.
   delivered first. The next node then receives Finish, and the previous node
   receives Finish on the carrier. Bytes that were still unsent locally are
   discarded; ENet has no half-close.
-- When the previous node finishes the carrier, the connection ends at once and
-  the next node receives Finish.
+- When the previous node finishes the carrier, `EnetServer` detaches the
+  borrowed carrier immediately. During normal operation it delivers any
+  already decoded bytes to the attached service in order before sending Finish
+  to the next node.
 - The server waits up to `no-recv-timeout-ms` from carrier setup for the
   handshake to finish, including the final acknowledgement. Retries do not
   extend the deadline. On timeout, the server finishes the carrier without
