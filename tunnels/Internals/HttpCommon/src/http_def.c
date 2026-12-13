@@ -68,40 +68,9 @@ const char *httpStatusReasonPhrase(int status)
 }
 
 static const char *const methods[] = {
-    [kHttpDelete]      = "DELETE",
-    [kHttpGet]         = "GET",
-    [kHttpHead]        = "HEAD",
-    [kHttpPost]        = "POST",
-    [kHttpPut]         = "PUT",
-    [kHttpConnect]     = "CONNECT",
-    [kHttpOptions]     = "OPTIONS",
-    [kHttpTrace]       = "TRACE",
-    [kHttpCopy]        = "COPY",
-    [kHttpLock]        = "LOCK",
-    [kHttpMkcol]       = "MKCOL",
-    [kHttpMove]        = "MOVE",
-    [kHttpPropfind]    = "PROPFIND",
-    [kHttpProppatch]   = "PROPPATCH",
-    [kHttpSearch]      = "SEARCH",
-    [kHttpUnlock]      = "UNLOCK",
-    [kHttpBind]        = "BIND",
-    [kHttpRebind]      = "REBIND",
-    [kHttpUnbind]      = "UNBIND",
-    [kHttpAcl]         = "ACL",
-    [kHttpReport]      = "REPORT",
-    [kHttpMkactivity]  = "MKACTIVITY",
-    [kHttpCheckout]    = "CHECKOUT",
-    [kHttpMerge]       = "MERGE",
-    [kHttpMsearch]     = "M-SEARCH",
-    [kHttpNotify]      = "NOTIFY",
-    [kHttpSubscribe]   = "SUBSCRIBE",
-    [kHttpUnsubscribe] = "UNSUBSCRIBE",
-    [kHttpPatch]       = "PATCH",
-    [kHttpPurge]       = "PURGE",
-    [kHttpMkcalendar]  = "MKCALENDAR",
-    [kHttpLink]        = "LINK",
-    [kHttpUnlink]      = "UNLINK",
-    [kHttpSource]      = "SOURCE",
+#define HTTP_METHOD_NAME(id, name) [id] = name,
+    WW_HTTP_METHOD_MAP(HTTP_METHOD_NAME)
+#undef HTTP_METHOD_NAME
 };
 
 const char *httpMethodStr(enum http_method method)

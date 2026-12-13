@@ -1,5 +1,6 @@
 #include "generic_sniffer.h"
 
+#include "http_methods.h"
 #include "tls_client_hello.h"
 
 static bool headerNameEquals(const uint8_t *p, uint32_t n, const char *name)
@@ -14,56 +15,35 @@ static bool headerNameEquals(const uint8_t *p, uint32_t n, const char *name)
     return name[n] == '\0';
 }
 
-static int classifyHttpMethodEx(const uint8_t *p, uint32_t n, bool include_http2_preface)
+static generic_sniffer_result_t classifyHttpMethod(const uint8_t *p, uint32_t n, bool include_http2_preface)
 {
-    static const char *const http1_methods[] = {
-        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT ", NULL};
-
-    bool any_prefix = false;
-
-    for (int i = 0; http1_methods[i] != NULL; ++i)
+    static const struct
     {
-        const char *m    = http1_methods[i];
-        uint32_t    mlen = (uint32_t) stringLength(m);
-        uint32_t    cmp  = n < mlen ? n : mlen;
+        const char *token;
+        uint32_t    length;
+    } methods[] = {
+#define HTTP_METHOD_TOKEN(id, name) {name " ", sizeof(name " ") - 1U},
+        WW_HTTP_METHOD_MAP(HTTP_METHOD_TOKEN)
+#undef HTTP_METHOD_TOKEN
+    };
 
-        if (memoryCompare(p, m, cmp) == 0)
-        {
-            if (n >= mlen)
-            {
-                return 1;
-            }
-            any_prefix = true;
-        }
+    if (n == 0)
+        return kGenericSnifferNeedMore;
+    if (p[0] < 'A' || p[0] > 'Z')
+        return kGenericSnifferMissing;
+
+    for (size_t i = 0; i < ARRAY_SIZE(methods); ++i)
+    {
+        const uint32_t length = methods[i].length;
+        if (p[0] == methods[i].token[0] && memoryCompare(p, methods[i].token, min(n, length)) == 0)
+            return n < length ? kGenericSnifferNeedMore : kGenericSnifferFound;
     }
 
-    if (include_http2_preface)
-    {
-        static const char h2_preface_method[] = "PRI ";
-        uint32_t          mlen                = (uint32_t) stringLength(h2_preface_method);
-        uint32_t          cmp                 = n < mlen ? n : mlen;
+    // Only header probes may wait for a complete HTTP/2 preface. PRI is never an HTTP/1 protocol match.
+    if (include_http2_preface && memoryCompare(p, "PRI ", min(n, 4U)) == 0)
+        return n < 4U ? kGenericSnifferNeedMore : kGenericSnifferFound;
 
-        if (memoryCompare(p, h2_preface_method, cmp) == 0)
-        {
-            if (n >= mlen)
-            {
-                return 1;
-            }
-            any_prefix = true;
-        }
-    }
-
-    return any_prefix ? -1 : 0;
-}
-
-static int classifyHttpMethod(const uint8_t *p, uint32_t n)
-{
-    return classifyHttpMethodEx(p, n, true);
-}
-
-static int classifyHttp1Method(const uint8_t *p, uint32_t n)
-{
-    return classifyHttpMethodEx(p, n, false);
+    return kGenericSnifferMissing;
 }
 
 static bool findLineFeed(const uint8_t *p, uint32_t start, uint32_t end, uint32_t *lf)
@@ -163,6 +143,10 @@ void genericsnifferStripHostPortAndDot(const uint8_t **host, uint32_t *host_len)
 static generic_sniffer_result_t findHttpHeader(const uint8_t *p, uint32_t n, const char *name, const uint8_t **value,
                                                uint32_t *value_len)
 {
+    const generic_sniffer_result_t method = classifyHttpMethod(p, n, true);
+    if (method != kGenericSnifferFound)
+        return method;
+
     uint32_t header_end = 0;
     if (! findHeaderEnd(p, n, &header_end))
     {
@@ -221,83 +205,31 @@ static generic_sniffer_result_t findHttpHeader(const uint8_t *p, uint32_t n, con
     return kGenericSnifferMissing;
 }
 
-static generic_sniffer_result_t findHttpHost(const uint8_t *p, uint32_t n, const uint8_t **host, uint32_t *host_len)
+generic_sniffer_result_t genericsnifferSniffHttp1Host(const uint8_t *payload, uint32_t payload_len,
+                                                      const uint8_t **host, uint32_t *host_len)
 {
     const uint8_t           *value     = NULL;
     uint32_t                 value_len = 0;
-    generic_sniffer_result_t result    = findHttpHeader(p, n, "host", &value, &value_len);
+    generic_sniffer_result_t result    = findHttpHeader(payload, payload_len, "host", &value, &value_len);
     if (result != kGenericSnifferFound)
-    {
         return result;
-    }
 
     genericsnifferStripHostPortAndDot(&value, &value_len);
     if (value_len == 0)
-    {
         return kGenericSnifferMissing;
-    }
 
     *host     = value;
     *host_len = value_len;
     return kGenericSnifferFound;
 }
 
-generic_sniffer_result_t genericsnifferSniffHttp1Host(const uint8_t *payload, uint32_t payload_len,
-                                                      const uint8_t **host, uint32_t *host_len)
-{
-    if (payload_len == 0)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    int http_method = classifyHttpMethod(payload, payload_len);
-    if (http_method < 0 && payload_len < (uint32_t) kGenericSnifferMethodDecideBytes)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    if (http_method <= 0)
-    {
-        return kGenericSnifferMissing;
-    }
-
-    return findHttpHost(payload, payload_len, host, host_len);
-}
-
 generic_sniffer_result_t genericsnifferSniffHttp1Request(const uint8_t *payload, uint32_t payload_len)
 {
-    if (payload_len == 0)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    int http_method = classifyHttp1Method(payload, payload_len);
-    if (http_method < 0 && payload_len < (uint32_t) kGenericSnifferMethodDecideBytes)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    return http_method > 0 ? kGenericSnifferFound : kGenericSnifferMissing;
+    return classifyHttpMethod(payload, payload_len, false);
 }
 
 generic_sniffer_result_t genericsnifferSniffHttp1UpgradeHeader(const uint8_t *payload, uint32_t payload_len)
 {
-    if (payload_len == 0)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    int http_method = classifyHttpMethod(payload, payload_len);
-    if (http_method < 0 && payload_len < (uint32_t) kGenericSnifferMethodDecideBytes)
-    {
-        return kGenericSnifferNeedMore;
-    }
-
-    if (http_method <= 0)
-    {
-        return kGenericSnifferMissing;
-    }
-
     return findHttpHeader(payload, payload_len, "upgrade", NULL, NULL);
 }
 

@@ -11,8 +11,8 @@ typedef enum generic_sniffer_result_e
 
 enum
 {
-    // Longest HTTP method token currently tested ("CONNECT "/"OPTIONS ") is 8 bytes.
-    kGenericSnifferMethodDecideBytes = 8,
+    // Longest supported HTTP/1 method including the separating space.
+    kGenericSnifferMethodDecideBytes = sizeof("UNSUBSCRIBE ") - 1U,
 
     // Keep first-payload protocol sniffing bounded.
     kGenericSnifferMaxWindowBytes = 8192,

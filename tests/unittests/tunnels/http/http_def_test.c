@@ -1,11 +1,12 @@
 /*
- * Exercise the shared HTTP lookup tables and HTTP/2 frame header bytes.
+ * Exercise the shared HTTP lookup tables, method sniffing and HTTP/2 frame header bytes.
  * The node fixtures cover JSON parsing and session behavior.
  * CTest: waterwall.http_def_unit
  */
 #include "HttpCommon/http1.h"
 #include "HttpCommon/http2_def.h"
 #include "HttpCommon/http_def.h"
+#include "generic_sniffer.h"
 
 #include "test_assert.h"
 
@@ -52,6 +53,48 @@ static void checkMethodsAndStatuses(void)
     TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, httpStatusReasonPhrase(599), "OK", "status outside the table");
 }
 
+static void checkMethodSniffing(void)
+{
+    const uint8_t *host     = NULL;
+    uint32_t       host_len = 0;
+    for (int i = 0; i < kHttpCustomMethod; ++i)
+    {
+        const char *name = httpMethodStr((enum http_method) i);
+        testCaseSet(name);
+        char request[128];
+        int  length =
+            snprintf(request, sizeof(request), "%s / HTTP/1.1\r\nHost: route.test:80\r\nUpgrade: chat\r\n\r\n", name);
+        require(length > 0 && (size_t) length < sizeof(request), "format HTTP request");
+        const uint8_t *wire          = (const uint8_t *) request;
+        const uint32_t method_length = (uint32_t) strlen(name);
+        require(method_length + 1U <= kGenericSnifferMethodDecideBytes,
+                "HTTP method exceeds the published prefix bound");
+        for (uint32_t n = 0; n <= method_length; ++n)
+        {
+            require(genericsnifferSniffHttp1Request(wire, n) == kGenericSnifferNeedMore, "split method");
+            require(genericsnifferSniffHttp1Host(wire, n, &host, &host_len) == kGenericSnifferNeedMore,
+                    "split Host method");
+        }
+        require(genericsnifferSniffHttp1Request(wire, method_length + 1U) == kGenericSnifferFound, "complete method");
+        require(genericsnifferSniffHttp1Host(wire, (uint32_t) length, &host, &host_len) == kGenericSnifferFound &&
+                    host_len == sizeof("route.test") - 1U && memcmp(host, "route.test", host_len) == 0,
+                "HTTP Host not found");
+        require(genericsnifferSniffHttp1UpgradeHeader(wire, (uint32_t) length) == kGenericSnifferFound,
+                "Upgrade header not found");
+    }
+
+    testCaseSet("HTTP/1 method boundaries");
+    static const char *const invalid[] = {"propfind ", "PROPFINDX ", "GETX", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"};
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        const uint8_t *wire   = (const uint8_t *) invalid[i];
+        const uint32_t length = (uint32_t) strlen(invalid[i]);
+        require(genericsnifferSniffHttp1Request(wire, length) == kGenericSnifferMissing, "unexpected HTTP/1 method");
+        require(genericsnifferSniffHttp1Host(wire, length, &host, &host_len) == kGenericSnifferMissing,
+                "invalid method retained");
+    }
+}
+
 static void checkFrameHeader(void)
 {
     testCaseSet("HTTP/2 frame header fields");
@@ -87,6 +130,7 @@ int main(void)
     checkHeaderGrowth();
     checkContentTypes();
     checkMethodsAndStatuses();
+    checkMethodSniffing();
     checkFrameHeader();
     return 0;
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "net/http_methods.h"
+
 enum http_status
 {
     kHttpStatusOK           = 200,
@@ -10,40 +12,9 @@ enum http_status
 
 enum http_method
 {
-    kHttpDelete,
-    kHttpGet,
-    kHttpHead,
-    kHttpPost,
-    kHttpPut,
-    kHttpConnect,
-    kHttpOptions,
-    kHttpTrace,
-    kHttpCopy,
-    kHttpLock,
-    kHttpMkcol,
-    kHttpMove,
-    kHttpPropfind,
-    kHttpProppatch,
-    kHttpSearch,
-    kHttpUnlock,
-    kHttpBind,
-    kHttpRebind,
-    kHttpUnbind,
-    kHttpAcl,
-    kHttpReport,
-    kHttpMkactivity,
-    kHttpCheckout,
-    kHttpMerge,
-    kHttpMsearch,
-    kHttpNotify,
-    kHttpSubscribe,
-    kHttpUnsubscribe,
-    kHttpPatch,
-    kHttpPurge,
-    kHttpMkcalendar,
-    kHttpLink,
-    kHttpUnlink,
-    kHttpSource,
+#define HTTP_METHOD_ID(id, name) id,
+    WW_HTTP_METHOD_MAP(HTTP_METHOD_ID)
+#undef HTTP_METHOD_ID
     kHttpCustomMethod
 };
 
