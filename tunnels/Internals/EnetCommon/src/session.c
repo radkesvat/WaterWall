@@ -6,7 +6,7 @@
 
 enum
 {
-    /* Input that arrives from inside a callback waits for the call that is already driving. These bound it. */
+    /* Input retained before startup or while another callback is running. */
     kEnetSessionNestedBytes  = 2 * 1024 * 1024,
     kEnetSessionNestedCharge = 8 * 1024 * 1024,
 };
@@ -21,12 +21,8 @@ typedef struct enet_work_s
 #define i_key  enet_work_t
 #include "stc/deque.h"
 
-typedef struct enet_staged_s
-{
-    sbuf_t *buffer;
-} enet_staged_t;
 #define i_type enet_staged_queue_t
-#define i_key  enet_staged_t
+#define i_key  sbuf_t *
 #include "stc/deque.h"
 
 struct enet_session_s
@@ -37,26 +33,29 @@ struct enet_session_s
     size_t                   references;
     enet_driver_t           *driver;
     wtimer_t                *timer;
-    enet_work_queue_t        work;    /* input not yet given to the driver, oldest first */
-    enet_staged_queue_t      output;  /* datagrams ENet produced during the last driver call */
-    enet_staged_queue_t      inbound; /* stream bytes ENet delivered during the last driver call */
-    buffer_budget_t          budget;  /* bounds what work may retain */
     uint64_t                 connect_deadline;
     uint64_t                 close_deadline;
     uint64_t                 current_now;
+
+    enet_work_queue_t   work;          /* input not yet given to the driver, oldest first */
+    buffer_budget_t     budget;        /* retained input in both directions */
+    enet_staged_queue_t output;        /* datagrams ENet produced during the last driver call */
+    enet_staged_queue_t inbound;       /* stream bytes ENet delivered during the last driver call */
+
     enet_driver_close_t      close_reason;
     bool                     started : 1;
     bool                     driving : 1;
-    bool                     dead : 1;
-    bool                     quiesced : 1;
-    bool                     carrier_finishing : 1;
-    bool                     closing : 1;    /* no more application bytes are accepted */
-    bool                     close_sent : 1; /* the driver was told to close or abort */
-    bool                     connected : 1;
-    bool                     connected_pending : 1;
-    bool                     closed_pending : 1;
     bool                     service_due : 1;
     bool                     pressure : 1;
+    bool                     connected : 1;
+    bool                     connected_pending : 1;
+
+    bool                     closing : 1;    /* no more application bytes are accepted */
+    bool                     close_sent : 1; /* the driver was told to close or abort */
+    bool                     closed_pending : 1;
+    bool                     carrier_finishing : 1;
+    bool                     quiesced : 1;
+    bool                     dead : 1;
 };
 
 static uint64_t sessionNow(enet_session_t *s)
@@ -76,21 +75,11 @@ static const char *sessionRole(const enet_session_t *s)
     return s->config.client ? "Client" : "Server";
 }
 
-static void sessionDeleteTimer(enet_session_t *s)
-{
-    if (s->timer != NULL)
-    {
-        weventSetUserData(s->timer, NULL);
-        wtimerDelete(s->timer);
-        s->timer = NULL;
-    }
-}
-
 static void sessionDiscardStaged(enet_session_t *s, enet_staged_queue_t *queue)
 {
     while (! enet_staged_queue_t_is_empty(queue))
     {
-        bufferpoolReuseBuffer(s->config.pool, enet_staged_queue_t_pull_front(queue).buffer);
+        bufferpoolReuseBuffer(s->config.pool, enet_staged_queue_t_pull_front(queue));
     }
 }
 
@@ -98,7 +87,7 @@ static void sessionFlushInbound(enet_session_t *s)
 {
     while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
     {
-        sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound).buffer;
+        sbuf_t *payload = enet_staged_queue_t_pull_front(&s->inbound);
         if (s->closing || s->callbacks.payload == NULL)
         {
             bufferpoolReuseBuffer(s->config.pool, payload);
@@ -125,7 +114,7 @@ static uint8_t *sessionDatagramSink(void *user, size_t length)
         return NULL;
     }
     sbufSetLength(buffer, length);
-    enet_staged_queue_t_push_back(&s->output, (enet_staged_t) {.buffer = buffer});
+    enet_staged_queue_t_push_back(&s->output, buffer);
     return sbufGetMutablePtr(buffer);
 }
 
@@ -142,7 +131,7 @@ static void sessionStreamSink(void *user, const uint8_t *data, size_t length)
         sbuf_t      *buffer = bufferpoolGetBestFit(s->config.pool, chunk, padding);
         sbufSetLength(buffer, chunk);
         memoryCopyLarge(sbufGetMutablePtr(buffer), data, chunk);
-        enet_staged_queue_t_push_back(&s->inbound, (enet_staged_t) {.buffer = buffer});
+        enet_staged_queue_t_push_back(&s->inbound, buffer);
         data += chunk;
         length -= chunk;
     }
@@ -176,7 +165,7 @@ void enetSessionRelease(enet_session_t *s)
         return;
     }
     assert(s->dead);
-    sessionDeleteTimer(s);
+    wtimerDeleteAndClear(&s->timer);
     while (! enet_work_queue_t_is_empty(&s->work))
     {
         enet_work_t event = enet_work_queue_t_pull_front(&s->work);
@@ -206,7 +195,7 @@ void enetSessionAbort(enet_session_t *s, enet_session_result_t result)
     if (! s->dead)
     {
         s->dead = true;
-        sessionDeleteTimer(s);
+        wtimerDeleteAndClear(&s->timer);
         s->callbacks.terminal(s->user, result);
     }
     enetSessionRelease(s);
@@ -219,25 +208,29 @@ void enetSessionCarrierFinish(enet_session_t *s)
     {
         /* Stop protocol progress while keeping reentrant application Finish able to retire the session. */
         s->carrier_finishing = true;
-        sessionDeleteTimer(s);
+        wtimerDeleteAndClear(&s->timer);
         sessionFlushInbound(s);
         enetSessionAbort(s, kEnetSessionAborted);
     }
     enetSessionRelease(s);
 }
 
-/* Ends a session that this side decided to stop. One native DISCONNECT goes out first, so the peer stops now and
- * not at its own timeout. Only the driving call uses this; an owner's abort emits nothing. */
+static void sessionFlushOutput(enet_session_t *s)
+{
+    while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->output))
+    {
+        s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output));
+    }
+}
+
+/* Send one native DISCONNECT so the peer can stop before its timeout. An owner's abort emits nothing. */
 static void sessionFail(enet_session_t *s, enet_session_result_t result)
 {
     assert(s->driving && ! s->dead);
     s->closing    = true;
     s->close_sent = true;
     enetDriverAbort(s->driver, sessionNow(s));
-    while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->output))
-    {
-        s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output).buffer);
-    }
+    sessionFlushOutput(s);
     if (! s->dead)
     {
         enetSessionAbort(s, result);
@@ -299,10 +292,7 @@ static void sessionFlush(enet_session_t *s)
             s->callbacks.connected(s->user);
         }
     }
-    while (! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->output))
-    {
-        s->callbacks.emit(s->user, enet_staged_queue_t_pull_front(&s->output).buffer);
-    }
+    sessionFlushOutput(s);
     sessionFlushInbound(s);
     if (s->dead || s->quiesced)
     {
@@ -498,7 +488,7 @@ void enetSessionTick(enet_session_t *s, uint64_t now)
 void enetSessionQuiesce(enet_session_t *s)
 {
     s->quiesced = true;
-    sessionDeleteTimer(s);
+    wtimerDeleteAndClear(&s->timer);
 }
 
 static void sessionTimerCallback(wtimer_t *timer)
