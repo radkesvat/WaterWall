@@ -28,73 +28,57 @@ bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, so
         return false;
     }
 
-    if (! socks5clientWrapUdpPayload(application_l, &buf, &application_ls->target_addr))
+    if (! socks5WrapUdpPayload(application_l, &buf, &application_ls->target_addr))
     {
         lineReuseBuffer(application_l, buf);
+        socks5clientCloseLineBidirectional(t, application_l);
         return false;
     }
 
     return lineCallWithRefWithBuf(application_ls->udp_line, tunnelNextUpStreamPayload, t, buf);
 }
 
-bool socks5clientTryEstablishUdpApplication(tunnel_t *t, line_t *application_l, socks5client_lstate_t *application_ls)
-{
-    if (! application_ls->udp_control_ready || ! application_ls->udp_relay_ready)
-        return true;
-    application_ls->phase = kSocks5ClientPhaseEstablished;
-    return socks5clientDrainPending(t, application_l);
-}
-
 bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_lstate_t *control_ls,
-                                   const address_context_t *relay_addr, bool *control_alive_out)
+                                   const socks_address_t *relay_addr)
 {
-    *control_alive_out = true;
-    lineRef(control_l);
-
     line_t *application_l = control_ls->application_line;
     if (application_l == NULL || ! lineIsAlive(application_l))
     {
-        *control_alive_out = lineIsAlive(control_l);
-        lineUnref(control_l);
+        socks5clientCloseLineBidirectional(t, control_l);
         return false;
     }
 
+    // Relay callbacks and the first datagram can synchronously close all three lines.
+    lineRef(control_l);
     lineRef(application_l);
-
     socks5client_lstate_t *application_ls = lineGetState(application_l, t);
     line_t                *udp_l          = createInternalLine(t, application_l, kSocks5ClientLineKindUdpRelay);
-
-    addresscontextCopy(lineGetDestinationAddressContext(udp_l), relay_addr);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(udp_l), IP_PROTO_UDP);
+    socks5AddressToContext(relay_addr, lineGetDestinationAddressContext(udp_l));
+    setLineProtocol(udp_l, IP_PROTO_UDP);
     addresscontextSetDestinationPinned(lineGetDestinationAddressContext(udp_l), true);
-    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(udp_l), IP_PROTO_UDP);
-
     application_ls->udp_line = udp_l;
 
-    if (! lineCallWithRef(udp_l, tunnelNextUpStreamInit, t))
-    {
-        *control_alive_out = lineIsAlive(control_l);
-        lineUnref(application_l);
-        lineUnref(control_l);
-        return false;
-    }
+    bool ready = lineCallWithRef(udp_l, tunnelNextUpStreamInit, t);
+    if (ready && lineIsAlive(application_l) && socks5clientHasLineState(t, application_l) &&
+        application_ls->prev_paused)
+        ready = lineCallWithRef(udp_l, tunnelNextUpStreamPause, t);
 
-    if (lineIsAlive(application_l) && application_ls->prev_paused &&
-        ! lineCallWithRef(udp_l, tunnelNextUpStreamPause, t))
+    if (ready && lineIsAlive(control_l) && lineIsAlive(application_l) && socks5clientHasLineState(t, application_l))
     {
-        // The callback may have reclaimed udp_l; only our retained application/control remain accessible.
-        *control_alive_out = lineIsAlive(control_l);
-        lineUnref(application_l);
-        lineUnref(control_l);
-        return false;
+        // A payload-dependent router needs the first datagram to produce relay Est.
+        application_ls->phase           = kSocks5ClientPhaseEstablished;
+        const socks5client_tstate_t *ts = tunnelGetState(t);
+        if (ts->verbose)
+            LOGD("Socks5Client: SOCKS5 UDP association completed");
+        discard socks5clientDrainPending(t, application_l);
     }
+    else if (lineIsAlive(control_l))
+        socks5clientCloseLineBidirectional(t, control_l);
 
-    bool application_alive = lineIsAlive(application_l) && socks5clientHasLineState(t, application_l);
-    *control_alive_out     = lineIsAlive(control_l);
+    const bool control_alive = lineIsAlive(control_l) && socks5clientHasLineState(t, control_l);
     lineUnref(application_l);
     lineUnref(control_l);
-
-    return application_alive && *control_alive_out;
+    return control_alive;
 }
 
 void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
@@ -104,8 +88,6 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
     line_t                *control_l  = createInternalLine(t, l, kSocks5ClientLineKindUdpControl);
     socks5client_lstate_t *control_ls = lineGetState(control_l, t);
 
-    addresscontextCopy(&control_ls->target_addr, &ls->target_addr);
-    control_ls->protocol = ls->protocol;
     setLineProtocol(control_l, IP_PROTO_TCP);
 
     ls->control_line = control_l;
@@ -120,10 +102,11 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
 
 bool socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
 {
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->draining_up &&
+    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->next_paused && ! ls->draining_up &&
         bufferqueueGetEntryCount(&ls->pending_up) == 0)
         return socks5clientForwardUdpPayloadToRelay(t, l, ls, buf);
+
+    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
     return socks5clientQueuePayload(t, l, buf) && socks5clientDrainPending(t, l);
 }
 
@@ -136,55 +119,18 @@ bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lsta
         return false;
     }
 
-    buf                = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    const uint8_t *raw = sbufGetRawPtr(buf);
-    size_t         len = sbufGetLength(buf);
-
-    if (len < 4 || raw[0] != 0 || raw[1] != 0)
+    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
+    // A reply source only determines where the body starts. Keep the application target unchanged.
+    socks_address_t                source;
+    const socks5_datagram_result_t result = socks5DecodeDatagram(sbufGetRawPtr(buf), sbufGetLength(buf), &source);
+    if (result != kSocks5DatagramValid)
     {
         lineReuseBuffer(l, buf);
-        socks5clientCloseLineBidirectional(t, l);
-        return false;
-    }
-
-    if (raw[2] != 0)
-    {
-        lineReuseBuffer(l, buf);
-        return true;
-    }
-
-    address_context_t source   = {0};
-    size_t            addr_len = 0;
-    int               parsed   = socks5clientParseAddressBytes(raw + 3, len - 3, &source, &addr_len);
-
-    if (parsed <= 0)
-    {
-        addresscontextReset(&source);
-        lineReuseBuffer(l, buf);
-        if (parsed < 0)
-        {
+        if (result == kSocks5DatagramReject)
             socks5clientCloseLineBidirectional(t, l);
-            return false;
-        }
-        return true;
+        return result == kSocks5DatagramDrop;
     }
 
-    addresscontextReset(&source);
-    sbufShiftRight(buf, (3 + addr_len));
+    sbufShiftRight(buf, 3 + source.consumed);
     return lineCallWithRefWithBuf(application_l, tunnelPrevDownStreamPayload, t, buf);
-}
-
-void socks5clientOnUdpRelayEstablished(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
-{
-    discard l;
-
-    line_t *application_l = ls->application_line;
-    if (application_l == NULL || ! lineIsAlive(application_l))
-    {
-        return;
-    }
-
-    socks5client_lstate_t *application_ls = lineGetState(application_l, t);
-    application_ls->udp_relay_ready       = true;
-    discard socks5clientTryEstablishUdpApplication(t, application_l, application_ls);
 }

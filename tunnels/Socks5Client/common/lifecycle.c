@@ -15,7 +15,7 @@ void socks5clientTunnelstateDestroy(socks5client_tstate_t *ts)
 
     if (ts->password != NULL)
     {
-        memoryZero(ts->password, ts->password_len);
+        memorySecureZero(ts->password, ts->password_len);
         memoryFree(ts->password);
         ts->password = NULL;
     }

@@ -47,13 +47,13 @@ static bool parseTargetAddress(socks5client_tstate_t *ts, const cJSON *settings)
         return false;
     }
 
-    if (! cJSON_IsString(address_json) || address_json->valuestring == NULL)
+    if (! cJSON_IsString(address_json) || ! jsonObjectFieldStringsAreExact(settings, address_json->string))
     {
         LOGF("JSON Error: Socks5Client->settings->target-address must be a string");
         return false;
     }
 
-    const char *address = address_json->valuestring;
+    const char  *address = address_json->valuestring;
     const size_t length  = stringLength(address);
     if (length == 0 || length > UINT8_MAX)
     {
@@ -86,7 +86,7 @@ static bool parseTargetPort(socks5client_tstate_t *ts, const cJSON *settings)
         return false;
     }
 
-    if (cJSON_IsString(port_json) && port_json->valuestring != NULL)
+    if (cJSON_IsString(port_json) && jsonObjectFieldStringsAreExact(settings, "port"))
     {
         if (stringCompare(port_json->valuestring, "dest_context->port") == 0 ||
             stringCompare(port_json->valuestring, "line->dest_ctx->port") == 0)
@@ -115,82 +115,84 @@ static bool parseTargetPort(socks5client_tstate_t *ts, const cJSON *settings)
 
 static bool parseProtocol(socks5client_tstate_t *ts, const cJSON *settings)
 {
-    char *protocol = NULL;
-    if (! getStringFromJsonObjectByKeys(&protocol, settings, "protocol", "proto", NULL))
+    const cJSON *value = getJsonObjectItemByKeys(settings, "protocol", "proto", NULL);
+    if (value == NULL)
     {
         ts->protocol = kSocks5ClientProtocolTcp;
         return true;
     }
-
-    stringLowerCase(protocol);
-
-    if (stringCompare(protocol, "tcp") == 0 || stringCompare(protocol, "connect") == 0)
+    if (! cJSON_IsString(value) || ! jsonObjectFieldStringsAreExact(settings, value->string))
     {
-        ts->protocol = kSocks5ClientProtocolTcp;
-        memoryFree(protocol);
-        return true;
+        LOGF("JSON Error: Socks5Client->settings->%s must be a protocol string", value->string);
+        return false;
     }
 
-    if (stringCompare(protocol, "udp") == 0 || stringCompare(protocol, "udp-associate") == 0)
-    {
+    const char *protocol = value->valuestring;
+    if (stringAsciiCaseEquals(protocol, "tcp") || stringAsciiCaseEquals(protocol, "connect"))
+        ts->protocol = kSocks5ClientProtocolTcp;
+    else if (stringAsciiCaseEquals(protocol, "udp") || stringAsciiCaseEquals(protocol, "udp-associate"))
         ts->protocol = kSocks5ClientProtocolUdp;
-        memoryFree(protocol);
-        return true;
-    }
-
-    if (stringCompare(protocol, "dest_context->protocol") == 0 ||
-        stringCompare(protocol, "line->dest_ctx->protocol") == 0)
-    {
+    else if (stringAsciiCaseEquals(protocol, "dest_context->protocol") ||
+             stringAsciiCaseEquals(protocol, "line->dest_ctx->protocol"))
         ts->protocol = kSocks5ClientProtocolDestContext;
-        memoryFree(protocol);
-        return true;
+    else
+    {
+        LOGF("JSON Error: Socks5Client->settings->%s expects tcp, connect, udp, udp-associate, "
+             "dest_context->protocol or line->dest_ctx->protocol",
+             value->string);
+        return false;
     }
-
-    LOGF("JSON Error: Socks5Client->settings->protocol supports only \"tcp\", \"udp\", or "
-         "\"dest_context->protocol\"");
-    memoryFree(protocol);
-    return false;
+    return true;
 }
 
 static bool parseCredentials(socks5client_tstate_t *ts, const cJSON *settings)
 {
-    char *user = NULL;
-    char *pass = NULL;
+    const cJSON *user = getJsonObjectItemByKeys(settings, "user", "username", NULL);
+    const cJSON *pass = getJsonObjectItemByKeys(settings, "pass", "password", NULL);
+    if (user == NULL && pass == NULL)
+        return true;
 
-    getStringFromJsonObjectByKeys(&user, settings, "user", "username", NULL);
-    getStringFromJsonObjectByKeys(&pass, settings, "pass", "password", NULL);
-
-    if ((user == NULL) != (pass == NULL))
+    if (! cJSON_IsString(user) || ! cJSON_IsString(pass) || ! jsonObjectFieldStringsAreExact(settings, user->string) ||
+        ! jsonObjectFieldStringsAreExact(settings, pass->string))
     {
-        memoryFree(user);
-        memoryFree(pass);
-        LOGF("JSON Error: Socks5Client username and password must be provided together");
+        LOGF("JSON Error: Socks5Client username and password must be provided together as strings");
         return false;
     }
 
-    if (user == NULL)
-    {
-        return true;
-    }
-
-    size_t user_len = stringLength(user);
-    size_t pass_len = stringLength(pass);
-
+    const size_t user_len = stringLength(user->valuestring);
+    const size_t pass_len = stringLength(pass->valuestring);
     if (user_len == 0 || pass_len == 0 || user_len > UINT8_MAX || pass_len > UINT8_MAX)
     {
-        memoryFree(user);
-        memoryZero(pass, pass_len);
-        memoryFree(pass);
         LOGF("JSON Error: Socks5Client credentials must be non-empty and at most %u bytes each",
              (unsigned int) UINT8_MAX);
         return false;
     }
 
-    ts->username     = user;
-    ts->password     = pass;
+    ts->username     = stringDuplicate(user->valuestring);
+    ts->password     = stringDuplicate(pass->valuestring);
     ts->username_len = (uint8_t) user_len;
     ts->password_len = (uint8_t) pass_len;
 
+    return true;
+}
+
+static bool parseUdpStartup(socks5client_tstate_t *ts, const cJSON *settings)
+{
+    int64_t datagrams = 64;
+    int64_t bytes     = 64 * 1024;
+    if (jsonGetObjectIntegerInRange(settings, "udp-startup-datagrams", 1, 1024, &datagrams) == kJsonValueInvalid)
+    {
+        LOGF("Socks5Client: udp-startup-datagrams must be an integer from 1 to 1024");
+        return false;
+    }
+    if (jsonGetObjectIntegerInRange(settings, "udp-startup-bytes", 1, 1024 * 1024, &bytes) == kJsonValueInvalid)
+    {
+        LOGF("Socks5Client: udp-startup-bytes must be an integer from 1 to 1048576");
+        return false;
+    }
+
+    ts->udp_startup_datagrams = (uint16_t) datagrams;
+    ts->udp_startup_bytes     = (uint32_t) bytes;
     return true;
 }
 
@@ -230,7 +232,7 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     t->fnPauseD   = &socks5clientTunnelDownStreamPause;
     t->fnResumeD  = &socks5clientTunnelDownStreamResume;
 
-    t->onChain   = &socks5clientTunnelOnChain;
+    t->onChain = &socks5clientTunnelOnChain;
 
     t->onDestroy = &socks5clientTunnelDestroy;
 
@@ -241,10 +243,15 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
+    if (jsonGetObjectBoolean(settings, "verbose", &ts->verbose) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: Socks5Client->settings->verbose must be a boolean");
+        tunnelDestroy(t);
+        return NULL;
+    }
 
     if (! parseTargetAddress(ts, settings) || ! parseTargetPort(ts, settings) || ! parseProtocol(ts, settings) ||
-        ! parseCredentials(ts, settings) || ! parseDnsBehaviour(ts, settings))
+        ! parseUdpStartup(ts, settings) || ! parseCredentials(ts, settings) || ! parseDnsBehaviour(ts, settings))
     {
         socks5clientTunnelstateDestroy(ts);
         tunnelDestroy(t);

@@ -5,9 +5,9 @@
 
 void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 {
-    socks5client_tstate_t   *ts       = tunnelGetState(t);
-    socks5client_lstate_t   *ls       = lineGetState(l, t);
-    address_context_t       *target   = lineGetDestinationAddressContext(l);
+    socks5client_tstate_t *ts     = tunnelGetState(t);
+    socks5client_lstate_t *ls     = lineGetState(l, t);
+    address_context_t     *target = lineGetDestinationAddressContext(l);
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
     if (! ts->resolve_domains && UNLIKELY(! socks5clientApplyTargetContext(t, l)))
@@ -19,18 +19,17 @@ void socks5clientTunnelUpStreamInit(tunnel_t *t, line_t *l)
 
     socks5clientLinestateInitialize(
         ls, t, l, target->proto_udp ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect);
-    ls->protocol = target->proto_udp ? kSocks5ClientProtocolUdp : kSocks5ClientProtocolTcp;
     proxyClientCopyTarget(&ls->target_addr, target, ts->resolve_domains);
 
     if (ts->verbose)
     {
         LOGD("Socks5Client: line init protocol=%s port=%u auth=%s",
-             ls->protocol == kSocks5ClientProtocolTcp ? "tcp" : "udp",
+             target->proto_tcp ? "tcp" : "udp",
              (unsigned int) target->port,
              ts->username != NULL ? "username/password" : "none");
     }
 
-    if (ls->protocol == kSocks5ClientProtocolUdp)
+    if (target->proto_udp)
     {
         socks5clientStartUdpAssociation(t, l, ls);
         return;

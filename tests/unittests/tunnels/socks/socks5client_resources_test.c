@@ -67,6 +67,64 @@ static void targetAddressLengths(void)
     }
 }
 
+static void optionalSettings(void)
+{
+    static const char *const invalid[] = {
+        "{\"udp-startup-datagrams\":0}",
+        "{\"udp-startup-datagrams\":1025}",
+        "{\"udp-startup-datagrams\":1.5}",
+        "{\"udp-startup-bytes\":0}",
+        "{\"udp-startup-bytes\":1048577}",
+        "{\"udp-startup-bytes\":false}",
+        "{\"protocol\":3}",
+        "{\"proto\":null}",
+        "{\"proto\":\"udp\\u0000more\"}",
+        "{\"verbose\":\"false\"}",
+        "{\"user\":false,\"pass\":42}",
+        "{\"username\":null,\"password\":null}",
+        "{\"user\":\"alice\"}",
+        "{\"user\":\"alice\",\"pass\":\"\"}",
+        "{\"username\":\"alice\",\"password\":\"a\\u0000b\"}",
+    };
+    node_t node = nodeSocks5ClientGet();
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(invalid[i]);
+        twfRequire(node.node_settings_json != NULL, "invalid constructor JSON fixture");
+        cJSON_AddStringToObject(node.node_settings_json, "target", "example.com");
+        cJSON_AddNumberToObject(node.node_settings_json, "port", 80);
+        twfRequire(socks5clientTunnelCreate(&node) == NULL, invalid[i]);
+        cJSON_Delete(node.node_settings_json);
+    }
+
+    node.node_settings_json = cJSON_Parse("{\"target\":\"example.com\",\"port\":80}");
+    tunnel_t *client        = socks5clientTunnelCreate(&node);
+    twfRequire(client != NULL, "omitted client options rejected");
+    const socks5client_tstate_t *ts = tunnelGetState(client);
+    twfRequire(ts->protocol == kSocks5ClientProtocolTcp && ! ts->verbose && ! ts->username && ! ts->password,
+               "client defaults changed");
+    twfRequire(ts->udp_startup_datagrams == 64 && ts->udp_startup_bytes == 65536, "UDP burst defaults changed");
+    socks5clientTunnelDestroy(client, wwLifecycleStartupRollback());
+
+    cJSON_AddStringToObject(node.node_settings_json, "proto", "Udp-Associate");
+    cJSON_AddStringToObject(node.node_settings_json, "username", "alice");
+    cJSON_AddStringToObject(node.node_settings_json, "password", "test");
+    cJSON_AddBoolToObject(node.node_settings_json, "verbose", true);
+    cJSON_AddNumberToObject(node.node_settings_json, "udp-startup-datagrams", 1);
+    cJSON_AddNumberToObject(node.node_settings_json, "udp-startup-bytes", 1048576);
+    client = socks5clientTunnelCreate(&node);
+    twfRequire(client != NULL, "valid client aliases rejected");
+    ts = tunnelGetState(client);
+    twfRequire(ts->protocol == kSocks5ClientProtocolUdp && ts->verbose && ts->username_len == 5 &&
+                   ts->password_len == 4 && stringCompare(ts->username, "alice") == 0 &&
+                   stringCompare(ts->password, "test") == 0,
+               "client aliases ignored");
+    twfRequire(ts->udp_startup_datagrams == 1 && ts->udp_startup_bytes == 1048576, "UDP burst settings ignored");
+    socks5clientTunnelDestroy(client, wwLifecycleStartupRollback());
+    cJSON_Delete(node.node_settings_json);
+    memoryFree(node.type);
+}
+
 int main(int argc, char **argv)
 {
     bool           measure_only = argc > 1 && stringCompare(argv[1], "measure") == 0;
@@ -82,7 +140,10 @@ int main(int argc, char **argv)
         twf_worker_env_t env;
         twfWorkerEnvSetup(&env, 8192, 300);
         if (profile == 0 && ! measure_only)
+        {
             TEST_RUN_CASE(targetAddressLengths);
+            TEST_RUN_CASE(optionalSettings);
+        }
         twfSetCase("client role allocations and empty destruction");
         tunnel_t *client = tunnelCreate(NULL, sizeof(socks5client_tstate_t), sizeof(socks5client_lstate_t));
         tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);

@@ -14,8 +14,4 @@ void socks5clientTunnelDownStreamEst(tunnel_t *t, line_t *l)
         ls->control_est_forwarded = true;
         tunnelPrevDownStreamEst(t, ls->application_line);
     }
-    else if (ls->kind == kSocks5ClientLineKindUdpRelay)
-    {
-        socks5clientOnUdpRelayEstablished(t, l, ls);
-    }
 }

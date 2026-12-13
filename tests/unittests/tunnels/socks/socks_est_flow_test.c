@@ -396,6 +396,9 @@ static void run(bool close_now, bool udp)
 #else
     ts->target_addr_source = ts->target_port_source = kDvsConstant;
     ts->protocol                                    = udp ? kSocks5ClientProtocolUdp : kSocks5ClientProtocolTcp;
+    // Force the first queued datagram to exercise close/reentry from source Pause.
+    ts->udp_startup_datagrams = 1;
+    ts->udp_startup_bytes     = 65536;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), udp ? IP_PROTO_UDP : IP_PROTO_TCP);
     ip_addr_t ip;
     twfRequire(ipaddr_aton("127.0.0.1", &ip), "fixture address");
@@ -559,7 +562,9 @@ static void pendingBoundary(bool entries)
     socks5clientLinestateInitialize(
         ls, node, application, entries ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect);
     // Empty UDP is valid and must consume charge even though its byte cost is zero.
-    ls->kind                  = entries ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect;
+    socksTstate *ts           = tunnelGetState(node);
+    ts->udp_startup_bytes     = 65536;
+    ts->udp_startup_datagrams = 64;
     const uint32_t byte_limit = 2U * 1024U * 1024U;
 #endif
     const unsigned count = 1;
@@ -581,6 +586,7 @@ static void pendingBoundary(bool entries)
     const size_t expected_bytes = entries ? count : byte_limit;
 #else
     const size_t expected_bytes = entries ? 0 : byte_limit;
+    twfRequire(ls->source_pause_sent, "an oversized empty UDP allocation did not apply storage pressure");
 #endif
     twfRequire(bufferqueueGetLength(&ls->pending_up) == expected_bytes, "SOCKS pending byte accounting changed");
     tunnelUpStreamPayload(node, application, bytes(application, "X", 1));
@@ -804,7 +810,14 @@ static void recordUdpCompanionFinish(tunnel_t *t, line_t *l)
         twfRequire(false, "unexpected companion line received Finish");
 }
 
-static void udpCombinedCompanionPressure(void)
+static void initWithoutEst(tunnel_t *t, line_t *l)
+{
+    discard t;
+    transport = l;
+    twfRequire(up_len == 0, "queued packet escaped before relay Init returned");
+}
+
+static void udpCombinedCompanionPressure(bool by_bytes)
 {
     twfSetCase("SOCKS5 UDP combines control and relay pressure until both holds clear");
     twf_worker_env_t env;
@@ -815,7 +828,7 @@ static void udpCombinedCompanionPressure(void)
     prev->fnPayloadD = downstreamData;
     prev->fnPauseD   = sourcePause;
     prev->fnResumeD  = sourceResume;
-    next->fnInitU    = initializeNext;
+    next->fnInitU    = initWithoutEst;
     next->fnFinU     = recordUdpCompanionFinish;
     next->fnResumeU  = readResume;
     next->fnPauseU   = readPause;
@@ -844,6 +857,8 @@ static void udpCombinedCompanionPressure(void)
     socksTstate *ts        = tunnelGetState(node);
     ts->target_addr_source = ts->target_port_source = kDvsConstant;
     ts->protocol                                    = kSocks5ClientProtocolUdp;
+    ts->udp_startup_bytes                           = by_bytes ? 3 : 65536;
+    ts->udp_startup_datagrams                       = by_bytes ? 64 : 3;
     ip_addr_t ip;
     twfRequire(ipaddr_aton("127.0.0.1", &ip), "fixture address");
     addresscontextSetIpPort(&ts->target_addr, &ip, 80);
@@ -853,6 +868,13 @@ static void udpCombinedCompanionPressure(void)
     twfRequire(udp_control != NULL && greeting_count == 1, "UDP control did not initialize and greet");
     tunnelDownStreamEst(node, udp_control);
     twfRequire(est_count == 1, "UDP control Est did not reach application");
+    tunnelUpStreamPayload(node, application, bytes(application, "A", 1));
+    tunnelUpStreamPayload(node, application, bytes(application, "B", 1));
+    twfRequire(source_pauses == 0 && up_len == 0, "short UDP startup burst paused or escaped negotiation");
+    tunnelUpStreamPayload(node, application, bytes(application, "C", 1));
+    twfRequire(source_pauses == 1 && source_resumes == 0 && up_len == 0, "UDP startup watermark was ignored");
+    tunnelDownStreamResume(node, udp_control);
+    twfRequire(source_resumes == 0, "control Resume cleared the UDP startup hold");
     const uint8_t method[] = {5, 0};
     tunnelDownStreamPayload(node, udp_control, bytes(udp_control, method, sizeof(method)));
     twfRequire(command_count == 1, "UDP ASSOCIATE request was not sent");
@@ -870,7 +892,11 @@ static void udpCombinedCompanionPressure(void)
                    ! app_ls->draining_up && bufferqueueGetEntryCount(&app_ls->pending_up) == 0 &&
                    ! ctrl_ls->next_paused && ! relay_ls->next_paused,
                "UDP association did not start with clear pressure and local holds");
-    twfRequire(source_pauses == 0 && source_resumes == 0, "unexpected source pressure before companion test");
+    twfRequire(source_pauses == 1 && source_resumes == 1 && up_len == 3 && memoryEqual(upstream, "ABC", 3),
+               "UDP startup failed to drain in order without relay Est");
+    tunnelDownStreamEst(node, udp_relay);
+    tunnelDownStreamEst(node, udp_relay);
+    twfRequire(up_len == 3 && est_count == 1, "late relay Est replayed setup or data");
 
     for (unsigned order = 0; order < 2; ++order)
     {
@@ -884,6 +910,9 @@ static void udpCombinedCompanionPressure(void)
                        app_ls->source_pause_sent,
                    "pausing first UDP companion did not pause application");
 
+        tunnelUpStreamPayload(node, application, bytes(application, "D", 1));
+        twfRequire(up_len == 3 + order && bufferqueueGetEntryCount(&app_ls->pending_up) == 1,
+                   "late UDP input bypassed pressure on an empty FIFO");
         tunnelDownStreamPause(node, second);
         twfRequire(source_pauses == pauses_before + 1 && source_resumes == resumes_before && app_ls->next_paused &&
                        app_ls->source_pause_sent,
@@ -893,7 +922,9 @@ static void udpCombinedCompanionPressure(void)
         twfRequire(source_resumes == resumes_before && app_ls->next_paused && app_ls->source_pause_sent,
                    "resuming one UDP companion released application while the other hold remained");
 
+        twfRequire(up_len == 3 + order, "releasing the first hold drained a paused UDP relay");
         tunnelDownStreamResume(node, second);
+        twfRequire(up_len == 4 + order && upstream[3 + order] == 'D', "last release failed to drain UDP input");
         twfRequire(source_resumes == resumes_before + 1 && ! app_ls->next_paused && ! app_ls->source_pause_sent,
                    "resuming second UDP companion did not resume application after both holds cleared");
     }
@@ -1153,7 +1184,8 @@ int main(void)
     close_in_source_pause = false;
     close_in_relay_pause  = true;
     run(false, true);
-    udpCombinedCompanionPressure();
+    udpCombinedCompanionPressure(false);
+    udpCombinedCompanionPressure(true);
     udpControlGreetingFinishReentry();
 #endif
     return 0;

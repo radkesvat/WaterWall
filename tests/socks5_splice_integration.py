@@ -48,7 +48,9 @@ def udp_roundtrip(backend, is_client, control, authenticated=False, bandwidth=Fa
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
                 relay.bind((HOST, PEER_PORT + 1))
                 relay.settimeout(15)
-                application.sendto(payloads[0], (HOST, LISTEN_PORT))
+                # Queue a cold burst, including an empty datagram, before replying to the greeting.
+                for payload in payloads:
+                    application.sendto(payload, (HOST, LISTEN_PORT))
                 with backend.accept()[0] as proxy:
                     proxy.settimeout(15)
                     require(exact(proxy, 3) == b"\x05\x01\x00", "invalid UDP greeting")
@@ -57,8 +59,8 @@ def udp_roundtrip(backend, is_client, control, authenticated=False, bandwidth=Fa
                     proxy.sendall(b"\x05\x00\x00\x01" + socket.inet_aton(HOST) +
                                   (PEER_PORT + 1).to_bytes(2, "big"))
                     prefix = envelope + b"\x00\x50"
-                    for i, payload in enumerate(payloads):
-                        if i:
+                    for payload in payloads + (b"ready",):
+                        if payload == b"ready":
                             application.sendto(payload, (HOST, LISTEN_PORT))
                         wire, source = relay.recvfrom(65535)
                         assert wire == prefix + payload, "UDP client envelope or body changed"

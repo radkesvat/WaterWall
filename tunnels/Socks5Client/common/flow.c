@@ -24,10 +24,23 @@ bool socks5clientMaybeSendGreeting(tunnel_t *t, line_t *l)
     return socks5clientSendGreeting(t, l, ls);
 }
 
+static bool backlogNeedsPause(const socks5client_tstate_t *ts, const socks5client_lstate_t *ls)
+{
+    const size_t count = bufferqueueGetEntryCount(&ls->pending_up);
+    if (ls->kind != kSocks5ClientLineKindUdpApplication || ls->phase == kSocks5ClientPhaseEstablished)
+        return ls->draining_up || count != 0;
+
+    /* A paused UDP listener drops subsequent datagrams. Admit a small startup
+     * burst, but limit retained storage even for tiny or empty datagrams. */
+    return count != 0 &&
+           (count >= ts->udp_startup_datagrams || bufferqueueGetLength(&ls->pending_up) >= ts->udp_startup_bytes ||
+            bufferqueueGetCharge(&ls->pending_up) >= kSocks5ClientUdpStartupCharge);
+}
+
 static bool updateSourcePressure(tunnel_t *t, line_t *l, bool repeat)
 {
     socks5client_lstate_t *ls     = lineGetState(l, t);
-    const bool             local  = ls->draining_up || bufferqueueGetEntryCount(&ls->pending_up) != 0;
+    const bool             local  = backlogNeedsPause(tunnelGetState(t), ls);
     const bool             paused = ls->next_paused || local;
     if (ls->source_pause_sent == paused && (! repeat || local))
         return true;

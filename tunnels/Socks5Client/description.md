@@ -77,11 +77,11 @@ the selected strategy.
 
 - `settings.port`
   The target port that should appear in the SOCKS5 request.
-  It may be a number or `"dest_context->port"`.
+  Use an integer from `1` to `65535`, `"dest_context->port"`, or `"line->dest_ctx->port"`.
 
 ### Optional JSON Fields
 
-- `settings.protocol`
+- `settings.protocol` or `settings.proto`
   Selects the SOCKS command and the protocol placed in `lineGetDestinationAddressContext(line)`.
 
   Supported values:
@@ -103,13 +103,25 @@ the selected strategy.
   Default: `"tcp"`
 
 - `settings.user` and `settings.pass`
-  Optional SOCKS5 username/password authentication. If one is present, the other must also be present.
+  Omit both credentials or provide both, each 1 to 255 bytes.
+
+- `settings.udp-startup-datagrams` (default `64`)
+  Pause the source when this many datagrams are queued during UDP negotiation.
+  Integer from `1` to `1024`. Empty datagrams count.
+
+- `settings.udp-startup-bytes` (default `65536`)
+  Pause the source when queued UDP payload reaches this many bytes, before
+  adding SOCKS headers. Integer from `1` to `1048576`.
 
 - `settings.verbose`
-  Enables extra tunnel logging.
+  Enables extra tunnel logging. Defaults to `false`.
 
 - `settings.dns-behaviour`
   Controls local target lookup, address selection and DNS transport. See DNS behaviour below.
+
+Defaults apply only to omitted fields. The protocol and both credentials must be
+strings, and `verbose` must be a JSON boolean. Invalid types, embedded NULs in
+these strings, and out-of-range values fail node creation.
 
 ### DNS behaviour
 
@@ -270,6 +282,29 @@ The negotiated relay authority survives `Router`/sniffer clearing of observed
 application-protocol metadata. The outbound UDP adapter consumes it exactly once,
 then clears the internal marker so it cannot affect later unrelated routing.
 
+The reserved byte (`RSV`) in a `CONNECT` or `UDP ASSOCIATE` reply must be zero.
+The client ignores the bound address in a successful `CONNECT` reply, so it
+accepts a zero-length bound domain there. A UDP relay needs an address and a
+nonzero port. An empty relay domain is invalid.
+
+After a successful `UDP ASSOCIATE`, the client initializes the relay and forwards
+any outstanding receive `Pause`. If the association is still live and writes are
+allowed, it sends queued datagrams in order without waiting for relay `Est`.
+This lets a `Router` use the first datagram to pick a route.
+
+During negotiation, the client asks the source to pause as soon as the queue
+reaches either startup setting or 1 MiB of queue charge. Queue charge includes
+the storage held by each buffer, so small payloads can reach that threshold
+first. Write pressure from either the control or relay line can pause the source
+sooner. A startup queue pause lasts until the queue drains and both lines allow
+writes. The hard limits per application line remain 2 MiB of payload and 8 MiB
+of queue charge. Exceeding either closes the association.
+
+Larger thresholds can absorb longer bursts while the proxy replies, at the cost
+of more memory per pending association. Set `udp-startup-datagrams` to `1` to
+pause on the first queued datagram. `UdpListener` drops new datagrams for that
+flow while paused. These settings leave TCP and established UDP forwarding unchanged.
+
 ## Implementation details
 
 ### Splice Support
@@ -307,7 +342,7 @@ Source-backed metadata:
 
 Transport `Est` does not mean SOCKS negotiation has succeeded. Application payload can be accepted after Init;
 the real protocol backlog is bounded at 2 MiB logical bytes and 8 MiB queue charge. TCP greeting and ready application/reply output
-do not wait for Resume. The first retained application input pauses its source; the source resumes when the
+do not wait for Resume. The first queued TCP payload pauses its source. The source resumes when the
 older FIFO drains and next-side transport pressure has cleared. Neither hold can release the other.
 TCP receive Pause also reaches the next adapter during negotiation; its issuer must arrange Resume or close.
 For UDP, control and relay write pressure combine; one Resume cannot clear the other's outstanding Pause.

@@ -404,7 +404,7 @@ static void destinationPreparation(void)
                        "Init changed the selected or resolved destination");
             twfRequire(addresscontextIsIp(&ls->target_addr) && ip_addr_cmp(&ls->target_addr.ip_address, &expected_ip) &&
                            ls->target_addr.port == 5353 &&
-                           ls->protocol == (udp ? kSocks5ClientProtocolUdp : kSocks5ClientProtocolTcp),
+                           ls->kind == (udp ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect),
                        "Init did not retain the selected destination for SOCKS requests");
             twfRequire(linePrefersOrdinaryReadUpstream(application) == (udp != 0) &&
                            linePrefersOrdinaryReadDownstream(application) == (udp != 0),
@@ -572,19 +572,26 @@ static void addressSplits(void)
 }
 static void udpWireVectors(void)
 {
-    twfSetCase("client UDP encoder fixed vectors and headroom fallback");
-    setup(false, false);
     const uint8_t vectors[][19] = {{1, 192, 0, 2, 1, 0x12, 0x34},
                                    {4, 0x20, 1, 0x0d, 0xb8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xff, 0xff},
                                    {3, 1, 'x', 0, 1}};
     const size_t  lengths[]     = {7, 19, 5};
     for (unsigned i = 0; i < 3; ++i)
     {
-        address_context_t address  = {0};
-        size_t            consumed = 0;
-        twfRequire(socks5clientParseAddressBytes(vectors[i], lengths[i], &address, &consumed) == 1 &&
-                       consumed == lengths[i],
-                   "wire vector parse");
+        twfSetCase("UDP relay endpoint, address encoding with headroom fallback and source decoding");
+        setup(false, true);
+        negotiate();
+        const uint8_t associate[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+        twfRequire(memoryEqual(upstream, associate, sizeof(associate)), "UDP ASSOCIATE must request 0.0.0.0:0");
+        uint8_t reply[3 + sizeof(vectors[i])] = {5, 0, 0};
+        memoryCopy(reply + 3, vectors[i], lengths[i]);
+        deliver(reply, 4);
+        twfRequire(relay == NULL, "partial relay endpoint started the UDP line");
+        deliver(reply + 4, lengths[i] - 1);
+        twfRequire(lineIsAlive(application) && relay != NULL, "valid UDP relay endpoint rejected");
+        const address_context_t *address = lineGetDestinationAddressContext(relay);
+        twfRequire(addresscontextDestinationIsPinned(address) && address->proto_udp && ! address->proto_tcp,
+                   "relay endpoint did not retain the negotiated transport");
         for (unsigned fallback = 0; fallback < 2; ++fallback)
         {
             sbuf_t *b = bytes("X", 1);
@@ -594,17 +601,53 @@ static void udpWireVectors(void)
                 sbufSetLength(b, 1);
                 *(uint8_t *) sbufGetMutablePtr(b) = 'X';
             }
-            twfRequire(socks5clientWrapUdpPayload(application, &b, &address), "UDP wrapping failed");
+            twfRequire(socks5WrapUdpPayload(application, &b, address), "UDP wrapping failed");
             const uint8_t *raw = sbufGetRawPtr(b);
             twfRequire(sbufGetLength(b) == lengths[i] + 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 &&
                            memoryEqual(raw + 3, vectors[i], lengths[i]) && raw[3 + lengths[i]] == 'X',
                        "UDP encoder changed wire bytes");
-            lineReuseBuffer(application, b);
+            tunnelDownStreamPayload(client, relay, b);
         }
-        addresscontextReset(&address);
+        twfRequire(down_length == 2 && memoryEqual(downstream, "XX", 2), "UDP source leaked into the body");
+        tunnelUpStreamPayload(client, application, bytes("A", 1));
+        const uint8_t outgoing[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80, 'A'};
+        twfRequire(up_length == sizeof(outgoing) && memoryEqual(upstream, outgoing, sizeof(outgoing)),
+                   "UDP reply source replaced the application destination");
+        teardown();
     }
+}
+
+static void udpInvalidAddresses(void)
+{
+    const uint8_t empty_domain[] = {5, 0, 0, 3, 0, 0, 80};
+    const uint8_t zero_port[]    = {5, 0, 0, 1, 127, 0, 0, 1, 0, 0};
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfSetCase("unusable UDP relay endpoints close the association before relay Init");
+        setup(false, true);
+        negotiate();
+        if (i == 0)
+            deliver(empty_domain, sizeof(empty_domain));
+        else
+            deliver(zero_port, sizeof(zero_port));
+        twfRequire(! lineIsAlive(application) && finishes == 1 && relay == NULL, "invalid UDP relay accepted");
+        teardown();
+    }
+
+    twfSetCase("empty UDP source domain and truncated datagrams drop without ending the association");
+    setup(false, true);
+    negotiate();
+    deliver(command_reply, sizeof(command_reply));
+    const uint8_t bad[]   = {0, 0, 0, 3, 0, 0, 80, 'X'};
+    const uint8_t valid[] = {0, 0, 0, 3, 1, 'x', 0, 80, 'Y'};
+    tunnelDownStreamPayload(client, relay, bytes(bad, sizeof(bad)));
+    tunnelDownStreamPayload(client, relay, bytes(valid, sizeof(valid) - 2));
+    twfRequire(lineIsAlive(application) && down_length == 0, "invalid UDP source reached application or closed relay");
+    tunnelDownStreamPayload(client, relay, bytes(valid, sizeof(valid)));
+    twfRequire(down_length == 1 && downstream[0] == 'Y', "malformed UDP input blocked next valid datagram");
     teardown();
 }
+
 static void rejection(void)
 {
     for (unsigned scenario = 0; scenario < 4; ++scenario)
@@ -633,6 +676,22 @@ static void rejection(void)
         }
         twfRequire(! lineIsAlive(application) && finishes == 1 && up_length == 0,
                    "rejected proxy released application bytes");
+        teardown();
+    }
+
+    for (unsigned udp = 0; udp < 2; ++udp)
+    {
+        twfSetCase("nonzero reserved command byte rejects CONNECT and UDP ASSOCIATE");
+        setup(false, udp != 0);
+        tunnelUpStreamPayload(client, application, bytes("Q", 1));
+        negotiate();
+        uint8_t bad[sizeof(command_reply)];
+        memoryCopy(bad, command_reply, sizeof(bad));
+        bad[2] = 1;
+        deliver(bad, 2);
+        deliver(bad + 2, sizeof(bad) - 2);
+        twfRequire(! lineIsAlive(application) && finishes == 1 && relay == NULL && up_length == 0,
+                   "invalid command reply opened a relay or released pending data");
         teardown();
     }
 }
@@ -800,7 +859,7 @@ static void spliceUdp(void)
         sbuf_t *b           = spliceBytes(payload, length, prefix);
         if (no_headroom)
             twfRequire(sbufGetHeadroom(b) == 0, "UDP fixture retained headroom");
-        twfRequire(socks5clientWrapUdpPayload(
+        twfRequire(socks5WrapUdpPayload(
                        application, &b, &((socks5client_lstate_t *) lineGetState(application, client))->target_addr),
                    "UDP splice wrapping failed");
         twfRequire(! sbufIsSplice(b) && sbufGetLength(b) == length + sizeof(encoded) - 2 &&
@@ -835,6 +894,7 @@ int main(int argc, char **argv)
     spliceUdp();
 #endif
     udpWireVectors();
+    udpInvalidAddresses();
     rejection();
     boundaries();
     addressSplits();

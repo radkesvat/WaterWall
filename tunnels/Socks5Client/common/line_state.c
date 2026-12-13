@@ -1,15 +1,12 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 void socks5clientLinestateInitialize(socks5client_lstate_t *ls, tunnel_t *t, line_t *l, socks5client_line_kind_t kind)
 {
     if (kind != kSocks5ClientLineKindDirect)
     {
         linePreferOrdinaryReadBoth(l);
     }
-    *ls = (socks5client_lstate_t) {
-        .tunnel = t, .line = l, .protocol = kSocks5ClientProtocolTcp, .phase = kSocks5ClientPhaseIdle, .kind = kind};
+    *ls = (socks5client_lstate_t) {.tunnel = t, .line = l, .phase = kSocks5ClientPhaseIdle, .kind = kind};
     if (kind == kSocks5ClientLineKindDirect || kind == kSocks5ClientLineKindUdpControl)
         ls->in_stream = bufferstreamCreate(lineGetBufferPool(l), 0);
     else

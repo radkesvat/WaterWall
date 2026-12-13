@@ -2,236 +2,142 @@
 
 #include "loggers/network_logger.h"
 
-static int getCommandReplyLength(buffer_stream_t *stream)
+static bool handleMethodReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, uint8_t version, uint8_t method)
 {
-    size_t available = bufferstreamGetLength(stream);
-    if (available < 4)
+    const socks5client_tstate_t *ts = tunnelGetState(t);
+    if (version != kSocks5Version)
+        LOGE("Socks5Client: invalid method reply version 0x%02x", version);
+    else if (method == kSocks5NoAuthMethod)
+        return socks5clientSendCommand(t, l, ls);
+    else if (method == kSocks5UserPassMethod)
     {
-        return 0;
+        if (ts->username_len != 0 && ts->password_len != 0)
+            return socks5clientSendAuthRequest(t, l, ls);
+        LOGE("Socks5Client: proxy requested username/password authentication but no credentials are configured");
     }
+    else if (method == kSocks5NoAcceptable)
+        LOGE("Socks5Client: proxy rejected all advertised authentication methods");
+    else
+        LOGE("Socks5Client: proxy selected unsupported auth method 0x%02x", method);
 
-    uint8_t header[5] = {0};
-    size_t  peek_len  = min(available, sizeof(header));
-    bufferstreamCopyBytesAt(stream, 0, header, peek_len);
-
-    switch (header[3])
-    {
-    case kSocks5AddrTypeIpv4:
-        return available >= 10 ? 10 : 0;
-
-    case kSocks5AddrTypeIpv6:
-        return available >= 22 ? 22 : 0;
-
-    case kSocks5AddrTypeDomain: {
-        if (available < 5)
-        {
-            return 0;
-        }
-
-        size_t total = (size_t) 7 + (size_t) header[4];
-        return available >= total ? (int) total : 0;
-    }
-
-    default:
-        return -1;
-    }
+    socks5clientCloseLineBidirectional(t, l);
+    return false;
 }
 
-/* Consume metadata only; fragmented replies must not merge the opaque body. */
-static sbuf_t *readHandshakePrefix(line_t *l, socks5client_lstate_t *ls, size_t length)
+static bool parseCommandReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
 {
-    assert(length <= kSocks5ClientMaxHandshakeBytes);
-    sbuf_t *prefix = socks5clientAllocHandshakeBuffer(l, (uint32_t) length);
-    sbufSetLength(prefix, 0);
-    bufferstreamMoveExactBytesTo(&ls->in_stream, prefix, length);
-    return prefix;
+    const size_t available = bufferstreamGetLength(&ls->in_stream);
+    if (available < 4)
+        return true;
+
+    uint8_t header[5];
+    bufferstreamCopyBytesAt(&ls->in_stream, 0, header, min(available, sizeof(header)));
+    if (header[0] != kSocks5Version || header[2] != 0)
+    {
+        LOGE("Socks5Client: invalid command reply version or reserved byte");
+        goto reject;
+    }
+    if (header[1] != 0)
+    {
+        LOGE("Socks5Client: proxy command failed with reply code 0x%02x", header[1]);
+        goto reject;
+    }
+
+    size_t reply_len;
+    switch (header[3])
+    {
+    case kSocksAddressIpv4:
+        reply_len = 4 + 4 + 2;
+        break;
+    case kSocksAddressIpv6:
+        reply_len = 4 + 16 + 2;
+        break;
+    case kSocksAddressDomain:
+        if (available < 5)
+            return true;
+        reply_len = 5 + header[4] + 2;
+        break;
+    default:
+        LOGE("Socks5Client: unsupported command reply address type 0x%02x", header[3]);
+        goto reject;
+    }
+    if (available < reply_len)
+        return true;
+
+    sbuf_t *reply = socks5ReadPrefix(l, &ls->in_stream, reply_len);
+    if (ls->kind == kSocks5ClientLineKindDirect)
+    {
+        // CONNECT ignores the bound address, including an empty bound domain.
+        lineReuseBuffer(l, reply);
+        ls->phase = kSocks5ClientPhaseEstablished;
+        return true;
+    }
+
+    assert(ls->kind == kSocks5ClientLineKindUdpControl);
+    socks_address_t              relay;
+    const socks_address_result_t parsed = socksAddressDecode(sbufGetRawPtr(reply) + 3, reply_len - 3, &relay);
+    lineReuseBuffer(l, reply);
+    if (parsed != kSocksAddressComplete || relay.port == 0)
+    {
+        LOGE("Socks5Client: invalid UDP relay endpoint");
+        goto reject;
+    }
+
+    // Ignore control tails even if relay startup reenters the control parser.
+    ls->phase = kSocks5ClientPhaseEstablished;
+    return socks5clientStartUdpRelayLine(t, l, ls, &relay);
+
+reject:
+    socks5clientCloseLineBidirectional(t, l);
+    return false;
 }
 
 static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
 {
-    socks5client_tstate_t *ts = tunnelGetState(t);
-
-    while (true)
+    while (ls->phase == kSocks5ClientPhaseWaitMethod || ls->phase == kSocks5ClientPhaseWaitAuth)
     {
-        if (ls->phase == kSocks5ClientPhaseEstablished)
-        {
+        if (bufferstreamGetLength(&ls->in_stream) < 2)
             return true;
-        }
+
+        sbuf_t       *reply   = socks5ReadPrefix(l, &ls->in_stream, 2);
+        const uint8_t version = sbufGetRawPtr(reply)[0];
+        const uint8_t result  = sbufGetRawPtr(reply)[1];
+        lineReuseBuffer(l, reply);
 
         if (ls->phase == kSocks5ClientPhaseWaitMethod)
         {
-            if (bufferstreamGetLength(&ls->in_stream) < 2)
-            {
-                return true;
-            }
-
-            uint8_t reply[2];
-            bufferstreamCopyBytesAt(&ls->in_stream, 0, reply, sizeof(reply));
-            lineReuseBuffer(l, readHandshakePrefix(l, ls, sizeof(reply)));
-
-            if (reply[0] != kSocks5Version)
-            {
-                LOGE("Socks5Client: invalid method reply version 0x%02x", reply[0]);
-                socks5clientCloseLineBidirectional(t, l);
+            if (! handleMethodReply(t, l, ls, version, result))
                 return false;
-            }
-
-            if (reply[1] == kSocks5NoAcceptable)
-            {
-                LOGE("Socks5Client: proxy rejected all advertised authentication methods");
-                socks5clientCloseLineBidirectional(t, l);
-                return false;
-            }
-
-            if (reply[1] == kSocks5NoAuthMethod)
-            {
-                if (! socks5clientSendConnectRequest(t, l, ls))
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            if (reply[1] == kSocks5UserPassMethod)
-            {
-                if (ts->username_len == 0 || ts->password_len == 0)
-                {
-                    LOGE("Socks5Client: proxy requested username/password authentication but no credentials are "
-                         "configured");
-                    socks5clientCloseLineBidirectional(t, l);
-                    return false;
-                }
-
-                if (! socks5clientSendAuthRequest(t, l, ls))
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            LOGE("Socks5Client: proxy selected unsupported auth method 0x%02x", reply[1]);
+            continue;
+        }
+        if (version != kSocks5AuthVersion || result != 0)
+        {
+            LOGE("Socks5Client: proxy authentication failed");
             socks5clientCloseLineBidirectional(t, l);
             return false;
         }
-
-        if (ls->phase == kSocks5ClientPhaseWaitAuth)
-        {
-            if (bufferstreamGetLength(&ls->in_stream) < 2)
-            {
-                return true;
-            }
-
-            uint8_t reply[2];
-            bufferstreamCopyBytesAt(&ls->in_stream, 0, reply, sizeof(reply));
-            lineReuseBuffer(l, readHandshakePrefix(l, ls, sizeof(reply)));
-
-            if (reply[0] != kSocks5AuthVersion || reply[1] != 0x00)
-            {
-                LOGE("Socks5Client: proxy authentication failed");
-                socks5clientCloseLineBidirectional(t, l);
-                return false;
-            }
-
-            if (! socks5clientSendConnectRequest(t, l, ls))
-            {
-                return false;
-            }
-            continue;
-        }
-
-        if (ls->phase == kSocks5ClientPhaseWaitCommand)
-        {
-            int reply_len = getCommandReplyLength(&ls->in_stream);
-            if (reply_len == 0)
-            {
-                return true;
-            }
-
-            if (reply_len < 0)
-            {
-                LOGE("Socks5Client: proxy sent an invalid command reply");
-                socks5clientCloseLineBidirectional(t, l);
-                return false;
-            }
-
-            sbuf_t        *reply_buf = readHandshakePrefix(l, ls, (size_t) reply_len);
-            const uint8_t *reply     = sbufGetRawPtr(reply_buf);
-
-            if (reply[0] != kSocks5Version)
-            {
-                LOGE("Socks5Client: invalid command reply version 0x%02x", reply[0]);
-                lineReuseBuffer(l, reply_buf);
-                socks5clientCloseLineBidirectional(t, l);
-                return false;
-            }
-
-            if (reply[1] != 0x00)
-            {
-                LOGE("Socks5Client: proxy command failed with reply code 0x%02x", reply[1]);
-                lineReuseBuffer(l, reply_buf);
-                socks5clientCloseLineBidirectional(t, l);
-                return false;
-            }
-
-            if (ls->protocol == kSocks5ClientProtocolUdp)
-            {
-                address_context_t relay_addr = {0};
-                size_t            consumed   = 0;
-                int parsed = socks5clientParseAddressBytes(reply + 3, (size_t) reply_len - 3, &relay_addr, &consumed);
-                /* getCommandReplyLength already validated the tag and complete extent. */
-                assert(parsed == 1 && consumed == (size_t) reply_len - 3);
-                discard parsed;
-                lineReuseBuffer(l, reply_buf);
-
-                addresscontextSetOnlyProtocol(&relay_addr, IP_PROTO_UDP);
-                ls->phase = kSocks5ClientPhaseEstablished;
-
-                bool control_alive = true;
-                if (! socks5clientStartUdpRelayLine(t, l, ls, &relay_addr, &control_alive))
-                {
-                    addresscontextReset(&relay_addr);
-                    if (! control_alive)
-                    {
-                        return false;
-                    }
-                    socks5clientCloseLineBidirectional(t, l);
-                    return false;
-                }
-
-                line_t *application_l = ls->application_line;
-                addresscontextReset(&relay_addr);
-                socks5client_lstate_t *application_ls = lineGetState(application_l, t);
-                application_ls->udp_control_ready     = true;
-
-                if (ts->verbose)
-                {
-                    LOGD("Socks5Client: SOCKS5 UDP association completed");
-                }
-
-                return socks5clientTryEstablishUdpApplication(t, application_l, application_ls);
-            }
-
-            lineReuseBuffer(l, reply_buf);
-            ls->phase = kSocks5ClientPhaseEstablished;
-            return true;
-        }
-
-        return true;
+        if (! socks5clientSendCommand(t, l, ls))
+            return false;
     }
+
+    if (ls->phase == kSocks5ClientPhaseWaitCommand)
+        return parseCommandReply(t, l, ls);
+    return true;
 }
 
 bool socks5clientQueueReplyInput(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    socks5client_lstate_t *ls      = lineGetState(l, t);
-    const size_t           length  = sbufGetLength(buf);
-    const size_t           active  = bufferstreamGetLength(&ls->in_stream);
-    const size_t           charge  = bufferstreamGetCharge(&ls->in_stream);
-    if (length > kSocks5ClientMaxPendingDownBytes || active > kSocks5ClientMaxPendingDownBytes - length ||
-        bufferqueueGetLength(&ls->pending_down) > kSocks5ClientMaxPendingDownBytes - length - active ||
-        charge > kSocks5ClientMaxPendingCharge ||
-        bufferqueueGetCharge(&ls->pending_down) > kSocks5ClientMaxPendingCharge - charge ||
-        sbufGetQueueCharge(buf) > kSocks5ClientMaxPendingCharge - charge - bufferqueueGetCharge(&ls->pending_down) ||
-        ! bufferqueueTryPushBack(&ls->pending_down, &buf))
+    socks5client_lstate_t *ls          = lineGetState(l, t);
+    buffer_queue_t        *queue       = &ls->pending_down;
+    const bool             bytes_full  = socks5ExceedsPendingLimit(kSocks5ClientMaxPendingDownBytes,
+                                                      bufferstreamGetLength(&ls->in_stream),
+                                                      bufferqueueGetLength(queue),
+                                                      sbufGetLength(buf));
+    const bool             charge_full = socks5ExceedsPendingLimit(kSocks5ClientMaxPendingCharge,
+                                                       bufferstreamGetCharge(&ls->in_stream),
+                                                       bufferqueueGetCharge(queue),
+                                                       sbufGetQueueCharge(buf));
+    if (bytes_full || charge_full || ! bufferqueueTryPushBack(queue, &buf))
     {
         lineReuseBuffer(l, buf);
         socks5clientCloseLineBidirectional(t, l);
