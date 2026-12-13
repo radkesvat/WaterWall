@@ -2,51 +2,7 @@
 
 #include "../../Internals/AuthenticationCommon/stream.h"
 #include "loggers/network_logger.h"
-
-static void authenticationclientWriteNetworkUI32(uint8_t *dest, uint32_t value);
-
-static uint32_t authenticationclientReadNetworkUI32(const uint8_t *src);
-
-static uint64_t authenticationclientReadNetworkUI64(const uint8_t *src);
-
-static const char *authenticationclientRequestTypeName(uint8_t request_type);
-
-static const char *authenticationclientResponseTypeName(uint8_t response_type);
-
-static void authenticationclientCorrelationIdWrite(uint8_t  dest[kAuthenticationClientCorrelationIdSize],
-                                                   uint32_t value);
-
-static uint32_t authenticationclientCorrelationIdRead(const uint8_t src[kAuthenticationClientCorrelationIdSize]);
-
-static sbuf_t *authenticationclientCreateRequestMessage(line_t *l, uint8_t request_type, uint32_t correlation_id,
-                                                        const uint8_t *request_data, uint32_t request_data_len,
-                                                        const uint8_t token[kAuthenticationClientSessionTokenSize]);
-
-static bool authenticationclientSendJsonRequest(tunnel_t *t, uint8_t request_type, cJSON *json);
-
-static bool authenticationclientReadMessageHeader(authenticationclient_lstate_t *ls, uint32_t *message_body_len);
-
-static bool authenticationclientValidateResponsePayload(sbuf_t *payload);
-
-static void authenticationclientWriteNetworkUI32(uint8_t *dest, uint32_t value)
-{
-    uint32_t network_value = htonl(value);
-    sbufByteCopy(dest, &network_value, sizeof(network_value));
-}
-
-static uint32_t authenticationclientReadNetworkUI32(const uint8_t *src)
-{
-    uint32_t network_value = 0;
-    sbufByteCopy(&network_value, src, sizeof(network_value));
-    return ntohl(network_value);
-}
-
-static uint64_t authenticationclientReadNetworkUI64(const uint8_t *src)
-{
-    return ((uint64_t) src[0] << 56U) | ((uint64_t) src[1] << 48U) | ((uint64_t) src[2] << 40U) |
-           ((uint64_t) src[3] << 32U) | ((uint64_t) src[4] << 24U) | ((uint64_t) src[5] << 16U) |
-           ((uint64_t) src[6] << 8U) | (uint64_t) src[7];
-}
+#include "wendian.h"
 
 static const char *authenticationclientRequestTypeName(uint8_t request_type)
 {
@@ -83,37 +39,6 @@ static const char *authenticationclientRequestTypeName(uint8_t request_type)
     }
 }
 
-static const char *authenticationclientResponseTypeName(uint8_t response_type)
-{
-    switch (response_type)
-    {
-    case kAuthenticationClientResponseTypeOk:
-        return "Ok";
-    case kAuthenticationClientResponseTypeError:
-        return "Error";
-    case kAuthenticationClientResponseTypePong:
-        return "Pong";
-    case kAuthenticationClientResponseTypeUser:
-        return "User";
-    case kAuthenticationClientResponseTypeUsers:
-        return "Users";
-    case kAuthenticationClientResponseTypeSession:
-        return "Session";
-    default:
-        return "Unknown";
-    }
-}
-
-static void authenticationclientCorrelationIdWrite(uint8_t dest[kAuthenticationClientCorrelationIdSize], uint32_t value)
-{
-    authenticationclientWriteNetworkUI32(dest, value);
-}
-
-static uint32_t authenticationclientCorrelationIdRead(const uint8_t src[kAuthenticationClientCorrelationIdSize])
-{
-    return authenticationclientReadNetworkUI32(src);
-}
-
 static sbuf_t *authenticationclientCreateRequestMessage(line_t *l, uint8_t request_type, uint32_t correlation_id,
                                                         const uint8_t *request_data, uint32_t request_data_len,
                                                         const uint8_t token[kAuthenticationClientSessionTokenSize])
@@ -140,13 +65,13 @@ static sbuf_t *authenticationclientCreateRequestMessage(line_t *l, uint8_t reque
     sbufSetLength(message, message_len);
 
     uint8_t *ptr = sbufGetMutablePtr(message);
-    authenticationclientWriteNetworkUI32(ptr, message_len - kAuthenticationClientMessageHeaderSize);
+    PUT_BE32(ptr, message_len - kAuthenticationClientMessageHeaderSize);
     memoryCopy(ptr + kAuthenticationClientMessageHeaderSize, token, kAuthenticationClientSessionTokenSize);
 
     uint8_t *frame = ptr + kAuthenticationClientRequestEnvelopeHeaderSize;
     frame[0]       = request_type;
-    authenticationclientCorrelationIdWrite(frame + 1, correlation_id);
-    authenticationclientWriteNetworkUI32(frame + 1 + kAuthenticationClientCorrelationIdSize, request_data_len);
+    PUT_BE32(frame + 1, correlation_id);
+    PUT_BE32(frame + 1 + kAuthenticationClientCorrelationIdSize, request_data_len);
     if (request_data_len > 0)
     {
         memoryCopy(frame + kAuthenticationClientRequestHeaderSize, request_data, request_data_len);
@@ -301,7 +226,7 @@ static bool authenticationclientReadMessageHeader(authenticationclient_lstate_t 
     }
 
     bufferstreamCopyBytesAt(&ls->read_stream, 0, header, sizeof(header));
-    *message_body_len = authenticationclientReadNetworkUI32(header);
+    *message_body_len = GET_BE32(header);
     return true;
 }
 
@@ -322,9 +247,8 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
             return false;
         }
 
-        const uint8_t *frame = ptr + offset;
-        const uint32_t response_data_len =
-            authenticationclientReadNetworkUI32(frame + 1 + kAuthenticationClientCorrelationIdSize);
+        const uint8_t *frame             = ptr + offset;
+        const uint32_t response_data_len = GET_BE32(frame + 1 + kAuthenticationClientCorrelationIdSize);
         if (UNLIKELY(response_data_len > kAuthenticationClientMaxResponsePayload))
         {
             LOGW("AuthenticationClient: rejecting response: frame data exceeds protocol limit "
@@ -401,8 +325,8 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
         sbufShiftRight(payload, kAuthenticationClientMessageHeaderSize);
 
         const uint8_t *revision_ptr    = sbufGetRawPtr(payload);
-        const uint64_t config_revision = authenticationclientReadNetworkUI64(revision_ptr);
-        const uint64_t stats_revision  = authenticationclientReadNetworkUI64(revision_ptr + sizeof(uint64_t));
+        const uint64_t config_revision = GET_BE64(revision_ptr);
+        const uint64_t stats_revision  = GET_BE64(revision_ptr + sizeof(uint64_t));
         sbufShiftRight(payload, kAuthenticationClientRevisionHeaderSize);
 
         if (UNLIKELY(! authenticationclientValidateResponsePayload(payload)))
@@ -428,12 +352,11 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
         uint32_t       offset    = 0;
         while (remaining > 0)
         {
-            const uint8_t *frame          = ptr + offset;
-            const uint8_t  response_type  = frame[0];
-            const uint32_t correlation_id = authenticationclientCorrelationIdRead(frame + 1);
-            const uint32_t response_data_len =
-                authenticationclientReadNetworkUI32(frame + 1 + kAuthenticationClientCorrelationIdSize);
-            const uint8_t *response_data = frame + kAuthenticationClientResponseHeaderSize;
+            const uint8_t *frame             = ptr + offset;
+            const uint8_t  response_type     = frame[0];
+            const uint32_t correlation_id    = GET_BE32(frame + 1);
+            const uint32_t response_data_len = GET_BE32(frame + 1 + kAuthenticationClientCorrelationIdSize);
+            const uint8_t *response_data     = frame + kAuthenticationClientResponseHeaderSize;
 
             authenticationclientHandleResponseFrame(t,
                                                     l,

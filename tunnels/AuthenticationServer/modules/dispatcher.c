@@ -17,6 +17,7 @@
 #include "modules/update_user/update_user.h"
 
 #include "modules/dispatcher.h"
+#include "wendian.h"
 
 static const authenticationserver_module_t kAuthenticationServerModules[] = {
     {
@@ -119,13 +120,6 @@ const authenticationserver_module_t *authenticationserverFindModule(uint8_t requ
     return NULL;
 }
 
-static uint32_t authenticationserverDispatcherCorrelationIdRead(
-    const uint8_t correlation_id[kAuthenticationServerCorrelationIdSize])
-{
-    return ((uint32_t) correlation_id[0] << 24U) | ((uint32_t) correlation_id[1] << 16U) |
-           ((uint32_t) correlation_id[2] << 8U) | (uint32_t) correlation_id[3];
-}
-
 sbuf_t *authenticationserverDispatchModule(const authenticationserver_module_t *module,
                                            const uint8_t correlation_id[kAuthenticationServerCorrelationIdSize],
                                            tunnel_t *t, line_t *l, authenticationserver_session_t *session,
@@ -178,7 +172,7 @@ sbuf_t *authenticationserverDispatchModule(const authenticationserver_module_t *
         {
             LOGD("AuthenticationServer: dispatching %s request correlation-id=%u payload=%u session=%s",
                  module->name,
-                 (unsigned int) authenticationserverDispatcherCorrelationIdRead(correlation_id),
+                 (unsigned int) GET_BE32(correlation_id),
                  (unsigned int) request_data_len,
                  session != NULL && session->client_name != NULL ? session->client_name : "none");
         }

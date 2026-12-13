@@ -5,31 +5,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-
-static void authenticationserverWriteNetworkUI32(uint8_t *dest, uint32_t value)
-{
-    uint32_t network_value = htonl(value);
-    sbufByteCopy(dest, &network_value, sizeof(network_value));
-}
-
-static uint32_t authenticationserverReadNetworkUI32(const uint8_t *src)
-{
-    uint32_t network_value = 0;
-    sbufByteCopy(&network_value, src, sizeof(network_value));
-    return ntohl(network_value);
-}
-
-static void authenticationserverWriteNetworkUI64(uint8_t *dest, uint64_t value)
-{
-    dest[0] = (uint8_t) (value >> 56U);
-    dest[1] = (uint8_t) (value >> 48U);
-    dest[2] = (uint8_t) (value >> 40U);
-    dest[3] = (uint8_t) (value >> 32U);
-    dest[4] = (uint8_t) (value >> 24U);
-    dest[5] = (uint8_t) (value >> 16U);
-    dest[6] = (uint8_t) (value >> 8U);
-    dest[7] = (uint8_t) value;
-}
+#include "wendian.h"
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
                                                 const uint8_t  correlation_id[kAuthenticationServerCorrelationIdSize],
@@ -53,7 +29,7 @@ sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type
     uint8_t *ptr = sbufGetMutablePtr(frame);
     ptr[0]       = response_type;
     memoryCopy(ptr + 1, correlation_id, kAuthenticationServerCorrelationIdSize);
-    authenticationserverWriteNetworkUI32(ptr + 1 + kAuthenticationServerCorrelationIdSize, response_data_len);
+    PUT_BE32(ptr + 1 + kAuthenticationServerCorrelationIdSize, response_data_len);
 
     if (response_data_len > 0)
     {
@@ -237,7 +213,7 @@ static bool authenticationserverReadMessageHeader(authenticationserver_lstate_t 
     }
 
     bufferstreamCopyBytesAt(&ls->read_stream, 0, header, sizeof(header));
-    *message_body_len = authenticationserverReadNetworkUI32(header);
+    *message_body_len = GET_BE32(header);
     return true;
 }
 
@@ -292,7 +268,7 @@ bool authenticationserverInputAllowance(tunnel_t *t, buffer_stream_t *stream, co
             const size_t input_offset = offset + from_stream - buffered;
             memoryCopy(header + from_stream, sbufGetRawPtr(input) + input_offset, sizeof(header) - from_stream);
         }
-        const uint32_t body = authenticationserverReadNetworkUI32(header);
+        const uint32_t body = GET_BE32(header);
         if (body < kAuthenticationServerSessionTokenSize ||
             body > kAuthenticationServerSessionTokenSize + kAuthenticationServerMaxMessagePayload)
             return false;
@@ -365,10 +341,9 @@ static void authenticationserverFinalizeResponseMessage(sbuf_t *message, uint64_
 
     assert(message_len >= kAuthenticationServerResponseEnvelopeHeaderSize);
 
-    authenticationserverWriteNetworkUI32(ptr, message_len - kAuthenticationServerMessageHeaderSize);
-    authenticationserverWriteNetworkUI64(ptr + kAuthenticationServerMessageHeaderSize, config_revision);
-    authenticationserverWriteNetworkUI64(ptr + kAuthenticationServerMessageHeaderSize + sizeof(uint64_t),
-                                         stats_revision);
+    PUT_BE32(ptr, message_len - kAuthenticationServerMessageHeaderSize);
+    PUT_BE64(ptr + kAuthenticationServerMessageHeaderSize, config_revision);
+    PUT_BE64(ptr + kAuthenticationServerMessageHeaderSize + sizeof(uint64_t), stats_revision);
 }
 
 typedef struct authenticationserver_frame_s
@@ -391,7 +366,7 @@ static bool authenticationserverValidateRequestPayload(
     {
         if (*count == kAuthenticationServerMaxFramesPerEnvelope || remaining < kAuthenticationServerRequestHeaderSize)
             return false;
-        const uint32_t length = authenticationserverReadNetworkUI32(ptr + 1 + kAuthenticationServerCorrelationIdSize);
+        const uint32_t length = GET_BE32(ptr + 1 + kAuthenticationServerCorrelationIdSize);
         if (length > kAuthenticationServerMaxRequestData || length > remaining - kAuthenticationServerRequestHeaderSize)
             return false;
         const authenticationserver_module_t *module = authenticationserverFindModule(ptr[0]);
