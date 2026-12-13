@@ -69,6 +69,7 @@ typedef struct line_s
     uint8_t           peer_write_shutdown : 1;
     uint8_t           has_mark : 1;
     uint8_t           is_packet_line : 1;
+    uint8_t           wants_datagram_peer : 1; // The owner reserves reply headroom for the sender.
     routing_context_t routing_context;
 
     generic_pool_t **pools;

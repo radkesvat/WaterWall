@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "net/datagram_peer.h"
 
 struct udpconnector_retired_line_s
 {
@@ -617,6 +618,12 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
         }
     }
 
+    if (l->wants_datagram_peer && ts->balance_mode == kUdpConnectorBalanceModePacket && ! ls->route_destination_pinned)
+    {
+        /* One line can receive replies from several different bindings. */
+        buf = sbufEnsureHeadroom(pool, buf, sizeof(datagram_peer_t));
+        datagramPeerStore(buf, &src_addr);
+    }
     tunnelPrevDownStreamPayload(t, l, buf);
     lineUnref(l);
 }

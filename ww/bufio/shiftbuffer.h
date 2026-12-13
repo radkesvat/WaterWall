@@ -56,7 +56,9 @@ enum
     /* A complete shared inventory entry, retained while healthy. */
     kSbufFlagSplicePooled = 1U << 1,
     /* An ordinary packet has an outstanding request for full checksum repair. */
-    kSbufFlagRecalculateChecksum = 1U << 2
+    kSbufFlagRecalculateChecksum = 1U << 2,
+    /* A received datagram carries its peer in owner-reserved padding (net/datagram_peer.h). */
+    kSbufFlagDatagramPeer = 1U << 3
 };
 
 struct sbuf_s

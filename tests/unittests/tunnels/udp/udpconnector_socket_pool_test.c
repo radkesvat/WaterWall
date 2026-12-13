@@ -19,6 +19,7 @@
 
 #include "UdpConnector/interface.h"
 #include "UdpConnector/structure.h"
+#include "net/datagram_peer.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
@@ -131,6 +132,7 @@ typedef struct test_fixture_s
     line_t          *last_payload_line;
     char             last_payload_data[256];
     uint32_t         last_payload_len;
+    address_context_t last_sender;
     line_t          *reentrant_close_line;
     hash_t           expiring_key;
     bool             close_reentrant_on_finish;
@@ -268,6 +270,8 @@ static void prevDownStreamEst(tunnel_t *t, line_t *l)
 static void prevDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     test_fixture_t *fixture = *(test_fixture_t **) tunnelGetState(t);
+    twfRequire(datagramPeerTake(buf, &fixture->last_sender) == l->wants_datagram_peer,
+               "unexpected UDP sender metadata presence");
     ++fixture->payload_calls;
     fixture->last_payload_line = l;
     uint32_t len               = sbufGetLength(buf);
@@ -1619,6 +1623,7 @@ static void testCase25_DualFamilyPacketModeLineReplies(void)
     line_t                *l  = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     udpconnector_lstate_t *ls = lineGetState(l, fixture.connector);
 
+    l->wants_datagram_peer = true;
     wio_t     *io_v4   = ls->bindings_head->socket->io;
     sockaddr_u addr_v6 = {0};
     sockaddrSetIpAddressPort(&addr_v6, "::1", 20002);
@@ -1632,12 +1637,16 @@ static void testCase25_DualFamilyPacketModeLineReplies(void)
     wioSetPeerAddr(io_v4, &src_v4.sa, sockaddrLen(&src_v4));
     udpconnectorOnSocketRecvFrom(io_v4, makeDatagram(&fixture, "v4_reply"));
     twfRequireEqualU32(fixture.payload_calls, 1, "v4 reply delivered");
+    twfRequire(addresscontextIsIpv4(&fixture.last_sender) && fixture.last_sender.port == 20001,
+               "IPv4 response lost its peer");
 
     sockaddr_u src_v6 = {0};
     sockaddrSetIpAddressPort(&src_v6, "::1", 20002);
     wioSetPeerAddr(io_v6, &src_v6.sa, sockaddrLen(&src_v6));
     udpconnectorOnSocketRecvFrom(io_v6, makeDatagram(&fixture, "v6_reply"));
     twfRequireEqualU32(fixture.payload_calls, 2, "v6 reply delivered");
+    twfRequire(addresscontextIsIpv6(&fixture.last_sender) && fixture.last_sender.port == 20002,
+               "IPv6 response lost its peer");
 
     udpconnectorTunnelUpStreamFinish(fixture.connector, l);
     lineDestroy(l);
