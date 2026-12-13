@@ -7,6 +7,12 @@ enum
     kQuicPumpWork = 256
 };
 
+typedef enum quic_side
+{
+    kQuicApplication,
+    kQuicCarrier
+} quic_side_t;
+
 /* Registry ownership keeps a context alive while attached. An entered driver
  * defers its free across nested callbacks. Line references protect only exact
  * outward calls; detached application lines are never retained or accessed. */
@@ -28,9 +34,9 @@ struct quic_context
     buffer_queue_t              input;
     sbuf_t                     *active_application;
     buffer_budget_reservation_t application_reservation;
-    uint64_t                    input_generation;
-    uint64_t                    final_deadline_us;
-    bool                        final_flush : 1;
+    uint64_t                    work_generation;
+    uint64_t                    drain_deadline_us;
+    bool                        draining : 1;
     bool                        fin_sent : 1;
     bool                        attached : 1;
     bool                        driving : 1;
@@ -47,14 +53,13 @@ static inline size_t quicApplicationEntries(quic_context_t *context)
 quic_context_t *quicGetContext(tunnel_t *t, line_t *l);
 bool            quicEnter(quic_context_t *context);
 void            quicLeave(quic_context_t *context);
-bool            quicSurvived(const quic_context_t *context);
 void            quicFail(quic_context_t *context, const char *reason);
 void            quicRetire(quic_context_t *context);
 void            quicPeerFinish(quic_context_t *context);
 void            quicReleaseActiveApplication(quic_context_t *context);
-bool            quicFeedInput(quic_context_t *context);
-void            quicPressure(quic_context_t *context);
+bool            quicFeedCarrierDatagram(quic_context_t *context);
+void            quicForwardApplicationFlow(quic_context_t *context, bool paused);
+void            quicUpdateApplicationPressure(quic_context_t *context);
 void            quicPump(quic_context_t *context);
-void            quicReconcileFinal(quic_context_t *context);
 void            quicCancelWakeups(quic_context_t *context);
-void            quicArm(quic_context_t *context, bool more_work);
+void            quicScheduleWakeups(quic_context_t *context, bool more_work);

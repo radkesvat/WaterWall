@@ -2,7 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void quicPressure(quic_context_t *context)
+void quicForwardApplicationFlow(quic_context_t *context, bool paused)
+{
+    const quic_tstate_t *state  = tunnelGetState(context->tunnel);
+    LineTaskFnNoBuf      signal = paused ? state->output->application_pause : state->output->application_resume;
+    discard              lineCallWithRef(context->application_line, signal, context->tunnel);
+}
+
+void quicUpdateApplicationPressure(quic_context_t *context)
 {
     if (context->application_line == NULL)
     {
@@ -33,20 +40,7 @@ void quicPressure(quic_context_t *context)
         /* The carrier's Pause already holds the application, and its Resume releases it. */
         return;
     }
-    if (pause)
-    {
-        line_t *line = context->application_line;
-        lineRef(line);
-        state->output->application_pause(context->tunnel, line);
-        lineUnref(line);
-    }
-    else
-    {
-        line_t *line = context->application_line;
-        lineRef(line);
-        state->output->application_resume(context->tunnel, line);
-        lineUnref(line);
-    }
+    quicForwardApplicationFlow(context, pause);
 }
 
 static bool quicDeliverEvent(quic_context_t *context)
@@ -138,16 +132,8 @@ static bool quicDeliverEvent(quic_context_t *context)
     }
     memoryCopy(sbufGetMutablePtr(buffer), staged, length);
     sbufSetLength(buffer, length);
-    lineRef(line);
-    if (wire)
-    {
-        state->output->wire_payload(context->tunnel, line, buffer);
-    }
-    else
-    {
-        state->output->application_payload(context->tunnel, line, buffer);
-    }
-    lineUnref(line);
+    LineTaskFnWithBuf deliver = wire ? state->output->wire_payload : state->output->application_payload;
+    discard           lineCallWithRefWithBuf(line, deliver, context->tunnel, buffer);
     return true;
 }
 
@@ -211,8 +197,8 @@ static bool quicWriteApplication(quic_context_t *context)
 
 static bool quicDrainExpired(quic_context_t *context)
 {
-    if (context->final_flush && ! ww_quic_engine_closing(context->engine) &&
-        ww_quic_now_us() >= context->final_deadline_us)
+    if (context->draining && ! ww_quic_engine_closing(context->engine) &&
+        ww_quic_now_us() >= context->drain_deadline_us)
     {
         const quic_tstate_t *state = tunnelGetState(context->tunnel);
         char                 reason[192];
@@ -220,12 +206,45 @@ static bool quicDrainExpired(quic_context_t *context)
                  sizeof(reason),
                  "data/FIN delivery unconfirmed at close-drain deadline "
                  "(overdue_ms=%" PRIu64 ", close-drain-timeout-ms=%u)",
-                 (ww_quic_now_us() - context->final_deadline_us) / 1000,
+                 (ww_quic_now_us() - context->drain_deadline_us) / 1000,
                  state->close_drain_timeout_ms);
         quicFail(context, reason);
         return true;
     }
     return false;
+}
+
+static void quicAdvanceClose(quic_context_t *context)
+{
+    ww_quic_event_t pending;
+    if (ww_quic_engine_closing(context->engine))
+    {
+        /* A connection-close packet can follow plaintext staged in the same
+         * engine call. A fairness yield must not retire that reader early. */
+        if (context->application_line != NULL && ! ww_quic_engine_peek(context->engine, &pending))
+            quicPeerFinish(context);
+        /* Protocol closing/draining has its own fixed, bounded deadline. */
+        context->draining = false;
+        return;
+    }
+    if (! context->draining)
+        return;
+    if (quicDrainExpired(context))
+        return;
+    if (! context->fin_sent && context->active_application == NULL &&
+        bufferqueueGetEntryCount(&context->application) == 0 && ww_quic_engine_ready(context->engine))
+    {
+        context->fin_sent = ww_quic_engine_finish(context->engine);
+        if (context->fin_sent)
+            ++context->work_generation; // Deliver newly staged FIN without waiting for an unrelated alarm.
+    }
+    if (context->fin_sent && ww_quic_engine_finish_acked(context->engine) &&
+        ww_quic_engine_peer_finished(context->engine) && ! ww_quic_engine_peek(context->engine, &pending))
+    {
+        context->draining = false;
+        ww_quic_engine_begin_close(context->engine);
+        ++context->work_generation;
+    }
 }
 
 void quicPump(quic_context_t *context)
@@ -243,7 +262,7 @@ void quicPump(quic_context_t *context)
     }
     ww_quic_engine_tick(context->engine);
     unsigned work = 0;
-    for (; work < kQuicPumpWork && quicSurvived(context); ++work)
+    for (; work < kQuicPumpWork && context->attached; ++work)
     {
         if (quicDrainExpired(context))
             break;
@@ -256,7 +275,7 @@ void quicPump(quic_context_t *context)
             quicFail(context, ww_quic_engine_error(context->engine));
             break;
         }
-        if (quicFeedInput(context))
+        if (quicFeedCarrierDatagram(context))
         {
             continue;
         }
@@ -266,48 +285,15 @@ void quicPump(quic_context_t *context)
         }
         break;
     }
-    uint64_t generation = context->input_generation;
+    uint64_t generation = context->work_generation;
     /* Retirement clears the application slot, so pressure has nothing to signal. */
-    quicPressure(context);
-    if (quicSurvived(context))
+    quicUpdateApplicationPressure(context);
+    if (context->attached)
     {
-        quicReconcileFinal(context);
+        quicAdvanceClose(context);
     }
-    if (quicSurvived(context))
+    if (context->attached)
     {
-        quicArm(context, work == kQuicPumpWork || generation != context->input_generation);
-    }
-}
-
-void quicReconcileFinal(quic_context_t *context)
-{
-    ww_quic_event_t pending;
-    if (ww_quic_engine_closing(context->engine))
-    {
-        /* A connection-close packet can follow plaintext staged in the same
-         * engine call. A fairness yield must not retire that reader early. */
-        if (context->application_line != NULL && ! ww_quic_engine_peek(context->engine, &pending))
-            quicPeerFinish(context);
-        /* Protocol closing/draining has its own fixed, bounded deadline. */
-        context->final_flush = false;
-        return;
-    }
-    if (! context->final_flush)
-        return;
-    if (quicDrainExpired(context))
-        return;
-    if (! context->fin_sent && context->active_application == NULL &&
-        bufferqueueGetEntryCount(&context->application) == 0 && ww_quic_engine_ready(context->engine))
-    {
-        context->fin_sent = ww_quic_engine_finish(context->engine);
-        if (context->fin_sent)
-            ++context->input_generation; // Deliver newly staged FIN without waiting for an unrelated alarm.
-    }
-    if (context->fin_sent && ww_quic_engine_finish_acked(context->engine) &&
-        ww_quic_engine_peer_finished(context->engine) && ! ww_quic_engine_peek(context->engine, &pending))
-    {
-        context->final_flush = false;
-        ww_quic_engine_begin_close(context->engine);
-        ++context->input_generation;
+        quicScheduleWakeups(context, work == kQuicPumpWork || generation != context->work_generation);
     }
 }

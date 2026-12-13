@@ -7,6 +7,21 @@ static void quicFatalAllocation(void)
     abortProgramNow(1);
 }
 
+static const ww_quic_settings_t kQuicDefaults = {
+    .verify                 = true,
+    .protocol               = "h3",
+    .handshake_timeout_ms   = 10000,
+    .idle_timeout_ms        = 60000,
+    .close_drain_timeout_ms = 30000,
+    .max_packet_size        = 1350,
+    .max_buffered_bytes     = 2 * 1024 * 1024,
+    .max_buffered_buffers   = 1024,
+    .receive_window_bytes   = 1024 * 1024,
+    .allocate               = memoryAllocate,
+    .deallocate             = memoryFree,
+    .fatal                  = quicFatalAllocation,
+};
+
 static bool quicCheckFieldStrings(const cJSON *object, const char *name)
 {
     if (! jsonObjectFieldStringsAreExact(object, name))
@@ -114,18 +129,7 @@ bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings)
         LOGF("JSON Error: QUIC settings must be an object");
         return false;
     }
-    *settings                  = (quic_node_settings_t) {.engine = {.verify                 = true,
-                                                                    .protocol               = "h3",
-                                                                    .handshake_timeout_ms   = 10000,
-                                                                    .idle_timeout_ms        = 60000,
-                                                                    .close_drain_timeout_ms = 30000,
-                                                                    .max_packet_size        = 1350,
-                                                                    .max_buffered_bytes     = 2097152,
-                                                                    .max_buffered_buffers   = 1024,
-                                                                    .receive_window_bytes   = 1048576,
-                                                                    .allocate               = memoryAllocate,
-                                                                    .deallocate             = memoryFree,
-                                                                    .fatal                  = quicFatalAllocation}};
+    *settings                  = (quic_node_settings_t) {.engine = kQuicDefaults};
     ww_quic_settings_t *engine = &settings->engine;
     if (! quicReadString(json, "protocol", &engine->protocol, false) ||
         ! quicReadBoolean(json, "verbose", &settings->verbose) ||
@@ -136,7 +140,8 @@ bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings)
         ! quicReadInteger(json, "max-buffered-bytes", 65536, WW_QUIC_MAX_BUFFERED_BYTES, &engine->max_buffered_bytes) ||
         ! quicReadInteger(
             json, "max-buffered-buffers", 1, WW_QUIC_MAX_BUFFERED_BUFFERS, &engine->max_buffered_buffers) ||
-        ! quicReadInteger(json, "receive-window-bytes", 16384, 16777216, &engine->receive_window_bytes))
+        ! quicReadInteger(
+            json, "receive-window-bytes", 16384, WW_QUIC_MAX_RECEIVE_WINDOW, &engine->receive_window_bytes))
     {
         return false;
     }

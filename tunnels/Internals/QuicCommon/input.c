@@ -2,12 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-typedef enum quic_input_kind
-{
-    kQuicInputApplication,
-    kQuicInputCarrier
-} quic_input_kind_t;
-
 void quicReleaseActiveApplication(quic_context_t *context)
 {
     if (context->active_application != NULL)
@@ -18,7 +12,7 @@ void quicReleaseActiveApplication(quic_context_t *context)
     }
 }
 
-bool quicFeedInput(quic_context_t *context)
+bool quicFeedCarrierDatagram(quic_context_t *context)
 {
     sbuf_t *buffer = bufferqueuePopFront(&context->input);
     if (buffer == NULL)
@@ -36,6 +30,14 @@ bool quicFeedInput(quic_context_t *context)
     return true;
 }
 
+/* Before the client is ready, reserve one byte, one entry and one byte of
+ * allocation charge until the send ledger accounts for the opening marker. */
+static unsigned quicPendingMarker(const quic_context_t *context, const ww_quic_storage_t *storage)
+{
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
+    return state->client && storage->send_bytes == 0 && ! ww_quic_engine_ready(context->engine);
+}
+
 static bool quicAdmitApplication(quic_context_t *context, sbuf_t *buffer)
 {
     quic_tstate_t    *state = tunnelGetState(context->tunnel);
@@ -47,22 +49,49 @@ static bool quicAdmitApplication(quic_context_t *context, sbuf_t *buffer)
     {
         return false;
     }
-    size_t marker  = state->client && storage.send_bytes == 0 && ! ww_quic_engine_ready(context->engine) ? 1 : 0;
+    size_t marker  = quicPendingMarker(context, &storage);
     size_t entries = quicApplicationEntries(context);
     if (cost.bytes + used.bytes + storage.send_bytes + marker > state->max_bytes ||
         1 + entries + storage.send_entries + marker > state->max_buffers ||
-        cost.charge + used.charge + storage.send_allocation > (size_t) state->max_bytes * 2)
+        cost.charge + used.charge + storage.send_allocation + marker > (size_t) state->max_bytes * 2)
     {
         return false;
     }
     return bufferqueueTryPushBack(&context->application, &buffer);
 }
 
-static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_input_kind_t kind)
+/* A UDP read can retain a full 128 KiB allocation for one small datagram.
+ * Retry only a charge refusal, keeping the original caller-owned on failure. */
+static bool quicTryCompactCarrier(quic_context_t *context, sbuf_t *buffer)
+{
+    const buffer_budget_cost_t limits    = bufferbudgetGetLimits(&context->input_budget);
+    const buffer_budget_cost_t used      = bufferbudgetGetUsage(&context->input_budget);
+    const size_t               available = limits.charge - used.charge;
+    buffer_budget_cost_t       cost;
+    if (! bufferbudgetTryGetCost(buffer, &cost) || cost.bytes == 0 || cost.bytes > WW_QUIC_MAX_DATAGRAM ||
+        cost.bytes > limits.bytes - used.bytes || cost.charge <= available)
+        return false;
+
+    const uint16_t    padding = bufferpoolGetLargeBufferPadding(context->pool);
+    buffer_pool_fit_t fit;
+    if (! bufferpoolQueryBestFit(context->pool, cost.bytes, padding, &fit) || fit.allocation_charge > available)
+        return false;
+    sbuf_t *compact = bufferpoolGetBestFit(context->pool, cost.bytes, padding);
+    sbufAppendBytesInPlace(compact, sbufGetRawPtr(buffer), cost.bytes);
+    if (! bufferqueueTryPushBack(&context->input, &compact))
+    {
+        bufferpoolReuseBuffer(context->pool, compact);
+        return false;
+    }
+    bufferpoolReuseBuffer(context->pool, buffer);
+    return true;
+}
+
+static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
 {
     quic_context_t *context = quicGetContext(t, l);
     assert(context != NULL);
-    const bool application = kind == kQuicInputApplication;
+    const bool application = side == kQuicApplication;
     assert(l == (application ? context->application_line : context->carrier_line));
     if (! context->attached)
     {
@@ -79,7 +108,7 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_input_kind_t
     else
     {
         admitted = bufferqueueGetEntryCount(&context->input) < state->max_buffers &&
-                   bufferqueueTryPushBack(&context->input, &buffer);
+                   (bufferqueueTryPushBack(&context->input, &buffer) || quicTryCompactCarrier(context, buffer));
     }
     if (! admitted)
     {
@@ -87,9 +116,7 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_input_kind_t
         size_t            charge;
         ww_quic_storage_t storage;
         ww_quic_engine_storage(context->engine, &storage);
-        const unsigned marker =
-            application && state->client && storage.send_bytes == 0 && ! ww_quic_engine_ready(context->engine) ? 1U
-                                                                                                               : 0U;
+        const unsigned marker = application ? quicPendingMarker(context, &storage) : 0;
         if (sbufTryGetQueueCharge(buffer, &charge))
             snprintf(reason,
                      sizeof(reason),
@@ -113,9 +140,9 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_input_kind_t
     }
     else
     {
-        ++context->input_generation;
-        quicPressure(context);
-        if (entered && quicSurvived(context))
+        ++context->work_generation;
+        quicUpdateApplicationPressure(context);
+        if (entered && context->attached)
         {
             quicPump(context);
         }
@@ -128,10 +155,10 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_input_kind_t
 
 void quicSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buffer)
 {
-    quicSubmit(t, l, buffer, kQuicInputApplication);
+    quicSubmit(t, l, buffer, kQuicApplication);
 }
 
 void quicSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buffer)
 {
-    quicSubmit(t, l, buffer, kQuicInputCarrier);
+    quicSubmit(t, l, buffer, kQuicCarrier);
 }

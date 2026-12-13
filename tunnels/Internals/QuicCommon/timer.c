@@ -1,23 +1,10 @@
 #include "runtime.h"
 
-#include "loggers/network_logger.h"
-
-static void quicCancelTimer(quic_context_t *context)
-{
-    if (context->timer != NULL)
-    {
-        wtimer_t *timer = context->timer;
-        context->timer  = NULL;
-        weventSetUserData(timer, NULL);
-        wtimerDelete(timer);
-    }
-}
-
 void quicCancelWakeups(quic_context_t *context)
 {
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
-    quicCancelTimer(context);
+    wtimerDeleteAndClear(&context->timer);
 }
 
 static void quicWake(void *userdata)
@@ -35,11 +22,14 @@ static void quicTimer(wtimer_t *timer)
     if (context != NULL)
     {
         assert(getLoopWorkerWID(weventGetLoop(timer)) == context->wid);
+        assert(context->timer == timer);
+        /* Dispatch reclaims this one-shot. The pump may rearm or retire the session. */
+        context->timer = NULL;
         quicWake(context);
     }
 }
 
-void quicArm(quic_context_t *context, bool more_work)
+void quicScheduleWakeups(quic_context_t *context, bool more_work)
 {
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (atomicLoadRelaxed(&state->stopping))
@@ -55,13 +45,13 @@ void quicArm(quic_context_t *context, bool more_work)
     }
     uint64_t now      = ww_quic_now_us();
     uint64_t deadline = ww_quic_engine_deadline(context->engine);
-    if (context->final_flush && context->final_deadline_us < deadline)
+    if (context->draining && context->drain_deadline_us < deadline)
     {
-        deadline = context->final_deadline_us;
+        deadline = context->drain_deadline_us;
     }
     if (deadline == UINT64_MAX)
     {
-        quicCancelTimer(context);
+        wtimerDeleteAndClear(&context->timer);
         return;
     }
     uint64_t wait = deadline <= now ? 1 : (deadline - now + 999) / 1000;
@@ -69,13 +59,6 @@ void quicArm(quic_context_t *context, bool more_work)
     {
         wait = UINT32_MAX;
     }
-    /* wtimerAdd rounds multiples of 100ms down to its coarse grid. Avoid those
-     * values so the QUIC deadline is always rounded upward. */
-    if (wait >= 1000 && wait % 100 == 0)
-    {
-        ++wait;
-    }
-    wloopUpdateTime(loop);
     if (context->timer != NULL)
     {
         if (! wtimerReset(context->timer, (uint32_t) wait))
@@ -84,7 +67,7 @@ void quicArm(quic_context_t *context, bool more_work)
         }
         return;
     }
-    context->timer = wtimerAdd(loop, quicTimer, (uint32_t) wait, INFINITE);
+    context->timer = wtimerAddDeadline(loop, quicTimer, (uint32_t) wait);
     if (context->timer == NULL)
     {
         quicFail(context, "owner timer admission refused");

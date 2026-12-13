@@ -7,6 +7,8 @@
 /* Same translation unit as production code permits a deliberately abnormal
  * raw peer without adding test-only hooks to the C ABI or the node runtime. */
 #include "quic_engine.cc"
+#include "quiche/quic/test_tools/quic_connection_peer.h"
+#include "quiche/quic/test_tools/quic_stream_peer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +23,18 @@
 #include <vector>
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
+
+// The fixture links QUICHE core only. Implement just the test peer accessors
+// needed to inspect active limits without racing a 1 ms alarm.
+quic::QuicTime::Delta quic::test::QuicConnectionPeer::GetNetworkTimeout(quic::QuicConnection *connection)
+{
+    return connection->idle_network_detector_.idle_network_timeout();
+}
+
+quic::QuicByteCount quic::test::QuicStreamPeer::ReceiveWindowSize(quic::QuicStream *stream)
+{
+    return stream->GetReceiveWindow().value_or(0);
+}
 
 namespace
 {
@@ -231,6 +245,17 @@ void TestRoundtrip(bool impairment, const char *protocol)
     require(delivered, "bidirectional binary stream lost data or order");
     require(! ww_quic_engine_closed(pair.client.get()) && ! ww_quic_engine_closed(pair.server.get()),
             "successful association closed prematurely");
+    // Several windows of traffic have passed in both directions. Check the
+    // live controllers, since advertised credit alone cannot detect auto-tuning.
+    for (auto *engine : {pair.client.get(), pair.server.get()})
+    {
+        auto      *controller = engine->session->flow_controller();
+        auto      *stream     = engine->session->GetActiveStream(0);
+        const auto expected   = engine->config->settings.receive_window_bytes;
+        require(! controller->auto_tune_receive_window() && controller->receive_window_size() == expected && stream &&
+                    quic::test::QuicStreamPeer::ReceiveWindowSize(stream) == expected,
+                "QUIC connection or stream receive window changed during transfer");
+    }
     require(pair.Until([&] {
         ww_quic_storage_t c{}, s{};
         ww_quic_engine_storage(pair.client.get(), &c);
@@ -307,6 +332,27 @@ void TestDeadline()
     }
     require(ww_quic_engine_closed(engine.get()), "unopened stream deadline did not close association");
     require(ww_quic_engine_deadline(engine.get()) == UINT64_MAX, "expired association retained alarms");
+}
+
+void TestClientTimeouts(uint32_t setup_ms, uint32_t client_idle_ms, uint32_t server_idle_ms)
+{
+    auto client = Settings(true), server = Settings(false);
+    client.handshake_timeout_ms = setup_ms;
+    client.idle_timeout_ms      = client_idle_ms;
+    server.idle_timeout_ms      = server_idle_ms;
+    Pair  pair(client, server);
+    auto *connection = pair.client->session->connection();
+    require(quic::test::QuicConnectionPeer::GetNetworkTimeout(connection) ==
+                quic::QuicTime::Delta::FromMilliseconds(setup_ms),
+            "client setup idle alarm differs from the opening budget");
+
+    pair.Handshake();
+    const auto negotiated = quic::QuicTime::Delta::FromMilliseconds(std::min(client_idle_ms, server_idle_ms));
+    require(pair.client->session->GetSavedConfig().IdleNetworkTimeout() == negotiated &&
+                pair.server->session->GetSavedConfig().IdleNetworkTimeout() == negotiated,
+            "local timer adjustment changed the negotiated idle timeout");
+    require(quic::test::QuicConnectionPeer::GetNetworkTimeout(connection) == negotiated,
+            "client idle alarm differs from the shorter peer limit");
 }
 
 void TestIdle()
@@ -527,11 +573,45 @@ void SuppressClientOpening(Pair &pair)
 {
     // Suppress only the bridge's private opening protocol. TLS, QUIC packet
     // protection, server parsing, alarms and stream handling remain production.
-    pair.client->stream_open = true;
-    pair.client->marker_sent = true;
+    pair.client->ready = true; // Bypass automatic stream creation on this test peer.
     require(pair.Until([&] { return pair.client->handshake_ready && pair.server->handshake_ready; }),
             "abnormal peer did not complete the authenticated TLS handshake");
     require(! ww_quic_engine_ready(pair.server.get()), "TLS completion incorrectly released application readiness");
+}
+
+void TestLateOpening(bool client)
+{
+    Pair pair;
+    SuppressClientOpening(pair);
+    auto *engine = client ? pair.client.get() : pair.server.get();
+    // Model a worker delayed inside its turn. Only the WaterWall opening
+    // budget expires, leaving QUICHE's TLS and network timers untouched.
+    engine->created_us -= uint64_t(engine->config->settings.handshake_timeout_ms) * 1000;
+    if (client)
+    {
+        pair.client->ready = false;
+        ww_quic_engine_tick(engine);
+    }
+    else
+    {
+        // Deliver a valid marker and payload together at QUICHE's stream
+        // callback boundary, before a timer gets a chance to close the engine.
+        engine->session->OnStreamFrame(quic::QuicStreamFrame(0, false, 0, absl::string_view("\0hello", 6)));
+    }
+
+    require(ww_quic_engine_closed(engine) && std::strstr(ww_quic_engine_error(engine), "stream-opening deadline"),
+            "late opening missed the absolute handshake deadline");
+    unsigned        closed_events = 0;
+    ww_quic_event_t event;
+    while (ww_quic_engine_peek(engine, &event))
+    {
+        require(event.type != WW_QUIC_EVENT_READY && event.type != WW_QUIC_EVENT_PLAINTEXT,
+                "late opening released readiness or application bytes");
+        if (event.type == WW_QUIC_EVENT_CLOSED)
+            ++closed_events;
+        ww_quic_engine_consume(engine);
+    }
+    require(closed_events == 1, "late opening did not produce exactly one terminal event");
 }
 
 void TestInvalidOpening()
@@ -703,6 +783,12 @@ int main()
 {
     TestConfig();
     TestDeadline();
+    TestLateOpening(false);
+    TestLateOpening(true);
+    TestClientTimeouts(999, 3000, 1001);
+    TestClientTimeouts(1000, 1001, 2000);
+    TestClientTimeouts(1001, 2000, 1000);
+    TestClientTimeouts(2000, 999, 3000);
     TestIdle();
     TestFinalFlush();
     TestGracefulFinish(true);

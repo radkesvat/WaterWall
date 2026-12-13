@@ -42,6 +42,7 @@ if(TARGET QuicCommon)
   waterwall_add_native_executable(quic_engine_test SUPPORT
     SOURCES
       ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/quic/quic_engine_test.cc
+      ${CMAKE_SOURCE_DIR}/tunnels/Internals/QuicCommon/quic_credentials.cc
       ${CMAKE_SOURCE_DIR}/ww/utils/cacert.c
     INCLUDES ${CMAKE_SOURCE_DIR}/tunnels/Internals/QuicCommon
     LIBRARIES WaterWall::Quiche WaterWall::BoringSSL waterwall_cpu_options

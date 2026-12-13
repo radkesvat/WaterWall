@@ -624,6 +624,34 @@ static void testApplicationBudgets(void)
     }
 }
 
+static void testOpeningMarkerCharge(void)
+{
+    if (! roleEnabled(true))
+        return;
+
+    /* Two one-byte reads plus the send ledger exactly fill twice this byte budget.
+     * The pending marker needs one more byte of allocation charge. */
+    size_t read_charge;
+    twfRequire(sbufTryComputeQueueCharge(65536, &read_charge), "invalid QUIC read buffer geometry");
+    const uint32_t budget = (uint32_t) read_charge + 8 * WW_QUIC_SEND_DESCRIPTOR_CHARGE / 2;
+    for (unsigned extra = 0; extra <= 1; ++extra)
+    {
+        est_fixture_t f;
+        setupQuicWithBudget(&f, true, budget + extra, 8);
+        tunnelUpStreamInit(f.node, f.line);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            twfRequire(lineIsAlive(f.line), "QUIC refused the first read before the charge limit");
+            sbuf_t *buffer = twfTrackAcquired(sbufCreate(65536));
+            sbufAppendBytesInPlace(buffer, "x", 1);
+            tunnelUpStreamPayload(f.node, f.line, buffer);
+        }
+        twfRequire(lineIsAlive(f.line) == (extra != 0), "QUIC miscounted the pending marker allocation");
+        abortCarrier(&f);
+        destroyQuic(&f);
+    }
+}
+
 static void stageCarrierBacklog(est_fixture_t *f, line_t *next)
 {
     discard next;
@@ -675,6 +703,30 @@ static void testPumpContinuation(void)
     }
 }
 
+static void testDeadlineRearm(void)
+{
+    if (! roleEnabled(false))
+        return;
+
+    /* A server awaiting an Initial has just the opening deadline. Trigger an
+     * early wakeup so the pump must schedule the remainder of that deadline. */
+    est_fixture_t f;
+    setupQuic(&f, false);
+    tunnelUpStreamInit(f.node, f.line);
+    quic_context_t *context  = quicGetContext(f.node, f.line);
+    const uint64_t  deadline = ww_quic_engine_deadline(context->engine);
+    const uint64_t  first    = weventGetId(context->timer);
+    twfRequire(wtimerReset(context->timer, 1), "could not advance the QUIC wakeup");
+    wwSleepMS(3);
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(lineIsAlive(f.line) && context->timer != NULL && weventGetId(context->timer) != first &&
+                   weventGetUserdata(context->timer) == context && wloopNTimers(f.env.loop) == 1 &&
+                   ww_quic_engine_deadline(context->engine) == deadline,
+               "QUIC did not replace the expired one-shot at the original deadline");
+    abortCarrier(&f);
+    destroyQuic(&f);
+}
+
 static void testQuiescenceBeforeOwnerDrain(void)
 {
     for (unsigned client = 0; client < 2; ++client)
@@ -722,8 +774,8 @@ static void testCarrierResourceEntries(void)
             quicSubmitCarrier(f.node, carrier, estBytes(carrier, "", 0));
         twfRequire(lineIsAlive(f.line) && bufferqueueGetEntryCount(&context->input) == 8,
                    "carrier queue refused configured entry equality");
-        twfRequire(quicFeedInput(context) && quicFeedInput(context) && bufferqueueGetEntryCount(&context->input) == 6 &&
-                       lineIsAlive(f.line),
+        twfRequire(quicFeedCarrierDatagram(context) && quicFeedCarrierDatagram(context) &&
+                       bufferqueueGetEntryCount(&context->input) == 6 && lineIsAlive(f.line),
                    "dropping an oversized and empty datagram did not settle both carrier entries");
         for (unsigned i = 0; i < 2; ++i)
             quicSubmitCarrier(f.node, carrier, estBytes(carrier, "", 0));
@@ -1025,15 +1077,15 @@ static void waitForRetirement(est_fixture_t *f)
     quic_tstate_t *state    = tunnelGetState(f->node);
     uint64_t       deadline = ww_quic_now_us() + 2000000;
     uint64_t       first_deadline =
-        state->workers[0] != NULL && state->workers[0]->final_flush ? state->workers[0]->final_deadline_us : 0;
+        state->workers[0] != NULL && state->workers[0]->draining ? state->workers[0]->drain_deadline_us : 0;
     while (state->workers[0] != NULL && ww_quic_now_us() < deadline)
     {
         stepPeer(f);
-        if (state->workers[0] != NULL && state->workers[0]->final_flush)
+        if (state->workers[0] != NULL && state->workers[0]->draining)
         {
             if (first_deadline == 0)
-                first_deadline = state->workers[0]->final_deadline_us;
-            twfRequire(state->workers[0]->final_deadline_us == first_deadline,
+                first_deadline = state->workers[0]->drain_deadline_us;
+            twfRequire(state->workers[0]->drain_deadline_us == first_deadline,
                        "handshake or later peer FIN extended the first close deadline");
         }
         wwSleepMS(1);
@@ -1051,6 +1103,58 @@ static void destroyPeer(est_fixture_t *f)
     ww_quic_config_destroy(peer.config);
     peer.engine = NULL;
     destroyQuic(f);
+}
+
+static void testCarrierAllocationCharge(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+    {
+        if (! roleEnabled(client != 0))
+            continue;
+        est_fixture_t f;
+        setupPeer(&f, client != 0);
+
+        /* Model a UDP receiver that always hands off a 128 KiB allocation.
+         * Its header alone puts it over this node's 128 KiB charge limit. */
+        peer.carrier_reads_paused = true;
+        stepPeer(&f);
+        peer.carrier_reads_paused = false;
+        ww_quic_event_t event;
+        twfRequire(ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM,
+                   "missing peer handshake datagram");
+        sbuf_t *packet = twfTrackAcquired(sbufCreate(128 * 1024));
+        sbufAppendBytesInPlace(packet, event.data, event.length);
+        quic_context_t *context = quicGetContext(f.node, f.line);
+        twfRequire(quicEnter(context), "fixture could not delay the QUIC driver");
+        deliverPeerPacket(&f, packet);
+        twfRequire(lineIsAlive(f.line), "large UDP allocation rejected a valid handshake datagram");
+        const sbuf_t *queued = bufferqueueFront(&context->input);
+        twfRequire(bufferqueueGetEntryCount(&context->input) == 1 && queued != NULL &&
+                       sbufGetLength(queued) == event.length &&
+                       memoryCompare(sbufGetRawPtr(queued), event.data, event.length) == 0 &&
+                       bufferqueueGetCharge(&context->input) == sbufGetQueueCharge(queued) &&
+                       sbufGetQueueCharge(queued) <= 128 * 1024,
+                   "carrier compaction lost the datagram or charged the wrong allocation");
+        ww_quic_engine_consume(peer.engine);
+        quicPump(context);
+        quicLeave(context);
+        handshakePeer(&f);
+
+        /* An ordinary allocation that fits stays charged in full. Leave too
+         * little room for even the smallest pooled copy of the next packet. */
+        twfRequire(quicEnter(context), "fixture could not retain the QUIC driver");
+        sbuf_t *first = twfTrackAcquired(sbufCreate(128 * 1024 - 256));
+        sbufAppendBytesInPlace(first, "a", 1);
+        const size_t charge = sbufGetQueueCharge(first);
+        deliverPeerPacket(&f, first);
+        twfRequire(lineIsAlive(f.line) && bufferqueueGetCharge(&context->input) == charge,
+                   "QUIC replaced a carrier buffer that fit");
+        deliverPeerPacket(&f, estBytes(carrierLine(&f), "b", 1));
+        twfRequire(! lineIsAlive(f.line) && f.up_finish_count == 1 && f.down_finish_count == 1,
+                   "carrier compaction bypassed the hard charge limit");
+        quicLeave(context);
+        destroyPeer(&f);
+    }
 }
 
 static void sendApplicationBytes(est_fixture_t *f, const void *bytes, size_t length)
@@ -1163,7 +1267,7 @@ static void resumePeerReads(tunnel_t *t, line_t *l)
     est_fixture_t  *f       = estContext(t);
     quic_context_t *context = quicGetContext(f->node, l);
     twfRequire(peer.carrier_reads_paused && ++peer.carrier_resumes == 1, "QUIC released a carrier read hold twice");
-    twfRequire(context->final_flush && context->application_line == NULL && applicationFinished(f),
+    twfRequire(context->draining && context->application_line == NULL && applicationFinished(f),
                "QUIC resumed carrier reads before detaching the closing application");
     twfRequireLineStateZeroed(applicationLine(f), f->node, "application state survived into carrier Resume");
     if (! fixtureIsClient(f))
@@ -1229,7 +1333,7 @@ static void stageAdmittedPeerFin(est_fixture_t *f, buffer_queue_t *admitted)
 static void waitForPausedReply(est_fixture_t *f, const uint8_t *expected)
 {
     const quic_context_t *context  = quicGetContext(f->node, carrierLine(f));
-    uint64_t              deadline = context->final_deadline_us;
+    uint64_t              deadline = context->drain_deadline_us;
     while (ww_quic_now_us() < deadline)
     {
         stepPeer(f);
@@ -1334,7 +1438,7 @@ static void testPausedCarrierResumeAbortReentry(void)
                            "stop request interrupted the admitted application Finish");
                 /* The close reconciliation staged FIN after the pump's work loop.
                  * Both its owner continuation and the independent drain deadline must survive the request. */
-                twfRequire(context != NULL && context->final_flush && context->fin_sent && context->timer != NULL &&
+                twfRequire(context != NULL && context->draining && context->fin_sent && context->timer != NULL &&
                                wloopDeferPending(&context->pump_deferred),
                            "stop request prevented admitted final-flush progress");
                 discard wloopProcessEvents(f.env.loop, 0);
@@ -1550,10 +1654,13 @@ int main(void)
     TEST_RUN_CASE(testPressureReentry);
 #endif
     TEST_RUN_CASE(testApplicationBudgets);
+    TEST_RUN_CASE(testOpeningMarkerCharge);
     TEST_RUN_CASE(testInitFinishReentryBothRoles);
     TEST_RUN_CASE(testPumpContinuation);
+    TEST_RUN_CASE(testDeadlineRearm);
     TEST_RUN_CASE(testQuiescenceBeforeOwnerDrain);
     TEST_RUN_CASE(testCarrierResourceEntries);
+    TEST_RUN_CASE(testCarrierAllocationCharge);
     TEST_RUN_CASE(testCooperativeResourcePressure);
     TEST_RUN_CASE(testCarrierFlowUnderPressure);
     TEST_RUN_CASE(testReliableFinalReply);

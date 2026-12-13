@@ -1,4 +1,4 @@
-#include "quic_engine.h"
+#include "quic_engine_internal.h"
 
 #include <algorithm>
 #include <cassert>
@@ -6,27 +6,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <openssl/err.h>
-#include <openssl/pem.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <openssl/x509v3.h>
-
 #include "quiche/common/simple_buffer_allocator.h"
-#include "quiche/quic/core/crypto/certificate_view.h"
 #include "quiche/quic/core/crypto/crypto_handshake_message.h"
-#include "quiche/quic/core/crypto/proof_source_x509.h"
 #include "quiche/quic/core/crypto/proof_verifier.h"
 #include "quiche/quic/core/crypto/quic_compressed_certs_cache.h"
 #include "quiche/quic/core/crypto/quic_random.h"
@@ -38,52 +27,18 @@
 #include "quiche/quic/core/quic_framer.h"
 #include "quiche/quic/core/quic_generic_session.h"
 #include "quiche/quic/core/quic_utils.h"
-#include "quiche/quic/platform/api/quic_flags.h"
 
-extern "C"
-{
-    extern unsigned char cacert_bytes[];
-    extern unsigned int  cacert_len;
-}
+using ww_quic::Allocator;
+using ww_quic::Fatal;
+using ww_quic::RepositoryObject;
+using ww_quic::SetError;
 
 namespace
 {
-constexpr size_t  kCredentialLimit    = 4 * 1024 * 1024;
-constexpr size_t  kMaxChain           = 32;
 constexpr size_t  kAlarmWork          = 32;
 constexpr uint8_t kConnectionIdLength = 8;
 static_assert(WW_QUIC_MAX_DATAGRAM == quic::kMaxIncomingPacketSize);
 
-[[noreturn]] void Fatal(const ww_quic_settings_t &settings)
-{
-    if (settings.fatal)
-        settings.fatal();
-    std::abort();
-}
-
-template <typename T> class Allocator
-{
-  public:
-    using value_type = T;
-    explicit Allocator(const ww_quic_settings_t &settings) : settings_(&settings) {}
-    template <typename U> Allocator(const Allocator<U> &other) : settings_(&other.settings()) {}
-    T *allocate(size_t count)
-    {
-        if (count > SIZE_MAX / sizeof(T))
-            Fatal(*settings_);
-        void *value = settings_->allocate(count * sizeof(T));
-        if (! value)
-            Fatal(*settings_);
-        return static_cast<T *>(value);
-    }
-    void                       deallocate(T *value, size_t) { settings_->deallocate(value); }
-    const ww_quic_settings_t  &settings() const { return *settings_; }
-    template <typename U> bool operator==(const Allocator<U> &other) const { return settings_ == &other.settings(); }
-    template <typename U> bool operator!=(const Allocator<U> &other) const { return ! (*this == other); }
-
-  private:
-    const ww_quic_settings_t *settings_;
-};
 template <typename T> class Ring
 {
   public:
@@ -126,99 +81,6 @@ template <typename T> class Ring
     std::vector<T, Allocator<T>> items_;
     size_t                       head_ = 0, count_ = 0;
 };
-
-using String       = std::basic_string<char, std::char_traits<char>, Allocator<char>>;
-using Certificates = std::vector<String, Allocator<String>>;
-
-// A private allocation header preserves the configured allocator pair for
-// library-owned polymorphic bridge adapters, independently of global new/delete.
-class RepositoryObject
-{
-    struct alignas(std::max_align_t) Header
-    {
-        void (*deallocate)(void *);
-    };
-
-  public:
-    static void *operator new(size_t size, const ww_quic_settings_t &settings)
-    {
-        if (size > SIZE_MAX - sizeof(Header))
-            Fatal(settings);
-        auto *header = static_cast<Header *>(settings.allocate(sizeof(Header) + size));
-        if (! header)
-            Fatal(settings);
-        header->deallocate = settings.deallocate;
-        return header + 1;
-    }
-    static void operator delete(void *value) noexcept
-    {
-        auto *header = static_cast<Header *>(value) - 1;
-        header->deallocate(header);
-    }
-    static void operator delete(void *value, const ww_quic_settings_t &) noexcept { operator delete(value); }
-};
-std::vector<std::string> LibraryCertificates(const Certificates &certificates)
-{
-    std::vector<std::string> result;
-    result.reserve(certificates.size());
-    for (const auto &cert : certificates)
-        result.emplace_back(cert.data(), cert.size());
-    return result;
-}
-
-void SetError(char *buffer, size_t size, const char *message)
-{
-    if (buffer != nullptr && size != 0)
-        std::snprintf(buffer, size, "%s", message);
-}
-
-bool ReadFile(const char *path, String *output)
-{
-    FILE *file = std::fopen(path, "rb");
-    if (file == nullptr)
-        return false;
-    char chunk[4096];
-    while (size_t size = std::fread(chunk, 1, sizeof(chunk), file))
-    {
-        if (output->size() > kCredentialLimit - size)
-        {
-            std::fclose(file);
-            return false;
-        }
-        output->append(chunk, size);
-    }
-    bool success = ! std::ferror(file);
-    std::fclose(file);
-    return success;
-}
-
-bool LoadCertificates(absl::string_view pem, Certificates *der)
-{
-    bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
-    if (! bio)
-        Fatal(der->get_allocator().settings());
-    ERR_clear_error();
-    for (;;)
-    {
-        bssl::UniquePtr<X509> cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-        if (! cert)
-            break;
-        if (der->size() == 4096)
-            return false;
-        int length = i2d_X509(cert.get(), nullptr);
-        if (length <= 0)
-            return false;
-        String encoded(static_cast<size_t>(length), '\0', Allocator<char>(der->get_allocator().settings()));
-        auto  *data = reinterpret_cast<uint8_t *>(encoded.data());
-        if (i2d_X509(cert.get(), &data) != length)
-            return false;
-        der->push_back(std::move(encoded));
-    }
-    uint32_t error = ERR_peek_last_error();
-    bool success = ! der->empty() && ERR_GET_LIB(error) == ERR_LIB_PEM && ERR_GET_REASON(error) == PEM_R_NO_START_LINE;
-    ERR_clear_error();
-    return success;
-}
 
 class Clock final : public quic::QuicClock
 {
@@ -296,90 +158,6 @@ class Helper final : public quic::QuicConnectionHelperInterface
     Clock clock;
 };
 
-class VerifyContext final : public quic::ProofVerifyContext, public RepositoryObject
-{
-};
-class Verifier final : public quic::ProofVerifier, public RepositoryObject
-{
-  public:
-    Verifier(bool verify, const Certificates &roots)
-        : settings_(roots.get_allocator().settings()), verify_(verify), store_(X509_STORE_new())
-    {
-        if (! store_)
-            Fatal(settings_);
-        for (const auto &encoded : roots)
-        {
-            const auto           *p = reinterpret_cast<const uint8_t *>(encoded.data());
-            bssl::UniquePtr<X509> root(d2i_X509(nullptr, &p, static_cast<long>(encoded.size())));
-            if (! root || ! X509_STORE_add_cert(store_.get(), root.get()))
-                Fatal(settings_); // startup parsed these same immutable roots
-        }
-    }
-    quic::QuicAsyncStatus VerifyProof(const std::string &, uint16_t, const std::string &, quic::QuicTransportVersion,
-                                      absl::string_view, const std::vector<std::string> &, const std::string &,
-                                      const std::string &, const quic::ProofVerifyContext *, std::string *error,
-                                      std::unique_ptr<quic::ProofVerifyDetails> *,
-                                      std::unique_ptr<quic::ProofVerifierCallback>) override
-    {
-        *error = "Legacy QUIC crypto is disabled; QUIC v1 requires TLS 1.3";
-        return quic::QUIC_FAILURE;
-    }
-    quic::QuicAsyncStatus VerifyCertChain(const std::string                    &hostname, uint16_t,
-                                          const std::vector<absl::string_view> &certs, const std::string &,
-                                          const std::string &, const quic::ProofVerifyContext *, std::string *error,
-                                          std::unique_ptr<quic::ProofVerifyDetails> *, uint8_t *alert,
-                                          std::unique_ptr<quic::ProofVerifierCallback>) override
-    {
-        if (! verify_)
-            return quic::QUIC_SUCCESS;
-        *alert = SSL_AD_BAD_CERTIFICATE;
-        if (certs.empty() || certs.size() > kMaxChain)
-        {
-            *error = "Missing or oversized peer certificate chain";
-            return quic::QUIC_FAILURE;
-        }
-        bssl::UniquePtr<STACK_OF(X509)> chain(sk_X509_new_null());
-        bssl::UniquePtr<X509_STORE_CTX> context(X509_STORE_CTX_new());
-        if (! chain || ! context)
-            Fatal(settings_);
-        for (auto encoded : certs)
-        {
-            const auto           *p = reinterpret_cast<const uint8_t *>(encoded.data());
-            bssl::UniquePtr<X509> cert(d2i_X509(nullptr, &p, static_cast<long>(encoded.size())));
-            if (! cert || p != reinterpret_cast<const uint8_t *>(encoded.data()) + encoded.size())
-            {
-                *error = "Malformed peer certificate";
-                return quic::QUIC_FAILURE;
-            }
-            if (! sk_X509_push(chain.get(), cert.get()))
-                Fatal(settings_);
-            cert.release();
-        }
-        if (! X509_STORE_CTX_init(context.get(), store_.get(), sk_X509_value(chain.get(), 0), chain.get()))
-            Fatal(settings_);
-        X509_VERIFY_PARAM *parameters = X509_STORE_CTX_get0_param(context.get());
-        X509_VERIFY_PARAM_set_hostflags(parameters, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (! X509_VERIFY_PARAM_set1_host(parameters, hostname.data(), hostname.size()) ||
-            ! X509_STORE_CTX_set_purpose(context.get(), X509_PURPOSE_SSL_SERVER))
-            Fatal(settings_);
-        if (X509_verify_cert(context.get()) != 1)
-        {
-            *error = X509_verify_cert_error_string(X509_STORE_CTX_get_error(context.get()));
-            return quic::QUIC_FAILURE;
-        }
-        return quic::QUIC_SUCCESS;
-    }
-    std::unique_ptr<quic::ProofVerifyContext> CreateDefaultContext() override
-    {
-        return std::unique_ptr<VerifyContext>(new (settings_) VerifyContext);
-    }
-
-  private:
-    const ww_quic_settings_t   &settings_;
-    bool                        verify_;
-    bssl::UniquePtr<X509_STORE> store_;
-};
-
 class ProofHandler final : public quic::QuicCryptoClientStream::ProofHandler
 {
     void OnProofValid(const quic::QuicCryptoClientConfig::CachedState &) override {}
@@ -396,6 +174,56 @@ class ServerCryptoHelper final : public quic::QuicCryptoServerStreamBase::Helper
     }
 };
 
+// The destination view borrows the packet and is used only during this feed.
+struct PublicHeader
+{
+    quic::ParsedQuicVersion  version = quic::ParsedQuicVersion::Unsupported();
+    quic::QuicLongHeaderType type{};
+    bool                     version_present = false;
+    absl::string_view        destination;
+};
+
+std::optional<PublicHeader> ParsePublicHeader(const quic::QuicEncryptedPacket &packet, uint8_t id_length)
+{
+    PublicHeader                     header;
+    quic::PacketHeaderFormat         format;
+    quic::QuicVersionLabel           label;
+    bool                             length_prefix;
+    absl::string_view                source;
+    std::optional<absl::string_view> token;
+    std::string                      diagnostic;
+    const auto                       result = quic::QuicFramer::ParsePublicHeaderDispatcher(packet,
+                                                                      id_length,
+                                                                      &format,
+                                                                      &header.type,
+                                                                      &header.version_present,
+                                                                      &length_prefix,
+                                                                      &label,
+                                                                      &header.version,
+                                                                      &header.destination,
+                                                                      &source,
+                                                                      &token,
+                                                                      &diagnostic);
+    if (result != quic::QUIC_NO_ERROR)
+        return std::nullopt;
+    return header;
+}
+
+bool MatchesDestination(const quic::QuicEncryptedPacket &packet, const quic::QuicConnectionId &id)
+{
+    // Short headers omit the length. Use the actual candidate, including rotations.
+    const auto header = ParsePublicHeader(packet, id.length());
+    return header && header->destination == absl::string_view(id.data(), id.length());
+}
+
+// The pinned QuicConnection::SetNetworkTimeouts subtracts a second from
+// client idle intervals above one second. Compensate only its local input.
+quic::QuicTime::Delta ClientIdleInterval(quic::QuicTime::Delta timeout)
+{
+    const auto margin = quic::QuicTime::Delta::FromSeconds(1);
+    return timeout > margin ? timeout + margin : timeout;
+}
+
 // Uses the upstream generic stream/session implementation, while enforcing the
 // sole application stream before generic session queues can retain extra IDs.
 class Session final : public quic::QuicGenericSessionBase, public RepositoryObject
@@ -407,19 +235,7 @@ class Session final : public quic::QuicGenericSessionBase, public RepositoryObje
         : QuicGenericSessionBase(connection, true, nullptr, config, alpn, visitor, false, nullptr),
           is_client_(client_config != nullptr)
     {
-        // Generic sessions otherwise enable server receive-window auto-tuning up
-        // to 24 MiB. Reconstruct the still-unused public controller before
-        // Initialize or any stream exists, with an explicitly fixed window.
-        auto *controller = flow_controller();
-        controller->~QuicFlowController();
-        new (controller) quic::QuicFlowController(this,
-                                                  quic::QuicUtils::GetInvalidStreamId(connection->transport_version()),
-                                                  true,
-                                                  0,
-                                                  config.GetInitialSessionFlowControlWindowToSend(),
-                                                  config.GetInitialSessionFlowControlWindowToSend(),
-                                                  false,
-                                                  nullptr);
+        InstallFixedReceiveWindow(config.GetInitialSessionFlowControlWindowToSend());
         if (is_client_)
             crypto_ =
                 std::make_unique<quic::QuicCryptoClientStream>(quic::QuicServerId(sni, 443),
@@ -454,6 +270,11 @@ class Session final : public quic::QuicGenericSessionBase, public RepositoryObje
             return;
         }
         QuicGenericSessionBase::OnConfigNegotiated();
+        // The base call installs the smaller of the two advertised limits.
+        // Keep both transport parameters intact and adjust only the client alarm.
+        if (is_client_ && connection()->connected())
+            connection()->SetNetworkTimeouts(quic::QuicTime::Delta::Infinite(),
+                                             ClientIdleInterval(config()->IdleNetworkTimeout()));
         connection()->DisableMtuDiscovery();
     }
     quic::QuicStream *CreateIncomingStream(quic::QuicStreamId id) override
@@ -470,6 +291,17 @@ class Session final : public quic::QuicGenericSessionBase, public RepositoryObje
     }
 
   private:
+    void InstallFixedReceiveWindow(quic::QuicByteCount window)
+    {
+        // Generic sessions enable server auto-tuning. The pinned QUICHE has no
+        // setter, so replace the unused controller before Initialize or stream
+        // creation. Each stream inherits its auto-tuning policy from this one.
+        auto      *controller = flow_controller();
+        const auto id         = quic::QuicUtils::GetInvalidStreamId(connection()->transport_version());
+        controller->~QuicFlowController();
+        new (controller) quic::QuicFlowController(this, id, true, 0, window, window, false, nullptr);
+    }
+
     bool                                    is_client_;
     bool                                    incoming_created_ = false;
     ProofHandler                            proof_handler_;
@@ -477,20 +309,6 @@ class Session final : public quic::QuicGenericSessionBase, public RepositoryObje
     std::unique_ptr<quic::QuicCryptoStream> crypto_;
 };
 } // namespace
-
-struct ww_quic_config
-{
-    explicit ww_quic_config(const ww_quic_settings_t &s)
-        : settings(s), roots(Allocator<String>(settings)), certificates(Allocator<String>(settings))
-    {
-    }
-    ww_quic_settings_t        settings;
-    char                      protocol[256]{};
-    char                      sni[254]{};
-    Certificates              roots;
-    Certificates              certificates;
-    bssl::UniquePtr<EVP_PKEY> key;
-};
 
 struct ww_quic_engine final : webtransport::SessionVisitor
 {
@@ -621,12 +439,33 @@ struct ww_quic_engine final : webtransport::SessionVisitor
             error, sizeof(error), "%.*s", static_cast<int>(std::min(reason.size(), sizeof(error) - 1)), reason.data());
         events.push_back({WW_QUIC_EVENT_CLOSED, nullptr, 0});
     }
-    void Ready()
+    uint64_t OpeningDeadline() const { return created_us + uint64_t(config->settings.handshake_timeout_ms) * 1000; }
+    bool     CheckOpeningDeadline()
     {
-        if (ready || closed)
-            return;
+        if (ready)
+            return true;
+        const uint64_t now = ww_quic_now_us();
+        if (now < OpeningDeadline())
+            return true;
+        char reason[192];
+        std::snprintf(reason,
+                      sizeof(reason),
+                      "QUIC handshake/stream-opening deadline exceeded "
+                      "(elapsed_ms=%llu, handshake-timeout-ms=%u)",
+                      static_cast<unsigned long long>((now - created_us) / 1000),
+                      config->settings.handshake_timeout_ms);
+        Fail(reason);
+        return false;
+    }
+    bool MarkReady()
+    {
+        // Stream callbacks can run inside QUICHE between two timer checks.
+        assert(! ready);
+        if (closed || ! CheckOpeningDeadline())
+            return false;
         ready = true;
         events.push_back({WW_QUIC_EVENT_READY, nullptr, 0});
+        return true;
     }
     void OnSessionReady() override { handshake_ready = true; }
     void OnSessionClosed(webtransport::SessionErrorCode, const std::string &message) override
@@ -669,24 +508,24 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         auto *stream = Stream();
         if (stream == nullptr || closed || peer_fin || closing)
             return;
-        // Never release application bytes before the authenticated handshake.
-        if (! handshake_ready)
+        // The client must finish sending the marker before accepting a reply.
+        if (! handshake_ready || (config->settings.is_client && ! ready))
             return;
         char bytes[WW_QUIC_WRITE_CHUNK];
         for (;;)
         {
             auto   result = stream->Read(absl::MakeSpan(bytes));
             size_t offset = 0;
-            if (! config->settings.is_client && ! marker_received && result.bytes_read != 0)
+            if (! ready && result.bytes_read != 0)
             {
                 if (bytes[0] != 0)
                 {
                     Fail("Invalid QUIC application stream opening byte");
                     return;
                 }
-                marker_received = true;
-                offset          = 1;
-                Ready();
+                if (! MarkReady())
+                    return;
+                offset = 1;
             }
             if (result.bytes_read != offset &&
                 ! Stage(WW_QUIC_EVENT_PLAINTEXT, bytes + offset, result.bytes_read - offset))
@@ -707,10 +546,13 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     {
         quic::QuicConfig result;
         result.SetIdleNetworkTimeout(quic::QuicTime::Delta::FromMilliseconds(config->settings.idle_timeout_ms));
-        result.set_max_time_before_crypto_handshake(
-            quic::QuicTime::Delta::FromMilliseconds(config->settings.handshake_timeout_ms));
-        result.set_max_idle_time_before_crypto_handshake(
-            quic::QuicTime::Delta::FromMilliseconds(config->settings.handshake_timeout_ms));
+        auto setup = quic::QuicTime::Delta::FromMilliseconds(config->settings.handshake_timeout_ms);
+        if (config->settings.is_client)
+            setup = ClientIdleInterval(setup);
+        // QUICHE requires idle <= total. WaterWall enforces the original
+        // absolute deadline independently through the opening byte.
+        result.set_max_time_before_crypto_handshake(setup);
+        result.set_max_idle_time_before_crypto_handshake(setup);
         result.SetMaxBidirectionalStreamsToSend(config->settings.is_client ? 0 : 1);
         result.SetMaxUnidirectionalStreamsToSend(0);
         result.SetMaxDatagramFrameSizeToSend(0);
@@ -737,29 +579,10 @@ struct ww_quic_engine final : webtransport::SessionVisitor
                                                     generator);
         connection->SetMaxPacketLength(config->settings.max_packet_size);
         if (config->settings.is_client)
-        {
-            client_crypto = std::make_unique<quic::QuicCryptoClientConfig>(
-                std::unique_ptr<Verifier>(new (config->settings) Verifier(config->settings.verify, config->roots)));
-            SSL_CTX_set_early_data_enabled(client_crypto->ssl_ctx(), 0);
-        }
+            client_crypto = config->CreateClientCrypto();
         else
-        {
-            EVP_PKEY_up_ref(config->key.get());
-            auto proof = quic::ProofSourceX509::Create(
-                quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>(
-                    new quic::ProofSource::Chain(LibraryCertificates(config->certificates))),
-                quic::CertificatePrivateKey(bssl::UniquePtr<EVP_PKEY>(config->key.get())));
-            if (! proof)
-                Fatal(config->settings);
-            char secret[32];
-            quic::QuicRandom::GetInstance()->RandBytes(secret, sizeof(secret));
-            server_crypto = std::make_unique<quic::QuicCryptoServerConfig>(absl::string_view(secret, sizeof(secret)),
-                                                                           quic::QuicRandom::GetInstance(),
-                                                                           std::move(proof),
-                                                                           quic::KeyExchangeSource::Default());
-            SSL_CTX_set_early_data_enabled(server_crypto->ssl_ctx(), 0);
-            SSL_CTX_set_num_tickets(server_crypto->ssl_ctx(), 0);
-        }
+            server_crypto = config->CreateServerCrypto();
+
         session.reset(new (config->settings) Session(connection,
                                                      Parameters(),
                                                      config->protocol,
@@ -773,70 +596,29 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     }
     bool Bootstrap(const uint8_t *bytes, size_t length)
     {
-        quic::QuicEncryptedPacket        packet(reinterpret_cast<const char *>(bytes), length);
-        quic::PacketHeaderFormat         format;
-        quic::QuicLongHeaderType         type;
-        bool                             version_present, length_prefix;
-        quic::QuicVersionLabel           label;
-        quic::ParsedQuicVersion          version = quic::ParsedQuicVersion::Unsupported();
-        absl::string_view                destination, source;
-        std::optional<absl::string_view> token;
-        std::string                      diagnostic;
-        auto                             result = quic::QuicFramer::ParsePublicHeaderDispatcher(packet,
-                                                                    kConnectionIdLength,
-                                                                    &format,
-                                                                    &type,
-                                                                    &version_present,
-                                                                    &length_prefix,
-                                                                    &label,
-                                                                    &version,
-                                                                    &destination,
-                                                                    &source,
-                                                                    &token,
-                                                                    &diagnostic);
-        if (result != quic::QUIC_NO_ERROR || ! version_present || version != quic::ParsedQuicVersion::RFCv1() ||
-            type != quic::INITIAL || length < 1200 || destination.size() < 8 || destination.size() > 20)
-            return false; // irrelevant traffic is dropped without creating session state
-        Create(quic::QuicConnectionId(destination.data(), destination.size()));
-        // The connection starts with the peer's actual original destination CID;
-        // QUICHE initializes Initial keys and server transport parameters from it.
+        quic::QuicEncryptedPacket packet(reinterpret_cast<const char *>(bytes), length);
+        const auto                header = ParsePublicHeader(packet, kConnectionIdLength);
+        if (! header || ! header->version_present || header->version != quic::ParsedQuicVersion::RFCv1() ||
+            header->type != quic::INITIAL || length < 1200 || header->destination.size() < 8 ||
+            header->destination.size() > 20)
+            return false; // Drop irrelevant traffic without creating session state.
+
+        // QUICHE derives the Initial keys from the peer's original destination CID.
+        Create(quic::QuicConnectionId(header->destination.data(), header->destination.size()));
         return true;
     }
     bool AcceptServerDestination(const uint8_t *bytes, size_t length) const
     {
+        quic::QuicEncryptedPacket packet(reinterpret_cast<const char *>(bytes), length);
         auto *connection = session->connection();
-        auto  matches    = [bytes, length](const quic::QuicConnectionId &id) {
-            quic::QuicEncryptedPacket        packet(reinterpret_cast<const char *>(bytes), length);
-            quic::PacketHeaderFormat         format;
-            quic::QuicLongHeaderType         type;
-            bool                             version_present, length_prefix;
-            quic::QuicVersionLabel           label;
-            quic::ParsedQuicVersion          version = quic::ParsedQuicVersion::Unsupported();
-            absl::string_view                destination, source;
-            std::optional<absl::string_view> token;
-            std::string                      diagnostic;
-            return quic::QuicFramer::ParsePublicHeaderDispatcher(packet,
-                                                                 id.length(),
-                                                                 &format,
-                                                                 &type,
-                                                                 &version_present,
-                                                                 &length_prefix,
-                                                                 &label,
-                                                                 &version,
-                                                                 &destination,
-                                                                 &source,
-                                                                 &token,
-                                                                 &diagnostic) == quic::QUIC_NO_ERROR &&
-                   destination == absl::string_view(id.data(), id.length());
-        };
         // A dispatcher normally filters foreign CIDs before the server connection;
         // QUICHE assumes that contract and asserts on an unexpected server CID.
         // Keep the current CID path allocation-free, and accept unretired rotations
         // and the original destination CID through the public connection registry.
-        if (matches(connection->connection_id()))
+        if (MatchesDestination(packet, connection->connection_id()))
             return true;
         for (const auto &id : connection->GetActiveServerConnectionIds())
-            if (id != connection->connection_id() && matches(id))
+            if (id != connection->connection_id() && MatchesDestination(packet, id))
                 return true;
         return false;
     }
@@ -868,30 +650,8 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     {
         quic::QuicEncryptedPacket packet(reinterpret_cast<const char *>(bytes), length);
         for (const auto &id : closing_destination_ids)
-        {
-            quic::PacketHeaderFormat         format;
-            quic::QuicLongHeaderType         type;
-            bool                             version_present, length_prefix;
-            quic::QuicVersionLabel           label;
-            quic::ParsedQuicVersion          version = quic::ParsedQuicVersion::Unsupported();
-            absl::string_view                destination, source;
-            std::optional<absl::string_view> token;
-            std::string                      diagnostic;
-            if (quic::QuicFramer::ParsePublicHeaderDispatcher(packet,
-                                                              id.length(),
-                                                              &format,
-                                                              &type,
-                                                              &version_present,
-                                                              &length_prefix,
-                                                              &label,
-                                                              &version,
-                                                              &destination,
-                                                              &source,
-                                                              &token,
-                                                              &diagnostic) == quic::QUIC_NO_ERROR &&
-                destination == absl::string_view(id.data(), id.length()))
+            if (MatchesDestination(packet, id))
                 return true;
-        }
         return false;
     }
     void ClosingInput(const uint8_t *bytes, size_t length)
@@ -978,6 +738,27 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         ++storage.send_entries;
         return true;
     }
+    void OpenClientStream()
+    {
+        if (! stream_open)
+        {
+            if (! session->CanOpenNextOutgoingBidirectionalStream())
+                return;
+            auto *stream = session->OpenOutgoingBidirectionalStream();
+            if (stream == nullptr || stream->GetStreamId() != 0)
+            {
+                Fail("Cannot open sole QUIC application stream");
+                return;
+            }
+            stream_open = true;
+            stream->SetVisitor(std::unique_ptr<StreamVisitor>(new (config->settings) StreamVisitor(this)));
+        }
+
+        // If the stream is blocked, the next drive retries only the marker.
+        const uint8_t marker = 0;
+        if (CheckOpeningDeadline() && Write(&marker, 1))
+            MarkReady();
+    }
     bool AfterDrive()
     {
         if (closing)
@@ -989,44 +770,13 @@ struct ww_quic_engine final : webtransport::SessionVisitor
             }
             return ! closed;
         }
-        if (! closed && handshake_ready && config->settings.is_client)
-        {
-            if (! stream_open && session->CanOpenNextOutgoingBidirectionalStream())
-            {
-                auto *stream = session->OpenOutgoingBidirectionalStream();
-                if (stream == nullptr || stream->GetStreamId() != 0)
-                    Fail("Cannot open sole QUIC application stream");
-                else
-                {
-                    stream_open = true;
-                    stream->SetVisitor(std::unique_ptr<StreamVisitor>(new (config->settings) StreamVisitor(this)));
-                }
-            }
-            if (stream_open && ! marker_sent)
-            {
-                const uint8_t marker = 0;
-                if (Write(&marker, 1))
-                {
-                    marker_sent = true;
-                    Ready();
-                }
-            }
-        }
+        if (closed || ! CheckOpeningDeadline())
+            return false;
+        if (handshake_ready && config->settings.is_client && ! ready)
+            OpenClientStream();
         if (! closed && handshake_ready && stream_open)
             Read();
         Reap();
-        if (! closed && ! ready &&
-            ww_quic_now_us() - created_us >= uint64_t(config->settings.handshake_timeout_ms) * 1000)
-        {
-            char reason[192];
-            std::snprintf(reason,
-                          sizeof(reason),
-                          "QUIC handshake/stream-opening deadline exceeded "
-                          "(elapsed_ms=%llu, handshake-timeout-ms=%u)",
-                          static_cast<unsigned long long>((ww_quic_now_us() - created_us) / 1000),
-                          config->settings.handshake_timeout_ms);
-            Fail(reason);
-        }
         return ! closed;
     }
     void Retire()
@@ -1077,8 +827,6 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     bool                                          started         = false;
     bool                                          handshake_ready = false;
     bool                                          stream_open     = false;
-    bool                                          marker_received = false;
-    bool                                          marker_sent     = false;
     bool                                          ready           = false;
     bool                                          closed          = false;
     bool                                                    peer_fin        = false;
@@ -1095,160 +843,6 @@ extern "C" uint64_t ww_quic_now_us(void)
             .count());
 }
 
-extern "C" ww_quic_config_t *ww_quic_config_create(const ww_quic_settings_t *settings, char *error, size_t error_size)
-try
-{
-    assert(settings && settings->allocate && settings->deallocate);
-    static std::once_flag flags_once;
-    std::call_once(flags_once, [] {
-        SetQuicFlag(quic_bounded_crypto_send_buffer, true);
-        SetQuicFlag(quic_enforce_strict_amplification_factor, true);
-    });
-    const auto &s = *settings;
-    if (! s.protocol || std::strlen(s.protocol) < 1 || std::strlen(s.protocol) > 255 ||
-        ! std::all_of(
-            s.protocol, s.protocol + std::strlen(s.protocol), [](unsigned char c) { return c >= 32 && c <= 126; }))
-    {
-        SetError(error, error_size, "protocol must contain 1..255 printable ASCII bytes");
-        return nullptr;
-    }
-    if (s.handshake_timeout_ms == 0 || s.handshake_timeout_ms > WW_QUIC_MAX_TIMEOUT_MS || s.idle_timeout_ms == 0 ||
-        s.idle_timeout_ms > WW_QUIC_MAX_TIMEOUT_MS || s.close_drain_timeout_ms == 0 ||
-        s.close_drain_timeout_ms > WW_QUIC_MAX_TIMEOUT_MS || s.max_packet_size < 1200 || s.max_packet_size > 1452 ||
-        s.max_buffered_bytes < s.max_packet_size || s.max_buffered_bytes > WW_QUIC_MAX_BUFFERED_BYTES ||
-        s.max_buffered_buffers == 0 || s.max_buffered_buffers > WW_QUIC_MAX_BUFFERED_BUFFERS ||
-        s.receive_window_bytes < 16384 || s.receive_window_bytes > s.max_buffered_bytes ||
-        s.receive_window_bytes > WW_QUIC_MAX_RECEIVE_WINDOW)
-    {
-        SetError(error,
-                 error_size,
-                 "invalid QUIC timeout, max-packet-size (1200..1452), queue, or receive-window-bytes geometry");
-        return nullptr;
-    }
-    if ((size_t(s.max_buffered_buffers) + 1) * WW_QUIC_EVENT_DESCRIPTOR_CHARGE > s.max_buffered_bytes)
-    {
-        SetError(error, error_size, "max-buffered-buffers descriptor storage exceeds max-buffered-bytes");
-        return nullptr;
-    }
-    if (s.is_client)
-    {
-        if (! s.sni || std::strlen(s.sni) == 0 || std::strlen(s.sni) > 253)
-        {
-            SetError(error, error_size, "sni must be an ASCII DNS name of 1..253 bytes");
-            return nullptr;
-        }
-        size_t label = 0;
-        for (const char *p = s.sni; *p; ++p)
-        {
-            unsigned char c = static_cast<unsigned char>(*p);
-            if (c == '.')
-            {
-                if (label == 0 || label > 63 || p[-1] == '-')
-                {
-                    SetError(error, error_size, "sni contains an invalid DNS label");
-                    return nullptr;
-                }
-                label = 0;
-            }
-            else if (((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') &&
-                     ! (label == 0 && c == '-'))
-                ++label;
-            else
-            {
-                SetError(error, error_size, "sni must use ASCII DNS labels or A-label/punycode");
-                return nullptr;
-            }
-        }
-        if (label == 0 || label > 63 || s.sni[std::strlen(s.sni) - 1] == '-')
-        {
-            SetError(error, error_size, "sni contains an invalid final DNS label");
-            return nullptr;
-        }
-    }
-    void *memory = s.allocate(sizeof(ww_quic_config));
-    if (! memory)
-        Fatal(*settings);
-    auto deleter = [&s](ww_quic_config *p) {
-        p->~ww_quic_config();
-        s.deallocate(p);
-    };
-    std::unique_ptr<ww_quic_config, decltype(deleter)> config(new (memory) ww_quic_config(s), deleter);
-    std::snprintf(config->protocol, sizeof(config->protocol), "%s", s.protocol);
-    std::snprintf(config->sni, sizeof(config->sni), "%s", s.sni ? s.sni : "");
-    if (s.is_client && s.verify)
-    {
-        String pem(Allocator<char>(config->settings));
-        if (s.ca_file ? ! ReadFile(s.ca_file, &pem) : false)
-        {
-            SetError(error, error_size, "cannot read ca-file (maximum 4 MiB)");
-            return nullptr;
-        }
-        if (! s.ca_file)
-            pem.assign(reinterpret_cast<const char *>(cacert_bytes), cacert_len);
-        if (! LoadCertificates(absl::string_view(pem.data(), pem.size()), &config->roots))
-        {
-            SetError(error, error_size, "ca-file: malformed or empty CA certificate bundle");
-            return nullptr;
-        }
-    }
-    if (! s.is_client)
-    {
-        String cert(Allocator<char>(config->settings)), key(Allocator<char>(config->settings));
-        if (! s.cert_file || ! s.key_file || ! ReadFile(s.cert_file, &cert) || ! ReadFile(s.key_file, &key))
-        {
-            SetError(error, error_size, "cannot read cert-file/key-file (maximum 4 MiB each)");
-            return nullptr;
-        }
-        if (! LoadCertificates(absl::string_view(cert.data(), cert.size()), &config->certificates) ||
-            config->certificates.size() > kMaxChain)
-        {
-            SetError(error, error_size, "cert-file: malformed certificate chain (maximum 32 certificates)");
-            return nullptr;
-        }
-        bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(key.data(), static_cast<int>(key.size())));
-        if (! bio)
-            Fatal(*settings);
-        config->key.reset(
-            PEM_read_bio_PrivateKey(bio.get(), nullptr, +[](char *, int, int, void *) { return 0; }, nullptr));
-        auto leaf = quic::CertificateView::ParseSingleCertificate(
-            absl::string_view(config->certificates.front().data(), config->certificates.front().size()));
-        if (! config->key || ! leaf)
-        {
-            SetError(error, error_size, "key-file/cert-file: malformed QUIC server key or leaf certificate");
-            return nullptr;
-        }
-        EVP_PKEY_up_ref(config->key.get());
-        quic::CertificatePrivateKey candidate(bssl::UniquePtr<EVP_PKEY>(config->key.get()));
-        if (! candidate.MatchesPublicKey(*leaf))
-        {
-            SetError(error, error_size, "key-file: QUIC server private key does not match cert-file leaf certificate");
-            return nullptr;
-        }
-        auto proof =
-            quic::ProofSourceX509::Create(quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain>(
-                                              new quic::ProofSource::Chain(LibraryCertificates(config->certificates))),
-                                          std::move(candidate));
-        if (! proof)
-        {
-            SetError(error, error_size, "cert-file: QUIC server certificate is unsupported by the X509 proof source");
-            return nullptr;
-        }
-    }
-    return config.release();
-}
-catch (...)
-{
-    Fatal(*settings);
-}
-
-extern "C" void ww_quic_config_destroy(ww_quic_config_t *config)
-{
-    if (! config)
-        return;
-    auto release = config->settings.deallocate;
-    config->~ww_quic_config();
-    release(config);
-}
 extern "C" ww_quic_engine_t *ww_quic_engine_create(const ww_quic_config_t *config)
 try
 {
@@ -1378,9 +972,7 @@ extern "C" uint64_t ww_quic_engine_deadline(const ww_quic_engine_t *engine)
         return UINT64_MAX;
     if (engine->closing)
         return engine->closing_deadline_us;
-    uint64_t deadline = engine->ready
-                            ? UINT64_MAX
-                            : engine->created_us + uint64_t(engine->config->settings.handshake_timeout_ms) * 1000;
+    uint64_t deadline = engine->ready ? UINT64_MAX : engine->OpeningDeadline();
     if (Alarm *alarm = engine->alarms.Next())
         deadline = std::min(deadline, static_cast<uint64_t>(alarm->deadline().ToDebuggingValue()));
     return deadline;
