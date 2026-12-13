@@ -241,16 +241,10 @@ static bool sessionCheck(rtmp_session_t *session, bool ok)
     return ok;
 }
 
-static bool validString(const char *text, size_t max_length)
-{
-    return text != NULL && *text != '\0' && strlen(text) <= max_length;
-}
-
 rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stream, const char *tc_url,
                                   size_t block_size)
 {
-    if (block_size == 0 || block_size > RTMP_SESSION_DATA_MAX || ! validString(app, RTMP_SESSION_APP_MAX) ||
-        ! validString(stream, RTMP_SESSION_STREAM_MAX) || (! server && ! validString(tc_url, RTMP_SESSION_URL_MAX)))
+    if (block_size == 0 || block_size > RTMP_SESSION_DATA_MAX)
         return NULL;
 
     static const ww_rtmp_engine_callbacks_t callbacks = {

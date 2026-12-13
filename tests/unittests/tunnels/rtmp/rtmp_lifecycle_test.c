@@ -83,6 +83,16 @@ static void countResume(tunnel_t *t, line_t *l)
     ++resumes;
 }
 
+static void checkSettings(node_t *node, bool valid, const char *input)
+{
+    tunnel_t *t = node->createHandle(node);
+    twfRequire((t != NULL) == valid, input);
+    if (t != NULL)
+        tunnelDestroy(t);
+    cJSON_Delete(node->node_settings_json);
+    node->node_settings_json = NULL;
+}
+
 static void testClientUrls(void)
 {
     static const struct
@@ -105,11 +115,30 @@ static void testClientUrls(void)
         node.node_settings_json = cJSON_CreateObject();
         twfRequire(cJSON_AddStringToObject(node.node_settings_json, "tc-url", cases[i].url) != NULL,
                    "could not set tc-url");
-        tunnel_t *t = node.createHandle(&node);
-        twfRequire((t != NULL) == cases[i].valid, cases[i].url);
-        if (t != NULL)
-            tunnelDestroy(t);
-        cJSON_Delete(node.node_settings_json);
+        checkSettings(&node, cases[i].valid, cases[i].url);
+    }
+    memoryFree(node.type);
+}
+
+static void testNumericSettings(void)
+{
+    /* Parsing the JSON directly distinguishes plain integers from decimal and exponent spellings. */
+    static const struct
+    {
+        const char *json;
+        bool        valid;
+    } cases[] = {
+        {"{\"payload-block-size\":16384.0}", false},
+        {"{\"payload-block-size\":65537}", false},
+        {"{\"handshake-timeout-ms\":0}", false},
+        {"{\"send-stall-timeout-ms\":2147483648}", false},
+    };
+    node_t node = nodeRtmpServerGet();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(cases[i].json);
+        twfRequire(node.node_settings_json != NULL, cases[i].json);
+        checkSettings(&node, cases[i].valid, cases[i].json);
     }
     memoryFree(node.type);
 }
@@ -1089,6 +1118,7 @@ static void testDecodedTailBeforeClose(void)
 int main(void)
 {
     TEST_RUN_CASE(testClientUrls);
+    TEST_RUN_CASE(testNumericSettings);
     TEST_RUN_CASE(testClientStartupPressure);
     TEST_RUN_CASE(testClientBatchesDefaultBlock);
     TEST_RUN_CASE(testReplenishingProducerYields);

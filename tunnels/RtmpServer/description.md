@@ -42,6 +42,8 @@ This node fragment accepts the default application and stream names. Define `ser
 | `handshake-timeout-ms` | `10000` | Time allowed for RTMP setup through publication acceptance, in milliseconds from 1 to 2,147,483,647. |
 | `send-stall-timeout-ms` | `30000` | Time that queued application output may wait without progress toward the carrier, in milliseconds from 1 to 2,147,483,647. Idle sessions with empty queues can stay open. |
 
+Use plain JSON integers for all numeric settings. Decimal points, exponents and quoted numbers are rejected.
+
 The application and stream names select the publication. Protect a public listener separately if it should
 accept only authorized clients. With ordinary verified RTMPS, the server certificate proves the server's
 identity to the client.

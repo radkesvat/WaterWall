@@ -72,7 +72,7 @@ bool rtmpReadClientUrl(node_t *node, rtmp_settings_t *settings)
         return false;
     if (! rtmpValidUrl(settings->tc_url))
     {
-        LOGE("%s: tc-url must be an rtmp:// or rtmps:// application URL", node->type);
+        LOGF("%s: tc-url must be an rtmp:// or rtmps:// application URL", node->type);
         return false;
     }
     return true;

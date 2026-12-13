@@ -1,14 +1,12 @@
 #include "rtmp_tunnel.h"
 
 #include "loggers/network_logger.h"
-#include "rtmp_session.h"
 
 enum
 {
     kRtmpDefaultBlockSize    = 16384,
     kRtmpDefaultSetupTimeout = 10000,
     kRtmpDefaultSendTimeout  = 30000,
-    kRtmpMaximumTimeout      = INT32_MAX
 };
 
 bool rtmpReadString(const cJSON *settings, const char *key, const char *fallback, char *target, size_t capacity,
@@ -19,21 +17,19 @@ bool rtmpReadString(const cJSON *settings, const char *key, const char *fallback
     if (value == NULL || value[0] == '\0' || strlen(value) >= capacity ||
         (item != NULL && ! jsonObjectFieldStringsAreExact(settings, key)))
     {
-        LOGE("%s: %s must be a nonempty string of at most %zu bytes", role, key, capacity - 1);
+        LOGF("%s: %s must be a nonempty string of at most %zu bytes", role, key, capacity - 1);
         return false;
     }
     memoryCopy(target, value, strlen(value) + 1);
     return true;
 }
 
-static bool rtmpReadNumber(const cJSON *settings, const char *key, uint32_t fallback, uint32_t max, uint32_t *target,
-                           const char *role)
+static bool rtmpReadInteger(const node_t *node, const char *key, uint32_t minimum, uint32_t maximum, uint32_t *target)
 {
-    const cJSON *item  = cJSON_GetObjectItemCaseSensitive(settings, key);
-    const double value = item == NULL ? (double) fallback : (cJSON_IsNumber(item) ? item->valuedouble : 0);
-    if (! (value >= 1 && value <= max) || value != (uint32_t) value)
+    int64_t value = *target;
+    if (jsonGetObjectIntegerInRange(node->node_settings_json, key, minimum, maximum, &value) == kJsonValueInvalid)
     {
-        LOGE("%s: %s must be an integer between 1 and %u", role, key, max);
+        LOGF("%s: %s must be an integer between %u and %u", node->type, key, minimum, maximum);
         return false;
     }
     *target = (uint32_t) value;
@@ -46,7 +42,7 @@ bool rtmpValidateSettingsObject(const node_t *node)
     const cJSON *settings = node->node_settings_json;
     if (settings != NULL && ! cJSON_IsObject(settings))
     {
-        LOGE("%s: settings must be an object", node->type);
+        LOGF("%s: settings must be an object", node->type);
         return false;
     }
     return true;
@@ -54,26 +50,15 @@ bool rtmpValidateSettingsObject(const node_t *node)
 
 bool rtmpReadCommonSettings(node_t *node, rtmp_settings_t *parsed)
 {
-    const cJSON *settings = node->node_settings_json;
-    const char  *role     = node->type;
+    const cJSON *settings    = node->node_settings_json;
+    const char  *role        = node->type;
+    parsed->block_size       = kRtmpDefaultBlockSize;
+    parsed->setup_timeout_ms = kRtmpDefaultSetupTimeout;
+    parsed->send_timeout_ms  = kRtmpDefaultSendTimeout;
+
     return rtmpReadString(settings, "app", "waterwall", parsed->app, sizeof(parsed->app), role) &&
            rtmpReadString(settings, "stream", "tunnel", parsed->stream, sizeof(parsed->stream), role) &&
-           rtmpReadNumber(settings,
-                          "payload-block-size",
-                          kRtmpDefaultBlockSize,
-                          RTMP_SESSION_DATA_MAX,
-                          &parsed->block_size,
-                          role) &&
-           rtmpReadNumber(settings,
-                          "handshake-timeout-ms",
-                          kRtmpDefaultSetupTimeout,
-                          kRtmpMaximumTimeout,
-                          &parsed->setup_timeout_ms,
-                          role) &&
-           rtmpReadNumber(settings,
-                          "send-stall-timeout-ms",
-                          kRtmpDefaultSendTimeout,
-                          kRtmpMaximumTimeout,
-                          &parsed->send_timeout_ms,
-                          role);
+           rtmpReadInteger(node, "payload-block-size", 1, RTMP_SESSION_DATA_MAX, &parsed->block_size) &&
+           rtmpReadInteger(node, "handshake-timeout-ms", 1, INT32_MAX, &parsed->setup_timeout_ms) &&
+           rtmpReadInteger(node, "send-stall-timeout-ms", 1, INT32_MAX, &parsed->send_timeout_ms);
 }

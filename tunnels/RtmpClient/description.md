@@ -52,6 +52,8 @@ application name `waterwall` and stream name `tunnel`.
 | `handshake-timeout-ms` | `10000` | Time allowed for session setup, including publication acceptance, in milliseconds from 1 to 2,147,483,647. |
 | `send-stall-timeout-ms` | `30000` | Time that queued application output may wait without progress toward the carrier, in milliseconds from 1 to 2,147,483,647. Idle sessions with empty queues can stay open. |
 
+Use plain JSON integers for all numeric settings. Decimal points, exponents and quoted numbers are rejected.
+
 The application and stream names identify the publication. Anyone who knows them can supply the same
 values. Configure authentication separately when the deployment requires it.
 
