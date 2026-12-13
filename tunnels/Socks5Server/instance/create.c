@@ -55,72 +55,88 @@ static bool parseAuthClientNode(socks5server_tstate_t *ts, node_t *node, const c
 
 static bool parseAuthenticationMode(socks5server_tstate_t *ts, node_t *node, const cJSON *settings)
 {
-    const cJSON *auth_node_json = cJSON_GetObjectItemCaseSensitive(settings, "auth-client-node-name");
-    const cJSON *no_auth_json   = cJSON_GetObjectItemCaseSensitive(settings, "no-auth");
-    bool         no_auth        = false;
-
-    if (no_auth_json != NULL)
+    const char *auth_node = NULL;
+    if (jsonGetObjectNonEmptyString(settings, "auth-client-node-name", &auth_node) == kJsonValueInvalid ||
+        ! jsonObjectFieldStringsAreExact(settings, "auth-client-node-name"))
     {
-        if (! cJSON_IsBool(no_auth_json))
-        {
-            LOGF("JSON Error: Socks5Server->settings->no-auth (boolean field) : expected true or false");
-            return false;
-        }
-        no_auth = cJSON_IsTrue(no_auth_json);
+        LOGF("JSON Error: Socks5Server->settings->auth-client-node-name must be a non-empty string");
+        return false;
     }
 
-    if (auth_node_json != NULL)
+    if (ts->no_auth)
     {
-        if (! cJSON_IsString(auth_node_json) || auth_node_json->valuestring == NULL ||
-            auth_node_json->valuestring[0] == '\0')
-        {
-            LOGF("JSON Error: Socks5Server->settings->auth-client-node-name (string field) must be a non-empty string");
-            return false;
-        }
-
-        if (no_auth)
+        if (auth_node != NULL)
         {
             LOGF("JSON Error: Socks5Server->settings cannot set both auth-client-node-name and no-auth=true");
             return false;
         }
-
-        ts->no_auth = false;
-        return parseAuthClientNode(ts, node, auth_node_json->valuestring);
+        return true;
     }
 
-    if (! no_auth)
+    if (auth_node == NULL)
     {
         LOGF("JSON Error: Socks5Server->settings requires auth-client-node-name unless no-auth is explicitly true");
         return false;
     }
 
-    ts->no_auth = true;
-    return true;
+    return parseAuthClientNode(ts, node, auth_node);
 }
 
 static bool parseUdpReplyAddress(socks5server_tstate_t *ts, const cJSON *settings)
 {
     const cJSON *ipv4_json = getJsonObjectItemByKeys(settings, "ipv4", "udp-ipv4", NULL);
 
-    if (! ts->allow_udp)
+    if (ipv4_json == NULL)
     {
-        return true;
-    }
-
-    if (! cJSON_IsString(ipv4_json) || ipv4_json->valuestring == NULL)
-    {
+        if (! ts->allow_udp)
+            return true;
         LOGF("JSON Error: Socks5Server->settings->ipv4 is required when udp is enabled");
         return false;
     }
 
-    if (! ip4addr_aton(ipv4_json->valuestring, ip_2_ip4(&ts->udp_reply_ip)))
+    if (! cJSON_IsString(ipv4_json) || ! jsonObjectFieldStringsAreExact(settings, ipv4_json->string) ||
+        ! ip4addr_aton(ipv4_json->valuestring, ip_2_ip4(&ts->udp_reply_ip)))
     {
-        LOGF("JSON Error: Socks5Server->settings->ipv4 must be a valid IPv4 address");
+        LOGF("JSON Error: Socks5Server->settings->%s must be a valid IPv4 address", ipv4_json->string);
         return false;
     }
 
     ts->udp_reply_ip.type = IPADDR_TYPE_V4;
-    ts->udp_reply_ipv4    = stringDuplicate(ipv4_json->valuestring);
+    return true;
+}
+
+static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
+{
+    *out = default_value;
+    if (jsonGetObjectBoolean(settings, key, out) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: Socks5Server->settings->%s must be a boolean", key);
+        return false;
+    }
+    return true;
+}
+
+static bool parseOptions(socks5server_tstate_t *ts, const cJSON *settings)
+{
+    if (! readBoolean(settings, "connect", true, &ts->allow_connect) ||
+        ! readBoolean(settings, "udp", false, &ts->allow_udp) ||
+        ! readBoolean(settings, "verbose", false, &ts->verbose) ||
+        ! readBoolean(settings, "no-auth", false, &ts->no_auth))
+        return false;
+
+    if (! ts->allow_connect && ! ts->allow_udp)
+    {
+        LOGF("JSON Error: Socks5Server must enable at least one of connect/udp");
+        return false;
+    }
+
+    // UserController reads this shared setting as an int.
+    int64_t interval;
+    if (jsonGetObjectIntegerInRange(settings, "sweep-interval-ms", 1, INT_MAX, &interval) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: Socks5Server->settings->sweep-interval-ms must be an integer in [1, %d]", INT_MAX);
+        return false;
+    }
     return true;
 }
 
@@ -182,7 +198,7 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     t->fnPauseD   = &socks5serverTunnelDownStreamPause;
     t->fnResumeD  = &socks5serverTunnelDownStreamResume;
 
-    t->onPrepare = &socks5serverTunnelOnPrepair;
+    t->onPrepare = &socks5serverTunnelOnPrepare;
     t->onChain   = &socks5serverTunnelOnChain;
 
     t->onDestroy = &socks5serverTunnelDestroy;
@@ -201,42 +217,25 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->allow_connect       = true;
-    ts->allow_udp           = false;
-    ts->no_auth             = false;
-    ts->workers_count       = (wid_t) getWorkersCount();
-    ts->worker_associations = memoryAllocateZero(sizeof(socks5server_assoc_map_t) * ts->workers_count);
-
-    for (wid_t wid = 0; wid < ts->workers_count; ++wid)
+    if (! parseOptions(ts, settings) || ! rejectLegacyAuthSettings(settings) ||
+        ! parseAuthenticationMode(ts, node, settings) || ! parseUdpReplyAddress(ts, settings) ||
+        (! ts->no_auth && ! socks5serverCreateUserControllerTunnel(t, node)))
     {
-        ts->worker_associations[wid] = socks5server_assoc_map_t_init();
-    }
-
-    getBoolFromJsonObjectOrDefault(&ts->allow_connect, settings, "connect", true);
-    getBoolFromJsonObjectOrDefault(&ts->allow_udp, settings, "udp", false);
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
-
-    if (! rejectLegacyAuthSettings(settings) || ! parseAuthenticationMode(ts, node, settings) ||
-        ! parseUdpReplyAddress(ts, settings))
-    {
-        socks5serverTunnelstateDestroy(ts);
-        tunnelDestroy(t);
+        socks5serverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    if (! ts->allow_connect && ! ts->allow_udp)
+    if (ts->allow_udp)
     {
-        LOGF("JSON Error: Socks5Server must enable at least one of connect/udp");
-        socks5serverTunnelstateDestroy(ts);
-        tunnelDestroy(t);
-        return NULL;
+        ts->workers_count       = getWorkersCount();
+        ts->worker_associations = memoryAllocate(sizeof(*ts->worker_associations) * ts->workers_count);
+        for (wid_t wid = 0; wid < ts->workers_count; ++wid)
+            ts->worker_associations[wid] = socks5server_assoc_map_t_init();
     }
-
-    if (! ts->no_auth && ! socks5serverCreateUserControllerTunnel(t, node))
+    else
     {
-        socks5serverTunnelstateDestroy(ts);
-        tunnelDestroy(t);
-        return NULL;
+        node->required_padding_left = 0;
+        node->layer_group_prev_node = kNodeLayer4Stream;
     }
 
     const bool                  stream   = ts->allow_connect;
@@ -249,7 +248,5 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
-    if (! ts->allow_udp)
-        node->layer_group_prev_node = kNodeLayer4Stream;
     return t;
 }

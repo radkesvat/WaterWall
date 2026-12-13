@@ -3,7 +3,7 @@ add_library(Socks5Server STATIC
                     instance/destroy.c
                     instance/api.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/chain.c
                     common/protocol.c
                     common/auth.c

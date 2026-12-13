@@ -260,6 +260,33 @@ def socks_udp_ingress_cases(binary):
     other = {"name": "elsewhere", "type": "BlackHole", "settings": {"mode": "passive"}}
     startup(binary, {"name": "udp-associate-relay-diverted", "nodes": [listener, router, socks, other, egress]})
 
+    # The server is a rule target for both the TCP control and UDP relay.
+    # The client's UDP route needs the first datagram before it can select a connector.
+    router["next"] = "elsewhere"
+    router["settings"]["rules"] = [{"network": "tcp,udp", "target": "socks"}]
+    source = socket_node("source", "UdpListener", 29847, next_node="client")
+    client = socket_node("client", "Socks5Client", 29846, next_node="classify")
+    client["settings"]["protocol"] = "udp"
+    classify = {"name": "classify", "type": "Router", "next": "proxy",
+                "settings": {"rules": [{"network": "udp", "protocol": "tls", "target": "unused"}]}}
+    unused = dict(other, name="unused")
+    proxy = socket_node("proxy", "TcpUdpConnector", 29845)
+    nodes = [source, client, classify, unused, proxy, listener, router, socks, other, egress]
+
+    def exchange(process, deadline):
+        with socket.socket(type=socket.SOCK_DGRAM) as sender:
+            sender.settimeout(4)
+            sender.sendto(b"first", ("127.0.0.1", 29847))
+            payload, peer = backend.recvfrom(1024)
+            require(payload == b"first")
+            backend.sendto(b"reply", peer)
+            require(sender.recvfrom(1024)[0] == b"reply")
+
+    with socket.socket(type=socket.SOCK_DGRAM) as backend:
+        backend.bind(("127.0.0.1", 29846))
+        backend.settimeout(4)
+        startup(binary, {"name": "udp-associate-rule-target", "nodes": nodes}, exercise=exchange)
+
 
 def routing_context_cases(binary):
     ingress = ("127.0.0.1", 29845)

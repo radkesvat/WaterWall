@@ -50,6 +50,7 @@ void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         udplistener_dynamic_line_info_t info       = {0};
         const wid_t                     wid        = lineGetWID(l);
         const uint16_t                  local_port = lineGetRoutingContext(l)->local_listener_port;
+        socks5server_assoc_entry_t     *assoc      = NULL;
         bool valid = ts->dynamic_provider.instance != NULL && ts->dynamic_provider.get_line_info != NULL;
         if (valid)
         {
@@ -59,7 +60,7 @@ void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
         valid = valid && info.is_dynamic && udplistenerDynamicEndpointHandleIsValid(info.handle) &&
                 info.expected_wid == wid && info.handle.owner_wid == wid && info.generation == info.handle.generation &&
                 info.bound_local_port != 0 && info.bound_local_port == local_port &&
-                socks5serverAssociationIsActive(t, wid, info.handle, info.bound_local_port, NULL);
+                socks5serverAssociationIsActive(t, wid, info.handle, info.bound_local_port, &assoc);
         if (! valid)
         {
             socks5serverLinestateInitialize(lineGetState(l, t), t, l, kSocks5ServerLineKindRejected);
@@ -68,23 +69,10 @@ void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l)
             return;
         }
 
-        socks5server_assoc_entry_t *assoc = socks5serverFindWorkerAssociation(t, wid, info.generation);
-        assert(assoc != NULL);
-
         socks5server_lstate_t *ls = lineGetState(l, t);
         socks5serverLinestateInitialize(ls, t, l, kSocks5ServerLineKindUdpClient);
         ls->dynamic_handle = info.handle;
-        ls->user_handle    = assoc->user_handle;
-        if (assoc->auth_username != NULL)
-        {
-            ls->auth_username = stringDuplicate(assoc->auth_username);
-        }
-        if (assoc->auth_password != NULL)
-        {
-            ls->auth_password = stringDuplicate(assoc->auth_password);
-        }
-
-        lineAddUser(l, &ls->user_handle, ls->auth_username, ls->auth_password);
+        lineAddUser(l, &assoc->user_handle, assoc->auth_username, assoc->auth_password);
         return;
     }
 

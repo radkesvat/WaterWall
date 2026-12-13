@@ -38,9 +38,10 @@ There is one previous callback path, not separate TCP and UDP chains into one
 `Socks5Server`. `TcpUdpListener` supplies both TCP control ingress and the
 private dynamic UDP provider on that one path. `udp: true` fails startup if the
 finalized preceding path has no `UdpListener`/`TcpUdpListener` provider.
-When routing precedes the server, direct its TCP control connections and UDP
-relay datagrams to the same instance. UDP ASSOCIATE uses TCP to negotiate
-the relay even with `connect: false`.
+A preceding `Router` can select this server through a rule or its default route.
+Both TCP control connections and UDP relay datagrams must reach the same
+`Socks5Server` instance. UDP ASSOCIATE uses TCP to negotiate the relay even
+with `connect: false`.
 
 > **Required topology for SOCKS5 UDP:** Use `TcpUdpListener` for the normal built-in deployment. `TcpListener` alone can
 > carry the SOCKS5 TCP control connection and `CONNECT`, but it cannot provide the dynamic UDP endpoint required by
@@ -124,7 +125,7 @@ However:
   Enables SOCKS5 `UDP ASSOCIATE`.
   Default: `false`
 
-- `ipv4` `(string)`
+- `ipv4` or `udp-ipv4` `(string)`
   Required when `udp` is enabled.
 
   This is the reachable IPv4 address placed in the SOCKS5 UDP associate reply as `BND.ADDR`; it is not the listener bind
@@ -132,11 +133,18 @@ However:
   The reply port is dynamically allocated: `Socks5Server` requests a dynamic, dedicated bound UDP endpoint from the preceding `UdpListener` (or `TcpUdpListener`), and returns the assigned ephemeral port to the client.
 
 - `verbose` `(boolean)`
-  Enables extra debug logging.
+  Enables additional diagnostics, such as a warning for a zero CONNECT port.
+  Authentication rejection warnings are independent of this setting. Defaults to `false`.
 
 - `sweep-interval-ms` `(integer)`
-  Optional setting forwarded to the internal `UserController` in authenticated mode.
-  Default: `1000`
+  Integer from `1` to `2147483647`, default `1000`. In authenticated mode, the
+  internal `UserController` uses this interval in milliseconds.
+
+Defaults apply only to omitted fields. Use JSON booleans for `connect`, `udp`,
+`verbose` and `no-auth`. A string such as `"false"` fails node creation. If
+provided, the IPv4 address and sweep interval must be valid even when their
+features are disabled. The address and authentication client name must be
+nonempty strings without embedded NULs.
 
 ## Usage and troubleshooting
 
@@ -220,8 +228,7 @@ For authenticated mode, replace `no-auth` with `auth-client-node-name`. That nam
 - SOCKS5 usernames and passwords are converted into one AuthenticationClient password lookup key with a literal `:`
   separator. Embedded NUL bytes are rejected because AuthenticationClient password lookup uses C strings.
 - Dynamic UDP relay ports require a reachable firewall/NAT path; permitting only the TCP control port is insufficient.
-- `required_padding_left` is set for the worst-case SOCKS5 UDP header so the tunnel can prepend UDP headers without
-  breaking Waterwall buffer-padding assumptions.
+- With UDP enabled, the server reserves room for the largest SOCKS5 UDP header.
 
 ## Advanced behavior
 
@@ -334,12 +341,19 @@ When a UDP datagram from an accepted association arrives:
 - fragmented SOCKS5 UDP packets (`FRAG != 0`) are ignored conservatively
 - the requested destination is parsed from the UDP header
 - the UDP payload body is forwarded upstream using that destination context
+- the remote line keeps the client's UDP source port separately from the local relay port
 
 When a reply comes back from the next tunnel:
 
 - the reply payload is wrapped into a SOCKS5 UDP response header
 - the source address in that header identifies the remote endpoint associated with that reply
 - the wrapped datagram is sent back toward the previous node
+
+With `UdpConnector` on the same remote line and `"balance-mode": "packet"`,
+different servers can answer datagrams from one flow. Each reply carries the
+responding server's IP and port, even when replies arrive out of order or a
+queue delays the datagram. This requires the return path to preserve the
+datagram's sender metadata.
 
 #### Outbound UDP processing
 
@@ -408,15 +422,17 @@ Source-backed metadata:
 | `can_have_prev` | `true` |
 | `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
-| `layer_group_prev_node` | `kNodeLayer4` |
-| `layer_group_next_node` | `kNodeLayer4` |
-| `required_padding_left` | `262` bytes |
+| `layer_group_prev_node` | `kNodeLayer4Stream` for TCP only, otherwise `kNodeLayer4` |
+| `layer_group_next_node` | `kNodeLayer4Stream` for TCP only, `kNodeLayer4Datagram` for UDP only, `kNodeLayer4` for both |
+| `required_padding_left` | `262` bytes with UDP enabled, `0` for TCP only |
+
+A TCP-only server also skips the per-worker UDP association maps.
 
 Transport Est and the SOCKS reply are separate obligations. Init/Est reentry cannot overtake older request bytes.
 TCP Pause/Resume and transport Est propagate repeatedly without suppressing duplicates. Ready success replies
 and ordered application backlogs do not wait for Resume. A Pause received before next Init is replayed once
 that side is initialized; a Resume before replay cancels it. UDP association boundaries retain their existing signal mapping.
-Necessary request/reply ordering queues retain at most 1 MiB and 1,024 buffers per direction; ready direct payloads
+The request and reply queues each allow 1 MiB of payload and 8 MiB of queue charge. Ready direct payloads
 remain synchronous. Reply admission is published before callbacks so nested data cannot precede the reply.
 
 After a CONNECT success reply has been handed off and next Init, startup Pause replay, and all request/reply

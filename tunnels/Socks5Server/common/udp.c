@@ -1,25 +1,19 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
+#include "net/datagram_peer.h"
 
-static line_t *socks5serverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, socks5server_lstate_t *client_ls,
-                                                    const socks_address_t *identity, const user_handle_t *user_handle)
+static_assert(kSocks5ServerUdpHeaderMaxLen >= sizeof(datagram_peer_t), "UDP reply reservation must fit the peer");
+
+static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lstate_t *client_ls,
+                                 socks5server_remote_key_t *lookup)
 {
     assert(client_ls->kind == kSocks5ServerLineKindUdpClient);
-    uint8_t wire[kSocksAddressMaxEncoded];
-    size_t  written;
-    if (! socksAddressEncode(identity, wire, sizeof(wire), &written))
-    {
-        LOGF("Socks5Server: validated UDP identity cannot be encoded");
-        abortProgramNow(1);
-    }
-    socks5server_remote_key_t      lookup = {.address = *identity, .hash = calcHashBytes(wire, written)};
-    socks5server_remote_map_t_iter it     = socks5server_remote_map_t_find(&client_ls->udp_remote_lines, &lookup);
-    if (it.ref != socks5server_remote_map_t_end(&client_ls->udp_remote_lines).ref)
-        return it.ref->second;
+    const socks5server_remote_map_t_value *entry = socks5server_remote_map_t_get(&client_ls->udp_remote_lines, lookup);
+    if (entry != NULL)
+        return entry->second;
 
     socks5server_remote_key_t *remote_key = memoryAllocate(sizeof(*remote_key));
-    *remote_key                           = lookup;
+    *remote_key                           = *lookup;
 
     line_t                *remote_l  = lineCreateForTunnel(t, lineGetWID(client_l));
     socks5server_lstate_t *remote_ls = lineGetState(remote_l, t);
@@ -29,25 +23,12 @@ static line_t *socks5serverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_
     remote_ls->client_line_ref_held = true;
     remote_ls->remote_key           = remote_key;
     remote_ls->dynamic_handle       = client_ls->dynamic_handle;
-    remote_ls->user_handle          = *user_handle;
-
     lineRef(client_l);
 
-    lineGetRoutingContext(remote_l)->local_listener_port = socks5serverGetLocalPort(client_l);
-    lineGetRoutingContext(remote_l)->peer_source_port    = lineGetRoutingContext(client_l)->peer_source_port;
-    addresscontextCopy(lineGetSourceAddressContext(remote_l), lineGetSourceAddressContext(client_l));
-    socks5serverAddressToContext(identity, lineGetDestinationAddressContext(remote_l));
+    lineCopyIngressContext(remote_l, client_l);
+    socks5AddressToContext(&remote_key->address, lineGetDestinationAddressContext(remote_l));
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(remote_l), IP_PROTO_UDP);
-
-    if (client_ls->auth_username != NULL)
-    {
-        remote_ls->auth_username = stringDuplicate(client_ls->auth_username);
-    }
-    if (client_ls->auth_password != NULL)
-    {
-        remote_ls->auth_password = stringDuplicate(client_ls->auth_password);
-    }
-    lineAddUser(remote_l, &remote_ls->user_handle, remote_ls->auth_username, remote_ls->auth_password);
+    remote_l->wants_datagram_peer = true;
 
     if (! socks5server_remote_map_t_insert(&client_ls->udp_remote_lines, remote_key, remote_l).inserted)
         goto unpublished;
@@ -76,7 +57,6 @@ bool socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
      * that callback before touching any remote-line helper. */
     buffer_pool_t *const client_pool = lineGetBufferPool(l);
     lineRef(l);
-    ls = lineGetState(l, t);
 
     const bool first_payload     = ! ls->udp_first_payload_validated;
     const bool association_valid = socks5serverValidateUdpClientAssociation(t, l, ls, first_payload);
@@ -96,59 +76,30 @@ bool socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     }
     ls->udp_first_payload_validated = true;
 
-    buf                = sbufEnsureOrdinary(client_pool, buf);
-    const uint8_t *raw = sbufGetRawPtr(buf);
-    size_t         len = sbufGetLength(buf);
-
-    if (len < 4 || raw[0] != 0 || raw[1] != 0)
+    buf                                = sbufEnsureOrdinary(client_pool, buf);
+    const uint8_t                 *raw = sbufGetRawPtr(buf);
+    socks5server_remote_key_t      lookup;
+    const socks5_datagram_result_t result = socks5DecodeDatagram(raw, sbufGetLength(buf), &lookup.address);
+    if (result != kSocks5DatagramValid)
     {
         bufferpoolReuseBuffer(client_pool, buf);
-        socks5serverCloseUdpClientLine(t, l);
-        lineUnref(l);
-        return false;
-    }
-
-    if (raw[2] != 0)
-    {
-        bufferpoolReuseBuffer(client_pool, buf);
-        lineUnref(l);
-        return true;
-    }
-
-    socks_address_t        identity;
-    socks_address_result_t parse_res = socksAddressDecode(raw + 3, len - 3, &identity);
-    if (parse_res != kSocksAddressComplete)
-    {
-        const bool empty_domain = len >= 5 && raw[3] == kSocksAddressDomain && raw[4] == 0;
-        bufferpoolReuseBuffer(client_pool, buf);
-        /* An empty domain is a malformed datagram, not an association failure.
-         * Other unsupported address types retain their existing close policy. */
-        if (parse_res == kSocksAddressInvalid && ! empty_domain)
-        {
+        if (result == kSocks5DatagramReject)
             socks5serverCloseUdpClientLine(t, l);
-            lineUnref(l);
-            return false;
-        }
         lineUnref(l);
-        return true;
+        return result == kSocks5DatagramDrop;
     }
 
-    line_t *remote_l = socks5serverGetOrCreateUdpRemoteLine(t, l, ls, &identity, &ls->user_handle);
-    if (! lineIsAlive(l))
+    /* Hash exactly the validated address and port, excluding payload. */
+    lookup.hash      = calcHashBytes(raw + 3, lookup.address.consumed);
+    line_t *remote_l = getOrCreateRemote(t, l, ls, &lookup);
+    if (! lineIsAlive(l) || remote_l == NULL)
     {
         bufferpoolReuseBuffer(client_pool, buf);
         lineUnref(l);
         return false;
     }
 
-    if (remote_l == NULL)
-    {
-        bufferpoolReuseBuffer(client_pool, buf);
-        lineUnref(l);
-        return false;
-    }
-
-    sbufShiftRight(buf, (3 + identity.consumed));
+    sbufShiftRight(buf, (3 + lookup.address.consumed));
     const bool remote_alive = lineCallWithRefWithBuf(remote_l, tunnelNextUpStreamPayload, t, buf);
 
     lineUnref(l);

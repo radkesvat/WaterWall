@@ -68,12 +68,6 @@ void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
         ts->worker_associations = NULL;
     }
 
-    if (ts->udp_reply_ipv4 != NULL)
-    {
-        memoryFree(ts->udp_reply_ipv4);
-        ts->udp_reply_ipv4 = NULL;
-    }
-
     memoryZeroAligned32(ts, tunnelGetCorrectAlignedStateSize(sizeof(*ts)));
 }
 

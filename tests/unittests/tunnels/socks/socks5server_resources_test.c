@@ -1,8 +1,9 @@
 /*
  * Covers: socks5server resources.
- * Cases: roles, queueFailure, remoteReuse
+ * Cases: optionalSettings, roles, queueFailure, remoteReuse
  * CTest: waterwall.socks5server_resources_unit
  */
+#include "Socks5Server/interface.h"
 #include "Socks5Server/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
@@ -117,6 +118,61 @@ static void teardown(void)
     tunnelDestroy(next);
     twfWorkerEnvTeardown(&env);
 }
+static void optionalSettings(void)
+{
+    twfSetCase("server constructor validates optional settings before reserving UDP resources");
+    twfWorkerEnvSetup(&env, 8192, 300);
+    static const char *const invalid[] = {
+        "{\"connect\":\"false\"}",
+        "{\"udp\":0}",
+        "{\"verbose\":null}",
+        "{\"udp\":false,\"connect\":false}",
+        "{\"udp\":true}",
+        "{\"udp\":true,\"udp-ipv4\":\"127.0.0.1\\u0000more\"}",
+        "{\"ipv4\":false}",
+        "{\"sweep-interval-ms\":0}",
+        "{\"sweep-interval-ms\":12.5}",
+        "{\"sweep-interval-ms\":\"1000\"}",
+    };
+    char   outbound[] = "outbound";
+    node_t node       = nodeSocks5ServerGet();
+    node.next         = outbound;
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(invalid[i]);
+        twfRequire(node.node_settings_json != NULL, "invalid constructor JSON fixture");
+        cJSON_AddBoolToObject(node.node_settings_json, "no-auth", true);
+        twfRequire(socks5serverTunnelCreate(&node) == NULL, invalid[i]);
+        cJSON_Delete(node.node_settings_json);
+    }
+
+    node.node_settings_json = cJSON_Parse("{\"no-auth\":true}");
+    tunnel_t *instance      = socks5serverTunnelCreate(&node);
+    twfRequire(instance != NULL, "omitted server options rejected");
+    const socks5server_tstate_t *ts = tunnelGetState(instance);
+    twfRequire(ts->allow_connect && ! ts->allow_udp && ! ts->verbose, "server defaults changed");
+    twfRequire(node.required_padding_left == 0 && ts->worker_associations == NULL,
+               "TCP-only server reserved UDP resources");
+    socks5serverTunnelDestroy(instance, wwLifecycleStartupRollback());
+    cJSON_Delete(node.node_settings_json);
+    memoryFree(node.type);
+
+    node      = nodeSocks5ServerGet();
+    node.next = outbound;
+    node.node_settings_json =
+        cJSON_Parse("{\"no-auth\":true,\"connect\":false,\"udp\":true,\"udp-ipv4\":\"127.0.0.1\",\"verbose\":true}");
+    instance = socks5serverTunnelCreate(&node);
+    twfRequire(instance != NULL, "valid UDP-only settings rejected");
+    ts = tunnelGetState(instance);
+    twfRequire(! ts->allow_connect && ts->allow_udp && ts->verbose, "server options ignored");
+    twfRequire(node.required_padding_left == kSocks5ServerUdpHeaderMaxLen && ts->worker_associations != NULL,
+               "UDP server missing header allowance or worker maps");
+    socks5serverTunnelDestroy(instance, wwLifecycleStartupRollback());
+    cJSON_Delete(node.node_settings_json);
+    memoryFree(node.type);
+    twfWorkerEnvTeardown(&env);
+}
+
 static void roles(bool measure_only)
 {
     for (unsigned kind = 0; kind <= kSocks5ServerLineKindRejected; ++kind)
@@ -198,6 +254,7 @@ int main(int argc, char **argv)
     }
     if (! measure_only)
     {
+        optionalSettings();
         queueFailure();
         remoteReuse();
     }

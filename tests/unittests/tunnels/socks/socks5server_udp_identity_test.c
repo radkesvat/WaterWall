@@ -10,6 +10,7 @@
 #include "Socks5Server/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/protocols/splice_source.h"
+#include "net/datagram_peer.h"
 
 static tunnel_t        *server, *prev, *next;
 static tunnel_chain_t  *chain;
@@ -56,6 +57,12 @@ static void initNext(tunnel_t *t, line_t *l)
     socks_address_t        original;
     twfRequire(socksAddressDecode(active_wire, active_length, &original) == kSocksAddressComplete, "fixture vector");
     twfRequire(ls->client_line == client && ls->client_line_ref_held, "remote parent was not published before Init");
+    twfRequire(l->wants_datagram_peer, "remote did not request the responding peer before Init");
+    twfRequire(lineGetUserAuthCount(l) == 2 && lineGetUserAuthAt(l, 0)->has_credentials &&
+                   stringCompare(lineGetUserAuthAt(l, 0)->credentials.username, "previous") == 0 &&
+                   lineGetUserAuthAt(l, 1)->has_handle && lineGetUserAuthAt(l, 1)->handle.user_id == 42 &&
+                   stringCompare(lineGetUserAuthAt(l, 1)->credentials.username, "fixture") == 0,
+               "UDP backend lost or duplicated ingress identities");
     const address_context_t *source        = lineGetSourceAddressContext(l);
     const address_context_t *client_source = lineGetSourceAddressContext(client);
     twfRequire(addresscontextIsIp(source) && ipAddrEqualsExact(&source->ip_address, &client_source->ip_address) &&
@@ -108,6 +115,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
     twfRequire(l == client && ! sbufIsSplice(b), "UDP response did not use ordinary provider-client storage");
     twfRequire(sbufGetLength(b) == reply_length && memoryEqual(sbufGetRawPtr(b), reply_bytes, reply_length),
                "UDP response bytes changed");
+    twfRequire((b->flags & kSbufFlagDatagramPeer) == 0, "UDP sender metadata leaked to provider");
     ++replies;
     lineReuseBuffer(l, b);
 }
@@ -168,10 +176,14 @@ static void setup(void)
     ts->workers_count                                  = 1;
     ts->worker_associations                            = memoryAllocateZero(sizeof(*ts->worker_associations));
     ts->dynamic_provider             = (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo};
+    lineAddAuthenticatedCredentials(client, "previous", "value");
     socks5server_assoc_entry_t entry = {.generation     = 1,
                                         .owner_wid      = 0,
                                         .dynamic_handle = {.owner_wid = 0, .generation = 1},
                                         .assigned_port  = 1080,
+                                        .user_handle    = {.generation = 5, .user_id = 42},
+                                        .auth_username  = stringDuplicate("fixture"),
+                                        .auth_password  = stringDuplicate("test"),
                                         .active         = true};
     twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted, "fixture association");
     socks5serverTunnelUpStreamInit(server, client);
@@ -217,6 +229,7 @@ static void teardown(void)
     twfRequire(twfLineRefCount(client) == 1, "parent reference leak");
     lineUnref(client);
     socks5server_tstate_t *ts = tunnelGetState(server);
+    socks5serverAssocEntryFreeCreds(socks5serverFindWorkerAssociation(server, 0, 1));
     socks5server_assoc_map_t_drop(ts->worker_associations);
     memoryFree(ts->worker_associations);
     tunnelchainDestroy(chain);
@@ -298,8 +311,36 @@ static void sourceIdentity(void)
         teardown();
     }
 }
+static void queuedReplySources(void)
+{
+    twfSetCase("out-of-order UDP replies keep the actual peer without mutating the route");
+    setup();
+    const uint8_t target[] = {1, 127, 0, 0, 1, 0, 80};
+    sendDatagram(target, sizeof(target), NULL);
+
+    sbuf_t *packets[2];
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sockaddr_u peer = {0};
+        sockaddrSetIpAddressPort(&peer, "127.0.0.2", 81 + i);
+        packets[i] = bufferpoolGetSmallBuffer(env.pool);
+        datagramPeerStore(packets[i], &peer);
+    }
+
+    uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 2, 0, 82};
+    reply_bytes        = response;
+    reply_length       = sizeof(response);
+    socks5serverTunnelDownStreamPayload(server, remotes[0], packets[1]);
+    response[9] = 81;
+    socks5serverTunnelDownStreamPayload(server, remotes[0], packets[0]);
+    twfRequire(replies == 2 && lineGetDestinationAddressContext(remotes[0])->port == 80,
+               "reply metadata changed the outbound route");
+    teardown();
+}
+
 int main(void)
 {
+    queuedReplySources();
     sourceIdentity();
     spliceDatagrams();
     const uint8_t ipv4[]      = {1, 127, 0, 0, 1, 0, 80};

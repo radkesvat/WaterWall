@@ -1,65 +1,21 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
-sbuf_t *socks5serverAllocBuffer(line_t *l, uint32_t len)
+static sbuf_t *createReply(line_t *l, uint8_t version, uint8_t status)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    sbuf_t        *buf =
-        len <= bufferpoolGetSmallBufferSize(pool) ? bufferpoolGetSmallBuffer(pool) : bufferpoolGetLargeBuffer(pool);
-    buf = sbufReserveSpace(buf, len);
-    sbufSetLength(buf, len);
+    sbuf_t       *buf     = socks5AllocHandshakeBuffer(l, 2);
+    const uint8_t bytes[] = {version, status};
+    sbufAppendBytesInPlace(buf, bytes, sizeof(bytes));
     return buf;
-}
-
-static bool socks5serverAddressFromContext(const address_context_t *ctx, socks_address_t *out)
-{
-    socks_address_t value = {.port = ctx->port};
-    if (addresscontextIsIpType(ctx))
-    {
-        if (addresscontextIsIpv4(ctx))
-        {
-            value.kind   = kSocksAddressIpv4;
-            value.length = 4;
-            memoryCopy(value.bytes, &ctx->ip_address.u_addr.ip4.addr, value.length);
-        }
-        else if (addresscontextIsIpv6(ctx))
-        {
-            value.kind   = kSocksAddressIpv6;
-            value.length = 16;
-            memoryCopy(value.bytes, &ctx->ip_address.u_addr.ip6, value.length);
-        }
-        else
-            return false;
-    }
-    else if (addresscontextIsDomain(ctx))
-    {
-        value.kind   = kSocksAddressDomain;
-        value.length = ctx->domain_len;
-        memoryCopy(value.bytes, ctx->domain, value.length);
-    }
-    else
-        return false;
-    *out = value;
-    return true;
 }
 
 sbuf_t *socks5serverCreateMethodReply(line_t *l, uint8_t method)
 {
-    sbuf_t  *buf = socks5serverAllocBuffer(l, 2);
-    uint8_t *ptr = sbufGetMutablePtr(buf);
-    ptr[0]       = kSocks5Version;
-    ptr[1]       = method;
-    return buf;
+    return createReply(l, kSocks5Version, method);
 }
 
 sbuf_t *socks5serverCreateAuthReply(line_t *l, uint8_t status)
 {
-    sbuf_t  *buf = socks5serverAllocBuffer(l, 2);
-    uint8_t *ptr = sbufGetMutablePtr(buf);
-    ptr[0]       = kSocks5AuthVersion;
-    ptr[1]       = status;
-    return buf;
+    return createReply(l, kSocks5AuthVersion, status);
 }
 
 sbuf_t *socks5serverCreateCommandReply(line_t *l, uint8_t rep, const address_context_t *ctx)
@@ -67,13 +23,13 @@ sbuf_t *socks5serverCreateCommandReply(line_t *l, uint8_t rep, const address_con
     socks_address_t address = {.kind = kSocksAddressIpv4, .length = 4};
     if (ctx != NULL)
     {
-        bool converted = socks5serverAddressFromContext(ctx, &address);
+        bool converted = socks5AddressFromContext(ctx, &address);
         assert(converted);
         discard converted;
     }
     const size_t addr_len = socksAddressEncodedLength(&address);
-    sbuf_t      *buf      = socks5serverAllocBuffer(l, (uint32_t) (3 + addr_len));
-    uint8_t     *ptr      = sbufGetMutablePtr(buf);
+    sbuf_t      *buf      = socks5AllocHandshakeBuffer(l, 3 + addr_len);
+    uint8_t     *ptr      = sbufAppendSpaceInPlace(buf, 3 + addr_len);
     size_t       written;
     bool         encoded = socksAddressEncode(&address, ptr + 3, addr_len, &written);
     assert(encoded);
@@ -84,26 +40,6 @@ sbuf_t *socks5serverCreateCommandReply(line_t *l, uint8_t rep, const address_con
     return buf;
 }
 
-void socks5serverAddressToContext(const socks_address_t *value, address_context_t *out)
-{
-    assert(socksAddressEncodedLength(value) != 0);
-    if (value->kind == kSocksAddressDomain)
-    {
-        addresscontextDomainSet(out, (const char *) value->bytes, (uint8_t) value->length);
-        out->port = value->port;
-    }
-    else
-    {
-        ip_addr_t ip = {0};
-        ip.type      = value->kind == kSocksAddressIpv4 ? IPADDR_TYPE_V4 : IPADDR_TYPE_V6;
-        if (value->kind == kSocksAddressIpv4)
-            memoryCopy(&ip.u_addr.ip4.addr, value->bytes, 4);
-        else
-            memoryCopy(&ip.u_addr.ip6, value->bytes, 16);
-        addresscontextSetIpPort(out, &ip, value->port);
-    }
-}
-
 socks_address_result_t socks5serverParseAddressBytes(const uint8_t *buf, size_t len, address_context_t *out,
                                                      size_t *consumed)
 {
@@ -111,53 +47,7 @@ socks_address_result_t socks5serverParseAddressBytes(const uint8_t *buf, size_t 
     const socks_address_result_t result = socksAddressDecode(buf, len, &value);
     if (result != kSocksAddressComplete)
         return result;
-    socks5serverAddressToContext(&value, out);
+    socks5AddressToContext(&value, out);
     *consumed = value.consumed;
     return kSocksAddressComplete;
-}
-
-void socks5serverApplyDestinationContext(line_t *l, const address_context_t *target, bool udp)
-{
-    address_context_t *dest = lineGetDestinationAddressContext(l);
-
-    addresscontextCopy(dest, target);
-    addresscontextSetOnlyProtocol(dest, udp ? IP_PROTO_UDP : IP_PROTO_TCP);
-}
-
-bool socks5serverWrapUdpPayloadForClient(line_t *l, sbuf_t **buf_io, const address_context_t *addr_ctx)
-{
-    sbuf_t          *buf     = *buf_io;
-    uint32_t         payload = sbufGetLength(buf);
-    socks_address_t  address;
-    if (! socks5serverAddressFromContext(addr_ctx, &address))
-        return false;
-    const size_t addr_len   = socksAddressEncodedLength(&address);
-    const size_t header_len = 3 + addr_len;
-    if (payload > UINT32_MAX - header_len)
-        return false;
-
-    buf     = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    *buf_io = buf;
-    if (sbufGetHeadroom(buf) < header_len)
-    {
-        sbuf_t  *wrapped = socks5serverAllocBuffer(l, (uint32_t) (payload + header_len));
-        uint8_t *dst     = sbufGetMutablePtr(wrapped);
-        memoryCopy(dst + header_len, sbufGetRawPtr(buf), payload);
-        lineReuseBuffer(l, buf);
-        buf = wrapped;
-    }
-    else
-    {
-        sbufShiftLeft(buf, header_len);
-    }
-
-    *buf_io = buf;
-
-    uint8_t *ptr = sbufGetMutablePtr(buf);
-    size_t   written;
-    bool     encoded = socksAddressEncode(&address, ptr + 3, addr_len, &written);
-    assert(encoded);
-    discard encoded;
-    ptr[0] = ptr[1] = ptr[2] = 0;
-    return true;
 }

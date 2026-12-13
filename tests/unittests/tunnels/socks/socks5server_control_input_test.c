@@ -156,6 +156,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
         lineReuseBuffer(l, b);
         inject_reply_payload = false;
         twfRequire(tunnelIsActiveForLine(server, l), "server bypassed during response FIFO delivery");
+        tunnelDownStreamPayload(server, l, bytes(NULL, 0));
         sendBytes("P", 1);
         return;
     }
@@ -218,12 +219,26 @@ static void initNext(tunnel_t *t, line_t *l)
     twfRequire(lineGetDestinationAddressContext(l)->port == 80, "wrong destination");
     twfRequire(lineIsAuthenticated(l), "identity not published before Init");
     if (! ((socks5server_tstate_t *) tunnelGetState(server))->no_auth)
-        twfRequire(stringLength(lineGetAuthenticatedUsername(l)) == (long_auth ? 255U : 1U),
-                   "username unavailable in Init");
+    {
+        const size_t length = long_auth ? 255U : 1U;
+        twfRequire(lineGetUserAuthCount(l) == 1 && stringLength(lineGetAuthenticatedUsername(l)) == length &&
+                       stringLength(lineGetAuthenticatedPassword(l)) == length,
+                   "credentials unavailable or duplicated in Init");
+        for (size_t i = 0; i < length; ++i)
+            twfRequire(lineGetAuthenticatedUsername(l)[i] == 'u' && lineGetAuthenticatedPassword(l)[i] == 'p',
+                       "published credentials changed");
+    }
     if (inject_init)
         sendBytes("I", 1);
     if (inject_init_reply)
+    {
+        tunnelDownStreamPayload(server, l, bytes(NULL, 0));
+        twfRequire(lineIsAlive(l), "empty backend input closed CONNECT");
+        const socks5server_lstate_t *ls = lineGetState(l, server);
+        twfRequire(bufferqueueGetEntryCount(&ls->pending_down) == 0 && bufferqueueGetCharge(&ls->pending_down) == 0,
+                   "empty backend input consumed the CONNECT response budget");
         tunnelDownStreamPayload(server, l, bytes("R", 1));
+    }
     if (pause_init)
         tunnelDownStreamPause(server, l);
     if (retained_mode)
@@ -587,7 +602,7 @@ static void addressBoundaries(void)
                    "command address bytes changed");
         lineReuseBuffer(control, command);
         sbuf_t *payload = bytes("X", 1);
-        twfRequire(socks5serverWrapUdpPayloadForClient(control, &payload, &context), "UDP reply wrap failed");
+        twfRequire(socks5WrapUdpPayload(control, &payload, &context), "UDP reply wrap failed");
         const uint8_t *raw = sbufGetRawPtr(payload);
         twfRequire(sbufGetLength(payload) == 4 + lengths[i] && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 &&
                        memoryEqual(raw + 3, wire[i], lengths[i]) && raw[3 + lengths[i]] == 'X',

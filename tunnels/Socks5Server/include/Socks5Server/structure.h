@@ -9,8 +9,8 @@
  * detach removes the entry before remote destruction frees the key. */
 typedef struct socks5server_remote_key_s
 {
-    socks_address_t  address;
-    hash_t           hash;
+    socks_address_t address;
+    hash_t          hash;
 } socks5server_remote_key_t;
 
 static inline bool socks5serverRemoteKeyEqual(socks5server_remote_key_t *const *left,
@@ -84,7 +84,6 @@ typedef struct socks5server_tstate_s
     tunnel_t                      *auth_client_tunnel;
     node_t                         user_controller_node;
     tunnel_t                      *user_controller_tunnel;
-    char                          *udp_reply_ipv4;
     ip_addr_t                      udp_reply_ip;
     bool                           allow_connect;
     bool                           allow_udp;
@@ -105,8 +104,6 @@ typedef struct socks5server_lstate_s
     socks5server_remote_map_t             udp_remote_lines;
     line_t                               *client_line;
     user_handle_t                         user_handle;
-    char                                 *auth_username; // raw SOCKS5 username, owned (NULL if none)
-    char                                 *auth_password; // raw SOCKS5 password, owned (NULL if none)
     socks5server_remote_key_t            *remote_key;
     udplistener_dynamic_endpoint_handle_t dynamic_handle;
     socks5server_phase_t                  phase;
@@ -126,12 +123,11 @@ typedef struct socks5server_lstate_s
 
 enum
 {
-    kTunnelStateSize                   = sizeof(socks5server_tstate_t),
-    kLineStateSize                     = sizeof(socks5server_lstate_t),
-    kSocks5ServerMaxControlPrefixBytes = 3 + 2 * UINT8_MAX, // RFC 1929 username/password request.
-    kSocks5ServerMaxPendingBytes       = 1024 * 1024,
-    kSocks5ServerMaxPendingCharge      = 8U * 1024U * 1024U,
-    kSocks5ServerUdpHeaderMaxLen       = 4 + 1 + UINT8_MAX + 2
+    kTunnelStateSize              = sizeof(socks5server_tstate_t),
+    kLineStateSize                = sizeof(socks5server_lstate_t),
+    kSocks5ServerMaxPendingBytes  = 1024 * 1024,
+    kSocks5ServerMaxPendingCharge = 8U * 1024U * 1024U,
+    kSocks5ServerUdpHeaderMaxLen  = 3 + kSocksAddressMaxEncoded
 };
 
 WW_EXPORT void         socks5serverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -139,7 +135,7 @@ WW_EXPORT tunnel_t    *socks5serverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t socks5serverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void socks5serverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
-void socks5serverTunnelOnPrepair(tunnel_t *t);
+void socks5serverTunnelOnPrepare(tunnel_t *t);
 
 void socks5serverTunnelUpStreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpStreamEst(tunnel_t *t, line_t *l);

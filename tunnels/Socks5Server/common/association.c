@@ -3,17 +3,6 @@
 #include "AuthenticationClient/interface.h"
 #include "loggers/network_logger.h"
 
-uint16_t socks5serverGetLocalPort(const line_t *l)
-{
-    const routing_context_t *route = lineGetRoutingContext((line_t *) l);
-    if (route->local_listener_port != 0)
-    {
-        return route->local_listener_port;
-    }
-
-    return lineGetSourceAddressContext((line_t *) l)->port;
-}
-
 socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t *t, wid_t wid, uint64_t generation)
 {
     assert(t != NULL);
