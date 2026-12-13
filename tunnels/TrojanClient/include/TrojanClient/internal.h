@@ -17,7 +17,6 @@ void trojanclientSendDueRequest(tunnel_t *t, line_t *l);
 void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
-bool    trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls, sbuf_t *body);
-bool    trojanclientWrapUdpPayload(line_t *l, sbuf_t **buf_io, const address_context_t *target);
-int     trojanclientReadUdpHeader(trojanclient_lstate_t *ls);
-sbuf_t *trojanclientExtractUdpBody(trojanclient_lstate_t *ls);
+bool                   trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls, sbuf_t *body);
+socks_address_result_t trojanclientReadUdpHeader(trojanclient_lstate_t *ls);
+sbuf_t                *trojanclientExtractUdpBody(trojanclient_lstate_t *ls);

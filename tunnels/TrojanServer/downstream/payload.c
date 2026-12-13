@@ -1,5 +1,7 @@
 #include "internal.h"
 
+#include "TrojanCommon/output.h"
+
 /* Each reply is one admitted synchronous handoff. Neither transport Est nor
  * consumer Pause creates a protocol barrier or an association output backlog. */
 void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -19,7 +21,7 @@ void trojanserverTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             return;
         }
-        if (UNLIKELY(! trojanserverWrapUdpPayload(l, &buf)))
+        if (UNLIKELY(! trojanWrapUdpPayload(lineGetBufferPool(l), &buf, lineGetDestinationAddressContext(l))))
         {
             lineReuseBuffer(l, buf);
             trojanserverCloseLineBidirectional(t, l);

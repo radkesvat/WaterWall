@@ -1,16 +1,12 @@
 #include "internal.h"
 
-#include "ProxyClientCommon/destination.h"
-
 bool trojanclientApplyTargetContext(tunnel_t *t, line_t *l)
 {
     trojanclient_tstate_t           *ts        = tunnelGetState(t);
     address_context_t               *dest_ctx  = lineGetDestinationAddressContext(l);
     const proxy_client_destination_t selection = {
         .target               = &ts->target_addr,
-        .protocol             = ts->protocol == kTrojanClientProtocolDestContext ? kProxyClientProtocolDestContext
-                                : ts->protocol == kTrojanClientProtocolTcp       ? kProxyClientProtocolTcp
-                                                                                 : kProxyClientProtocolUdp,
+        .protocol             = ts->protocol,
         .address_from_context = ts->target_addr_source != kDvsConstant,
         .port_from_context    = ts->target_port_source != kDvsConstant,
     };

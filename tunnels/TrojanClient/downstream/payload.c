@@ -1,6 +1,21 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
+/* Nested input settles before returning to the active parser. Otherwise
+ * drain complete datagrams before settling the incomplete suffix. */
+static bool settleUdpInput(trojanclient_lstate_t *ls)
+{
+    if (bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))
+        return true;
+
+    LOGW("TrojanClient: closing connection: retained input charge limit exceeded "
+         "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
+         bufferreaderCharge(&ls->reader),
+         (unsigned) kTrojanClientMaxInputCharge);
+    trojanclientCloseLine(ls->tunnel, ls->line, kTrojanClientCloseInternal);
+    return false;
+}
+
 void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
@@ -11,8 +26,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelPrevDownStreamPayload(t, l, buf);
         return;
     }
-    uint32_t length = sbufGetLength(buf);
-    if (UNLIKELY(length == 0))
+    if (UNLIKELY(sbufGetLength(buf) == 0))
     {
         lineReuseBuffer(l, buf);
         return;
@@ -33,15 +47,7 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->receiving)
     {
-        /* Nested input must settle while the outer callback owns the parser. */
-        if (! bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))
-        {
-            LOGW("TrojanClient: closing connection: retained input charge limit exceeded "
-                 "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-                 bufferreaderCharge(&ls->reader),
-                 (unsigned) kTrojanClientMaxInputCharge);
-            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-        }
+        discard settleUdpInput(ls);
         return;
     }
     assert(ls->kind == kTrojanClientLineKindUdpCarrier);
@@ -49,38 +55,24 @@ void trojanclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineRef(l);
     lineRef(application);
     ls->receiving = true;
-    /* A nested call publishes its separately bounded FIFO entry before returning.
-     * All admitted batches complete here; Pause never converts ready frames into
-     * an independent output backlog. Only an incomplete suffix survives return. */
+    /* A nested call appends behind older bytes. Drain all complete frames
+     * through Pause. Closing either side destroys the owned carrier. */
     while (lineIsAlive(l))
     {
-
-        int header = trojanclientReadUdpHeader(ls);
-        if (UNLIKELY(header < 0))
+        const socks_address_result_t header = trojanclientReadUdpHeader(ls);
+        if (UNLIKELY(header == kSocksAddressInvalid))
         {
             trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
             break;
         }
-        if (header == 0 || ! bufferreaderBodyReady(&ls->reader, ls->body_length))
+        if (header == kSocksAddressNeedMore || ! bufferreaderBodyReady(&ls->reader, ls->body_length))
             break;
         sbuf_t *body = trojanclientExtractUdpBody(ls);
         /* Parser cursor and accounting are committed before any reentrant callback. */
         tunnelPrevDownStreamPayload(t, application, body);
     }
-    if (lineIsAlive(l))
-    {
-        /* Complete frames drain first; only incomplete input survives return. */
-        if (! bufferreaderSettle(&ls->reader, kTrojanClientMaxInputCharge))
-        {
-            LOGW("TrojanClient: closing connection: retained input charge limit exceeded "
-                 "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-                 bufferreaderCharge(&ls->reader),
-                 (unsigned) kTrojanClientMaxInputCharge);
-            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-        }
-        else
-            ls->receiving = false;
-    }
+    if (lineIsAlive(l) && settleUdpInput(ls))
+        ls->receiving = false;
     lineUnref(application);
     lineUnref(l);
 }

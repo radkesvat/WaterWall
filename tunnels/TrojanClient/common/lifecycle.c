@@ -24,8 +24,6 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
     carrier_ls->tunnel           = t;
     carrier_ls->kind             = kTrojanClientLineKindUdpCarrier;
     carrier_ls->application_line = l;
-    addresscontextCopy(&carrier_ls->target_addr, &ls->target_addr);
-    carrier_ls->protocol = ls->protocol;
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
     trojanclientStartNext(t, carrier, l);

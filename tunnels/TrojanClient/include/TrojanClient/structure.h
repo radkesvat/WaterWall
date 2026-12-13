@@ -1,26 +1,10 @@
 #pragma once
 
 #include "DomainResolver/interface.h"
+#include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
-#include "SocksAddress/address_codec.h"
+#include "TrojanCommon/protocol.h"
 #include "wwapi.h"
-
-/* Wire command and address tags shared by encoding and parsing. */
-enum
-{
-    kTrojanCommandConnect      = 0x01,
-    kTrojanCommandUdpAssociate = 0x03,
-    kTrojanAtypIpv4            = 0x01,
-    kTrojanAtypDomain          = 0x03,
-    kTrojanAtypIpv6            = 0x04
-};
-
-typedef enum trojanclient_protocol_e
-{
-    kTrojanClientProtocolDestContext = 0,
-    kTrojanClientProtocolTcp         = 1,
-    kTrojanClientProtocolUdp         = 3
-} trojanclient_protocol_t;
 
 typedef enum trojanclient_phase_e
 {
@@ -45,13 +29,9 @@ typedef enum trojanclient_close_origin_e
 
 enum
 {
-    kTrojanClientPasswordHexLen      = SHA224_DIGEST_SIZE * 2,
-    kTrojanClientCrlfLen             = 2,
-    kTrojanClientUdpMaxPacket        = UINT16_MAX,
-    kTrojanClientUdpHeaderMaxLen     = 1 + 1 + UINT8_MAX + 2 + 2 + 2,
     /* IPv4 UDP association request plus the largest first datagram header. */
-    kTrojanClientInitialPadding      = 68 + kTrojanClientUdpHeaderMaxLen,
-    kTrojanClientMaxUdpBufferedBytes = 2 * 1024 * 1024 + kTrojanClientUdpHeaderMaxLen + kTrojanClientUdpMaxPacket,
+    kTrojanClientInitialPadding      = kTrojanUdpRequestLen + kTrojanMaxUdpHeaderLen,
+    kTrojanClientMaxUdpBufferedBytes = 2 * 1024 * 1024 + kTrojanMaxUdpFrame,
     kTrojanClientMaxInputCharge      = 8 * 1024 * 1024,
 };
 
@@ -63,11 +43,11 @@ typedef struct trojanclient_tstate_s
     struct cJSON *domain_resolver_settings;
 
     address_context_t       target_addr;
-    uint8_t                 password_hex[kTrojanClientPasswordHexLen];
+    uint8_t                 password_hex[kTrojanPasswordHexLen];
     int                     domain_strategy;
     uint32_t                target_addr_source;
     uint32_t                target_port_source;
-    trojanclient_protocol_t protocol;
+    proxy_client_protocol_t protocol;
     uint32_t                first_payload_timeout_ms;
     bool                    verbose;
     bool                    resolve_domains;
@@ -81,7 +61,6 @@ typedef struct trojanclient_lstate_s
     line_t                  *application_line; // Carrier's borrowed application line.
     line_t                  *carrier_line;     // Application's dependent TCP carrier.
     trojanclient_line_kind_t kind;
-    trojanclient_protocol_t  protocol;
     trojanclient_phase_t     phase;
 
     /* Worker-owned transport, dispatch and parser flags share storage. */
@@ -90,6 +69,7 @@ typedef struct trojanclient_lstate_s
     bool receiving : 1;
     bool header_ready : 1;
 
+    /* Only the line sending the request owns the prepared target. */
     address_context_t target_addr;
 
     /* Transport context and the independent first-payload deadline. */
@@ -104,7 +84,7 @@ typedef struct trojanclient_lstate_s
 
     /* UDP metadata on the carrier. The reader counts this cached header along
      * with all unread bytes until the complete datagram is extracted. */
-    uint8_t  header[kTrojanClientUdpHeaderMaxLen];
+    uint8_t  header[kTrojanMaxUdpHeaderLen];
     uint16_t body_length;
 } trojanclient_lstate_t;
 

@@ -24,31 +24,32 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
 
 void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
 {
+    const trojanclient_tstate_t *ts = tunnelGetState(t);
+    trojanclient_lstate_t       *ls = lineGetState(l, t);
+    /* Snapshot the application's target on the sending line before the next
+     * transport can replace its destination during Init. */
+    proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->resolve_domains);
+
     lineRef(l);
     if (application != l)
         lineRef(application);
     tunnelNextUpStreamInit(t, l);
     /* Closing either UDP side destroys the owned carrier. Direct TCP can
      * close or bypass the local state while the borrowed line survives. */
-    if (lineIsAlive(l))
+    if (lineIsAlive(l) && ls->phase != kTrojanClientPhaseClosed && ! ls->request_sent)
     {
-        trojanclient_lstate_t *ls   = lineGetState(l, t);
-        wloop_t               *loop = getWorkerLoop(lineGetWID(l));
-        if (ls->phase != kTrojanClientPhaseClosed && ! ls->request_sent)
+        wloop_t *loop = getWorkerLoop(lineGetWID(l));
+        firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
+        switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
         {
-            trojanclient_tstate_t *ts = tunnelGetState(t);
-            firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-            switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
-            {
-            case kFirstPayloadWindowArmDue:
-                trojanclientSendDueRequest(t, l);
-                break;
-            case kFirstPayloadWindowArmFailed:
-                trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-                break;
-            case kFirstPayloadWindowArmed:
-                break;
-            }
+        case kFirstPayloadWindowArmDue:
+            trojanclientSendDueRequest(t, l);
+            break;
+        case kFirstPayloadWindowArmFailed:
+            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
+            break;
+        case kFirstPayloadWindowArmed:
+            break;
         }
     }
     if (application != l)

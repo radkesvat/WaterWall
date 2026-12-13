@@ -1,31 +1,5 @@
 #include "internal.h"
 
-static bool trojanserverAddressFromContext(const address_context_t *ctx, socks_address_t *out)
-{
-    socks_address_t value = {.port = ctx->port};
-    if (addresscontextIsIpType(ctx))
-    {
-        if (! addresscontextIsIpv4(ctx) && ! addresscontextIsIpv6(ctx))
-            return false;
-        value.kind   = addresscontextIsIpv4(ctx) ? kSocksAddressIpv4 : kSocksAddressIpv6;
-        value.length = addresscontextIsIpv4(ctx) ? 4 : 16;
-        memoryCopy(value.bytes,
-                   addresscontextIsIpv4(ctx) ? (const void *) &ctx->ip_address.u_addr.ip4.addr
-                                             : (const void *) &ctx->ip_address.u_addr.ip6,
-                   value.length);
-    }
-    else if (addresscontextIsDomain(ctx))
-    {
-        value.kind   = kSocksAddressDomain;
-        value.length = ctx->domain_len;
-        memoryCopy(value.bytes, ctx->domain, value.length);
-    }
-    else
-        return false;
-    *out = value;
-    return true;
-}
-
 void trojanserverCloseUdpRemoteLineInternal(tunnel_t *t, line_t *remote_l, bool close_next)
 {
     trojanserver_lstate_t *remote = lineGetState(remote_l, t);
@@ -65,51 +39,14 @@ void trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client)
     }
 }
 
-bool trojanserverWrapUdpPayload(line_t *l, sbuf_t **buf_io)
-{
-    address_context_t     *addr_ctx = lineGetDestinationAddressContext(l);
-    sbuf_t                *buf      = *buf_io;
-    uint32_t               payload  = sbufGetLength(buf);
-    socks_address_t        address;
-    if (UNLIKELY(payload > kTrojanServerUdpMaxPacket || ! trojanserverAddressFromContext(addr_ctx, &address)))
-        return false;
-    size_t addr_len = socksAddressEncodedLength(&address);
-
-    size_t header_len = addr_len + 2U + kTrojanServerCrlfLen;
-    if (UNLIKELY(sbufGetHeadroom(buf) < header_len))
-    {
-        buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kTrojanServerUdpHeaderMaxLen);
-    }
-    sbufShiftLeft(buf, header_len);
-
-    *buf_io = buf;
-
-    uint8_t *ptr = sbufGetMutablePtr(buf);
-    size_t   off = 0;
-    if (UNLIKELY(! socksAddressEncode(&address, ptr, header_len, &off)))
-    {
-        return false;
-    }
-
-    uint16_t payload_be = htobe16((uint16_t) payload);
-    memoryCopy(ptr + off, &payload_be, sizeof(payload_be));
-    off += sizeof(payload_be);
-    ptr[off++] = '\r';
-    ptr[off++] = '\n';
-    assert(off == header_len);
-    return true;
-}
-
 line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, trojanserver_lstate_t *client,
                                              const socks_address_t *target)
 {
-    uint8_t wire[kSocksAddressMaxEncoded];
-    size_t  written = 0;
-    bool    encoded = socksAddressEncode(target, wire, sizeof(wire), &written);
-    assert(encoded);
-    discard                        encoded;
-    trojanserver_remote_key_t      lookup = {.address = *target, .hash = calcHashBytes(wire, written)};
-    trojanserver_remote_map_t_iter it     = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
+    /* The validated SOCKS prefix still contains the original destination.
+     * Exclude the datagram length and CRLF from backend identity. */
+    assert(target->consumed + kTrojanUdpTrailerLen == bufferreaderHeaderLength(&client->reader));
+    trojanserver_remote_key_t lookup  = {.address = *target, .hash = calcHashBytes(client->header, target->consumed)};
+    trojanserver_remote_map_t_iter it = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
     if (it.ref != NULL)
         return it.ref->second;
     trojanserver_remote_key_t *key = memoryAllocate(sizeof(*key));
@@ -119,20 +56,18 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserverLinestateInitialize(remote, t, line, kTrojanServerLineKindUdpRemote);
     remote->client_line = client_l;
     remote->remote_key  = key;
-    remote->user_handle = client->user_handle;
     remote->branch      = kTrojanServerBranchTrojan;
     remote->phase       = kTrojanServerPhaseUdpConnecting;
     lineRef(client_l);
-    lineGetRoutingContext(line)->local_listener_port = lineGetRoutingContext(client_l)->local_listener_port;
-    lineGetRoutingContext(line)->peer_source_port    = lineGetRoutingContext(client_l)->peer_source_port;
-    addresscontextCopy(lineGetSourceAddressContext(line), lineGetSourceAddressContext(client_l));
+    /* The client already carries this account after earlier authentication layers. */
+    lineCopyIngressContext(line, client_l);
     trojanserverApplyDestinationContext(line, target, true);
-    trojanserverSetCredentialSnapshot(remote, client->auth_username, client->auth_password);
-    trojanserverRecordLineUser(line, remote, &remote->user_handle);
     trojanserver_remote_map_t_result result = trojanserver_remote_map_t_insert(&client->udp_remote_lines, key, line);
     if (UNLIKELY(! result.inserted))
         goto unpublished;
     client->selected_remote = line;
+    if (client->prev_paused)
+        client->remote_permissions_dirty = true;
     lineRef(line);
     remote->next_initialized = true;
     tunnelNextUpStreamInit(t, line);
@@ -154,28 +89,29 @@ unpublished:
 
 /* Restart traversal after every callback: no iterator or unretained sibling
  * pointer survives notifications, which may close or create other backends. */
-bool trojanserverNotifyRemotePermission(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+bool trojanserverNotifyRemotePermission(tunnel_t *t, trojanserver_lstate_t *ls)
 {
-    line_t *notify = NULL;
+    if (! ls->remote_permissions_dirty)
+        return false;
+
     c_foreach(i, trojanserver_remote_map_t, ls->udp_remote_lines)
     {
         trojanserver_lstate_t *remote = lineGetState(i.ref->second, t);
-        if (remote->next_initialized && remote->next_pause_sent != ls->prev_paused)
-        {
-            notify = i.ref->second;
-            break;
-        }
+        if (remote->next_pause_sent == ls->prev_paused)
+            continue;
+
+        line_t *notify          = i.ref->second;
+        remote->next_pause_sent = ls->prev_paused;
+        lineRef(notify);
+        if (ls->prev_paused)
+            tunnelNextUpStreamPause(t, notify);
+        else
+            tunnelNextUpStreamResume(t, notify);
+        lineUnref(notify);
+        return true;
     }
-    if (notify == NULL)
-        return false;
-    lineRef(notify);
-    trojanserver_lstate_t *remote = lineGetState(notify, t);
-    remote->next_pause_sent       = ls->prev_paused;
-    if (ls->prev_paused)
-        tunnelNextUpStreamPause(t, notify);
-    else
-        tunnelNextUpStreamResume(t, notify);
-    lineUnref(notify);
-    discard l; // The association pump retains l across this callback.
-    return true;
+
+    /* Only a callback-free pass proves every backend has the latest permission. */
+    ls->remote_permissions_dirty = false;
+    return false;
 }

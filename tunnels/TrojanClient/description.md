@@ -110,11 +110,19 @@ TrojanClient -> TlsClient -> TcpConnector
 
 ### Optional JSON Fields
 
+Defaults apply only when you omit a setting. Supply `protocol` or its alias
+`proto` as a string and `verbose` as a JSON boolean. Invalid types cause a
+configuration error.
+
 - `settings.first-payload-timeout-ms`
-  Integer milliseconds from 0 through 4,294,967,295; default 400. Zero disables deliberate waiting.
+  Integer milliseconds from 0 through 4,294,967,295. The client waits up to 400 ms
+  by default. If the first payload arrives sooner, it goes out immediately with
+  the request. For a TCP service that sends a greeting first, set this to `0`
+  to send the request immediately after the next node's Init returns.
 
 - `settings.protocol`
   Selects the Trojan command and the protocol placed in `line->dest_ctx`.
+  Values are case-insensitive. `protocol` takes precedence over `proto`.
 
   Supported values:
 
@@ -134,7 +142,7 @@ TrojanClient -> TlsClient -> TcpConnector
   Default: `"tcp"`
 
 - `settings.verbose`
-  Enables extra tunnel logging.
+  Enables extra tunnel logging. Defaults to `false`.
 
 - `settings.dns-behaviour`
   Controls local target lookup, address selection and DNS transport. See DNS behaviour below.
@@ -231,6 +239,13 @@ raw password.
   }
 }
 ```
+
+**Keep a positive timeout for UDP over TLS.** With `first-payload-timeout-ms`
+set to `0`, the client can send the association header during listener Init.
+While the TLS handshake is pending, `TlsClient` can queue that header and send
+Pause. If `UdpListener` is paused when Init returns, it drops the datagram
+that opened the association. The default `400` ms lets the client send the
+header and first datagram together.
 
 ### Domain Resolution Example
 
@@ -344,7 +359,7 @@ one datagram: TCP may split the encoded frame into reads, but Trojan never trunc
 the payload or turns it into several application datagrams.
 
 UDP receive storage is compacted when the active head and queued input exceed
-8 MiB of queue-capacity charge or 1,024 retained buffers. Complete accepted frames
+8 MiB of queue-capacity charge. Complete accepted frames
 drain first; incomplete input and nested input settle before returning. Compaction
 preserves byte order and cached headers. These thresholds do not limit how many
 fragments a valid datagram may contain. If compact storage cannot fit the charge

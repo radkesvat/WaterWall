@@ -157,6 +157,11 @@ At least one of `connect` or `udp` must be enabled.
 
 ### Optional `settings` Fields
 
+Supply `connect`, `udp` and `verbose` as JSON booleans. Both fallback timing
+settings accept integer milliseconds from 0 through 4,294,967,295. For these
+five settings, omission selects the default. A wrong type or an out-of-range
+value causes a configuration error.
+
 - `fallback-node-name` `(string)`
   Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
 
@@ -165,7 +170,7 @@ At least one of `connect` or `udp` must be enabled.
   - `fallback-node`
   - `fallback`
 
-- `fallback-intentional-delay-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-ms` `(integer, milliseconds)`
   Delay applied to upstream payloads sent to the fallback branch.
   Default: `7`
 
@@ -181,13 +186,13 @@ At least one of `connect` or `udp` must be enabled.
   enough latency, and a local-service imitation may be closer with `0`. Measure the target behavior; delay and jitter are
   mitigations, not proof of timing indistinguishability.
 
-- `fallback-intentional-delay-jitter-ms` `(number, milliseconds)`
+- `fallback-intentional-delay-jitter-ms` `(integer, milliseconds)`
   Random jitter applied to delayed fallback payload scheduling.
   Default: `1`
 
   When `fallback-intentional-delay-ms` is non-zero, each delayed FIFO drain is scheduled in the range
-  `max(0, delay - jitter)` through `delay + jitter` milliseconds. If `fallback-intentional-delay-ms` is `0`, jitter is
-  ignored because no intentional delay is applied.
+  `max(0, delay - jitter)` through `min(4294967295, delay + jitter)` milliseconds.
+  A delay of `0` disables jitter.
 
 - `connect` `(boolean)`
   Enables Trojan TCP `CONNECT`.
@@ -412,8 +417,8 @@ doing this.
 
 The fallback branch receives `Init` immediately. During normal live operation, nonzero delay uses the configured delay
 and jitter. At delay zero, accepted payload forwards synchronously, including completion under Pause. Branch Init and reentry preserve
-FIFO before newer input. The delayed FIFO is bounded to 2 MiB of logical bytes, 8 MiB of buffer allocation charge and
-1,024 retained buffers per line. Before refusing ordinary input on charge or entry pressure, it coalesces the batch into
+FIFO before newer input. The delayed FIFO is bounded to 2 MiB of logical bytes and 8 MiB of queue charge
+per line. Before refusing ordinary input on charge pressure, it coalesces the batch into
 best-fit storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from
 fallback are not intentionally delayed.
 
@@ -468,6 +473,10 @@ Trojan UDP uses the Trojan TCP stream as the carrier. After a valid UDP associat
 - `TrojanServer` parses every Trojan UDP packet header
 - one internal backend UDP line is created or reused per remote destination
 - the UDP payload body is sent upstream through that backend line
+
+Each new backend inherits the client's source address, peer source port, local
+listener port and all authenticated users. A `Router` rule can therefore match
+a user authenticated by an earlier node as well as the current Trojan user.
 
 When a UDP reply comes back:
 
@@ -580,9 +589,9 @@ Backend-local errors outside decoding retain their local scope.
 | Retained work | Fixed limit |
 | --- | --- |
 | Initial/UDP wire input, including active head and cached headers | 2,162,950 bytes (2 MiB plus a 65,798-byte maximum frame) |
-| Temporary TCP Init/reentry ordering | 2 MiB and 1,024 buffers |
-| Delayed fallback backlog | 2 MiB logical bytes, 8 MiB buffer charge and 1,024 buffers |
-| Zero-delay temporary replay ordering | 2 MiB and 1,024 buffers |
+| Temporary TCP Init/reentry ordering | 2 MiB logical bytes and 8 MiB queue charge |
+| Delayed fallback backlog | 2 MiB logical bytes and 8 MiB queue charge |
+| Zero-delay temporary replay ordering | 2 MiB logical bytes and 8 MiB queue charge |
 | Initial header cache | 320 actual bytes |
 | Incoming UDP body | 65,535 bytes |
 | Backend reply body | 65,535 bytes |
@@ -591,7 +600,7 @@ Initial assembly permits a partial request followed by a full 2 MiB delivery.
 Consumed headers are removed before applying the selected path's body budget.
 Input fragmentation and synchronously consumed output have no 1,024-record cap.
 Incomplete UDP bodies and nested UDP input compact when retained buffer charge
-exceeds 8 MiB or storage exceeds 1,024 entries, including the active head. This
+exceeds 8 MiB, including the active head. This
 preserves legal fragmented datagrams and byte order without changing the body
 limit. Complete datagrams continue through the existing extraction path.
 Equality passes; retained-state overflow closes the affected association. Direct

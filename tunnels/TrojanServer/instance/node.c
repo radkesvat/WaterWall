@@ -18,7 +18,7 @@ node_t nodeTrojanServerGet(void)
              .node_manager_config   = NULL,
              .instance              = NULL,
              .flags                 = kNodeFlagSupportsSplice,
-             .required_padding_left = kTrojanServerUdpHeaderMaxLen,
+             .required_padding_left = kTrojanMaxUdpHeaderLen,
              .layer_group           = kNodeLayer4,
              .layer_group_next_node = kNodeLayer4,
              .layer_group_prev_node = kNodeLayer4Stream,

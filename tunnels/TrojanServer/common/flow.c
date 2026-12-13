@@ -26,7 +26,7 @@ static pump_step_result_t notifyPausedProducers(tunnel_t *t, line_t *l, trojanse
         tunnelPrevDownStreamPause(t, l);
         return kPumpStepRecheck;
     }
-    return ls->prev_paused && trojanserverNotifyRemotePermission(t, l, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
+    return ls->prev_paused && trojanserverNotifyRemotePermission(t, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
 }
 
 /* Parser/reentry input and ready fallback output preserve FIFO without a Pause gate. */
@@ -35,7 +35,7 @@ static pump_step_result_t processPendingInput(tunnel_t *t, line_t *l, trojanserv
     if (udp)
     {
         /* Decode may return false after closing; do not fall through to other steps. */
-        if (trojanserverDecodeUdp(t, l, ls) || ! lineIsAlive(l))
+        if (trojanserverDecodeUdp(t, l, ls) || ! lineIsAlive(l) || ls->line != l)
             return kPumpStepRecheck;
         return kPumpStepFallThrough;
     }
@@ -67,9 +67,11 @@ static pump_step_result_t notifyResumedProducers(tunnel_t *t, line_t *l, trojans
         tunnelPrevDownStreamResume(t, l);
         return kPumpStepRecheck;
     }
-    return ! ls->prev_paused && trojanserverNotifyRemotePermission(t, l, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
+    return ! ls->prev_paused && trojanserverNotifyRemotePermission(t, ls) ? kPumpStepRecheck : kPumpStepFallThrough;
 }
 
+/* Relay UDP pressure before decoding, finish admitted input in FIFO order,
+ * then release producers. Only TCP can bypass once all setup work is settled. */
 void trojanserverPump(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
@@ -153,6 +155,43 @@ void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t
         ls->phase = kTrojanServerPhaseTcpEstablished;
     /* Publish before forwarding, including synchronous Est from branch Init. */
     tunnelPrevDownStreamEst(t, l);
+}
+
+void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused)
+{
+    trojanserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->phase == kTrojanServerPhaseClosing)
+        return;
+    assert(ls->line_kind == kTrojanServerLineKindClient);
+
+    if (trojanserverIsUdp(ls))
+    {
+        if (ls->prev_paused != paused)
+        {
+            ls->prev_paused              = paused;
+            ls->remote_permissions_dirty = true;
+            trojanserverPump(t, l);
+        }
+        return;
+    }
+
+    /* Remember pre-Init pressure, then relay all notifications, including repeats. */
+    ls->prev_paused = paused;
+    if (! ls->next_initialized)
+        return;
+    ls->next_pause_sent = paused;
+    if (ls->branch == kTrojanServerBranchFallback)
+    {
+        tunnel_t *fallback = trojanserverSelectedUpstream(t, ls);
+        if (paused)
+            tunnelUpStreamPause(fallback, l);
+        else
+            tunnelUpStreamResume(fallback, l);
+    }
+    else if (paused)
+        tunnelNextUpStreamPause(t, l);
+    else
+        tunnelNextUpStreamResume(t, l);
 }
 
 void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused)

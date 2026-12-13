@@ -156,6 +156,9 @@ void trojanserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain)
     tunnelBind(t, controller);
 
     tunnelchainInsert(chain, t);
+    if (UNLIKELY(startupFailurePending()))
+        return;
+
     controller->onChain(controller, chain);
     chain = tunnelGetChain(t);
 

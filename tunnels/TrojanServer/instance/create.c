@@ -109,48 +109,6 @@ static bool trojanserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
     return true;
 }
 
-static bool trojanserverAppendPassword(trojanserver_tstate_t *ts, const char *username, const char *password,
-                                       const char *path)
-{
-    sha224_hash_t digest = {0};
-    if (UNLIKELY(wCryptoSHA224(&digest, (const unsigned char *) password, stringLength(password)) != kWCryptoOk))
-    {
-        memoryZero(&digest, sizeof(digest));
-        LOGF("TrojanServer: failed to calculate SHA224 password digest");
-        return false;
-    }
-
-    for (uint32_t i = 0; i < ts->user_count; ++i)
-    {
-        if (memoryEqual(ts->users[i].sha224, digest.bytes, SHA224_DIGEST_SIZE))
-        {
-            memoryZero(&digest, sizeof(digest));
-            LOGF("JSON Error: TrojanServer->settings->%s duplicates a configured local password", path);
-            return false;
-        }
-    }
-
-    size_t new_count = (size_t) ts->user_count + 1U;
-    if (UNLIKELY(ts->user_count == UINT32_MAX || new_count > SIZE_MAX / sizeof(*ts->users)))
-    {
-        memoryZero(&digest, sizeof(digest));
-        LOGF("TrojanServer: too many configured users");
-        return false;
-    }
-
-    trojanserver_user_t *users = memoryReAllocate(ts->users, sizeof(*users) * new_count);
-
-    ts->users           = users;
-    char *name_copy     = username != NULL ? stringDuplicate(username) : NULL;
-    char *password_copy = stringDuplicate(password);
-    memoryCopy(ts->users[ts->user_count].sha224, digest.bytes, SHA224_DIGEST_SIZE);
-    ts->users[ts->user_count].username = name_copy;
-    ts->users[ts->user_count].password = password_copy;
-    ts->user_count                     = (uint32_t) new_count;
-    memoryZero(&digest, sizeof(digest));
-    return true;
-}
-
 static bool trojanserverParsePasswordValue(trojanserver_tstate_t *ts, const cJSON *item, const char *path,
                                            const char *username)
 {
@@ -160,27 +118,22 @@ static bool trojanserverParsePasswordValue(trojanserver_tstate_t *ts, const cJSO
         return false;
     }
 
-    return trojanserverAppendPassword(ts, username, item->valuestring, path);
-}
-
-static const cJSON *trojanserverGetObjectPasswordField(const cJSON *item, const char *path, bool *invalid)
-{
-    *invalid              = false;
-    const cJSON *password = cJSON_GetObjectItemCaseSensitive(item, "password");
-    const cJSON *pass     = cJSON_GetObjectItemCaseSensitive(item, "pass");
-    if (password != NULL && pass != NULL)
+    const char   *password = item->valuestring;
+    sha224_hash_t digest   = {0};
+    if (UNLIKELY(wCryptoSHA224(&digest, (const unsigned char *) password, stringLength(password)) != kWCryptoOk))
     {
-        LOGF("JSON Error: TrojanServer->settings->%s object must use either password or pass, not both", path);
-        *invalid = true;
-        return NULL;
+        memoryZero(&digest, sizeof(digest));
+        LOGF("TrojanServer: failed to calculate SHA224 password digest");
+        return false;
     }
 
-    if (password != NULL)
-    {
-        return password;
-    }
-
-    return pass;
+    trojanserver_user_t *user = &ts->users[ts->user_count];
+    memoryCopy(user->sha224, digest.bytes, sizeof(user->sha224));
+    memoryZero(&digest, sizeof(digest));
+    user->username = stringDuplicate(username);
+    user->password = stringDuplicate(password);
+    ++ts->user_count;
+    return true;
 }
 
 static bool trojanserverParseUserEntry(trojanserver_tstate_t *ts, const cJSON *item, const char *path)
@@ -196,17 +149,15 @@ static bool trojanserverParseUserEntry(trojanserver_tstate_t *ts, const cJSON *i
         return false;
     }
 
-    bool         password_invalid = false;
-    const cJSON *password         = trojanserverGetObjectPasswordField(item, path, &password_invalid);
-    if (password_invalid)
+    const cJSON *password = cJSON_GetObjectItemCaseSensitive(item, "password");
+    const cJSON *pass     = cJSON_GetObjectItemCaseSensitive(item, "pass");
+    if ((password != NULL) + (pass != NULL) != 1)
     {
+        LOGF("JSON Error: TrojanServer->settings->%s object must contain exactly one of password or pass", path);
         return false;
     }
     if (password == NULL)
-    {
-        LOGF("JSON Error: TrojanServer->settings->%s object must contain password or pass", path);
-        return false;
-    }
+        password = pass;
 
     const cJSON *username      = cJSON_GetObjectItemCaseSensitive(item, "username");
     const char  *username_text = NULL;
@@ -223,80 +174,87 @@ static bool trojanserverParseUserEntry(trojanserver_tstate_t *ts, const cJSON *i
     return trojanserverParsePasswordValue(ts, password, path, username_text);
 }
 
-static bool trojanserverParsePasswordArray(trojanserver_tstate_t *ts, const cJSON *array, const char *path)
-{
-    if (! cJSON_IsArray(array) || cJSON_GetArraySize(array) <= 0)
-    {
-        LOGF("JSON Error: TrojanServer->settings->%s must be a non-empty array", path);
-        return false;
-    }
-
-    int    index = 0;
-    cJSON *item  = NULL;
-    cJSON_ArrayForEach(item, array)
-    {
-        char item_path[64] = {0};
-        snprintf(item_path, sizeof(item_path), "%s[%d]", path, index);
-        if (! trojanserverParseUserEntry(ts, item, item_path))
-        {
-            return false;
-        }
-        ++index;
-    }
-
-    return true;
-}
-
 static bool trojanserverParseUsers(trojanserver_tstate_t *ts, const cJSON *settings)
 {
-    const cJSON *password = cJSON_GetObjectItemCaseSensitive(settings, "password");
-    const cJSON *pass     = cJSON_GetObjectItemCaseSensitive(settings, "pass");
+    const cJSON *password  = cJSON_GetObjectItemCaseSensitive(settings, "password");
+    const cJSON *pass      = cJSON_GetObjectItemCaseSensitive(settings, "pass");
+    const cJSON *passwords = cJSON_GetObjectItemCaseSensitive(settings, "passwords");
+    const cJSON *users     = cJSON_GetObjectItemCaseSensitive(settings, "users");
+    const cJSON *clients   = cJSON_GetObjectItemCaseSensitive(settings, "clients");
     if (password != NULL && pass != NULL)
     {
         LOGF("JSON Error: TrojanServer->settings must use either password or pass, not both");
         return false;
     }
-    if (password == NULL)
-    {
-        password = pass;
-    }
-
-    if (password != NULL &&
-        ! trojanserverParsePasswordValue(ts, password, password->string != NULL ? password->string : "password", NULL))
-    {
-        return false;
-    }
-
-    const cJSON *passwords = cJSON_GetObjectItemCaseSensitive(settings, "passwords");
-    if (passwords != NULL && ! trojanserverParsePasswordArray(ts, passwords, "passwords"))
-    {
-        return false;
-    }
-
-    const cJSON *users   = cJSON_GetObjectItemCaseSensitive(settings, "users");
-    const cJSON *clients = cJSON_GetObjectItemCaseSensitive(settings, "clients");
     if (users != NULL && clients != NULL)
     {
         LOGF("JSON Error: TrojanServer->settings must use either users or clients, not both");
         return false;
     }
+    if (password == NULL)
+        password = pass;
 
-    if (users != NULL && ! trojanserverParsePasswordArray(ts, users, "users"))
+    const cJSON *arrays[] = {passwords, users != NULL ? users : clients};
+    uint64_t     count    = password != NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
     {
-        return false;
+        const cJSON *array = arrays[i];
+        if (array == NULL)
+            continue;
+        if (! cJSON_IsArray(array) || array->child == NULL)
+        {
+            LOGF("JSON Error: TrojanServer->settings->%s must be a non-empty array", array->string);
+            return false;
+        }
+        const cJSON *item;
+        cJSON_ArrayForEach(item, array)
+        {
+            ++count;
+        }
     }
 
-    if (clients != NULL && ! trojanserverParsePasswordArray(ts, clients, "clients"))
-    {
-        return false;
-    }
-
-    if (ts->user_count == 0)
+    if (count == 0)
     {
         LOGF("JSON Error: TrojanServer->settings requires at least one password, passwords, users, or clients entry");
         return false;
     }
+    if (count > UINT32_MAX || count > SIZE_MAX / sizeof(*ts->users))
+    {
+        LOGF("TrojanServer: too many configured users");
+        return false;
+    }
 
+    /* Cleanup owns only the successfully parsed prefix on a configuration error. */
+    ts->users = memoryAllocate((size_t) count * sizeof(*ts->users));
+    if (password != NULL && ! trojanserverParsePasswordValue(ts, password, password->string, NULL))
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(arrays); ++i)
+    {
+        const cJSON *array = arrays[i];
+        const cJSON *item;
+        uint32_t     index = 0;
+        cJSON_ArrayForEach(item, array)
+        {
+            char path[64];
+            snprintf(path, sizeof(path), "%s[%u]", array->string, (unsigned int) index++);
+            if (! trojanserverParseUserEntry(ts, item, path))
+                return false;
+        }
+    }
+
+    assert(ts->user_count == count);
+    if (ts->user_count == 1)
+        return true;
+
+    qsort(ts->users, ts->user_count, sizeof(*ts->users), trojanserverCompareUserHash);
+    for (uint32_t i = 1; i < ts->user_count; ++i)
+    {
+        if (trojanserverCompareUserHash(&ts->users[i - 1], &ts->users[i]) == 0)
+        {
+            LOGF("JSON Error: TrojanServer->settings contains a duplicate local password");
+            return false;
+        }
+    }
     return true;
 }
 
@@ -334,6 +292,61 @@ static bool trojanserverParseAuthMode(trojanserver_tstate_t *ts, tunnel_t *t, no
 
     return parseAuthClientNode(ts, node, auth_node_json->valuestring) &&
            trojanserverCreateUserControllerTunnel(t, node);
+}
+
+static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
+{
+    *out = default_value;
+    if (jsonGetObjectBoolean(settings, key, out) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: TrojanServer->settings->%s must be a boolean", key);
+        return false;
+    }
+    return true;
+}
+
+static bool readDelay(const cJSON *settings, const char *key, uint32_t default_ms, uint32_t *out)
+{
+    int64_t value = default_ms;
+    if (jsonGetObjectIntegerInRange(settings, key, 0, UINT32_MAX, &value) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: TrojanServer->settings->%s must be an integer in [0, 4294967295]", key);
+        return false;
+    }
+    *out = (uint32_t) value;
+    return true;
+}
+
+static bool trojanserverParseOptions(trojanserver_tstate_t *ts, const cJSON *settings)
+{
+    fallback_replay_config_t *replay = &ts->fallback_replay_config;
+    if (! readBoolean(settings, "connect", true, &ts->allow_connect) ||
+        ! readBoolean(settings, "udp", true, &ts->allow_udp) ||
+        ! readBoolean(settings, "verbose", false, &ts->verbose) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-ms",
+                    kTrojanServerDefaultFallbackIntentionalDelayMs,
+                    &replay->delay_ms) ||
+        ! readDelay(settings,
+                    "fallback-intentional-delay-jitter-ms",
+                    kTrojanServerDefaultFallbackIntentionalDelayJitterMs,
+                    &replay->jitter_ms))
+        return false;
+
+    if (! ts->allow_connect && ! ts->allow_udp)
+    {
+        LOGF("JSON Error: TrojanServer must enable at least one of connect/udp");
+        return false;
+    }
+    replay->max_batch_bytes  = kTrojanServerMaxPendingBytes;
+    replay->compact_ordinary = true;
+    replay->zero_delay_mode  = kFallbackReplayCallerDriven;
+    if (replay->delay_ms == 0 && replay->jitter_ms > 0)
+    {
+        LOGD(
+            "TrojanServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
+    }
+    return true;
 }
 
 tunnel_t *trojanserverTunnelCreate(node_t *node)
@@ -375,57 +388,8 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->fallback_replay_config.max_batch_bytes = kTrojanServerMaxPendingBytes;
-    ts->fallback_replay_config.compact_ordinary = true;
-    ts->fallback_replay_config.zero_delay_mode = kFallbackReplayCallerDriven;
-    ts->allow_connect                          = true;
-    ts->allow_udp                              = true;
-    int fallback_intentional_delay_ms          = kTrojanServerDefaultFallbackIntentionalDelayMs;
-    int fallback_intentional_delay_jitter_ms   = kTrojanServerDefaultFallbackIntentionalDelayJitterMs;
-    getBoolFromJsonObjectOrDefault(&ts->allow_connect, settings, "connect", true);
-    getBoolFromJsonObjectOrDefault(&ts->allow_udp, settings, "udp", true);
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_ms,
-                                  settings,
-                                  "fallback-intentional-delay-ms",
-                                  kTrojanServerDefaultFallbackIntentionalDelayMs);
-    getIntFromJsonObjectOrDefault(&fallback_intentional_delay_jitter_ms,
-                                  settings,
-                                  "fallback-intentional-delay-jitter-ms",
-                                  kTrojanServerDefaultFallbackIntentionalDelayJitterMs);
-
-    if (! ts->allow_connect && ! ts->allow_udp)
-    {
-        LOGF("JSON Error: TrojanServer must enable at least one of connect/udp");
-        trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
-    if (fallback_intentional_delay_ms < 0)
-    {
-        LOGF(
-            "JSON Error: TrojanServer->settings->fallback-intentional-delay-ms (number field) : The value was invalid");
-        trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.delay_ms = (uint32_t) fallback_intentional_delay_ms;
-
-    if (fallback_intentional_delay_jitter_ms < 0)
-    {
-        LOGF("JSON Error: TrojanServer->settings->fallback-intentional-delay-jitter-ms (number field) : The value was "
-             "invalid");
-        trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    ts->fallback_replay_config.jitter_ms = (uint32_t) fallback_intentional_delay_jitter_ms;
-
-    if (ts->fallback_replay_config.delay_ms == 0 && ts->fallback_replay_config.jitter_ms > 0)
-    {
-        LOGD(
-            "TrojanServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
-    }
-
-    if (! trojanserverParseAuthMode(ts, t, node, settings) || ! parseFallbackNode(ts, node, settings))
+    if (! trojanserverParseOptions(ts, settings) || ! trojanserverParseAuthMode(ts, t, node, settings) ||
+        ! parseFallbackNode(ts, node, settings))
     {
         trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;

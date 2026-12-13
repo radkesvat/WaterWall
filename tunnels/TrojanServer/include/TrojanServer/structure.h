@@ -1,7 +1,7 @@
 #pragma once
 
 #include "FallbackReplay/fallback_replay.h"
-#include "SocksAddress/address_codec.h"
+#include "TrojanCommon/protocol.h"
 #include "wwapi.h"
 
 /* Each remote owns its immutable key; the client map borrows it until detach.
@@ -30,16 +30,6 @@ static inline bool trojanserverRemoteKeyEqual(trojanserver_remote_key_t *const *
 #define i_hash(key) ((size_t) ((*key)->hash))
 #endif
 #include "stc/hmap.h"
-
-/* Wire command and address tags shared by encoding and parsing. */
-enum
-{
-    kTrojanCmdConnect      = 0x01,
-    kTrojanCmdUdpAssociate = 0x03,
-    kTrojanAtypIpv4        = 0x01,
-    kTrojanAtypDomain      = 0x03,
-    kTrojanAtypIpv6        = 0x04
-};
 
 typedef enum trojanserver_line_kind_e
 {
@@ -98,12 +88,14 @@ typedef struct trojanserver_tstate_s
     node_t   *fallback_node;
     tunnel_t *fallback_tunnel;
 
+    /* Local accounts sorted by SHA224 digest during construction. */
     trojanserver_user_t *users;
     uint32_t             user_count;
+
     fallback_replay_config_t fallback_replay_config;
-    bool                 allow_connect;
-    bool                 allow_udp;
-    bool                 verbose;
+    bool                     allow_connect;
+    bool                     allow_udp;
+    bool                     verbose;
 } trojanserver_tstate_t;
 
 typedef struct trojanserver_lstate_s
@@ -130,6 +122,8 @@ typedef struct trojanserver_lstate_s
     bool prev_pause_sent : 1; // Association pressure was sent toward the carrier source.
     bool next_pause_sent : 1; // Current client pressure was delivered to this producer.
 
+    bool remote_permissions_dirty : 1; // A pressure change or new backend needs a scan.
+
     /* Parser and authentication flags use the same group. */
     bool first_payload_seen : 1;
     bool short_password : 1;
@@ -142,7 +136,7 @@ typedef struct trojanserver_lstate_s
     buffer_budget_t   output_budget;
     buffer_queue_t    pending_up;
     buffer_reader_t   reader;
-    uint8_t           header[320];
+    uint8_t           header[kTrojanMaxRequestLen];
     uint16_t          body_length;
 
     /* The map owns backend lines; selected_remote borrows the current frame's
@@ -171,15 +165,8 @@ enum
     kTunnelStateSize = sizeof(trojanserver_tstate_t),
     kLineStateSize   = sizeof(trojanserver_lstate_t),
 
-    kTrojanServerPasswordHexLen   = 56,
-    kTrojanServerCrlfLen          = 2,
-    kTrojanServerUdpMaxPacket     = UINT16_MAX,
-    kTrojanServerBufferQueueCap   = 8,
-    kTrojanServerMaxPendingBytes  = 2 * 1024 * 1024,
+    kTrojanServerMaxPendingBytes   = 2 * 1024 * 1024,
     kTrojanServerMaxFallbackCharge = 8 * 1024 * 1024,
-    kTrojanServerUdpHeaderMaxLen  = 1 + 1 + UINT8_MAX + 2 + 2 + 2,
-
     kTrojanServerMaxInputCharge    = 8 * 1024 * 1024,
-
-    kTrojanServerMaxWireBytes = kTrojanServerMaxPendingBytes + kTrojanServerUdpHeaderMaxLen + kTrojanServerUdpMaxPacket
+    kTrojanServerMaxWireBytes      = kTrojanServerMaxPendingBytes + kTrojanMaxUdpFrame
 };

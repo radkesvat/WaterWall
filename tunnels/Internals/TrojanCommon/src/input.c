@@ -33,13 +33,13 @@ socks_address_result_t trojanGatherAddress(buffer_reader_t *reader, uint16_t bas
 
 socks_address_result_t trojanReadUdpHeader(buffer_reader_t *reader, uint16_t *body_length)
 {
-    const socks_address_result_t result = trojanGatherAddress(reader, 0, 4, NULL);
+    const socks_address_result_t result = trojanGatherAddress(reader, 0, kTrojanUdpTrailerLen, NULL);
     if (result != kSocksAddressComplete)
         return result;
-    const uint8_t *header = bufferreaderHeader(reader);
-    const uint16_t n      = bufferreaderHeaderLength(reader);
-    if ((header[n - 6] == 0 && header[n - 5] == 0) || header[n - 2] != '\r' || header[n - 1] != '\n')
+    const uint8_t *trailer = bufferreaderHeader(reader) + bufferreaderHeaderLength(reader) - kTrojanUdpTrailerLen;
+    const uint8_t *port    = trailer - 2;
+    if ((port[0] == 0 && port[1] == 0) || trailer[2] != '\r' || trailer[3] != '\n')
         return kSocksAddressInvalid;
-    *body_length = ((uint16_t) header[n - 4] << 8U) | header[n - 3];
+    *body_length = ((uint16_t) trailer[0] << 8U) | trailer[1];
     return kSocksAddressComplete;
 }

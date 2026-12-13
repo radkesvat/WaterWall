@@ -3,8 +3,8 @@
  * suite.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testDomainAddressOwnership, testTcp, testRequestAndPause, testUdp, testSplits, testUdpPause,
- * testMalformed, testLimits; the driver lists the remaining cases
+ * Cases: testOptionalSettings, testUdpTargetSnapshot, testDomainAddressOwnership, testTcp,
+ * testRequestAndPause, testUdp, testSplits, testUdpPause, testMalformed and testLimits.
  * Checks: Assertion labels include: inventory exhaustion; TrojanClient destroyed a borrowed line;
  * Finish reached owner on carrier line; Finish sent on wrong transport
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
@@ -633,6 +633,31 @@ static void testRequestAndPause(void)
     twfRequire(f.requests == 1 && f.up_len == 321, "Resume duplicated request");
     end();
 }
+static void testUdpTargetSnapshot(void)
+{
+    twfSetCase("first and later datagrams use one independent carrier target");
+    begin(true, "a", 512, 0, true);
+    const trojanclient_lstate_t *application = lineGetState(f.application, f.t);
+    const trojanclient_lstate_t *carrier     = lineGetState(f.carrier, f.t);
+    address_context_t           *destination = lineGetDestinationAddressContext(f.application);
+    twfRequire(! addresscontextIsValid(&application->target_addr) && addresscontextIsDomain(destination) &&
+                   addresscontextIsDomain(&carrier->target_addr) && destination->domain != carrier->target_addr.domain,
+               "application must retain its route and only the carrier should snapshot it");
+
+    /* A later routing change must not alter either encoded destination. */
+    twfRequire(addresscontextSetIpAddressPortProtocol(destination, "127.0.0.1", 53, IP_PROTO_UDP),
+               "invalid replacement route");
+    uint8_t  expected[320];
+    uint32_t length = frame(expected, 2, "A", 1);
+    length += frame(expected + length, 2, "B", 1);
+    tunnelUpStreamPayload(f.t, f.application, bytes("A", 1, false, 352));
+    tunnelUpStreamPayload(f.t, f.application, bytes("B", 1, false, 352));
+    twfRequire(f.requests == 1 && f.deliveries_up == 1 && f.up_len == 68 + length &&
+                   memoryEqual(f.up + 68, expected, length),
+               "UDP target changed after Init");
+    end();
+}
+
 static void testUdp(unsigned form, bool pipe)
 {
     twfSetCase("UDP wire formats, sizes, padding and exact header reads");
@@ -640,7 +665,7 @@ static void testUdp(unsigned form, bool pipe)
     memset(domain, 'a', 255);
     domain[255]        = 0;
     const char *target = form == 0 ? "127.0.0.1" : form == 1 ? "::1" : form == 2 ? "a" : domain;
-    uint8_t     payload[UINT16_MAX + 1U], wire[UINT16_MAX + kTrojanClientUdpHeaderMaxLen];
+    uint8_t     payload[UINT16_MAX + 1U], wire[UINT16_MAX + kTrojanMaxUdpHeaderLen];
     for (unsigned i = 0; i < sizeof(payload); ++i)
         payload[i] = (uint8_t) (i * 17 + 3);
     const uint32_t sizes[] = {0, 1, 8192, 8193, UINT16_MAX, UINT16_MAX + 1U};
@@ -685,7 +710,7 @@ static void testUdp(unsigned form, bool pipe)
 static void testUdpFirstPayloadBoundary(void)
 {
     twfSetCase("oversized first UDP is dropped before request, then a maximum datagram is combined intact");
-    uint8_t payload[UINT16_MAX + 1U], wire[UINT16_MAX + kTrojanClientUdpHeaderMaxLen];
+    uint8_t payload[UINT16_MAX + 1U], wire[UINT16_MAX + kTrojanMaxUdpHeaderLen];
     for (unsigned i = 0; i < sizeof(payload); ++i)
         payload[i] = (uint8_t) (i * 13 + 7);
     char domain[256];
@@ -837,7 +862,7 @@ static void testLimits(uint32_t pool_size)
 
 static void testUdpRetention(void)
 {
-    uint8_t wire[UINT16_MAX + kTrojanClientUdpHeaderMaxLen], body[UINT16_MAX];
+    uint8_t wire[UINT16_MAX + kTrojanMaxUdpHeaderLen], body[UINT16_MAX];
     for (unsigned i = 0; i < sizeof(body); ++i)
         body[i] = (uint8_t) (i * 17U + 3U);
 
@@ -946,7 +971,7 @@ static void testFailuresAndClose(void)
 static void testFallback(void)
 {
     twfSetCase("split pipe bodies and complete pressure fallback");
-    uint8_t payload[UINT16_MAX], wire[UINT16_MAX + kTrojanClientUdpHeaderMaxLen];
+    uint8_t payload[UINT16_MAX], wire[UINT16_MAX + kTrojanMaxUdpHeaderLen];
     memset(payload, 'p', sizeof(payload));
     uint32_t n = frame(wire, 0, payload, sizeof(payload));
     for (unsigned fault = 0; fault < 4; ++fault)
@@ -1189,6 +1214,46 @@ static void testInitialAllocationRefusal(void)
                    "failed initial allocation leaked source, timer or association");
         end();
     }
+}
+
+static void testOptionalSettings(void)
+{
+    twfSetCase("optional client settings require a known protocol and boolean verbose");
+    begin(false, "127.0.0.1", 128, 0, false);
+    cJSON *settings = f.node.node_settings_json;
+    cJSON_DeleteItemFromObject(settings, "protocol");
+    tunnel_t *client = trojanclientTunnelCreate(&f.node);
+    twfRequire(client != NULL, "omitted client settings rejected");
+    const trojanclient_tstate_t *ts = tunnelGetState(client);
+    twfRequire(ts->protocol == kProxyClientProtocolTcp && ! ts->verbose, "client defaults changed");
+    client->onDestroy(client, wwLifecycleStartupRollback());
+
+    static const char *const invalid[][2] = {
+        {"protocol", "3"},
+        {"protocol", "false"},
+        {"protocol", "\"other\""},
+        {"proto", "null"},
+        {"proto", "\"\""},
+        {"proto", "\"udp\\u0000more\""},
+        {"verbose", "\"false\""},
+        {"verbose", "1"},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        const char *key = invalid[i][0];
+        cJSON_AddItemToObject(settings, key, cJSON_Parse(invalid[i][1]));
+        twfRequire(trojanclientTunnelCreate(&f.node) == NULL, "malformed client setting accepted");
+        cJSON_DeleteItemFromObject(settings, key);
+    }
+
+    cJSON_AddStringToObject(settings, "proto", "Udp-Associate");
+    cJSON_AddBoolToObject(settings, "verbose", true);
+    client = trojanclientTunnelCreate(&f.node);
+    twfRequire(client != NULL, "valid client settings rejected");
+    ts = tunnelGetState(client);
+    twfRequire(ts->protocol == kProxyClientProtocolUdp && ts->verbose, "protocol alias or verbose ignored");
+    client->onDestroy(client, wwLifecycleStartupRollback());
+    end();
 }
 
 static void testTimeoutConfiguration(void)
@@ -1472,10 +1537,12 @@ int main(void)
     testInitAdmission();
     testExistingAssociationAfterAdmissionClose();
     testDomainAddressOwnership();
+    testUdpTargetSnapshot();
     testFirstPayload();
     testFirstPayloadReuse();
     testUdpFirstPayloadBoundary();
     testInitialAllocationRefusal();
+    testOptionalSettings();
     testTimeoutConfiguration();
     testTimers();
     testTimerWorker();

@@ -1,4 +1,4 @@
-add_library(TrojanCommon STATIC src/input.c)
+add_library(TrojanCommon STATIC src/input.c src/output.c)
 target_include_directories(TrojanCommon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(TrojanCommon PUBLIC ww SocksAddress)
 if(NOT APPLE)

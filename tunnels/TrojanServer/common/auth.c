@@ -3,39 +3,29 @@
 #include "AuthenticationClient/interface.h"
 #include "loggers/network_logger.h"
 
-
-void trojanserverSetCredentialSnapshot(trojanserver_lstate_t *ls, const char *username, const char *password)
+static const trojanserver_user_t *trojanserverFindLocalUser(const trojanserver_tstate_t *ts,
+                                                            const uint8_t                sha224[SHA224_DIGEST_SIZE])
 {
-    char *name_copy     = username != NULL ? stringDuplicate(username) : NULL;
-    char *password_copy = password != NULL ? stringDuplicate(password) : NULL;
-    memoryFree(ls->auth_username);
-    memoryFree(ls->auth_password);
-    ls->auth_username = name_copy;
-    ls->auth_password = password_copy;
+    assert(ts->user_count != 0);
+    if (ts->user_count == 1)
+        return memoryEqual(ts->users[0].sha224, sha224, SHA224_DIGEST_SIZE) ? ts->users : NULL;
+
+    trojanserver_user_t key;
+    memoryCopy(key.sha224, sha224, sizeof(key.sha224));
+    return bsearch(&key, ts->users, ts->user_count, sizeof(*ts->users), trojanserverCompareUserHash);
 }
 
 trojanserver_auth_result_t trojanserverAuthenticateHash(tunnel_t *t, line_t *l,
                                                         const uint8_t  sha224[SHA224_DIGEST_SIZE],
                                                         user_handle_t *user_handle_out)
 {
-    trojanserver_tstate_t *ts = tunnelGetState(t);
-
-    assert(user_handle_out != NULL);
+    const trojanserver_tstate_t *ts = tunnelGetState(t);
+    trojanserver_lstate_t       *ls = lineGetState(l, t);
+    assert(user_handle_out != NULL && ls->auth_username == NULL && ls->auth_password == NULL);
 
     if (ts->auth_client_tunnel == NULL)
     {
-        trojanserver_lstate_t     *ls      = lineGetState(l, t);
-        const trojanserver_user_t *matched = NULL;
-
-        for (uint32_t i = 0; i < ts->user_count; ++i)
-        {
-            if (memoryEqual(ts->users[i].sha224, sha224, SHA224_DIGEST_SIZE))
-            {
-                matched = &ts->users[i];
-                break;
-            }
-        }
-
+        const trojanserver_user_t *matched = trojanserverFindLocalUser(ts, sha224);
         if (UNLIKELY(matched == NULL))
         {
             if (ts->verbose)
@@ -45,8 +35,9 @@ trojanserver_auth_result_t trojanserverAuthenticateHash(tunnel_t *t, line_t *l,
             return kTrojanServerAuthRejected;
         }
 
-        trojanserverSetCredentialSnapshot(ls, matched->username, matched->password);
-        *user_handle_out = userHandleEmpty();
+        ls->auth_username = stringDuplicate(matched->username);
+        ls->auth_password = stringDuplicate(matched->password);
+        *user_handle_out  = userHandleEmpty();
         return kTrojanServerAuthAccepted;
     }
 
@@ -72,23 +63,10 @@ trojanserver_auth_result_t trojanserverAuthenticateHash(tunnel_t *t, line_t *l,
         return kTrojanServerAuthRejected;
     }
 
-    // Resolve the account name/password in the same locked lookup that produced
-    // the handle and keep them on the line state so a downstream Router can match
-    // by username/password without re-querying the auth client. Ownership of the
-    // duplicated strings is transferred from the profile to the line state.
-    trojanserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->auth_username != NULL)
-    {
-        memoryFree(ls->auth_username);
-    }
+    /* The profile transfers the owned strings from the same lookup as the handle. */
     ls->auth_username = profile.name;
-    if (ls->auth_password != NULL)
-    {
-        memoryFree(ls->auth_password);
-    }
     ls->auth_password = profile.password;
-
-    *user_handle_out = handle;
+    *user_handle_out  = handle;
     return kTrojanServerAuthAccepted;
 }
 

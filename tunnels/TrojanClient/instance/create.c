@@ -39,14 +39,14 @@ static bool trojanclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     return true;
 }
 
-static bool normalizeSha224Hex(const char *hex, uint8_t out[kTrojanClientPasswordHexLen])
+static bool normalizeSha224Hex(const char *hex, uint8_t out[kTrojanPasswordHexLen])
 {
-    if (stringLength(hex) != kTrojanClientPasswordHexLen)
+    if (stringLength(hex) != kTrojanPasswordHexLen)
     {
         return false;
     }
 
-    return asciiHexNormalizeLower((const uint8_t *) hex, kTrojanClientPasswordHexLen, out);
+    return asciiHexNormalizeLower((const uint8_t *) hex, kTrojanPasswordHexLen, out);
 }
 
 static bool parsePassword(trojanclient_tstate_t *ts, const cJSON *settings)
@@ -176,41 +176,34 @@ static bool parseTargetPort(trojanclient_tstate_t *ts, const cJSON *settings)
 
 static bool parseProtocol(trojanclient_tstate_t *ts, const cJSON *settings)
 {
-    char *protocol = NULL;
-    if (! getStringFromJsonObjectByKeys(&protocol, settings, "protocol", "proto", NULL))
+    const cJSON *value = getJsonObjectItemByKeys(settings, "protocol", "proto", NULL);
+    if (value == NULL)
     {
-        ts->protocol = kTrojanClientProtocolTcp;
+        ts->protocol = kProxyClientProtocolTcp;
         return true;
     }
-
-    stringLowerCase(protocol);
-
-    if (stringCompare(protocol, "tcp") == 0 || stringCompare(protocol, "connect") == 0)
+    if (! cJSON_IsString(value) || ! jsonObjectFieldStringsAreExact(settings, value->string))
     {
-        ts->protocol = kTrojanClientProtocolTcp;
-        memoryFree(protocol);
-        return true;
+        LOGF("JSON Error: TrojanClient->settings->%s must be a protocol string", value->string);
+        return false;
     }
 
-    if (stringCompare(protocol, "udp") == 0 || stringCompare(protocol, "udp-associate") == 0)
+    const char *protocol = value->valuestring;
+    if (stringAsciiCaseEquals(protocol, "tcp") || stringAsciiCaseEquals(protocol, "connect"))
+        ts->protocol = kProxyClientProtocolTcp;
+    else if (stringAsciiCaseEquals(protocol, "udp") || stringAsciiCaseEquals(protocol, "udp-associate"))
+        ts->protocol = kProxyClientProtocolUdp;
+    else if (stringAsciiCaseEquals(protocol, "dest_context->protocol") ||
+             stringAsciiCaseEquals(protocol, "line->dest_ctx->protocol"))
+        ts->protocol = kProxyClientProtocolDestContext;
+    else
     {
-        ts->protocol = kTrojanClientProtocolUdp;
-        memoryFree(protocol);
-        return true;
+        LOGF("JSON Error: TrojanClient->settings->%s expects tcp, connect, udp, udp-associate, "
+             "dest_context->protocol or line->dest_ctx->protocol",
+             value->string);
+        return false;
     }
-
-    if (stringCompare(protocol, "dest_context->protocol") == 0 ||
-        stringCompare(protocol, "line->dest_ctx->protocol") == 0)
-    {
-        ts->protocol = kTrojanClientProtocolDestContext;
-        memoryFree(protocol);
-        return true;
-    }
-
-    LOGF("JSON Error: TrojanClient->settings->protocol supports only \"tcp\", \"udp\", or "
-         "\"dest_context->protocol\"");
-    memoryFree(protocol);
-    return false;
+    return true;
 }
 
 static bool parseDnsBehaviour(trojanclient_tstate_t *ts, const cJSON *settings)
@@ -272,7 +265,12 @@ tunnel_t *trojanclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    getBoolFromJsonObjectOrDefault(&ts->verbose, settings, "verbose", false);
+    if (jsonGetObjectBoolean(settings, "verbose", &ts->verbose) == kJsonValueInvalid)
+    {
+        LOGF("JSON Error: TrojanClient->settings->verbose must be a boolean");
+        tunnelDestroy(t);
+        return NULL;
+    }
 
     if (! parsePassword(ts, settings) || ! parseTargetAddress(ts, settings) || ! parseTargetPort(ts, settings) ||
         ! parseProtocol(ts, settings) || ! parseDnsBehaviour(ts, settings) || ! parseFirstPayloadTimeout(ts, settings))

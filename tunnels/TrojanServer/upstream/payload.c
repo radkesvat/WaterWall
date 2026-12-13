@@ -22,12 +22,12 @@ void trojanserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (ls->phase == kTrojanServerPhaseWaitInitial || trojanserverIsUdp(ls))
     {
+        const size_t length = sbufGetLength(buf);
         if (! ls->first_payload_seen)
         {
             ls->first_payload_seen = true;
-            ls->short_password     = sbufGetLength(buf) < 56;
+            ls->short_password     = length < kTrojanPasswordHexLen;
         }
-        uint32_t length = sbufGetLength(buf);
         if (length == 0 && ! ls->short_password)
         {
             lineReuseBuffer(l, buf);

@@ -1,26 +1,23 @@
 #include "internal.h"
 
+#include "TrojanCommon/output.h"
+
 /* Each accepted payload completes synchronously, including through Pause.
  * There is no application FIFO or Est gate: the transport owns connecting writes. */
 void trojanclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     trojanclient_lstate_t *ls     = lineGetState(l, t);
-    uint32_t               length = sbufGetLength(buf);
+    const size_t           length = sbufGetLength(buf);
+    const bool             udp    = ls->kind == kTrojanClientLineKindUdpApplication;
     assert(ls->kind != kTrojanClientLineKindUdpCarrier);
-    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed ||
-                 (ls->kind == kTrojanClientLineKindUdpApplication && (length > kTrojanClientUdpMaxPacket)) ||
-                 (ls->kind == kTrojanClientLineKindDirect && length == 0)))
+    if (UNLIKELY(ls->phase == kTrojanClientPhaseClosed || (udp && length > kTrojanMaxUdpBody) ||
+                 (! udp && length == 0)))
     {
         lineReuseBuffer(l, buf);
         return;
     }
-    if (ls->kind == kTrojanClientLineKindDirect)
-    {
-        if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, buf)))
-            trojanclientCloseLine(t, l, kTrojanClientCloseInternal);
-        return; // Subsequent TCP payloads bypass this tunnel.
-    }
-    line_t                *next    = ls->carrier_line;
+
+    line_t                *next    = udp ? ls->carrier_line : l;
     trojanclient_lstate_t *next_ls = lineGetState(next, t);
     if (! next_ls->request_sent)
     {
@@ -28,7 +25,10 @@ void trojanclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             trojanclientCloseLine(t, next, kTrojanClientCloseInternal);
         return;
     }
-    if (UNLIKELY(! trojanclientWrapUdpPayload(l, &buf, &ls->target_addr)))
+
+    /* Direct TCP bypasses this node when the initial request is sent. */
+    assert(next_ls->kind == kTrojanClientLineKindUdpCarrier);
+    if (UNLIKELY(! trojanWrapUdpPayload(lineGetBufferPool(l), &buf, &next_ls->target_addr)))
     {
         lineReuseBuffer(l, buf);
         trojanclientCloseLine(t, next, kTrojanClientCloseInternal);

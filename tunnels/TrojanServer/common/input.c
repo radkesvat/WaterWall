@@ -24,13 +24,14 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         trojanserverStartFallback(t, l, ls);
         return;
     }
-    uint16_t prefix   = (uint16_t) min(bufferreaderLength(&ls->reader), (size_t) 58);
+    uint16_t prefix   = (uint16_t) min(bufferreaderLength(&ls->reader), (size_t) kTrojanCommandOffset);
     bool     gathered = bufferreaderGather(&ls->reader, prefix);
     assert(gathered);
     discard gathered;
     /* Short first deliveries already took fallback; cached input stays charged. */
-    assert(prefix >= kTrojanServerPasswordHexLen);
-    if ((prefix > 56 && ls->header[56] != '\r') || (prefix > 57 && ls->header[57] != '\n'))
+    assert(prefix >= kTrojanPasswordHexLen);
+    const uint8_t *separator = ls->header + kTrojanPasswordHexLen;
+    if (! memoryEqual(separator, "\r\n", prefix - kTrojanPasswordHexLen))
     {
         if (trojanserverLineAuthenticated(ls))
             trojanserverCloseLineBidirectional(t, l);
@@ -41,7 +42,7 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     if (! trojanserverLineAuthenticated(ls))
     {
         uint8_t digest[SHA224_DIGEST_SIZE] = {0};
-        bool    valid_hash = asciiHexDecodeBytes(ls->header, kTrojanServerPasswordHexLen, digest, sizeof(digest));
+        bool    valid_hash = asciiHexDecodeBytes(ls->header, kTrojanPasswordHexLen, digest, sizeof(digest));
         trojanserver_auth_result_t result =
             valid_hash ? trojanserverAuthenticateHash(t, l, digest, &ls->user_handle) : kTrojanServerAuthRejected;
         memoryZero(digest, sizeof(digest));
@@ -51,21 +52,23 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
             return;
         }
     }
-    if (! bufferreaderGather(&ls->reader, 59))
+    if (! bufferreaderGather(&ls->reader, kTrojanAddressOffset))
         return;
-    uint8_t                command = ls->header[58];
+    uint8_t                command = ls->header[kTrojanCommandOffset];
     trojanserver_tstate_t *ts      = tunnelGetState(t);
     if (! ((command == kTrojanCmdConnect && ts->allow_connect) || (command == kTrojanCmdUdpAssociate && ts->allow_udp)))
     {
         trojanserverCloseLineBidirectional(t, l);
         return;
     }
-    socks_address_t        target;
-    int                    parsed = trojanGatherAddress(&ls->reader, 59, 2, &target);
-    if (parsed == 0)
+    socks_address_t              target;
+    const socks_address_result_t parsed =
+        trojanGatherAddress(&ls->reader, kTrojanAddressOffset, kTrojanCrlfLen, &target);
+    if (parsed == kSocksAddressNeedMore)
         return;
     const uint16_t header_length = bufferreaderHeaderLength(&ls->reader);
-    if (parsed < 0 || ls->header[header_length - 2] != '\r' || ls->header[header_length - 1] != '\n' ||
+    if (parsed == kSocksAddressInvalid ||
+        ! memoryEqual(ls->header + header_length - kTrojanCrlfLen, "\r\n", kTrojanCrlfLen) ||
         (command == kTrojanCmdConnect && target.port == 0))
     {
         trojanserverCloseLineBidirectional(t, l);
@@ -114,9 +117,9 @@ bool trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     if (! ls->frame_ready)
     {
         const socks_address_result_t parsed = trojanReadUdpHeader(&ls->reader, &ls->body_length);
-        if (parsed == 0)
+        if (parsed == kSocksAddressNeedMore)
             return false;
-        if (parsed < 0)
+        if (parsed == kSocksAddressInvalid)
         {
             trojanserverCloseLineBidirectional(t, l);
             return false;
@@ -174,14 +177,8 @@ void trojanserverApplyDestinationContext(line_t *l, const socks_address_t *targe
     address_context_t *dest = lineGetDestinationAddressContext(l);
     if (target->kind == kSocksAddressDomain)
     {
-        char *domain = memoryAllocate((size_t) target->length + 1);
-        memoryCopy(domain, target->bytes, target->length);
-        domain[target->length] = '\0';
-        addresscontextReset(dest);
-        dest->domain     = domain;
-        dest->domain_len = (uint8_t) target->length;
-        dest->type_ip    = kCCTypeDomain;
-        dest->port       = target->port;
+        addresscontextDomainSet(dest, (const char *) target->bytes, (uint8_t) target->length);
+        addresscontextSetPort(dest, target->port);
     }
     else
     {

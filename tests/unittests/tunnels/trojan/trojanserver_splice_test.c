@@ -3,7 +3,7 @@
  * suite.
  * Setup: Real runtime/component code with the explicit worker/line/neighbour fixture and any linker
  * seams shown below. Line and buffer settlement remains the scenario owner's responsibility.
- * Cases: testDomainAddressOwnership, testUdpIdentity, testRequests, testCredentialSnapshots,
+ * Cases: testServerSettings, testControllerChainRefusal, testLocalUsers, testUdpSourceIdentity, testRequests,
  * testAuthentication, testReentrancy, testUdpFrames, testUdpPressure; the driver lists the remaining
  * cases
  * Checks: Assertion labels include: inventory exhaustion; server destroyed borrowed client; exact
@@ -84,7 +84,15 @@ void           *__wrap_memoryAllocate(size_t size)
         ++domain_allocations;
     return __real_memoryAllocate(size);
 }
-static bool bare_local_user;
+
+/* Only the controller chain case resolves a configured outbound node. */
+static node_t outbound;
+node_t       *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
+node_t       *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
+{
+    twfRequire(config == NULL && hash == outbound.hash_name, "unexpected configured node lookup");
+    return &outbound;
+}
 
 static unsigned              auth_calls;
 static bool                  auth_available = true, auth_match = true;
@@ -474,7 +482,7 @@ static void onInit(tunnel_t *t, line_t *l)
         f.auto_est)
         tunnelDownStreamEst(f.t, l);
 }
-static void begin(bool fallback, bool database, uint32_t pool)
+static void beginWithSettings(bool fallback, bool database, uint32_t pool, const char *settings)
 {
     memoryZero(&f, sizeof(f));
     fail_queue = pressure = immediate_pressure = false;
@@ -486,10 +494,7 @@ static void begin(bool fallback, bool database, uint32_t pool)
     f.metadata           = nodeTrojanServerGet();
     f.metadata.hash_next = 1;
     f.metadata.next      = (char *) "next";
-    f.metadata.node_settings_json =
-        cJSON_Parse(bare_local_user ? "{\"password\": \"test\"}"
-                                    : "{\"users\": [{\"username\": \"alice\", \"password\": \"test\"}]}");
-    bare_local_user = false;
+    f.metadata.node_settings_json = cJSON_Parse(settings);
     f.t             = trojanserverTunnelCreate(&f.metadata);
     twfRequire(f.t != NULL, "server construction failed");
     f.prev     = twfCreatePrevTunnel(&f.trace);
@@ -525,6 +530,12 @@ static void begin(bool fallback, bool database, uint32_t pool)
     lineRef(f.line);
     tunnelUpStreamInit(f.t, f.line);
 }
+
+static void begin(bool fallback, bool database, uint32_t pool)
+{
+    beginWithSettings(fallback, database, pool, "{\"users\":[{\"username\":\"alice\",\"password\":\"test\"}]}");
+}
+
 static void requireTcpBypassed(void)
 {
     twfRequire(! tunnelIsActiveForLine(f.t, f.line), "completed TCP startup remained active");
@@ -601,19 +612,175 @@ static void identityDatagram(const uint8_t *address, size_t length, line_t *expe
     tunnelUpStreamPayload(f.t, f.line, bytes(wire, (uint32_t) length + 5, true, 320));
 }
 
+static void testServerSettings(void)
+{
+    twfSetCase("server constructor validates optional fields before narrowing");
+    begin(false, false, 128);
+    node_t                   node      = f.metadata;
+    static const char *const invalid[] = {
+        "\"udp\":\"false\"",
+        "\"connect\":0",
+        "\"verbose\":null",
+        "\"udp\":false,\"connect\":false",
+        "\"fallback-intentional-delay-ms\":-0.5",
+        "\"fallback-intentional-delay-ms\":4294967296",
+        "\"fallback-intentional-delay-ms\":\"0\"",
+        "\"fallback-intentional-delay-jitter-ms\":-1",
+        "\"fallback-intentional-delay-jitter-ms\":0.5",
+        "\"fallback-intentional-delay-jitter-ms\":4294967296",
+        "\"fallback-intentional-delay-jitter-ms\":false",
+        "\"passwords\":[\"first\",\"test\"]",
+        "\"users\":[{\"username\":\"other\",\"pass\":\"test\"}]",
+        "\"clients\":[\"first\",\"second\",\"first\"]",
+        "\"users\":[{\"username\":\"alice\",\"password\":\"valid\"},false]",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        char settings[256];
+        snprintf(settings, sizeof(settings), "{\"password\":\"test\",%s}", invalid[i]);
+        node.node_settings_json = cJSON_Parse(settings);
+        twfRequire(node.node_settings_json != NULL, "invalid constructor JSON fixture");
+        twfRequire(trojanserverTunnelCreate(&node) == NULL, invalid[i]);
+        cJSON_Delete(node.node_settings_json);
+    }
+
+    twfSetCase("server defaults, single protocol settings and delay boundaries");
+    static const struct
+    {
+        const char *settings;
+        bool        connect, udp, verbose;
+        uint32_t    delay, jitter;
+    } valid[] = {
+        {"{\"password\":\"test\"}", true, true, false, 7, 1},
+        {"{\"password\":\"test\",\"connect\":false,\"verbose\":true,"
+         "\"fallback-intentional-delay-ms\":0,\"fallback-intentional-delay-jitter-ms\":4294967295}",
+         false,
+         true,
+         true,
+         0,
+         UINT32_MAX},
+        {"{\"password\":\"test\",\"udp\":false,"
+         "\"fallback-intentional-delay-ms\":4294967295,\"fallback-intentional-delay-jitter-ms\":0}",
+         true,
+         false,
+         false,
+         UINT32_MAX,
+         0},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(valid); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(valid[i].settings);
+        tunnel_t *server        = trojanserverTunnelCreate(&node);
+        twfRequire(server != NULL, "valid server settings rejected");
+        const trojanserver_tstate_t *ts = tunnelGetState(server);
+        twfRequire(ts->allow_connect == valid[i].connect && ts->allow_udp == valid[i].udp &&
+                       ts->verbose == valid[i].verbose && ts->fallback_replay_config.delay_ms == valid[i].delay &&
+                       ts->fallback_replay_config.jitter_ms == valid[i].jitter,
+                   "server narrowed a supplied delay or ignored a boolean");
+        server->onDestroy(server, wwLifecycleStartupRollback());
+        cJSON_Delete(node.node_settings_json);
+    }
+    end();
+}
+
+static void testLocalUsers(void)
+{
+    twfSetCase("unsorted local users preserve names and reject unknown passwords");
+    const char *settings = "{\"password\":\"alpha\",\"passwords\":[\"bravo\"],"
+                           "\"clients\":[{\"pass\":\"charlie\",\"username\":\"bob\"}]}";
+    static const struct
+    {
+        const char *password;
+        const char *username;
+        bool        accepted;
+    } cases[] = {
+        {"alpha", NULL, true},
+        {"bravo", NULL, true},
+        {"charlie", "bob", true},
+        {"missing", NULL, false},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        beginWithSettings(true, false, 128, settings);
+        /* An association request publishes credentials without opening a backend. */
+        uint8_t       wire[320];
+        uint32_t      length = request(wire, 0, true);
+        sha224_hash_t hash;
+        const char   *password = cases[i].password;
+        twfRequire(wCryptoSHA224(&hash, (const unsigned char *) password, stringLength(password)) == kWCryptoOk,
+                   "local user digest failed");
+        asciiHexEncodeBytesLower(hash.bytes, SHA224_DIGEST_SIZE, wire);
+        tunnelUpStreamPayload(f.t, f.line, bytes(wire, length, false, 320));
+        if (! cases[i].accepted)
+            twfRequire(f.fallback_inits == 1 && ! lineIsAuthenticated(f.line), "unknown local password accepted");
+        else
+            twfRequire(f.fallback_inits == 0 && lineHasAuthenticatedCredentials(f.line, cases[i].username, password) &&
+                           (cases[i].username != NULL || lineGetAuthenticatedUsername(f.line) == NULL),
+                       "local lookup lost password or username");
+        end();
+    }
+}
+
+static void testControllerChainRefusal(void)
+{
+    twfSetCase("failed server insertion must not bind the controller's outbound node");
+    twfWorkerEnvSetup(&f.env, 8192, 320);
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    outbound                  = (node_t) {.type = (char *) "TestOutbound", .hash_name = 1};
+    node_t server_node        = nodeTrojanServerGet();
+    server_node.hash_next     = outbound.hash_name;
+    node_t    controller_node = {.type = (char *) "UserController", .hash_next = outbound.hash_name};
+    tunnel_t *server          = tunnelCreate(&server_node, kTunnelStateSize, kLineStateSize);
+    tunnel_t *controller      = tunnelCreate(&controller_node, 0, 0);
+    outbound.instance         = tunnelCreate(&outbound, 0, 0);
+    twfRequire(server != NULL && controller != NULL && outbound.instance != NULL, "chain fixture creation failed");
+    trojanserver_tstate_t *ts  = tunnelGetState(server);
+    ts->user_controller_tunnel = controller;
+    tunnel_chain_t *chain      = tunnelchainCreate(0);
+    chain->tunnels.len         = kMaxChainLen;
+    trojanserverTunnelOnChain(server, chain);
+    twfRequire(! wwStartupSucceeded(wwStartupContextEnd(&startup)) && server->chain == NULL,
+               "full chain accepted TrojanServer");
+    twfRequire(controller->next == NULL && outbound.instance->prev == NULL,
+               "controller bound outbound node after server insertion failure");
+    tunnelchainDestroy(chain);
+    tunnelDestroy(server);
+    tunnelDestroy(controller);
+    tunnelDestroy(outbound.instance);
+    outbound = (node_t) {0};
+    memoryFree(server_node.type);
+    twfWorkerEnvTeardown(&f.env);
+}
+
+static void onStackedUdpInit(tunnel_t *t, line_t *l)
+{
+    const char *current = lineGetAuthenticatedUsername(l);
+    twfRequire(l->user_count == 2 && lineHasAuthenticatedCredentials(l, "outer", "earlier") && current != NULL &&
+                   stringCompare(current, "alice") == 0,
+               "UDP backend Init lost or reordered stacked credentials");
+    onInit(t, l);
+}
+
 static void testUdpSourceIdentity(void)
 {
-    const char   *sources[]     = {"127.0.0.2", "2001:db8::2"};
-    const uint8_t destination[] = {1, 127, 0, 0, 1, 0, 80};
-    for (unsigned i = 0; i < 2; ++i)
+    static const struct
     {
-        twfSetCase("UDP backend preserves IPv4/IPv6 source before Init and recreation");
-        begin(false, false, 128);
+        const char *source;
+        bool        database;
+    } cases[]                   = {{"127.0.0.2", false}, {"2001:db8::2", true}};
+    const uint8_t destination[] = {1, 127, 0, 0, 1, 0, 80};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        twfSetCase("UDP backend preserves source and stacked identity before Init and recreation");
+        begin(false, cases[i].database, 128);
+        f.next->fnInitU = onStackedUdpInit;
+        lineAddAuthenticatedCredentials(f.line, "outer", "earlier");
         lineGetRoutingContext(f.line)->local_listener_port = 1234;
         lineGetRoutingContext(f.line)->peer_source_port    = 53142;
-        twfRequire(
-            addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(f.line), sources[i], 1234, IP_PROTO_TCP),
-            "invalid source fixture");
+        twfRequire(addresscontextSetIpAddressPortProtocol(
+                       lineGetSourceAddressContext(f.line), cases[i].source, 1234, IP_PROTO_TCP),
+                   "invalid source fixture");
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(f.line), "198.51.100.9", 8443, IP_PROTO_TCP),
                    "invalid client destination fixture");
@@ -674,6 +841,10 @@ static void testUdpIdentity(void)
     {
         identityDatagram(vectors[i], lengths[i], NULL);
         twfRequire(f.remote_count == i + 1, "distinct destinations reused the same UDP backend");
+        /* The test map forces collisions. Check the actual key hash separately. */
+        const trojanserver_lstate_t *remote = lineGetState(f.remotes[i], f.t);
+        twfRequire(remote->remote_key->hash == calcHashBytes(vectors[i], lengths[i]),
+                   "backend hash must cover exactly the encoded address and port");
     }
     for (unsigned i = 0; i < 6; ++i)
         identityDatagram(vectors[i], lengths[i], f.remotes[i]);
@@ -763,8 +934,10 @@ static void testCredentialSnapshots(void)
     twfSetCase("complete local credential snapshots with optional username");
     for (unsigned bare = 0; bare < 2; ++bare)
     {
-        bare_local_user = bare != 0;
-        begin(true, false, 128);
+        if (bare)
+            beginWithSettings(true, false, 128, "{\"password\":\"test\"}");
+        else
+            begin(true, false, 128);
         uint8_t  wire[320];
         uint32_t n = request(wire, 0, false);
         tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, true, 320));
@@ -1078,6 +1251,8 @@ static void testUdpPressure(void)
     twfRequire(f.ports[2] == 1002 && f.ports[3] == 1001, "destination order changed");
     f.down_paused = true;
     tunnelUpStreamPause(f.t, f.line);
+    tunnelUpStreamPause(f.t, f.line);
+    twfRequire(f.pauses == 2, "repeated client Pause notified the same backend twice");
     unsigned count = f.calls_down;
     tunnelDownStreamPayload(f.t, f.remotes[1], bytes("R", 1, true, 0));
     f.boundary = 1;
@@ -1090,6 +1265,8 @@ static void testUdpPressure(void)
                        "new initialized backend missed client source Pause");
     f.down_paused = false;
     tunnelUpStreamResume(f.t, f.line);
+    tunnelUpStreamResume(f.t, f.line);
+    twfRequire(f.pauses == 3 && f.resumes == 3, "new backend or repeated Resume changed pressure counts");
     twfRequire(f.calls_down == 2 && f.down[11] == 'R' && f.down[23] == 'Z', "shared reply FIFO reordered backends");
     end();
     for (unsigned close_first = 0; close_first < 2; ++close_first)
@@ -1264,6 +1441,11 @@ static void testLimitsAndFailures(void)
     twfRequire(f.down_len == UINT16_MAX + 11 && lineIsAlive(f.line), "valid maximum backend reply rejected");
     tunnelDownStreamPayload(f.t, f.remotes[0], bytes(data, UINT16_MAX + 1U, false, 0));
     twfRequire(! lineIsAlive(f.remotes[0]) && lineIsAlive(f.line), "oversized reply was not backend-local");
+    datagram(1002, "B", 1, true);
+    addresscontextSetPort(lineGetDestinationAddressContext(f.remotes[1]), 0);
+    tunnelDownStreamPayload(f.t, f.remotes[1], bytes("C", 1, false, 0));
+    twfRequire(! lineIsAlive(f.remotes[1]) && lineIsAlive(f.line) && f.calls_down == 1,
+               "backend with no reply port emitted an invalid frame or closed its association");
     end();
     begin(false, false, 128);
     uint32_t n = request(data, 0, false);
@@ -1703,6 +1885,9 @@ int main(void)
     sha224_hash_t hash;
     twfRequire(wCryptoSHA224(&hash, (const unsigned char *) "test", 4) == kWCryptoOk, "hash failed");
     asciiHexEncodeBytesLower(hash.bytes, SHA224_DIGEST_SIZE, hash_hex);
+    testServerSettings();
+    testControllerChainRefusal();
+    testLocalUsers();
     testUdpSourceIdentity();
     testDomainAddressOwnership();
     testUdpIdentity();

@@ -21,3 +21,25 @@ configuration and cancellation, pre-Est input, UDP batches that finish through
 Pause and exact retention limits. Socket cases check later TCP splice traffic
 after the deliberately materialized first request, timer fallback and shutdown
 while waiting. The client/server source comments give the native selections.
+
+## Server operation counts
+
+One Linux GCC Debug run per implementation used the same no-splice fixture
+inputs, first with the original code and then with each change in place.
+The UDP case sent 17 rounds of one-byte datagrams to 64 IPv4 destinations,
+then issued Pause and Resume. Both runs delivered all 1,088 datagrams and
+issued 64 callbacks for each signal. The account case built 1,024 local
+users, looked up each in input order and checked one miss. All returned
+credentials and lookup results matched.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Backend inspections for reply pressure | 71,904 | 4,288 |
+| Address re-encodes for backend lookup | 1,088 | 0 |
+| Digest comparisons during account setup | 523,776 | 9,949 |
+| Digest comparisons during lookup | 525,824 | 9,238 |
+
+**Keep** all three changes. Backend inspections and both comparison counts
+fell by over 90%, lookup re-encoding reached zero and the focused regression
+tests passed. These checks measure work per input. They do not measure
+elapsed time or network throughput.

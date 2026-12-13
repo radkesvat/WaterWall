@@ -1,7 +1,6 @@
 #pragma once
 
-#include "SocksAddress/address_codec.h"
-#include "wwapi.h"
+#include "TrojanCommon/protocol.h"
 
 /* Gather a SOCKS address and the requested trailer after a resident prefix.
  * The reader's header storage must fit base + the largest address + trailer.
