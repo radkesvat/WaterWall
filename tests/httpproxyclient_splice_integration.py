@@ -149,6 +149,12 @@ def run(binary, mode, enabled, auth):
                      "try-enabling-bbr": False},
         }))
         staged = threading.Event()
+        body_received = threading.Event()
+
+        def unblock_peer():
+            staged.set()
+            body_received.set()
+
         with socket.socket(socket.AF_INET6 if local_dns else socket.AF_INET) as backend, (root / "stdout.log").open("w+") as log:
             configure_listener(backend, ('::1' if local_dns else '127.0.0.1', 27972), timeout=15)
             with Process([tracer, '-D', '-f', '-yy', '-e', 'trace=splice', '-o', str(root / 'splice.log'), binary], cwd=root, log=log) as process:
@@ -205,6 +211,9 @@ def run(binary, mode, enabled, auth):
                                 assert uploaded == data, "upload framing/content changed"
                             conn.sendall(data[::-1])
                             if mode == "response_chunked":
+                                # A read containing both body and framing must go through the parser.
+                                # Keep the trailer separate so the body can exercise direct splice.
+                                require(body_received.wait(10), "chunked response body did not progress")
                                 conn.sendall(b"\r\n0\r\nX-Check: yes\r\n\r\n")
                             if mode == "response_eof":
                                 conn.shutdown(socket.SHUT_WR)
@@ -215,7 +224,7 @@ def run(binary, mode, enabled, auth):
                                 # this peer otherwise keeps its write direction open.
                                 require(conn.recv(1) == b"", "extra request after response completion")
 
-                    with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client, staged.set):
+                    with client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor, close_on_error(client, unblock_peer):
                         client.settimeout(15)
                         future = executor.submit(peer)
                         if interop and not connect:
@@ -228,6 +237,7 @@ def run(binary, mode, enabled, auth):
                         if not interop or connect:
                             client.sendall(data)
                         require(exact(client, len(data)) == data[::-1], "decoded response changed")
+                        body_received.set()
                         if connect:
                             client.shutdown(socket.SHUT_RDWR)
                         else:
@@ -246,7 +256,7 @@ def run(binary, mode, enabled, auth):
                         assert positive == expected, "splice mode/topology gate"
                         assert outputs == ({"up", "down"} if expected else set()), ("missing direct body splice", outputs)
                 except BaseException:
-                    staged.set()
+                    unblock_peer()
                     raise
 
 
