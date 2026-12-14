@@ -56,14 +56,14 @@ typedef struct authenticationserver_policy_s
     policy_expiries  wall, accounting;
     policy_deadlines deadlines;
     policy_record_t *history[];
-} policy_t;
+} authenticationserver_policy_t;
 
 static void retireOldest(authenticationserver_tstate_t *ts)
 {
-    policy_t        *p      = ts->policy;
-    const size_t     index  = (ts->policy_revision - p->count) % ts->policy->limit;
-    policy_record_t *record = p->history[index];
-    p->history[index]       = NULL;
+    authenticationserver_policy_t *p      = ts->policy;
+    const size_t                   index  = (ts->policy_revision - p->count) % ts->policy->limit;
+    policy_record_t               *record = p->history[index];
+    p->history[index]                     = NULL;
     p->count--;
     p->bytes -= record->bytes;
     memorySecureZero(record->row, strlen(record->row));
@@ -120,7 +120,7 @@ void authenticationserverPolicyEndSessionLocked(authenticationserver_tstate_t *t
 /* Only the first applicable deadline should publish an expiry. Index
  * both independently, since wall time can jump without advancing usage age.
  * The reverse index also bounds storage under repeated edits of one ID. */
-static void untrackExpiration(policy_t *policy, uint64_t id)
+static void untrackExpiration(authenticationserver_policy_t *policy, uint64_t id)
 {
     const policy_deadlines_value *existing = policy_deadlines_get(&policy->deadlines, id);
     if (! existing)
@@ -132,7 +132,7 @@ static void untrackExpiration(policy_t *policy, uint64_t id)
     policy_deadlines_erase(&policy->deadlines, id);
 }
 
-static void trackExpiration(policy_t *policy, user_t *user, uint64_t wall, uint64_t accounting)
+static void trackExpiration(authenticationserver_policy_t *policy, user_t *user, uint64_t wall, uint64_t accounting)
 {
     const uint64_t id = userGetId(user);
     untrackExpiration(policy, id);
@@ -159,7 +159,7 @@ void authenticationserverPolicyStartLocked(tunnel_t *t)
     if (ts->policy != NULL)
         return;
     size_t limit        = ts->policy_record_limit ? ts->policy_record_limit : kAuthenticationServerMaxPolicyRecords;
-    ts->policy          = memoryAllocateZero(sizeof(policy_t) + limit * sizeof(policy_record_t *));
+    ts->policy          = memoryAllocateZero(sizeof(*ts->policy) + limit * sizeof(policy_record_t *));
     ts->policy->limit   = limit;
     ts->policy->owner   = t;
     const uint64_t wall = getTimeOfDayMS(), accounting = authenticationserverAccountingTimeMS(ts);
@@ -170,7 +170,7 @@ void authenticationserverPolicyStartLocked(tunnel_t *t)
 
 static void appendRecord(authenticationserver_tstate_t *ts, char *row, bool removed)
 {
-    policy_t *p = ts->policy;
+    authenticationserver_policy_t *p = ts->policy;
     if (UNLIKELY(ts->policy_revision == UINT64_MAX))
     {
         LOGF("AuthenticationServer: exhausted policy revision");
