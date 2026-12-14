@@ -29,6 +29,11 @@ if(TARGET ww AND UNIX)
   add_executable(wfrand_benchmark EXCLUDE_FROM_ALL wfrand_benchmark.c)
   target_link_libraries(wfrand_benchmark PRIVATE ww)
 
+  if(TARGET AuthenticationClient AND TARGET AuthenticationServer AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(authentication_brotli_screen EXCLUDE_FROM_ALL authentication/brotli_screen.c)
+    target_link_libraries(authentication_brotli_screen PRIVATE WaterWall::Brotli)
+  endif()
+
   if(TARGET StreamToPackets)
     add_executable(streamtopackets_selection_benchmark EXCLUDE_FROM_ALL streamtopackets_selection_benchmark.c)
     target_link_libraries(streamtopackets_selection_benchmark PRIVATE StreamToPackets ww)

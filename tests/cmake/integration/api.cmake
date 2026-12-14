@@ -7,6 +7,13 @@ endif()
 
 if(INCLUDE_API_SERVER AND INCLUDE_AUTHENTICATION_CLIENT AND INCLUDE_AUTHENTICATION_SERVER AND INCLUDE_TCP_LISTENER)
   add_waterwall_probe_integration_test(waterwall.api_tcp_status api_tcp_status 30)
+  if(TARGET WaterwallAccounts AND TARGET Socks5Server AND TARGET TcpConnector)
+    add_waterwall_netns_test(waterwall.authentication_two_locations
+      "${PYTHON3_EXECUTABLE}" "${WATERWALL_TEST_SOURCE_ROOT}/cases/authentication_two_locations/probe.py"
+      "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "$<TARGET_FILE:WaterwallAccounts>")
+    set_tests_properties(waterwall.authentication_two_locations PROPERTIES TIMEOUT 120)
+    add_waterwall_test_labels(waterwall.authentication_two_locations integration tunnels probe authentication)
+  endif()
   add_waterwall_probe_integration_test(waterwall.api_multiconfig_status api_multiconfig_status 30)
   if(INCLUDE_HTTP_SERVER)
     add_waterwall_probe_integration_test(waterwall.api_http_status api_http_status 30)
