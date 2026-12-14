@@ -31,6 +31,11 @@ OPEN, CLOSE, PAUSE, RESUME, DATA, PING, PONG, RELEASE, RESET, DONE = range(10)
 FLOOR = 16 << 10
 WINDOW = 1 << 20
 OFFER = PREFACE.pack(MAGIC, 2, FLOOR, WINDOW, WINDOW + FLOOR)
+# The runner uses M1. Both chains round up to 32 bytes of padding.
+# The server's explicit two-slot limit leaves more room for parent payload.
+BLOCK = 8192
+CLIENT_PREFACE = (MAGIC, 1024, FLOOR, 1894 * BLOCK, 5913 * BLOCK)
+SERVER_PREFACE = (MAGIC, 2, FLOOR, 1894 * BLOCK, 7957 * BLOCK)
 FULL_WINDOW = bytes(range(256)) * (WINDOW // 256)
 
 
@@ -56,10 +61,10 @@ def expect(sock, flag, cid, body=b""):
         raise AssertionError(f"expected {flag=} {cid=}, received {actual[:2]} length={len(actual[2])}")
 
 
-def preface(sock, slots):
-    magic, k, f, h, p = PREFACE.unpack(exact(sock, PREFACE.size))
-    if magic != MAGIC or k != slots or not (0 < f <= h and WINDOW <= h <= f + p - k * f):
-        raise AssertionError(f"invalid receive offer {magic=} {k=} {f=} {h=} {p=}")
+def preface(sock, expected):
+    received = PREFACE.unpack(exact(sock, PREFACE.size))
+    if received != expected:
+        raise AssertionError(f"unexpected receive offer {received=} {expected=}")
 
 
 def expect_eof(sock):
@@ -96,7 +101,7 @@ def server_connection():
         sock.sendall(OFFER[:7])
         expect_quiet(sock)
         sock.sendall(OFFER[7:] + frame(PING, 0xFEED0000))
-        preface(sock, 2)
+        preface(sock, SERVER_PREFACE)
         expect(sock, PONG, 0xFEED0000)
         yield sock
 
@@ -235,7 +240,7 @@ def verify_data(sock, cid, expected):
 def client_credit(listener):
     with socket.create_connection(APP, 3) as app, accept_client(listener) as sock:
         # The client must send first even on an idle application connection.
-        preface(sock, 10000)
+        preface(sock, CLIENT_PREFACE)
         sock.sendall(OFFER)
         tail = b"final credit-limited suffix"
         app.sendall(FULL_WINDOW + tail)
@@ -285,7 +290,7 @@ def client_credit(listener):
 
 def client_timeout(listener):
     with socket.create_connection(APP, 3) as app, accept_client(listener) as sock:
-        preface(sock, 10000)
+        preface(sock, CLIENT_PREFACE)
         started = time.monotonic()
         sock.settimeout(15)
         expect_eof(sock)
@@ -296,7 +301,7 @@ def client_timeout(listener):
     # A replacement starts with a new preface and a clean slot. An application
     # closing without any bytes still sends a matched Open and Close.
     with socket.create_connection(APP, 3) as app, accept_client(listener) as sock:
-        preface(sock, 10000)
+        preface(sock, CLIENT_PREFACE)
         sock.sendall(OFFER)
         app.shutdown(socket.SHUT_WR)
         cid = read_open(sock)

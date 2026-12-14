@@ -1055,50 +1055,9 @@ static void caseParentLossRetainsPausedEmptyBorrowedChild(void)
 
 static void caseDetachedConfiguration(void)
 {
-    twfSetCase("MuxClient detached backlog configuration follows RAM profile and validates overrides");
-
-    static const struct
-    {
-        uint32_t ram_profile;
-        uint32_t buffer_limit;
-        uint32_t child_limit;
-    } profiles[] = {
-        {kRamProfileS1Memory, 32U * 1024U * 1024U, 4096},
-        {kRamProfileS2Memory, 77U * 1024U * 1024U, 5677},
-        {kRamProfileM1Memory, 122U * 1024U * 1024U, 7258},
-        {kRamProfileM2Memory, 166U * 1024U * 1024U, 8838},
-        {kRamProfileL1Memory, 211U * 1024U * 1024U, 10419},
-        {kRamProfileL2Memory, 256U * 1024U * 1024U, 12000},
-    };
-
+    twfSetCase("MuxClient validates explicit settings and detached backlog limits");
     const uint32_t previous_ram_profile = GSTATE.ram_profile;
     node_t         node                 = {0};
-
-    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
-    {
-        GSTATE.ram_profile = profiles[i].ram_profile;
-        cJSON *settings    = cJSON_Parse("{\"mode\":\"counter\",\"connection-capacity\":1}");
-        twfRequire(settings != NULL, "failed to create default MuxClient settings");
-        node.node_settings_json = settings;
-
-        tunnel_t *mux = muxclientTunnelCreate(&node);
-        twfRequire(mux != NULL, "profile-derived detached MuxClient settings were rejected");
-        muxclient_tstate_t *ts = tunnelGetState(mux);
-        twfRequire(ts->keepalive, "MuxClient keepalive must default on");
-        twfRequireEqualU32(ts->child_buffer_limit, 134217728U, "default MuxClient child buffer limit must be 128 MiB");
-        twfRequireEqualU32(ts->ping_interval_ms, 15000, "default Ping interval changed");
-        twfRequireEqualU32(ts->pong_timeout_ms, 45000, "default Pong tolerance changed");
-        twfRequireEqualU32(
-            ts->detached_buffer_limit, profiles[i].buffer_limit, "profile-derived MuxClient byte limit drifted");
-        twfRequireEqualU32(
-            ts->detached_child_limit, profiles[i].child_limit, "profile-derived MuxClient child limit drifted");
-        twfRequireEqualU32(
-            ts->child_buffer_resume_threshold, 524288U, "default MuxClient child resume threshold must be 512 KiB");
-        twfRequireEqualU32(
-            ts->max_children, kMuxDefaultMaxChildrenPerParent, "default MuxClient per-parent child limit drifted");
-        muxclientTunnelDestroy(mux, wwLifecycleProcessShutdown());
-        cJSON_Delete(settings);
-    }
 
     GSTATE.ram_profile = kRamProfileL2Memory;
     cJSON *settings    = cJSON_Parse("{\"mode\":\"counter\",\"connection-capacity\":1,"

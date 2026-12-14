@@ -131,6 +131,36 @@ When the windows cover the feedback delay, throughput within 5% of Reactive
 Mux at comparable CPU cost is an evaluation target. Measure it on the
 production path after checking the [paired TCP examples](#paired-tcp-examples).
 
+### RAM profile defaults
+
+Both Mux protocols use the local `misc.ram-profile` for the defaults below.
+Choose `minimal` or `ultralow` for S1, `client` for M1, `client-larger` for M2
+or `server` for L2 (the default). Numeric profiles `2` and `5` select S2 and L1.
+Each explicit node setting overrides only its own default.
+
+The table shows buffer sizes in **MiB** and child counts as integers.
+Enter sizes in JSON as whole bytes. For example, 0.25 MiB is `262144` bytes.
+
+| Setting | S1 | S2 | M1 | M2 | L1 | L2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `max-children` | 128 | 512 | 1024 | 2048 | 4096 | 10000 |
+| `child-buffer-limit` | 4 | 8 | 16 | 32 | 64 | 128 |
+| `parent-buffer-limit` | 8 | 32 | 64 | 128 | 256 | 512 |
+| `parent-write-buffer-limit` | 4 | 16 | 32 | 64 | 128 | 512 |
+| `parent-write-buffer-pause-threshold` | 1 | 4 | 8 | 16 | 32 | 128 |
+| `parent-write-buffer-resume-threshold` | 0.25 | 1 | 2 | 4 | 4 | 4 |
+| `detached-buffer-limit` | 2 | 8 | 16 | 32 | 128 | 256 |
+| `detached-child-limit` | 4096 | 5677 | 7258 | 8838 | 10419 | 12000 |
+
+Each parent has its own receive and write budgets. Detached limits apply
+per worker of this node. Storage is allocated on demand, so allow for all
+active parents, detached queues and other nodes when sizing process memory.
+
+Credit Mux derives its receive offer from the child and parent receive
+budgets, `max-children` and buffer padding. The two endpoints can use
+different profiles. A smaller receive budget limits the peer's sender
+even when that sender enables `adaptive-window`.
+
 ### Credit Mux limits
 
 Credit Mux exchanges a 24-byte preface before ordinary frames. Your receive
@@ -147,6 +177,8 @@ up to 1 MiB. A blocked destination leaves parent reads active.
   `child-buffer-resume-threshold` and `parent-buffer-limit`. Startup checks
   the budgets with the actual padding. If they cannot cover the protected
   allowances and a full frame, lower `max-children` or increase the budgets.
+  For example, increasing S1 to 256 slots without increasing its 8 MiB
+  parent receive budget prevents Credit Mux from starting.
 - Mux packs blocked input into ordinary buffers. Unsent output waits separately
   for each child before encoding. A paused carrier delays all children.
 - A writer pauses as soon as it has unsent data. Each nonempty child payload
@@ -246,14 +278,14 @@ this is not a physical memory, descriptor, or RSS limit.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `parent-write-buffer-pause-threshold` | `134217728` (128 MiB) | Pause attached child producers when retained charge reaches this value. |
-| `parent-write-buffer-resume-threshold` | `4194304` (4 MiB) | Release parent pressure at or below this charge while transport is writable. |
-| `parent-write-buffer-limit` | `536870912` (512 MiB) | Maximum retained charge for each parent; equality is allowed. |
+| `parent-write-buffer-pause-threshold` | By `ram-profile` | Pause attached child producers when retained charge reaches this value. |
+| `parent-write-buffer-resume-threshold` | By `ram-profile` | Release parent pressure at or below this charge while transport is writable. |
+| `parent-write-buffer-limit` | By `ram-profile` | Maximum retained charge for each parent; equality is allowed. |
 
 Pause and hard limits must be integers in `[1, INT_MAX]`; resume accepts
 `[0, INT_MAX]`. The effective tuple must satisfy `0 <= resume < pause < hard`.
-Omitted settings use their defaults. Resume defaults to `4194304` (4 MiB)
-independently of pause. Explicit values are honored; `0` requires an empty
+Overriding the hard limit leaves both thresholds at their profile defaults
+unless you also set them. A resume threshold of `0` requires an empty
 outgoing queue before release. Transport must be writable in every case. Booleans,
 strings, null, fractions, negatives and out-of-range values reject startup. Invalid
 combinations report all three effective values without clamping. For example,
@@ -275,11 +307,10 @@ an interrupted Resume pass; the FIFO of locally held children preserves later
 release opportunities. Init/Est completion reconciles deferred producer permission.
 Peer FlowPause and terminal close remain independent reasons to stop a source.
 
-With the Reactive Mux defaults, output must be writable and its queue charge
-at or below 4 MiB to release held producers. The 512 MiB limit is per parent,
-allocated on demand, and is not an RSS, socket-buffer or FD bound.
-Already-admitted Data can still reach a peer-paused child; the default 128 MiB
-child and 512 MiB parent receive budgets can shed children or close that parent.
+Reactive Mux releases local writer holds when the transport is writable
+and the queue charge is at or below the resume threshold. Data already
+admitted can still reach a paused child. If receive queues fill, Mux can
+close individual children or the affected parent.
 
 With `log-main-line-stats`, five-second samples include
 `parent-output-queued-bytes`, `parent-output-queue-charge`,
@@ -326,7 +357,7 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
   Enable adaptive uploads with Credit Mux.
 
 - `max-children` `(integer, optional)`
-  The maximum concurrent child count on one parent defaults to `10000`.
+  The default maximum concurrent child count per parent depends on `misc.ram-profile`.
   It includes closing sessions in Credit Mux and must be positive. Counter mode
   also enforces a separate cumulative `connection-capacity`.
 
@@ -335,7 +366,7 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
   Ordinary entries charge actual capacity (including padding), the buffer header, and alignment overhead.
   Splice entries charge logical sbuf capacity plus sbuf/alignment overhead, including reserved padding once.
 
-  Default: `134217728` (`128 MiB`).
+  The default follows `misc.ram-profile`.
 
 - `child-buffer-resume-threshold` `(integer, bytes, optional)`
   Logical queued-payload low-water mark for sending `FlowResume` after the local child becomes writable. The frame is
@@ -350,7 +381,7 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 - `parent-buffer-limit` `(integer, bytes, optional)`
   Per-parent queue-capacity budget for incoming assembly plus all attached child queues.
-  The default is `536870912` (`512 MiB`). In Reactive Mux, reaching the limit
+  The default follows `misc.ram-profile`. In Reactive Mux, reaching the limit
   triggers compaction, then shedding of the largest queues, oldest first on
   ties. Unrelieved pressure closes that parent. Only Reactive Mux permits `0`
   to disable this budget. Each child remains subject to `child-buffer-limit`.
@@ -360,25 +391,13 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 - `detached-buffer-limit` `(integer, bytes, optional)`
   Per-worker queue-capacity-charge limit for child queues kept after their parent transport has closed. The default depends on
-  the global `misc.ram-profile`, as shown below. Reaching the limit aborts only the newly detached blocked child. Set
+  the global `misc.ram-profile`. Reaching the limit aborts only the newly detached blocked child. Set
   to `0` to disable this aggregate bound.
 
 - `detached-child-limit` `(integer, optional)`
   Per-worker count limit for blocked children retained after parent loss. The default depends on the global
-  `misc.ram-profile`, as shown below. Reaching the limit aborts only the newly detached blocked child. Set to `0` to
+  `misc.ram-profile`. Reaching the limit aborts only the newly detached blocked child. Set to `0` to
   disable this aggregate bound.
-
-  | RAM profile | Default detached charge | Default detached children |
-  | --- | ---: | ---: |
-  | S1 (`minimal` / `ultralow`) | `33554432` (`32 MiB`) | `4096` |
-  | S2 | `80740352` (`77 MiB`) | `5677` |
-  | M1 (`client`) | `127926272` (`122 MiB`) | `7258` |
-  | M2 (`client-larger`) | `174063616` (`166 MiB`) | `8838` |
-  | L1 | `221249536` (`211 MiB`) | `10419` |
-  | L2 (`server`, the global default) | `268435456` (`256 MiB`) | `12000` |
-
-  Defaults are linearly interpolated over the six ordered RAM-profile tiers, with the charge limit rounded to the
-  nearest whole MiB. An explicit setting overrides the profile-derived value independently for that limit.
 
 - `log-main-line-stats` `(boolean, optional)`
   When `true`, each active parent transport line logs best-effort mux diagnostics every `5` seconds. Parent logical
@@ -663,7 +682,7 @@ allocation-based charge; splice entries charge logical sbuf capacity, without
 adding wrapper control storage or kernel pipe capacity. Unknown cached pipe
 capacity does not force a valid retained source into ordinary storage.
 
-`parent-buffer-limit` (512 MiB by default) covers incoming frame assembly plus
+`parent-buffer-limit` covers incoming frame assembly plus
 all attached child queues. The stream counter remains separate from the child
 aggregate, and their sum is checked at stable return boundaries. Available Data
 chunks and complete controls in a coalesced delivery drain first, even if its
@@ -685,9 +704,8 @@ callback. Several victims may be needed. No victim or no progress closes only
 that parent through normal parent-loss cleanup. A zero parent limit disables
 this combined finite bound; it introduces no other aggregate cap.
 
-`child-buffer-limit` remains 128 MiB by default and rejects equality. Outgoing
-parent queues remain separate: their default pause threshold is 128 MiB, resume
-threshold is 4 MiB, and hard limit is 512 MiB; hard-limit equality is permitted.
+A child queue must stay strictly below `child-buffer-limit`. A separate
+outgoing parent queue can reach `parent-write-buffer-limit` exactly.
 Detached queues retain their per-worker settings and zero/unlimited meanings.
 The FlowResume threshold counts
 logical payload bytes; FlowPause follows the local child pause state. Ordinary
@@ -714,7 +732,6 @@ Actual pipe creation, capacity and slot pressure remain transfer constraints.
 Short progress/EINTR and complete ordinary fallback preserve every byte, even
 after partial transfer. Nominal 1 MiB capacity does not prove available slots.
 Best-fit fallback preserves headroom and may exceed a low-profile large tier.
-Pool sizes, pipe targets, protocol limits and JSON defaults remain unchanged.
 
 Pause stops output, including Ping/Pong; Resume preserves the shared FIFO.
 Nested application output and child

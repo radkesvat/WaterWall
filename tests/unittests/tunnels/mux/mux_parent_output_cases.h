@@ -1031,6 +1031,110 @@ static cJSON *pqSettings(void)
 #endif
 }
 
+static void caseProfileConfiguration(bool credit)
+{
+    twfSetCase(credit ? "Credit Mux profile defaults and overrides" : "Reactive Mux profile defaults and overrides");
+    enum
+    {
+        kKiB = 1024,
+        kMiB = 1024 * kKiB
+    };
+    static const struct
+    {
+        uint32_t profile, child_mib, parent_mib, write_mib, max_children, detached_mib, detached_children;
+    } profiles[] = {
+        {kRamProfileS1Memory, 4, 8, 4, 128, 2, 4096},
+        {kRamProfileS2Memory, 8, 32, 16, 512, 8, 5677},
+        {kRamProfileM1Memory, 16, 64, 32, 1024, 16, 7258},
+        {kRamProfileM2Memory, 32, 128, 64, 2048, 32, 8838},
+        {kRamProfileL1Memory, 64, 256, 128, 4096, 128, 10419},
+        {kRamProfileL2Memory, 128, 512, 512, 10000, 256, 12000},
+    };
+    const uint32_t   previous = GSTATE.ram_profile;
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, kTestLargeBufferSize, kMuxFrameLength * 2);
+    cJSON *settings = pqSettings();
+    twfRequire(settings != NULL, "failed to create Mux settings");
+    if (credit)
+        cJSON_AddStringToObject(settings, "flow-control", "credit");
+    node_t node = {.node_settings_json = settings};
+    for (size_t i = 0; i < ARRAY_SIZE(profiles); ++i)
+    {
+        GSTATE.ram_profile = profiles[i].profile;
+        tunnel_t *mux      = pqCreate(&node);
+        twfRequire(mux != NULL, "profile-derived Mux limits were rejected");
+        const pq_tstate_t *ts          = tunnelGetState(mux);
+        const uint32_t     write_limit = profiles[i].write_mib * kMiB;
+        twfRequire(ts->flow_control == (credit ? kMuxCredit : kMuxReactive), "unexpected flow control");
+        twfRequireEqualU32(ts->child_buffer_limit, profiles[i].child_mib * kMiB, "child receive limit drifted");
+        twfRequireEqualU32(ts->parent_buffer_limit, profiles[i].parent_mib * kMiB, "parent receive limit drifted");
+        twfRequireEqualU32(ts->child_buffer_resume_threshold, 512 * kKiB, "child resume threshold drifted");
+        twfRequireEqualU32(ts->max_children, profiles[i].max_children, "per-parent child limit drifted");
+        twfRequireEqualU32(ts->parent_write_limit, write_limit, "parent write limit drifted");
+        twfRequireEqualU32(ts->parent_write_pause_threshold, write_limit / 4U, "parent pause threshold drifted");
+        twfRequireEqualU32(
+            ts->parent_write_resume_threshold, min(write_limit / 16U, 4U * kMiB), "parent resume threshold drifted");
+        twfRequireEqualU32(ts->detached_buffer_limit, profiles[i].detached_mib * kMiB, "detached byte limit drifted");
+        twfRequireEqualU32(ts->detached_child_limit, profiles[i].detached_children, "detached child limit drifted");
+        if (credit)
+        {
+            mux_credit_params_t offer;
+            twfRequire(muxCreditGeometry(ts->max_children,
+                                         ts->child_buffer_limit,
+                                         ts->parent_buffer_limit,
+                                         bufferpoolGetLargeBufferPadding(env.pool),
+                                         &offer) &&
+                           muxCreditValidate(&offer),
+                       "profile cannot advertise a valid credit offer with chain padding");
+            twfRequireEqualU32(offer.floor, 16 * kKiB, "protected credit changed");
+        }
+        twfRequire(ts->keepalive, "Mux keepalive must default on");
+#ifdef MUX_OUTPUT_CLIENT
+        twfRequireEqualU32(ts->ping_interval_ms, 15000, "default Ping interval changed");
+        twfRequireEqualU32(ts->pong_timeout_ms, 45000, "default Pong tolerance changed");
+#else
+        // Admission limits are independent of the detached queue budgets.
+        static const uint32_t reserve_half_mib[]  = {32, 77, 122, 166, 211, 256};
+        static const uint32_t fallback_children[] = {20480, 28385, 36290, 44190, 52095, 60000};
+        twfRequireEqualU32(ts->max_live_children, 0, "default MuxServer aggregate child limit must be unlimited");
+        twfRequireEqualU32(ts->memory_low_watermark_percent, 80, "default MuxServer memory low watermark must be 80");
+        twfRequireEqualU32(ts->memory_reserve, reserve_half_mib[i] * (kMiB / 2), "MuxServer admission reserve drifted");
+        twfRequireEqualU32(
+            ts->memory_fallback_max_live_children, fallback_children[i], "MuxServer fallback child ceiling drifted");
+        twfRequireEqualU32(ts->initial_child_idle_timeout_ms,
+                           kMuxDefaultInitialChildIdleTimeoutMs,
+                           "default MuxServer initial child idle timeout drifted");
+        twfRequireEqualU32(ts->active_child_idle_timeout_ms,
+                           kMuxDefaultActiveChildIdleTimeoutMs,
+                           "default MuxServer active child idle timeout drifted");
+#endif
+        pqDestroy(mux, wwLifecycleProcessShutdown());
+    }
+
+    GSTATE.ram_profile = kRamProfileS1Memory;
+    cJSON_AddNumberToObject(settings, "max-children", 256);
+    if (credit)
+        twfRequire(pqCreate(&node) == NULL, "S1 receive budget cannot accommodate 256 protected slots");
+    cJSON_AddNumberToObject(settings, "parent-buffer-limit", 16 * kMiB);
+    cJSON_AddNumberToObject(settings, "child-buffer-limit", 6 * kMiB);
+    cJSON_AddNumberToObject(settings, "detached-buffer-limit", 0);
+    cJSON_AddNumberToObject(settings, "parent-write-buffer-limit", 6 * kMiB);
+    tunnel_t *mux = pqCreate(&node);
+    twfRequire(mux != NULL, "valid overrides on S1 rejected");
+    const pq_tstate_t *ts = tunnelGetState(mux);
+    twfRequireEqualU32(ts->max_children, 256, "max-children override lost");
+    twfRequireEqualU32(ts->parent_buffer_limit, 16 * kMiB, "parent receive override lost");
+    twfRequireEqualU32(ts->child_buffer_limit, 6 * kMiB, "child receive override lost");
+    twfRequireEqualU32(ts->detached_buffer_limit, 0, "unlimited detached byte override lost");
+    twfRequireEqualU32(ts->parent_write_limit, 6 * kMiB, "write limit override lost");
+    twfRequireEqualU32(ts->parent_write_pause_threshold, kMiB, "write override changed default S1 pause");
+    twfRequireEqualU32(ts->parent_write_resume_threshold, 256 * kKiB, "write override changed default S1 resume");
+    pqDestroy(mux, wwLifecycleProcessShutdown());
+    cJSON_Delete(settings);
+    twfWorkerEnvTeardown(&env);
+    GSTATE.ram_profile = previous;
+}
+
 static void caseParentWriteConfiguration(void)
 {
     twfSetCase("both parent write settings are checked independently and used by their node instance");
@@ -1129,6 +1233,7 @@ static void caseParentResumeConfiguration(void)
     twfSetCase("strict effective pause/resume/limit tuple parsing");
     pq_fixture_t f;
     pqSetup(&f);
+    GSTATE.ram_profile = kRamProfileL2Memory;
     const char *bad[] = {"-1", "1.5", "2147483648", "true", "false", "null", "\"0\"", "[]", "{}"};
     for (unsigned i = 0; i < ARRAY_SIZE(bad); ++i)
     {
@@ -3104,6 +3209,8 @@ static void runParentOutputCases(void)
     caseParentHardLimit(true, false);
     caseParentHardLimit(false, false);
     caseParentHardLimit(false, true);
+    caseProfileConfiguration(false);
+    caseProfileConfiguration(true);
     caseParentWriteConfiguration();
     caseParentResumeConfiguration();
 }

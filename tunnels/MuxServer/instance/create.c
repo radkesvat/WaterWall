@@ -24,53 +24,6 @@ static bool muxserverReadUintSetting(const cJSON *settings, const char *name, ui
     return false;
 }
 
-static bool muxserverReadParentWriteSettings(const cJSON *settings, muxserver_tstate_t *ts)
-{
-    const char    *names[]    = {"parent-write-buffer-pause-threshold", "parent-write-buffer-limit"};
-    uint32_t      *values[]   = {&ts->parent_write_pause_threshold, &ts->parent_write_limit};
-    const uint32_t defaults[] = {kMuxDefaultParentWritePauseThreshold, kMuxDefaultParentWriteLimit};
-    for (size_t i = 0; i < 2; ++i)
-    {
-        int64_t parsed = 0;
-        switch (jsonGetObjectIntegerInRange(settings, names[i], 1, INT_MAX, &parsed))
-        {
-        case kJsonValueMissing:
-            *values[i] = defaults[i];
-            break;
-        case kJsonValuePresent:
-            *values[i] = (uint32_t) parsed;
-            break;
-        case kJsonValueInvalid:
-            LOGF("MuxServer: \"%s\" must be a positive integer no greater than INT_MAX", names[i]);
-            return false;
-        }
-    }
-    int64_t resume = 0;
-    switch (jsonGetObjectIntegerInRange(settings, "parent-write-buffer-resume-threshold", 0, INT_MAX, &resume))
-    {
-    case kJsonValueMissing:
-        ts->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-        break;
-    case kJsonValuePresent:
-        ts->parent_write_resume_threshold = (uint32_t) resume;
-        break;
-    case kJsonValueInvalid:
-        LOGF("MuxServer: parent-write-buffer-resume-threshold must be an integer in [0, INT_MAX]");
-        return false;
-    }
-    if (ts->parent_write_resume_threshold >= ts->parent_write_pause_threshold ||
-        ts->parent_write_pause_threshold >= ts->parent_write_limit)
-    {
-        LOGF("MuxServer: require parent-write-buffer-resume-threshold=%u < "
-             "parent-write-buffer-pause-threshold=%u < parent-write-buffer-limit=%u",
-             ts->parent_write_resume_threshold,
-             ts->parent_write_pause_threshold,
-             ts->parent_write_limit);
-        return false;
-    }
-    return true;
-}
-
 static void muxserverPrepareCredit(tunnel_t *t)
 {
     const muxserver_tstate_t *ts = tunnelGetState(t);
@@ -111,17 +64,10 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     t->onStop          = &muxserverTunnelOnStop;
     t->onDestroy       = &muxserverTunnelDestroy;
 
-    const mux_detached_defaults_t  detached_defaults             = muxGetDefaultDetachedLimits(RAM_PROFILE);
     const mux_admission_defaults_t admission_defaults            = muxGetDefaultAdmissionLimits(RAM_PROFILE);
     const cJSON                   *settings                      = node->node_settings_json;
     muxserver_tstate_t            *ts                            = tunnelGetState(t);
-    int                            child_buffer_limit            = kMuxDefaultChildBufferLimit;
-    int                            child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-    int                            parent_buffer_limit           = kMuxDefaultParentBufferLimit;
-    int                            detached_buffer_limit         = (int) detached_defaults.buffer_limit;
-    int                            detached_child_limit          = (int) detached_defaults.child_limit;
-    bool                           log_main_line_stats           = false;
-    uint32_t                       max_children                  = 0;
+    mux_limits_t                   limits                        = muxGetDefaultLimits(RAM_PROFILE);
     uint32_t                       max_live_children             = 0;
     uint32_t                       memory_fallback_children      = 0;
     uint32_t                       initial_child_idle_timeout_ms = 0;
@@ -139,15 +85,13 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     }
 
     if (! muxReadFlowControl(node, "MuxServer", &ts->flow_control, &ts->selector_source, &ts->adaptive_window) ||
-        ! muxserverReadParentWriteSettings(settings, ts))
+        ! muxReadLimits(settings, "MuxServer", ts->flow_control, &limits))
     {
         tunnelDestroy(t);
         return NULL;
     }
 
     if (! muxserverReadUintSetting(
-            settings, "max-children", kMuxDefaultMaxChildrenPerParent, 1, INT_MAX, &max_children) ||
-        ! muxserverReadUintSetting(
             settings, "max-live-children", kMuxDefaultMaxLiveChildren, 0, INT_MAX, &max_live_children) ||
         ! muxserverReadUintSetting(settings,
                                    "memory-fallback-max-live-children",
@@ -186,10 +130,10 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (max_live_children != 0 && max_children > max_live_children)
+    if (max_live_children != 0 && limits.max_children > max_live_children)
     {
         LOGF("MuxServer: \"max-children\" (%u) must not exceed \"max-live-children\" (%u)",
-             max_children,
+             limits.max_children,
              max_live_children);
         tunnelDestroy(t);
         return NULL;
@@ -220,59 +164,16 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (cJSON_IsObject(settings))
-    {
-        if (! muxReadReceiveLimits(
-                settings, ts->flow_control, &child_buffer_limit, &child_buffer_resume_threshold, &parent_buffer_limit))
-        {
-            tunnelDestroy(t);
-            return NULL;
-        }
-        getIntFromJsonObjectOrDefault(
-            &detached_buffer_limit, settings, "detached-buffer-limit", (int) detached_defaults.buffer_limit);
-        getIntFromJsonObjectOrDefault(
-            &detached_child_limit, settings, "detached-child-limit", (int) detached_defaults.child_limit);
-        getBoolFromJsonObjectOrDefault(&log_main_line_stats, settings, "log-main-line-stats", false);
-    }
-    if (child_buffer_limit <= 0)
-    {
-        LOGF("MuxServer: \"child-buffer-limit\" must be greater than 0, got %d", child_buffer_limit);
-        tunnelDestroy(t);
-        return NULL;
-    }
-    if (child_buffer_resume_threshold <= 0)
-    {
-        LOGF("MuxServer: \"child-buffer-resume-threshold\" must be greater than 0, got %d",
-             child_buffer_resume_threshold);
-        tunnelDestroy(t);
-        return NULL;
-    }
-    if (parent_buffer_limit < 0)
-    {
-        LOGF("MuxServer: \"parent-buffer-limit\" must be greater than or equal to 0, got %d", parent_buffer_limit);
-        tunnelDestroy(t);
-        return NULL;
-    }
-    if (detached_buffer_limit < 0)
-    {
-        LOGF("MuxServer: \"detached-buffer-limit\" must be greater than or equal to 0, got %d", detached_buffer_limit);
-        tunnelDestroy(t);
-        return NULL;
-    }
-    if (detached_child_limit < 0)
-    {
-        LOGF("MuxServer: \"detached-child-limit\" must be greater than or equal to 0, got %d", detached_child_limit);
-        tunnelDestroy(t);
-        return NULL;
-    }
-    ts->child_buffer_limit = (uint32_t) child_buffer_limit;
-    ts->child_buffer_resume_threshold =
-        (uint32_t) min((size_t) child_buffer_resume_threshold, (size_t) child_buffer_limit);
-    // The per-parent budget can be smaller than child_buffer_limit. Only Reactive Mux permits zero.
-    ts->parent_buffer_limit               = (uint32_t) parent_buffer_limit;
-    ts->detached_buffer_limit             = (uint32_t) detached_buffer_limit;
-    ts->detached_child_limit              = (uint32_t) detached_child_limit;
-    ts->max_children                      = max_children;
+    ts->max_children                  = limits.max_children;
+    ts->child_buffer_limit            = limits.child_buffer_limit;
+    ts->child_buffer_resume_threshold = limits.child_buffer_resume_threshold;
+    ts->parent_buffer_limit           = limits.parent_buffer_limit;
+    ts->parent_write_limit            = limits.parent_write_limit;
+    ts->parent_write_pause_threshold  = limits.parent_write_pause_threshold;
+    ts->parent_write_resume_threshold = limits.parent_write_resume_threshold;
+    ts->detached_buffer_limit         = limits.detached_buffer_limit;
+    ts->detached_child_limit          = limits.detached_child_limit;
+    getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
         if (! muxCreditValidateConfig(
@@ -297,7 +198,6 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
                          (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
         bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
     }
-    ts->log_main_line_stats               = log_main_line_stats;
 
     atomicStoreRelaxed(&ts->live_children_count, 0);
     atomicStoreU64Relaxed(&ts->memory_admission_state, 0);

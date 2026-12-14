@@ -22,11 +22,18 @@ static inline size_t muxDiscardRetainedQueue(buffer_queue_t *queue, buffer_pool_
     return charge;
 }
 
-typedef struct mux_detached_defaults_s
+typedef struct mux_limits_s
 {
-    uint32_t buffer_limit;
-    uint32_t child_limit;
-} mux_detached_defaults_t;
+    uint32_t max_children;
+    uint32_t child_buffer_limit;
+    uint32_t parent_buffer_limit;
+    uint32_t parent_write_limit;
+    uint32_t detached_buffer_limit;
+    uint32_t detached_child_limit;
+    uint32_t child_buffer_resume_threshold;
+    uint32_t parent_write_pause_threshold;
+    uint32_t parent_write_resume_threshold;
+} mux_limits_t;
 
 typedef struct mux_admission_defaults_s
 {
@@ -48,17 +55,22 @@ static inline bool muxQueueChargeWouldReachLimit(size_t current, size_t candidat
 
 enum
 {
-    kMuxDefaultParentWritePauseThreshold  = 128 * 1024 * 1024,
-    kMuxDefaultParentWriteResumeThreshold = 4 * 1024 * 1024,
+    // L2 is the default core RAM profile.
+    kMuxDefaultMaxChildrenPerParent       = 10000,
+    kMuxDefaultChildBufferLimit           = 128 * 1024 * 1024,
+    kMuxDefaultParentBufferLimit          = 512 * 1024 * 1024,
+    kMuxDefaultChildBufferResumeThreshold = 512 * 1024,
     kMuxDefaultParentWriteLimit           = 512 * 1024 * 1024,
-    kMuxMinimumDetachedBufferLimit = 32 * 1024 * 1024,
+    kMuxDefaultParentWritePauseThreshold  = kMuxDefaultParentWriteLimit / 4,
+    kMuxDefaultParentWriteResumeThreshold = 4 * 1024 * 1024,
+
+    kMuxMinimumDetachedBufferLimit = 2 * 1024 * 1024,
     kMuxMaximumDetachedBufferLimit = 256 * 1024 * 1024,
     kMuxMinimumDetachedChildLimit  = 4096,
     kMuxMaximumDetachedChildLimit  = 12000,
     kMuxDetachedLimitUnlimited     = 0,
     kMuxRamProfileTierMaximum      = 5,
 
-    kMuxDefaultMaxChildrenPerParent       = 10000,
     kMuxDefaultMaxLiveChildren            = 0,
     kMuxDefaultInitialChildIdleTimeoutMs  = 10U * 1000U,
     kMuxDefaultActiveChildIdleTimeoutMs   = 300U * 1000U,
@@ -88,6 +100,7 @@ _Static_assert(kMuxMaximumAdmissionMemoryReserve <= INT_MAX,
 _Static_assert(kMuxMaximumAdmissionFallbackChildren <= INT_MAX,
                "Mux admission fallback defaults must remain representable by JSON integer parsing");
 
+// Profile enum values are pool-sizing weights. Use contiguous indices for the tables.
 static inline uint32_t muxRamProfileTier(uint32_t ram_profile)
 {
     switch (ram_profile)
@@ -111,35 +124,49 @@ static inline uint32_t muxRamProfileTier(uint32_t ram_profile)
 }
 
 /**
- * Select the default detached-drain budgets for one Mux worker.
- *
- * RAM-profile enum values are pool-sizing weights rather than evenly spaced
- * profile ranks. Interpolate over the six ordered tiers so every step makes
- * meaningful progress from the S1 minimum to the L2 maximum. The byte budget
- * is rounded to the nearest whole MiB; explicit node settings bypass these
- * defaults entirely.
+ * Size both Mux protocols from the local RAM profile. Credit Mux must fit
+ * the protected slots and a full first frame in the parent receive budget.
+ * Derive watermarks before applying independent JSON overrides.
  */
-static inline mux_detached_defaults_t muxGetDefaultDetachedLimits(uint32_t ram_profile)
+static inline mux_limits_t muxGetDefaultLimits(uint32_t ram_profile)
 {
-    const uint32_t tier = muxRamProfileTier(ram_profile);
-
     enum
     {
-        kMinimumMiB = kMuxMinimumDetachedBufferLimit / (1024 * 1024),
-        kMaximumMiB = kMuxMaximumDetachedBufferLimit / (1024 * 1024),
+        kMiB = 1024 * 1024
     };
-
-    const uint32_t buffer_mib =
-        kMinimumMiB +
-        (((kMaximumMiB - kMinimumMiB) * tier) + (kMuxRamProfileTierMaximum / 2U)) / kMuxRamProfileTierMaximum;
-    const uint32_t child_limit =
+    static const struct
+    {
+        uint32_t slots, child, parent, write, detached;
+    } profiles[] = {
+        {128, 4 * kMiB, 8 * kMiB, 4 * kMiB, kMuxMinimumDetachedBufferLimit},
+        {512, 8 * kMiB, 32 * kMiB, 16 * kMiB, 8 * kMiB},
+        {1024, 16 * kMiB, 64 * kMiB, 32 * kMiB, 16 * kMiB},
+        {2048, 32 * kMiB, 128 * kMiB, 64 * kMiB, 32 * kMiB},
+        {4096, 64 * kMiB, 256 * kMiB, 128 * kMiB, 128 * kMiB},
+        {kMuxDefaultMaxChildrenPerParent,
+         kMuxDefaultChildBufferLimit,
+         kMuxDefaultParentBufferLimit,
+         kMuxDefaultParentWriteLimit,
+         kMuxMaximumDetachedBufferLimit},
+    };
+    _Static_assert(ARRAY_SIZE(profiles) == kMuxRamProfileTierMaximum + 1, "Missing Mux profile");
+    const uint32_t tier        = muxRamProfileTier(ram_profile);
+    const uint32_t write_limit = profiles[tier].write;
+    const uint32_t detached_children =
         kMuxMinimumDetachedChildLimit +
         (((kMuxMaximumDetachedChildLimit - kMuxMinimumDetachedChildLimit) * tier) + (kMuxRamProfileTierMaximum / 2U)) /
             kMuxRamProfileTierMaximum;
 
-    return (mux_detached_defaults_t) {
-        .buffer_limit = buffer_mib * 1024U * 1024U,
-        .child_limit  = child_limit,
+    return (mux_limits_t) {
+        .max_children                  = profiles[tier].slots,
+        .child_buffer_limit            = profiles[tier].child,
+        .parent_buffer_limit           = profiles[tier].parent,
+        .parent_write_limit            = write_limit,
+        .detached_buffer_limit         = profiles[tier].detached,
+        .detached_child_limit          = detached_children,
+        .child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold,
+        .parent_write_pause_threshold  = write_limit / 4U,
+        .parent_write_resume_threshold = min(write_limit / 16U, (uint32_t) kMuxDefaultParentWriteResumeThreshold),
     };
 }
 

@@ -594,9 +594,13 @@ Integer values are also accepted:
 | `5` | L1 memory profile | 256 MiB | 64 | 12 MiB |
 | `6` | L2 memory profile | 512 MiB | 64 | 16 MiB |
 
-The profile also selects defaults for memory-sensitive node settings. In particular, omitted MuxClient and MuxServer
-`detached-buffer-limit` and `detached-child-limit` values scale from the S1 minimum to the L2 maximum; explicit node
-settings still override them. See the Mux node references for the exact limits.
+Both [MuxClient](../tunnels/MuxClient/description.md#ram-profile-defaults) and
+[MuxServer](../tunnels/MuxServer/description.md#ram-profile-defaults) use this profile for
+`max-children`, receive and write budgets, write thresholds and detached queue
+limits. Each explicit node setting overrides its own default. Advertised
+Credit Mux limits depend on the receiving endpoint's settings. Each parent
+has separate budgets, so total memory use also depends on the number of
+active parents and workers.
 
 ### `dns`
 

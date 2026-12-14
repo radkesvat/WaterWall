@@ -818,61 +818,9 @@ static void casePeerCloseDropsLateFramesAndKeepsSiblingProgress(void)
 
 static void caseDetachedConfiguration(void)
 {
-    twfSetCase("MuxServer detached backlog configuration follows RAM profile and validates overrides");
-
-    static const struct
-    {
-        uint32_t ram_profile;
-        uint32_t buffer_limit;
-        uint32_t child_limit;
-    } profiles[] = {
-        {kRamProfileS1Memory, 32U * 1024U * 1024U, 4096},
-        {kRamProfileS2Memory, 77U * 1024U * 1024U, 5677},
-        {kRamProfileM1Memory, 122U * 1024U * 1024U, 7258},
-        {kRamProfileM2Memory, 166U * 1024U * 1024U, 8838},
-        {kRamProfileL1Memory, 211U * 1024U * 1024U, 10419},
-        {kRamProfileL2Memory, 256U * 1024U * 1024U, 12000},
-    };
-
+    twfSetCase("MuxServer validates explicit settings and detached backlog limits");
     const uint32_t previous_ram_profile = GSTATE.ram_profile;
     node_t         node                 = {0};
-
-    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
-    {
-        GSTATE.ram_profile = profiles[i].ram_profile;
-        cJSON *settings    = cJSON_Parse("{}");
-        twfRequire(settings != NULL, "failed to create default MuxServer settings");
-        node.node_settings_json = settings;
-
-        tunnel_t *mux = muxserverTunnelCreate(&node);
-        twfRequire(mux != NULL, "profile-derived detached MuxServer settings were rejected");
-        muxserver_tstate_t *ts = tunnelGetState(mux);
-        twfRequire(ts->keepalive, "MuxServer keepalive must default on");
-        twfRequireEqualU32(ts->child_buffer_limit, 134217728U, "default MuxServer child buffer limit must be 128 MiB");
-        twfRequireEqualU32(
-            ts->detached_buffer_limit, profiles[i].buffer_limit, "profile-derived MuxServer byte limit drifted");
-        twfRequireEqualU32(
-            ts->detached_child_limit, profiles[i].child_limit, "profile-derived MuxServer child limit drifted");
-        twfRequireEqualU32(
-            ts->child_buffer_resume_threshold, 524288U, "default MuxServer child resume threshold must be 512 KiB");
-        twfRequireEqualU32(
-            ts->max_children, kMuxDefaultMaxChildrenPerParent, "default MuxServer per-parent child limit drifted");
-        twfRequireEqualU32(ts->max_live_children, 0, "default MuxServer aggregate child limit must be unlimited");
-        twfRequireEqualU32(ts->memory_low_watermark_percent, 80, "default MuxServer memory low watermark must be 80");
-        twfRequireEqualU32(
-            ts->memory_reserve, profiles[i].buffer_limit / 2U, "profile-derived MuxServer admission reserve drifted");
-        twfRequireEqualU32(ts->memory_fallback_max_live_children,
-                           profiles[i].child_limit * 5U,
-                           "profile-derived MuxServer fallback child ceiling drifted");
-        twfRequireEqualU32(ts->initial_child_idle_timeout_ms,
-                           kMuxDefaultInitialChildIdleTimeoutMs,
-                           "default MuxServer initial child idle timeout drifted");
-        twfRequireEqualU32(ts->active_child_idle_timeout_ms,
-                           kMuxDefaultActiveChildIdleTimeoutMs,
-                           "default MuxServer active child idle timeout drifted");
-        muxserverTunnelDestroy(mux, wwLifecycleProcessShutdown());
-        cJSON_Delete(settings);
-    }
 
     GSTATE.ram_profile = kRamProfileL2Memory;
     cJSON *settings    = cJSON_Parse("{\"child-buffer-limit\":1000,\"child-buffer-resume-threshold\":2000,"

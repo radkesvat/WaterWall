@@ -6,7 +6,13 @@ a private Linux network namespace, loopback and a 40-second deadline.
 
 The probe speaks Credit Mux independently to both endpoints. Each endpoint
 uses the numeric selector `"wire-version": 2` to check configuration compatibility.
-It uses two chains in the same process.
+It checks the exact receive offers from two chains in the same process.
+The runner selects the `client` RAM profile (M1), with 16 MiB per child and
+64 MiB per parent. Both chains need 32 bytes of aligned padding. The client
+uses the default 1,024 slots and the server overrides this to two. The
+[packed queue calculation](../../../tunnels/Internals/MuxCommon/src/credit/ledger.c)
+leaves 1,894 payload blocks per child and 5,913 or 7,957 blocks per parent
+respectively, each carrying 8 KiB.
 
 - `TcpListener → MuxServer → Router → TcpConnector` connects the probe to the
   echo service from [the Reactive Mux admission fixture](../muxserver_admission_idle_probe/).

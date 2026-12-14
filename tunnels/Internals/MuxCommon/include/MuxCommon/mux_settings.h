@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "MuxCommon/mux_limits.h"
 
 /* Keep one protocol value in the instance. The source records only which
  * keys were present, for startup and periodic diagnostics. */
@@ -24,6 +24,5 @@ const char *muxNodeLabel(const node_t *node);
 const char *muxFlowControlName(uint8_t flow_control);
 const char *muxSelectorSourceName(uint8_t source);
 
-/** Input values supply the defaults. */
-bool muxReadReceiveLimits(const cJSON *settings, uint8_t flow_control, int *child_limit, int *resume,
-                          int *parent_limit);
+/** Apply explicit overrides to the profile defaults and validate the effective limits. */
+bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits);

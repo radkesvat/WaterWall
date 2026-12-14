@@ -91,26 +91,69 @@ bool muxReadFlowControl(const node_t *node, const char *role, uint8_t *flow_cont
     return true;
 }
 
-/* Keep the Reactive Mux readers. For Credit Mux a malformed budget must
- * not silently change the offer on the wire. */
-bool muxReadReceiveLimits(const cJSON *settings, uint8_t flow_control, int *child_limit, int *resume, int *parent_limit)
+static bool readIntegerLimit(const cJSON *settings, const char *role, const char *key, int minimum, uint32_t *limit)
 {
-    const char *names[]  = {"child-buffer-limit", "child-buffer-resume-threshold", "parent-buffer-limit"};
-    int        *values[] = {child_limit, resume, parent_limit};
-    for (size_t i = 0; i < ARRAY_SIZE(names); ++i)
+    int64_t value = *limit;
+    if (jsonGetObjectIntegerInRange(settings, key, minimum, INT_MAX, &value) == kJsonValueInvalid)
     {
-        if (flow_control == kMuxReactive)
-        {
-            getIntFromJsonObjectOrDefault(values[i], settings, names[i], *values[i]);
-            continue;
-        }
-        int64_t value = *values[i];
-        if (jsonGetObjectIntegerInRange(settings, names[i], 1, INT_MAX, &value) == kJsonValueInvalid)
-        {
-            LOGF("Mux: \"%s\" must be an integer in [1, INT_MAX] for Credit Mux", names[i]);
-            return false;
-        }
-        *values[i] = (int) value;
+        LOGF("%s: \"%s\" must be an integer in [%d, INT_MAX]", role, key, minimum);
+        return false;
     }
+    *limit = (uint32_t) value;
     return true;
+}
+
+/* Preserve the permissive JSON reader for Reactive receive and detached
+ * limits. Credit receive limits enter the wire offer and must be exact. */
+static bool readQueueLimit(const cJSON *settings, const char *role, const char *key, int minimum, uint32_t *limit)
+{
+    int value;
+    getIntFromJsonObjectOrDefault(&value, settings, key, (int) *limit);
+    if (value < minimum)
+    {
+        LOGF("%s: \"%s\" must be at least %d, got %d", role, key, minimum, value);
+        return false;
+    }
+    *limit = (uint32_t) value;
+    return true;
+}
+
+bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits)
+{
+    if (! readIntegerLimit(settings, role, "max-children", 1, &limits->max_children) ||
+        ! readIntegerLimit(settings, role, "parent-write-buffer-limit", 1, &limits->parent_write_limit) ||
+        ! readIntegerLimit(
+            settings, role, "parent-write-buffer-pause-threshold", 1, &limits->parent_write_pause_threshold) ||
+        ! readIntegerLimit(
+            settings, role, "parent-write-buffer-resume-threshold", 0, &limits->parent_write_resume_threshold))
+        return false;
+    if (limits->parent_write_resume_threshold >= limits->parent_write_pause_threshold ||
+        limits->parent_write_pause_threshold >= limits->parent_write_limit)
+    {
+        LOGF("%s: require parent-write-buffer-resume-threshold=%u < "
+             "parent-write-buffer-pause-threshold=%u < parent-write-buffer-limit=%u",
+             role,
+             limits->parent_write_resume_threshold,
+             limits->parent_write_pause_threshold,
+             limits->parent_write_limit);
+        return false;
+    }
+
+    if (flow_control == kMuxCredit)
+    {
+        if (! readIntegerLimit(settings, "Mux", "child-buffer-limit", 1, &limits->child_buffer_limit) ||
+            ! readIntegerLimit(
+                settings, "Mux", "child-buffer-resume-threshold", 1, &limits->child_buffer_resume_threshold) ||
+            ! readIntegerLimit(settings, "Mux", "parent-buffer-limit", 1, &limits->parent_buffer_limit))
+            return false;
+    }
+    else if (! readQueueLimit(settings, role, "child-buffer-limit", 1, &limits->child_buffer_limit) ||
+             ! readQueueLimit(
+                 settings, role, "child-buffer-resume-threshold", 1, &limits->child_buffer_resume_threshold) ||
+             ! readQueueLimit(settings, role, "parent-buffer-limit", 0, &limits->parent_buffer_limit))
+        return false;
+
+    limits->child_buffer_resume_threshold = min(limits->child_buffer_resume_threshold, limits->child_buffer_limit);
+    return readQueueLimit(settings, role, "detached-buffer-limit", 0, &limits->detached_buffer_limit) &&
+           readQueueLimit(settings, role, "detached-child-limit", 0, &limits->detached_child_limit);
 }
