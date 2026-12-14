@@ -2,9 +2,9 @@
  * Covers: EncryptionClient/Server retain explicit direction and borrowed-line lifetime.
  * Setup: real pooled line, worker pool and AEAD; the first output synchronously closes
  * through the opposite Finish callback and the previous endpoint destroys its line.
- * Cases: close during chunked encryption and coalesced decryption; empty stream input
+ * Cases: nested stream input order, admission and close during encoding or coalesced decryption; empty stream input
  * discard; datagram boundaries, limits, malformed records and per-line selection on mixed input.
- * Checks: one correctly directed output, exact plaintext, no output after close, zero
+ * Checks: correctly directed output, exact plaintext, no output after close, zero
  * state and complete release of the original input and remaining buffered records.
  * CTest: waterwall.encryptionclient_reentrant_output_unit;
  * waterwall.encryptionserver_reentrant_output_unit
@@ -234,6 +234,118 @@ static void testEmptyInput(void)
     retire(line);
 }
 
+static char   stream_output[32];
+static size_t stream_length;
+
+static sbuf_t *streamBytes(const char *text)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
+    sbufSetLength(buf, strlen(text));
+    sbufWrite(buf, text, strlen(text));
+    return buf;
+}
+
+static void answerReply(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    twfRequire(t == (ENCODE_UPSTREAM ? prev : next) && sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == 'R',
+               "stream reply did not reach the plaintext side");
+    lineReuseBuffer(line, buf);
+    encodePayload(encryption, line, streamBytes("xy"));
+}
+
+static void captureStream(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    const encryption_tstate_t *ts = tunnelGetState(encryption);
+    twfRequire(t == (ENCODE_UPSTREAM ? next : prev), "stream output reversed direction");
+    twfRequire(encryptionDecodeFrame(ts->algorithm, ts->key, buf) == kWCryptoOk, "stream output did not authenticate");
+    size_t length = sbufGetLength(buf);
+    twfRequire(length > 0 && length <= 4 && stream_length + length < sizeof(stream_output), "invalid stream record");
+    memoryCopy(stream_output + stream_length, sbufGetRawPtr(buf), length);
+    stream_length += length;
+    stream_output[stream_length] = '\0';
+    lineReuseBuffer(line, buf);
+    if (++outputs == 1)
+    {
+        /* A synchronous reply causes the application to write again, before the second record. */
+        sbuf_t *reply = streamBytes("R");
+        twfRequire(encryptionEncodeFrame(ts->algorithm, ts->key, &reply) == kWCryptoOk, "could not encode reply");
+        decodePayload(encryption, line, reply);
+        if (close_on_output)
+            closeFromOutput(t, line);
+    }
+}
+
+static void testStreamReentry(bool close)
+{
+    twfSetCase(close ? "Encryption cancels the unsent suffix and nested input on Finish"
+                     : "Encryption keeps nested plaintext behind every record of the original input");
+    line_t *line     = begin(true);
+    close_on_output  = close;
+    stream_length    = 0;
+    prev->fnPayloadD = ENCODE_UPSTREAM ? answerReply : captureStream;
+    next->fnPayloadU = ENCODE_UPSTREAM ? captureStream : answerReply;
+    encodePayload(encryption, line, streamBytes("ABCDEFGH"));
+    if (close)
+    {
+        twfRequireEqualText(stream_output, "ABCD", "Finish allowed another stream record");
+        endClosed(line);
+        return;
+    }
+    twfRequireEqualText(stream_output, "ABCDEFGHxy", "nested plaintext overtook the original suffix");
+    twfRequire(lineIsAlive(line) && outputs == 3 && finishes == 0, "nested encoding closed or stranded a record");
+    encodePayload(encryption, line, streamBytes("Z"));
+    twfRequireEqualText(stream_output, "ABCDEFGHxyZ", "stream encoder stayed busy after the nested drain");
+    retire(line);
+}
+
+static bool test_charge_limit;
+
+static void fillStreamBacklog(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    twfRequire(t == (ENCODE_UPSTREAM ? next : prev), "stream output reversed direction");
+    lineReuseBuffer(line, buf);
+    ++outputs;
+    if (outputs == 1)
+    {
+        /* Admit either exactly 2 MiB of plaintext or eight bytes in a large allocation. */
+        const size_t bytes    = test_charge_limit ? 8 : 2U * 1024U * 1024U;
+        const size_t capacity = test_charge_limit ? 7U * 1024U * 1024U : bytes;
+        sbuf_t      *nested   = bufferpoolGetBestFit(env.pool, capacity, kEncryptionFramePrefixSize);
+        sbufSetLength(nested, bytes);
+        memoryZero(sbufGetMutablePtr(nested), bytes);
+        encodePayload(encryption, line, nested);
+        twfRequire(lineIsAlive(line) && outputs == 1, "eligible nested input was refused or emitted inline");
+    }
+    else if (outputs == 3)
+    {
+        /* Two original records are complete. The active nested input has lost
+         * four logical bytes, but its full allocation still belongs to the writer. */
+        encodePayload(encryption, line, streamBytes("1234"));
+        twfRequire(lineIsAlive(line), "the first nested record did not release its byte allowance");
+        sbuf_t *extra =
+            bufferpoolGetBestFit(env.pool, test_charge_limit ? 1024U * 1024U : 1, kEncryptionFramePrefixSize);
+        sbufSetLength(extra, 1);
+        sbufWrite(extra, "x", 1);
+        encodePayload(encryption, line, extra);
+        twfRequire(! lineIsAlive(line), "active nested suffix escaped its backlog limit");
+    }
+}
+
+static void testStreamBacklog(bool charge)
+{
+    twfSetCase(charge ? "Encryption counts the allocation of an active nested input"
+                      : "Encryption counts the remaining bytes of an active nested input");
+    line_t *line      = begin(true);
+    test_charge_limit = charge;
+    prev->fnPayloadD = next->fnPayloadU = fillStreamBacklog;
+    encodePayload(encryption, line, streamBytes("ABCDEFGH"));
+    twfRequire(! lineIsAlive(line) && outputs == 3 && finishes == 2, "backlog refusal did not close both sides once");
+    twfRequireLineStateZeroed(line, encryption, "backlog refusal retained Encryption state");
+    twfRequireEqualU32(twfLineRefCount(line), 1, "backlog refusal leaked a line reference");
+    lineUnref(line);
+    twfRequireNoLeakedBuffers();
+}
+
 static sbuf_t *makeDatagram(uint32_t length, bool wire)
 {
     sbuf_t *buffer = bufferpoolGetLargeBuffer(env.pool);
@@ -392,6 +504,12 @@ int main(void)
     testEncodeClose();
     testDecodeClose();
     testEmptyInput();
+
+    ts->max_frame_payload = 4;
+    testStreamReentry(false);
+    testStreamReentry(true);
+    testStreamBacklog(false);
+    testStreamBacklog(true);
 
     prev->fnPayloadD      = captureDatagram;
     next->fnPayloadU      = captureDatagram;

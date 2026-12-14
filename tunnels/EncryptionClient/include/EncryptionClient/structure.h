@@ -17,6 +17,7 @@ typedef struct encryptionclient_tstate_s
 typedef struct encryptionclient_lstate_s
 {
     buffer_stream_t read_stream;
+    buffer_queue_t *pending_encode; // Borrowed only while a multi-record stream write is on the stack.
     bool            datagram;
 } encryptionclient_lstate_t;
 

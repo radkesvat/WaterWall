@@ -4,7 +4,7 @@
 
 void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    const encryptionclient_lstate_t *ls            = lineGetState(l, t);
+    encryptionclient_lstate_t       *ls            = lineGetState(l, t);
     const encryptionclient_tstate_t *ts            = tunnelGetState(t);
     const uint32_t                   plaintext_len = sbufGetLength(buf);
 
@@ -14,41 +14,46 @@ void encryptionclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    if (ls->pending_encode != NULL)
+    {
+        if (! bufferqueueTryPushBack(ls->pending_encode, &buf))
+        {
+            LOGW("EncryptionClient: nested plaintext backlog limit exceeded, closing line");
+            lineReuseBuffer(l, buf);
+            encryptionclientCloseLineBidirectional(t, l);
+        }
+        return;
+    }
+
     if (plaintext_len > ts->max_frame_payload)
     {
-        buffer_pool_t *pool      = lineGetBufferPool(l);
-        const uint8_t *src       = sbufGetRawPtr(buf);
-        uint32_t       remaining = plaintext_len;
-
-        while (remaining > 0)
+        buffer_pool_t            *pool = lineGetBufferPool(l);
+        encryption_stream_batch_t batch;
+        encryptionStreamBatchInit(&batch, buf);
+        ls->pending_encode = &batch.pending;
+        sbuf_t *frame_buf;
+        while ((frame_buf = encryptionStreamBatchTake(&batch, pool, ts->max_frame_payload)) != NULL)
         {
-            uint32_t chunk_len = min(remaining, ts->max_frame_payload);
-            uint32_t frame_len = kEncryptionFrameOverhead + chunk_len;
-            sbuf_t  *frame_buf = encryptionAllocFrameBuffer(pool, frame_len);
-
-            sbufSetLength(frame_buf, chunk_len);
-            memoryCopyLarge(sbufGetMutablePtr(frame_buf), src, chunk_len);
-
             if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame_buf) != kWCryptoOk)
             {
                 LOGW("EncryptionClient: failed to encrypt payload chunk, closing line");
                 bufferpoolReuseBuffer(pool, frame_buf);
-                bufferpoolReuseBuffer(pool, buf);
+                ls->pending_encode = NULL;
+                encryptionStreamBatchDestroy(&batch, pool);
                 encryptionclientCloseLineBidirectional(t, l);
                 return;
             }
 
-            src += chunk_len;
-            remaining -= chunk_len;
-
-            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame_buf))
+            if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, frame_buf) ||
+                ls->pending_encode != &batch.pending)
             {
-                bufferpoolReuseBuffer(pool, buf);
+                encryptionStreamBatchDestroy(&batch, pool);
                 return;
             }
         }
 
-        lineReuseBuffer(l, buf);
+        ls->pending_encode = NULL;
+        encryptionStreamBatchDestroy(&batch, pool);
         return;
     }
 

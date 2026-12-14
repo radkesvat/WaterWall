@@ -4,7 +4,8 @@
 
 void encryptionserverLinestateInitialize(encryptionserver_lstate_t *ls, buffer_pool_t *pool, bool datagram)
 {
-    ls->datagram = datagram;
+    ls->datagram       = datagram;
+    ls->pending_encode = NULL;
     if (! datagram)
         ls->read_stream = bufferstreamCreate(pool, kEncryptionFramePrefixSize);
 }

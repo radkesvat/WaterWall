@@ -110,7 +110,7 @@ if(LINUX AND TARGET EncryptionCommon)
   endif()
 
   # Compile the wrapped callers outside ww/EncryptionCommon's Release IPO units,
-  # so the existing pool ledger sees both record and BufferStream ownership.
+  # so the pool ledger sees record, BufferStream and nested BufferQueue ownership.
   set(encryption_test_sources
     ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
     ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_stream.c)
@@ -136,6 +136,7 @@ if(LINUX AND TARGET EncryptionCommon)
       waterwall_add_native_executable(${encryption_test} SUPPORT
         SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_reentrant_output_test.c
           ${encryption_test_sources}
+          ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c
           ${encryption_dir}/common/helpers.c ${encryption_dir}/common/line_state.c
           ${encryption_dir}/upstream/init.c
           ${encryption_dir}/upstream/payload.c ${encryption_dir}/downstream/payload.c
