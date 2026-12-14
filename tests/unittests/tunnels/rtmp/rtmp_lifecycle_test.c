@@ -28,15 +28,15 @@ static void setupFixture(est_fixture_t *f, node_t *metadata, bool server)
 
     estFixtureSetup(f, node->tstate_size, node->lstate_size);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
+    node->chain = f->chain;
+    tunnelBind(f->prev, node);
+    tunnelBind(node, f->next);
     tunnelDestroy(f->node);
     f->node                 = node;
-    f->node->chain          = f->chain;
     f->chain->workers_count = 1;
     f->prev->chain_index    = 0;
     f->node->chain_index    = 1;
     f->next->chain_index    = 2;
-    tunnelBind(f->prev, f->node);
-    tunnelBind(f->node, f->next);
 }
 
 static void destroyFixture(est_fixture_t *f, node_t *metadata)

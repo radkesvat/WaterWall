@@ -260,10 +260,11 @@ static void fixtureTeardown(router_fixture_t *fixture)
     routerRuleDestroyConditions(&fixture->rules[0]);
     routerRuleDestroyConditions(&fixture->rules[1]);
     twfRequireNoLeakedBuffers();
-    memoryFree(fixture->prev);
-    memoryFree(fixture->router);
-    memoryFree(fixture->next);
-    memoryFree(fixture->rule_target);
+    tunnelDestroy(fixture->prev);
+    tunnelDestroy(fixture->router);
+    tunnelDestroy(fixture->next);
+    tunnelDestroy(fixture->rule_target);
+    twfWorkerEnvTeardown(&fixture->env);
 }
 
 static line_t *makeIpv4Line(router_fixture_t *fixture)

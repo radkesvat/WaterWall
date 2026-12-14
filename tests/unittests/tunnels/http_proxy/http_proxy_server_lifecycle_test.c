@@ -883,6 +883,15 @@ static void requestOrdering(tunnel_chain_t *chain, const char *request, bool fal
     memoryFree(wire);
 }
 
+static void restoreProxy(tunnel_t *saved)
+{
+    // Both binds inspect the displaced proxy while invalidating the old links.
+    tunnelBind(prev, saved);
+    tunnelBind(saved, next);
+    httpproxyserverTunnelDestroy(proxy, NULL);
+    proxy = saved;
+}
+
 static void fallbackCases(tunnel_chain_t *chain)
 {
     tunnel_t *saved = proxy;
@@ -1144,10 +1153,7 @@ static void fallbackCases(tunnel_chain_t *chain)
     clientClose();
     lineUnref(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "fallback line leak");
-    httpproxyserverTunnelDestroy(proxy, NULL);
-    proxy = saved;
-    tunnelBind(prev, proxy);
-    tunnelBind(proxy, next);
+    restoreProxy(saved);
 }
 
 static void pipelinePressure(tunnel_chain_t *chain, const char *get)
@@ -1428,10 +1434,7 @@ static void localAuthentication(tunnel_chain_t *chain)
     clientClose();
     lineUnref(client);
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "L5 local reference leak");
-    httpproxyserverTunnelDestroy(proxy, NULL);
-    proxy = saved;
-    tunnelBind(prev, proxy);
-    tunnelBind(proxy, next);
+    restoreProxy(saved);
 }
 
 static void requireRetainedBounds(hps_session_t *session)

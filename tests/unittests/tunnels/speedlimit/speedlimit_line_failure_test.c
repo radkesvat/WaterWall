@@ -212,9 +212,10 @@ static void fixtureTeardown(speedlimit_fixture_t *fixture)
 {
     releaseOrphanedTimer();
     twfRequireNoLeakedBuffers();
-    memoryFree(fixture->prev);
-    memoryFree(fixture->speedlimit);
-    memoryFree(fixture->next);
+    tunnelDestroy(fixture->prev);
+    tunnelDestroy(fixture->speedlimit);
+    tunnelDestroy(fixture->next);
+    twfWorkerEnvTeardown(&fixture->env);
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +490,6 @@ static void caseFailureWithSharedCredit(void)
     twfRequireOwnedLineReclaimed(failed, "failed SpeedLimit line");
     twfLinePoolTeardown(&pool);
     fixtureTeardown(&fixture);
-    twfWorkerEnvTeardown(&fixture.env);
 }
 
 static void runPacketDrain(traffic_shaper_t *shaper)

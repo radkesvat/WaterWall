@@ -84,10 +84,11 @@ static void fixtureSetup(tcpudpconnector_fixture_t *fixture)
 static void fixtureTeardown(tcpudpconnector_fixture_t *fixture)
 {
     twfRequireNoLeakedBuffers();
-    memoryFree(fixture->prev);
-    memoryFree(fixture->connector);
-    memoryFree(fixture->tcp_connector);
-    memoryFree(fixture->udp_connector);
+    tunnelDestroy(fixture->prev);
+    tunnelDestroy(fixture->connector);
+    tunnelDestroy(fixture->tcp_connector);
+    tunnelDestroy(fixture->udp_connector);
+    twfWorkerEnvTeardown(&fixture->env);
 }
 
 typedef struct protocol_flags_s

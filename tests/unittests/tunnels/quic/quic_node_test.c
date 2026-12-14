@@ -215,11 +215,11 @@ static void setupQuicWithBudget(est_fixture_t *f, bool client, uint32_t max_byte
     /* Adopt the production tunnel before Init; the fixture's pooled normal
      * line remains owned by its previous endpoint and borrowed by QUIC. */
     twfRequire(node->lstate_size == f->node->lstate_size, "QUIC constructor changed the fixture line geometry");
+    node->chain = f->chain;
+    tunnelBind(f->prev, node);
+    tunnelBind(node, f->next);
     tunnelDestroy(f->node);
-    f->node        = node;
-    f->node->chain = f->chain;
-    tunnelBind(f->prev, f->node);
-    tunnelBind(f->node, f->next);
+    f->node                 = node;
     f->prev->chain_index    = 0;
     f->node->chain_index    = 1;
     f->next->chain_index    = 2;
