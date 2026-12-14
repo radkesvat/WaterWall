@@ -17,6 +17,22 @@ user_public_result_t usersTryCount(const users_t *users, uint64_t deadline_ms, s
     return kUserPublicOk;
 }
 
+user_public_result_t usersCopyPublicSummaryByIdentifier(const users_t *users, uint64_t id, bool include_name,
+                                                        uint64_t deadline_ms, user_public_summary_t *out)
+{
+    assert(users != NULL && id != 0 && out != NULL);
+    memoryZero(out, sizeof(*out));
+    if (userDeadlineExpired(deadline_ms))
+        return kUserPublicTimeout;
+    if (! rwlockTryReadLock((wrwlock_t *) &users->lock))
+        return kUserPublicBusy;
+    user_t              *user = usersIDTableLookupLocked(users, id);
+    user_public_result_t result =
+        user == NULL ? kUserPublicNotFound : userCopySummary(user, include_name, deadline_ms, out);
+    rwlockReadUnlock((wrwlock_t *) &users->lock);
+    return result;
+}
+
 user_public_result_t usersCopyPublicDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
                                                        uint64_t deadline_ms, user_public_detail_t *out)
 {

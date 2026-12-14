@@ -331,6 +331,7 @@ struct users_allowed_ip_table_s
 
 typedef struct users_duplicate_result_s
 {
+    const user_t      *exclude;
     users_add_result_t result;
     size_t             index;
     uint8_t            priority;
@@ -670,8 +671,6 @@ users_update_result_t usersApplyPreparedConfigByIdentifier(users_t *users, uint6
                                                            size_t max_growth_bytes, size_t max_export_bytes,
                                                            uint64_t deadline_ms, users_config_precommit_fn precommit,
                                                            void *context);
-
-void usersMoveRuntimeStateWithLocks(user_t *dest, user_t *src);
 
 void usersSwapContentsLocked(users_t *a, users_t *b);
 

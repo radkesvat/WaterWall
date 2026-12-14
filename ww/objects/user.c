@@ -3,6 +3,7 @@
  */
 
 #include "node_builder/config_lexical.h"
+#include "objects/user_activity.h"
 #include "objects/user_index_geometry.h"
 #include "objects/user_internal.h"
 
@@ -157,12 +158,19 @@ static void userPublicRelease(const user_t *user)
 
 user_public_result_t userCopyPublicSummary(const user_t *user, uint64_t deadline_ms, user_public_summary_t *out)
 {
+    return userCopySummary(user, true, deadline_ms, out);
+}
+
+user_public_result_t userCopySummary(const user_t *user, bool include_name, uint64_t deadline_ms,
+                                     user_public_summary_t *out)
+{
     assert(user != NULL && user->initialized && out != NULL);
     memoryZero(out, sizeof(*out));
     user_public_result_t result = userPublicAcquire(user, deadline_ms);
     if (result != kUserPublicOk)
         return result;
     out->id                          = user->id;
+    out->membership                  = user->membership;
     out->gid                         = user->gid;
     out->enabled                     = user->enabled;
     out->traffic_limit               = user->limit.traffic;
@@ -170,7 +178,8 @@ user_public_result_t userCopyPublicSummary(const user_t *user, uint64_t deadline
     out->expire_at_ms                = user->timeinfo.expire_at_ms;
     out->expire_after_first_usage_ms = user->timeinfo.expire_after_first_usage_ms;
     out->first_usage_at_ms           = user->timeinfo.first_usage_at_ms;
-    result                           = userPublicNamePreview(user->name, deadline_ms, out);
+    if (include_name)
+        result = userPublicNamePreview(user->name, deadline_ms, out);
     if (result == kUserPublicOk && userDeadlineExpired(deadline_ms))
         result = kUserPublicTimeout;
     userPublicRelease(user);
@@ -682,7 +691,7 @@ typedef struct user_snapshot_s
     char                 *wireguard_allowed_ips;
     user_export_strings_t export_strings;
 
-    uint64_t id;
+    uint64_t id, membership;
     hash_t   gid;
     bool     enabled;
 
@@ -758,6 +767,7 @@ static bool userSnapshotCreate(user_snapshot_t *snapshot, const User *src)
     userStringDuplicate(&snapshot->wireguard_allowed_ips, src->wireguard_allowed_ips);
 
     snapshot->id                          = src->id;
+    snapshot->membership                  = src->membership;
     snapshot->gid                         = src->gid;
     snapshot->enabled                     = src->enabled;
     snapshot->limit                       = src->limit;
@@ -1155,12 +1165,24 @@ static bool userExpiredLocked(const User *user, uint64_t now_ms)
     return expired;
 }
 
+static bool userTrafficReached(user_traffic_limit_t limit, user_ud_t usage)
+{
+    return userLimitReached(limit.u, usage.u) || userLimitReached(limit.d, usage.d) ||
+           userLimitReached(limit.total, userSaturatingAdd(usage.u, usage.d));
+}
+
 /* Traffic-quota computation. Caller must hold read locks on user->lock and user->stats_lock. */
 static bool userTrafficReachedLocked(const User *user)
 {
-    return userLimitReached(user->limit.traffic.u, user->stats.traffic.u) ||
-           userLimitReached(user->limit.traffic.d, user->stats.traffic.d) ||
-           userLimitReached(user->limit.traffic.total, userSaturatingAdd(user->stats.traffic.u, user->stats.traffic.d));
+    return userTrafficReached(user->limit.traffic, user->stats.traffic);
+}
+
+bool userPublicSummaryEligible(const user_public_summary_t *summary, uint64_t wall_ms, uint64_t accounting_ms)
+{
+    return summary->enabled && ! userLimitReached(summary->expire_at_ms, wall_ms) &&
+           (summary->first_usage_at_ms == 0 || summary->expire_after_first_usage_ms == USER_NO_EXPIRY ||
+            accounting_ms < userSaturatingAdd(summary->first_usage_at_ms, summary->expire_after_first_usage_ms)) &&
+           ! userTrafficReached(summary->traffic_limit, summary->usage);
 }
 
 /* Configuration and stats ownership are held; live reservation gauges are not
@@ -1261,6 +1283,7 @@ void userRuntimeStateClear(user_runtime_stat_t *runtime)
     {
         return;
     }
+    userActivityRelease(runtime->activity);
     if (runtime->ip_usages != NULL)
     {
         memoryFree(runtime->ip_usages);
@@ -1452,6 +1475,7 @@ static bool userInstallOwnedSnapshot(User *dest, user_snapshot_t *snapshot)
     dest->export_strings        = snapshot->export_strings;
 
     dest->id                          = snapshot->id;
+    dest->membership                  = snapshot->membership;
     dest->gid                         = snapshot->gid;
     dest->enabled                     = snapshot->enabled;
     dest->limit                       = snapshot->limit;
@@ -1492,6 +1516,7 @@ bool userMoveOwnedValue(User *dest, User *source)
     snapshot.credentials                 = source->credentials;
     snapshot.export_strings              = source->export_strings;
     snapshot.id                          = source->id;
+    snapshot.membership                  = source->membership;
     snapshot.gid                         = source->gid;
     snapshot.enabled                     = source->enabled;
     snapshot.limit                       = source->limit;
@@ -1616,6 +1641,7 @@ user_json_result_t userCreateFromJsonPreparedAllowedIpsResult(User *user, const 
                  ! userJsonReadOptionalString(user_json, "wireguard-allowed-ips", &value) ||
                  ! userInstallJsonAllowedIps(user, value, prepared) ||
                  ! userJsonReadOptionalUint64Aliased(user_json, "id", "user-id", &user->id) ||
+                 ! userJsonReadOptionalUint64(user_json, "membership", &user->membership) ||
                  ! userJsonReadOptionalUint64Aliased(user_json, "gid", "group-id", &user->gid) ||
                  ! userJsonReadOptionalBoolAliased(user_json, "enabled", "enable", &user->enabled) ||
                  ! userJsonReadOptionalInt(user_json, "record-stat-interval-ms", &user->record_stat_interval_ms)))
@@ -1702,6 +1728,8 @@ static cJSON *userBuildJsonLocked(User *user, const user_stat_t *stats, bool pla
     userJsonAddExportString(json, "wireguard-allowed-ips", user->wireguard_allowed_ips, false, placeholders);
     if (user->id != 0)
         discard jsonAddUint64ToObject(json, "id", user->id);
+    if (user->membership != 0)
+        discard jsonAddUint64ToObject(json, "membership", user->membership);
     if (user->gid != 0)
         discard jsonAddUint64ToObject(json, "gid", user->gid);
     if (! user->enabled)
@@ -1726,6 +1754,7 @@ size_t userExportFixedOverhead(void)
     char   present[] = "x";
     maximum.name = maximum.password = maximum.email = maximum.notes = maximum.wireguard_allowed_ips = present;
     maximum.id                                                                                      = UINT64_MAX;
+    maximum.membership                                                                              = UINT64_MAX;
     maximum.gid                                                                                     = UINT64_MAX;
     maximum.record_stat_interval_ms                                                                 = -1;
     maximum.limit     = (user_limit_t) {.traffic   = {UINT64_MAX, UINT64_MAX, UINT64_MAX},
@@ -2242,6 +2271,7 @@ void userGetAccountingSnapshot(User *user, user_accounting_snapshot_t *snapshot)
     rwlockReadLock(&user->lock);
     rwlockReadLock(&user->stats_lock);
     *snapshot = (user_accounting_snapshot_t) {.id                 = user->id,
+                                              .membership         = user->membership,
                                               .traffic            = user->stats.traffic,
                                               .first_usage_at_ms  = user->client_time.first_report_ms,
                                               .first_local_at_ms  = user->client_time.first_local_ms,
@@ -2389,6 +2419,9 @@ user_admission_result_t userTryAdmitConnection(User *user, const user_ip_key_t *
         if (result == kUserAdmissionOk)
         {
             runtime->active_cons_out = userSaturatingAdd(runtime->active_cons_out, 1);
+            if (! track_ip)
+                runtime->unknown_sources = userSaturatingAdd(runtime->unknown_sources, 1);
+            userActivityOccupancyLocked(runtime);
         }
     }
 
@@ -2428,6 +2461,9 @@ void userReleaseConnection(User *user, const user_ip_key_t *ip_key)
             }
         }
     }
+    else
+        user->runtime.unknown_sources = userSaturatingSub(user->runtime.unknown_sources, 1);
+    userActivityOccupancyLocked(&user->runtime);
     rwlockWriteUnlock(&user->stats_lock);
 }
 
@@ -2462,10 +2498,23 @@ static uint64_t userScaleTrafficLocked(uint64_t bytes, uint32_t multiplier, uint
  * accounting share the same clock and coalesced first-use notification. */
 static void userChargeTrafficLocked(User *user, uint64_t upload, uint64_t download, uint32_t multiplier)
 {
-    user->stats.traffic.u = userSaturatingAdd(
-        user->stats.traffic.u, userScaleTrafficLocked(upload, multiplier, &user->runtime.traffic_remainder_u));
-    user->stats.traffic.d = userSaturatingAdd(
-        user->stats.traffic.d, userScaleTrafficLocked(download, multiplier, &user->runtime.traffic_remainder_d));
+    if (upload == 0 && download == 0)
+        return;
+    user_runtime_stat_t *runtime = &user->runtime;
+    if (runtime->activity != NULL)
+    {
+        user_live_sample_t *sample = &runtime->activity->sample;
+        sample->raw.u              = userSaturatingAdd(sample->raw.u, upload);
+        sample->raw.d              = userSaturatingAdd(sample->raw.d, download);
+        userActivityMarkLocked(runtime->activity, true, true);
+    }
+
+    const uint64_t up     = userScaleTrafficLocked(upload, multiplier, &runtime->traffic_remainder_u);
+    const uint64_t down   = userScaleTrafficLocked(download, multiplier, &runtime->traffic_remainder_d);
+    runtime->unsent.u     = userSaturatingAdd(runtime->unsent.u, up);
+    runtime->unsent.d     = userSaturatingAdd(runtime->unsent.d, down);
+    user->stats.traffic.u = userSaturatingAdd(user->stats.traffic.u, up);
+    user->stats.traffic.d = userSaturatingAdd(user->stats.traffic.d, down);
 }
 
 static uint64_t userObserveTrafficLocked(User *user, uint64_t upload_bytes, uint64_t download_bytes, uint64_t now_ms,
@@ -2483,6 +2532,8 @@ static uint64_t userObserveTrafficLocked(User *user, uint64_t upload_bytes, uint
                 userSaturatingAdd(time->accounting_anchor_ms, userSaturatingSub(now_ms, time->local_anchor_ms));
             time->age_valid    = true;
             time->future_valid = false;
+            if (user->runtime.activity != NULL)
+                userActivityMarkLocked(user->runtime.activity, true, false);
         }
         userClientProjectExpiryLocked(user, now_ms);
     }

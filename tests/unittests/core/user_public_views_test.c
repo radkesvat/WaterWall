@@ -239,7 +239,7 @@ static void testCachedExportMeasurements(void)
 
     user_t maximum;
     require(userCreate(&maximum, "password"), "maximum metadata setup failed");
-    maximum.id = maximum.gid        = UINT64_MAX;
+    maximum.id = maximum.membership = maximum.gid = UINT64_MAX;
     maximum.enabled                 = false;
     maximum.record_stat_interval_ms = INT_MAX;
     maximum.limit                   = (user_limit_t) {.traffic   = {UINT64_MAX, UINT64_MAX, UINT64_MAX},

@@ -1,4 +1,5 @@
 #include "users_internal.h"
+#include "users_sync.h"
 
 /* Only the fixed-byte credential indexes share this typed implementation.
  * Name/ID/pointer/interval indexes retain their distinct ownership semantics. */
@@ -928,7 +929,7 @@ void usersDuplicateResultConsider(const users_t *users, users_duplicate_result_t
 {
     size_t index = SIZE_MAX;
 
-    if (owner == NULL)
+    if (owner == NULL || owner == best->exclude)
     {
         return;
     }
@@ -942,7 +943,8 @@ void usersDuplicateResultConsider(const users_t *users, users_duplicate_result_t
     }
 }
 
-users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const user_t *user)
+static users_add_result_t usersValidateIndexesExceptLocked(const users_t *users, const user_t *user,
+                                                           const user_t *exclude)
 {
     /*
      * Classify duplicates through the lookup indexes instead of scanning every
@@ -950,7 +952,7 @@ users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const
      * average O(1) per key (O(log M) for the Allowed-IP overlap probe) rather
      * than O(N), which keeps a full feed average O(N) instead of O(N^2).
      */
-    if (UNLIKELY(usersFindByNameLocked(users, user->name, NULL) != NULL))
+    if (UNLIKELY(usersFindByNameLocked(users, user->name, exclude) != NULL))
     {
         return kUsersAddResultDuplicateName;
     }
@@ -961,7 +963,7 @@ users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const
                                                                 &user->wireguard_allowed_ip,
                                                                 &user->wireguard_allowed_mask,
                                                                 user->wireguard_allowed_ip_family,
-                                                                NULL,
+                                                                exclude,
                                                                 &range_ok);
     if (UNLIKELY(! range_ok))
     {
@@ -974,7 +976,7 @@ users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const
      * conflicting user wins. If the same existing user conflicts on multiple
      * keys, keep the former per-user key order.
      */
-    users_duplicate_result_t duplicate = {0};
+    users_duplicate_result_t duplicate = {.exclude = exclude};
     usersDuplicateResultConsider(users,
                                  &duplicate,
                                  usersSHA224TableLookupLocked(users, user->sha224_pass.bytes),
@@ -1010,6 +1012,74 @@ users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const
     }
 
     return kUsersAddResultOk;
+}
+
+users_add_result_t usersValidateNewUserIndexesLocked(const users_t *users, const user_t *user)
+{
+    return usersValidateIndexesExceptLocked(users, user, NULL);
+}
+
+bool usersPrepareSyncChange(users_t *users, uint64_t id, const user_t *source, users_sync_change_t *change)
+{
+    assert(id != 0 && (source == NULL || (source->initialized && source->id == id)));
+    *change = (users_sync_change_t) {0};
+    rwlockWriteLock(&users->lock);
+    change->previous = usersIDTableLookupLocked(users, id);
+    if (change->previous != NULL && ! usersIndexOfLocked(users, change->previous, &change->position))
+    {
+        LOGF("Users: inconsistent replacement index");
+        abortProgramNow(1);
+    }
+
+    bool ready = true;
+    if (source != NULL)
+    {
+        ready = users->count < SIZE_MAX &&
+                usersValidateIndexesExceptLocked(users, source, change->previous) == kUsersAddResultOk &&
+                usersReserveLocked(users, users->count + 1U) &&
+                usersEnsureLookupCapacityLocked(users, users->count + 1U) &&
+                (! source->wireguard_allowed_ips_valid || usersAllowedIpTableEnsureOneMoreRange(users));
+        if (ready)
+        {
+            /* The inactive suffix is a stack of cleared slots. At most one
+             * spare above peak membership is needed for an in-place edit. */
+            user_t *slot = users->count < users->slot_count ? users->items[users->count]
+                                                            : usersStorageAtLocked(users, users->slot_count);
+            assert(slot != NULL && ! slot->initialized);
+            ready = userCopy(slot, source);
+            if (ready)
+                change->replacement = slot;
+        }
+    }
+    rwlockWriteUnlock(&users->lock);
+    return ready;
+}
+
+void usersDiscardSyncChange(users_sync_change_t *change)
+{
+    userDestroy(change->replacement);
+    *change = (users_sync_change_t) {0};
+}
+
+void usersCommitSyncChange(users_t *users, users_sync_change_t *change)
+{
+    rwlockWriteLock(&users->lock);
+    const bool reused = users->count < users->slot_count;
+    if (change->previous != NULL && ! usersRemoveUserLocked(users, change->previous))
+    {
+        LOGF("Users: replacement lost its indexed predecessor");
+        abortProgramNow(1);
+    }
+    if (change->replacement != NULL)
+    {
+        usersCommitReservedUserLocked(users, change->replacement);
+        if (reused)
+            --users->slot_count;
+    }
+    if (change->previous != NULL)
+        users->items[users->count] = change->previous;
+    *change = (users_sync_change_t) {0};
+    rwlockWriteUnlock(&users->lock);
 }
 
 users_add_result_t usersValidateNewUserNoFatalLocked(const users_t *users, const user_t *user)

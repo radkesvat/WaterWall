@@ -115,6 +115,7 @@ add_library(ww STATIC
     utils/sha1.c
     objects/user_handle.c
     objects/user.c
+    objects/user_activity.c
     objects/users.c
     objects/users_index.c
     objects/users_allowed_ip.c
@@ -1794,6 +1795,7 @@ if(BUILD_TESTING)
         devices/capture/capture_linux_steering.c
         devices/raw/raw_linux.c
         objects/user.c
+        objects/user_activity.c
         objects/users.c
         objects/users_index.c
         objects/users_allowed_ip.c

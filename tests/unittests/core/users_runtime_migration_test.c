@@ -325,6 +325,7 @@ static void testIdentifierLookupAndJsonRoundTrip(void)
     require(userCreate(&legacy, "identifier-legacy-password"), "failed to create legacy identifier user");
 
     userSetId(&first, 101);
+    first.membership = UINT64_MAX;
     userSetId(&second, 202);
     userSetId(&duplicate, 101);
     memoryCopy(legacy_sha224, legacy.sha224_pass.bytes, sizeof(legacy_sha224));
@@ -354,6 +355,10 @@ static void testIdentifierLookupAndJsonRoundTrip(void)
     memoryZero(&parsed, sizeof(parsed));
     require(userCreateFromJson(&parsed, json), "failed to parse serialized id user");
     require(userGetId(&parsed) == 101, "parsed id user did not preserve id");
+    user_public_summary_t summary;
+    require(parsed.membership == UINT64_MAX && userCopyPublicSummary(&parsed, 0, &summary) == kUserPublicOk &&
+                summary.membership == parsed.membership,
+            "membership lost precision during copy, export or import");
     userDestroy(&parsed);
     cJSON_Delete(json);
 
@@ -1401,6 +1406,10 @@ static void testScaledTrafficConcurrentCarry(void)
 {
     user_t user;
     require(userCreate(&user, "scaled-concurrent"), "scaled concurrent fixture");
+    userSetId(&user, 1001);
+    user_activity_tracker_t *tracker = userActivityTrackerCreate();
+    require(tracker != NULL, "concurrent tracker");
+    userActivityAttach(tracker, &user);
     wthread_t threads[4];
     for (unsigned i = 0; i < 4; ++i)
         require(threadCreate(&threads[i], scaledTrafficThread, &user) == kWThreadErrorNone,
@@ -1410,7 +1419,174 @@ static void testScaledTrafficConcurrentCarry(void)
     require(user.stats.traffic.u == 4002 && user.stats.traffic.d == 12006 && user.runtime.traffic_remainder_u == 0 &&
                 user.runtime.traffic_remainder_d == 0,
             "concurrent accounting lost or duplicated fractional carry");
+    user_live_sample_t *sample;
+    size_t              count;
+    user_activity_key_t keys[2];
+    require(userActivityTakeDirty(tracker, keys, 2) == 1 && keys[0].id == 1001 && user.runtime.unsent.u == 4002 &&
+                user.runtime.unsent.d == 12006 && userActivityTakeLive(tracker, &sample, &count, 1) && count == 1 &&
+                sample->raw.u == 8004 && sample->raw.d == 24012,
+            "concurrent writers duplicated a queue slot or lost raw or charged increments");
+    memoryFree(sample);
     userDestroy(&user);
+    userActivityTrackerDestroy(tracker);
+}
+
+typedef struct activity_writer_s
+{
+    wrwlock_t *cache;
+    user_t    *user;
+} activity_writer_t;
+
+static WTHREAD_ROUTINE(activityWriter)
+{
+    const activity_writer_t *writer = userdata;
+    for (unsigned i = 0; i < 257; ++i)
+    {
+        rwlockReadLock(writer->cache);
+        discard userAccountTrafficScaled(writer->user, 1, 0, 500, 0, NULL);
+        rwlockReadUnlock(writer->cache);
+    }
+    return 0;
+}
+
+static void testActivityCuts(void)
+{
+    user_activity_tracker_t *tracker = userActivityTrackerCreate();
+    wrwlock_t                cache;
+    require(tracker != NULL && rwlockTryInit(&cache), "activity cache");
+    user_t            users[4];
+    activity_writer_t writers[4];
+    wthread_t         threads[4];
+    for (size_t i = 0; i < ARRAY_SIZE(users); ++i)
+    {
+        require(userCreate(&users[i], "writer"), "activity user");
+        users[i].id         = i + 1U;
+        users[i].membership = 7;
+        userActivityAttach(tracker, &users[i]);
+        writers[i] = (activity_writer_t) {&cache, &users[i]};
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(threads); ++i)
+        require(threadCreate(&threads[i], activityWriter, &writers[i]) == kWThreadErrorNone, "activity writer");
+    uint64_t raw[4] = {0}, charged[4] = {0};
+    /* A write can land on either side of any cut. The final cut is after
+     * all writers finish, so the exact sums are independent of timing. */
+    for (unsigned round = 0; round <= 16; ++round)
+    {
+        if (round == 16)
+            for (size_t i = 0; i < ARRAY_SIZE(threads); ++i)
+                require(threadJoin(threads[i]) == 0, "activity writer join");
+        rwlockWriteLock(&cache);
+        user_activity_key_t keys[4];
+        size_t              count = userActivityTakeDirty(tracker, keys, ARRAY_SIZE(keys));
+        for (size_t i = 0; i < count; ++i)
+        {
+            const uint64_t index = keys[i].id - 1U;
+            require(index < ARRAY_SIZE(users) && keys[i].membership == 7, "unknown dirty membership");
+            charged[index] += users[index].runtime.unsent.u;
+            users[index].runtime.unsent.u = 0;
+        }
+        user_live_sample_t *sample;
+        require(userActivityTakeLive(tracker, &sample, &count, ARRAY_SIZE(users)), "activity cut");
+        for (size_t i = 0; i < count; ++i)
+        {
+            const uint64_t index = sample[i].id - 1U;
+            require(index < ARRAY_SIZE(users) && sample[i].membership == 7, "unknown live membership");
+            raw[index] += sample[i].raw.u;
+        }
+        memoryFree(sample);
+        rwlockWriteUnlock(&cache);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(users); ++i)
+    {
+        require(raw[i] == 257 && charged[i] == 128 && users[i].runtime.traffic_remainder_u == 500,
+                "charge raced a cut or was counted twice");
+        userDestroy(&users[i]);
+    }
+    rwlockDestroy(&cache);
+    userActivityTrackerDestroy(tracker);
+}
+
+static void testActivityTracker(void)
+{
+    user_activity_tracker_t *tracker = userActivityTrackerCreate();
+    user_t                   a, b, next, replacement;
+    require(tracker != NULL && userCreate(&a, "a") && userCreate(&b, "b") && userCreate(&next, "new-password") &&
+                userCreate(&replacement, "replacement"),
+            "activity fixture");
+    a.id = next.id = replacement.id = 42;
+    b.id                            = 43;
+    a.membership = next.membership = b.membership = 7;
+    replacement.membership                        = 8;
+    a.runtime.identity_generation_floor           = 3;
+    a.runtime.balance_revision                    = 15;
+    a.stats.traffic.d                             = UINT64_MAX;
+    userInstallClientClock(&a, 5000, 5000, getHRTimeUs() / 1000U);
+    userActivityAttach(tracker, &a);
+    userActivityAttach(tracker, &b);
+    user_ip_key_t peer = testIp(192, 0, 2, 1);
+    require(userTryAdmitConnection(&a, &peer, 1) == kUserAdmissionOk &&
+                userTryAdmitConnection(&a, &peer, 1) == kUserAdmissionOk &&
+                userTryAdmitConnection(&a, NULL, 1) == kUserAdmissionOk,
+            "activity reservations");
+    bool first = false;
+    require(! userObserveTraffic(&a, 10, 0, 1, &first) && first, "first use on queued traffic");
+    user_activity_key_t keys[2];
+    require(userActivityTakeDirty(tracker, keys, 2) == 1 && keys[0].id == a.id && keys[0].membership == a.membership &&
+                a.runtime.unsent.u == 0,
+            "first observation missing from dirty set or premature billing");
+    require(userCommitDelivery(&a, kUserBandwidthUpload, 0, 10, false, false, 500) == kUserDeliveryForward &&
+                userCommitFinalDelivery(&a, kUserBandwidthDownload, 8, 2000) == kUserDeliveryForward &&
+                a.runtime.unsent.u == 5 && a.runtime.unsent.d == 16 && a.stats.traffic.d == UINT64_MAX,
+            "display saturation hid a charge or queued bytes billed twice");
+    discard userAccountTrafficScaled(&b, 1, 0, 500, 0, NULL);
+    require(userActivityTakeDirty(tracker, keys, 1) == 1 && keys[0].id == a.id && keys[0].membership == a.membership,
+            "dirty FIFO prefix");
+    a.runtime.unsent = (user_ud_t) {0};
+    discard userAccountTrafficScaled(&a, 1, 0, 1000, 0, NULL);
+    require(userActivityTakeDirty(tracker, keys, 2) == 2 && keys[0].id == b.id && keys[1].id == a.id &&
+                userActivityTakeDirty(tracker, keys, 2) == 0 && a.runtime.unsent.u == 1,
+            "repeated activity displaced older work or was lost after a cut");
+
+    usersMoveRuntimeStateWithLocks(&next, &a);
+    require(a.runtime.activity == NULL && next.runtime.activity != NULL && next.runtime.balance_revision == 15 &&
+                next.runtime.identity_generation_floor == 3,
+            "continuous membership lost runtime on edit");
+    user_live_sample_t *samples;
+    size_t              count;
+    require(userActivityTakeLive(tracker, &samples, &count, 2) && count == 2 && samples[0].id == a.id &&
+                samples[0].membership == 7 && samples[0].raw.u == 11 && samples[0].raw.d == 8 && samples[0].ips == 1 &&
+                samples[0].connections == 3 && samples[0].unknown_sources == 1 && samples[1].id == b.id &&
+                samples[1].raw.u == 1,
+            "raw volume, unknown address or shared IP count incorrect");
+    memoryFree(samples);
+    require(userActivityTakeLive(tracker, &samples, &count, 1) && count == 1 && samples[0].connections == 3 &&
+                samples[0].raw.u == 0 && samples[0].raw.d == 0,
+            "idle connections disappeared or retained speed");
+    memoryFree(samples);
+    usersMoveRuntimeStateWithLocks(&replacement, &next);
+    require(replacement.runtime.activity == NULL && replacement.runtime.active_cons_out == 0 &&
+                replacement.runtime.unsent.u == 0 && replacement.runtime.identity_generation_floor == 0 &&
+                ! replacement.client_time.observed,
+            "new membership inherited the prior owner's runtime");
+    userReleaseConnection(&next, &peer);
+    userReleaseConnection(&next, &peer);
+    userReleaseConnection(&next, NULL);
+    discard userAccountTraffic(&next, 3, 5, 0, NULL);
+    require(userActivityTakeLive(tracker, &samples, &count, 2) && count == 1 && samples[0].connections == 0 &&
+                samples[0].ips == 0 && samples[0].unknown_sources == 0 && samples[0].raw.d == 5,
+            "closed session retained gauges or lost final traffic");
+    memoryFree(samples);
+    discard userAccountTraffic(&next, 3, 5, 0, NULL);
+    discard userAccountTraffic(&b, 1, 2, 0, NULL);
+    require(! userActivityTakeLive(tracker, &samples, &count, 1) && samples == NULL && count == 0 &&
+                userActivityTakeLive(tracker, &samples, &count, 2) && samples == NULL && count == 0,
+            "window overflow exposed a partial sample or replayed delayed bytes");
+    userDestroy(&a);
+    userDestroy(&next);
+    userDestroy(&replacement);
+    userDestroy(&b);
+    require(userActivityTakeDirty(tracker, keys, 2) == 0, "retired memberships remained on the dirty list");
+    userActivityTrackerDestroy(tracker);
 }
 
 static void testFirstUsagePushRequestFlagIsOneShot(void)
@@ -2080,6 +2256,8 @@ int main(void)
     testScaledTrafficArithmeticAndLimits();
     testScaledTrafficChunkingAndRuntimeMigration();
     testScaledTrafficConcurrentCarry();
+    testActivityTracker();
+    testActivityCuts();
     testFirstUsagePushRequestFlagIsOneShot();
     testTrafficStatsJsonUsesExactBytes();
     userTestRuntimeCleanup();

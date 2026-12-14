@@ -14,8 +14,9 @@
  * - Removed user pointers become invalid immediately. Removed storage is not
  *   reused until usersClear()/usersDestroy(), so stale pointers do not silently
  *   become another active user during normal removal. The explicitly unpublished
- *   last-addition rollback helper is the sole exception and requires continuous
- *   external exclusive ownership with no pointer publication.
+ *   last-addition rollback helper requires continuous external exclusive
+ *   ownership with no pointer publication. The private users_sync.h replica
+ *   transaction also recycles storage under that stronger ownership contract.
  * - usersAddUser() copies the supplied user into users_t-owned storage.
  *
  * Thread safety:
@@ -414,13 +415,15 @@ users_update_result_t usersAddTrafficByIdentifier(users_t *users, uint64_t id, u
 users_update_result_t usersTryResetTrafficByIdentifier(users_t *users, uint64_t id, uint64_t deadline_ms);
 /*
  * Moves process-local runtime enforcement state from matching users in src to
- * dest, keyed by durable id. The function acquires both database write locks
+ * dest, keyed by durable ID and membership. The function acquires both database write locks
  * and each matched pair's user locks, then stats locks, in address order; callers
  * must not hold any of those locks.
  * Destination runtime reservations and client-clock evidence are replaced;
  * use a fresh/unpublished destination without independently live reservations.
  */
 bool usersMigrateRuntimeStateByIdentifier(users_t *dest, users_t *src);
+/* Single-row equivalent. Externally pin both users and hold no per-user locks. */
+void usersMoveRuntimeStateWithLocks(user_t *dest, user_t *src);
 /* Owned accounting values, captured under collection -> user -> stats locks.
  * False on unrepresentable array geometry; heap OOM is fatal. Free with memoryFree(). */
 bool usersSnapshotAccounting(const users_t *users, user_accounting_snapshot_t **entries_out, size_t *count_out);
@@ -491,6 +494,9 @@ size_t usersCount(const users_t *users);
  * at count return an empty terminal page. Error outputs are always cleared.
  * Detail allowance counts all string allocations, including terminating NULs. */
 user_public_result_t usersTryCount(const users_t *users, uint64_t deadline_ms, size_t *count_out);
+/* Scalar-only callers can omit name inspection. The preview then stays empty. */
+user_public_result_t usersCopyPublicSummaryByIdentifier(const users_t *users, uint64_t id, bool include_name,
+                                                        uint64_t deadline_ms, user_public_summary_t *out);
 user_public_result_t usersCopyPublicDetailByIdentifier(const users_t *users, uint64_t id, size_t max_string_bytes,
                                                        uint64_t deadline_ms, user_public_detail_t *out);
 /* Supplying password_out includes the stored credential in the same bounded

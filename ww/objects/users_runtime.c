@@ -74,14 +74,19 @@ void usersMoveRuntimeStateWithLocks(user_t *dest, user_t *src)
     user_t *second = first == dest ? src : dest;
 
     /*
-     * The caller's users_t write locks pin both user objects and serialize the
-     * database wrapper APIs, but direct userTryAdmitConnection() and
-     * userReleaseConnection() calls synchronize only through stats_lock. Lock
-     * both user locks, then both stats locks, in address order before moving
-     * time evidence and owned runtime buffers. Keep the destination policy.
+     * The caller pins both objects with the cache or collection write locks.
+     * Direct user callers can also touch reservations. Acquire both user
+     * locks and then both stats locks in address order. A recreated ID keeps
+     * entirely fresh state, even when it arrives in one replacement image.
      */
     rwlockWriteLock(&first->lock);
     rwlockWriteLock(&second->lock);
+    if (dest->id != src->id || dest->membership != src->membership)
+    {
+        rwlockWriteUnlock(&second->lock);
+        rwlockWriteUnlock(&first->lock);
+        return;
+    }
     rwlockWriteLock(&first->stats_lock);
     rwlockWriteLock(&second->stats_lock);
     const uint64_t wireguard_floor = dest->runtime.wireguard_generation_floor;

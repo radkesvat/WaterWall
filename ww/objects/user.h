@@ -130,7 +130,7 @@ typedef enum user_public_name_state_e
 
 typedef struct user_public_summary_s
 {
-    uint64_t                 id, gid;
+    uint64_t                 id, membership, gid;
     bool                     enabled;
     char                     name_preview[USER_PUBLIC_NAME_PREVIEW_MAX + 1U];
     size_t                   name_preview_length;
@@ -232,6 +232,21 @@ typedef struct user_bandwidth_result_s
 } user_bandwidth_result_t;
 
 typedef struct user_bandwidth_waiter_s user_bandwidth_waiter_t;
+typedef struct user_activity_tracker_s user_activity_tracker_t;
+typedef struct user_activity_s         user_activity_t;
+
+typedef struct user_activity_key_s
+{
+    uint64_t id, membership;
+} user_activity_key_t;
+
+typedef struct user_live_sample_s
+{
+    uint64_t  id, membership;
+    user_ud_t raw;
+    uint64_t  ips, connections, unknown_sources;
+} user_live_sample_t;
+
 typedef struct user_bandwidth_state_s
 {
     rate_bucket_t            bucket;
@@ -242,11 +257,11 @@ typedef struct user_bandwidth_state_s
 } user_bandwidth_state_t;
 
 /*
- * Live, process-local enforcement state. Unlike user_stat_t this is never
- * serialized, copied, or synced to AuthenticationServer; it is recreated empty
- * whenever the user object is (re)created. Tracks live connections and charged
- * fractional-byte carry for limit enforcement. Explicit runtime migration keeps
- * this state across database refreshes. Guarded by user_s.stats_lock.
+ * Local enforcement and accounting state, guarded by user_s.stats_lock.
+ * Ordinary copies and account JSON omit it. Runtime migration transfers
+ * ownership for a continuous membership. The client journal captures debt
+ * and fractional carry separately, while live occupancy expires with the
+ * producer process.
  */
 typedef struct user_runtime_stat_s
 {
@@ -259,6 +274,12 @@ typedef struct user_runtime_stat_s
     /* Continuous ownership of the same WireGuard key and range. */
     uint64_t               wireguard_generation_floor;
     uint64_t               active_cons_out;
+    uint64_t               unknown_sources;
+    /* Local charged debt is independent of the saturated display balance. */
+    user_ud_t              unsent;
+    uint64_t               balance_revision;
+    bool                   accounting_detached;
+    user_activity_t       *activity;
     user_ip_usage_t       *ip_usages;
     size_t                 ip_usage_count;
     size_t                 ip_usage_capacity;
@@ -270,8 +291,9 @@ typedef struct user_runtime_stat_s
     uint32_t traffic_remainder_d;
 } user_runtime_stat_t;
 
-/* Client-only accounting clock and elapsed age. Guarded by user_s.lock;
- * never persisted or included in generic copies. Zero is a valid local origin. */
+/* Client-only clock and elapsed age. Guarded by user_s.lock and excluded
+ * from generic copies. The journal stores the first-use estimate separately.
+ * Zero is a valid local origin. */
 typedef struct user_client_time_s
 {
     uint64_t accounting_anchor_ms, local_anchor_ms;
@@ -285,7 +307,7 @@ typedef struct user_client_time_s
 /* A coherent, owned value snapshot; no borrowed pointers or runtime resources. */
 typedef struct user_accounting_snapshot_s
 {
-    uint64_t  id;
+    uint64_t  id, membership;
     user_ud_t traffic;
     uint64_t  first_usage_at_ms;
     uint64_t  first_local_at_ms, first_usage_age_ms, age_sample_ms;
@@ -342,7 +364,7 @@ struct user_s
     char                 *wireguard_allowed_ips;
     user_export_strings_t export_strings;
 
-    uint64_t id;
+    uint64_t id, membership;
     hash_t   gid;
     bool     enabled;
 
@@ -406,6 +428,8 @@ bool userCopy(User *dest, const User *src);
 void userDestroy(User *user);
 
 user_public_result_t userCopyPublicSummary(const user_t *user, uint64_t deadline_ms, user_public_summary_t *out);
+/* Server policy only. The wall and accounting samples belong to the same instant. */
+bool userPublicSummaryEligible(const user_public_summary_t *summary, uint64_t wall_ms, uint64_t accounting_ms);
 user_public_result_t userCopyPublicDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
                                           user_public_detail_t *out);
 void                 userPublicDetailDestroy(user_public_detail_t *detail);
@@ -420,6 +444,19 @@ void                 userDetailDestroy(user_public_detail_t *detail, char **pass
  */
 void userRuntimeStateClear(user_runtime_stat_t *runtime);
 void userRuntimeStateMove(user_runtime_stat_t *dest, user_runtime_stat_t *src);
+
+/* A client cache owns one tracker. Bind under exclusive cache ownership before
+ * publication. Destroy users before the tracker. Queue entries contain stable
+ * identity values and move with continuous runtime state. Capture also requires
+ * exclusive cache ownership, excluding all producers through the entire cut.
+ * The caller settles runtime.unsent for the returned memberships under that lock.
+ * Live capture clears the old window even on size refusal. Always release
+ * the returned array with memoryFree(), including when count is zero. */
+user_activity_tracker_t *userActivityTrackerCreate(void);
+void                     userActivityTrackerDestroy(user_activity_tracker_t *tracker);
+void                     userActivityAttach(user_activity_tracker_t *tracker, user_t *user);
+size_t userActivityTakeDirty(user_activity_tracker_t *tracker, user_activity_key_t *keys, size_t limit);
+bool userActivityTakeLive(user_activity_tracker_t *tracker, user_live_sample_t **samples, size_t *count, size_t limit);
 
 /* Trusted full export including credentials. The caller owns the returned tree
  * and must delete it with cJSON_Delete(); use public projections for diagnostics. */

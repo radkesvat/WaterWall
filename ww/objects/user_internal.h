@@ -7,6 +7,8 @@ uint64_t userIndexHashSeed(void);
 
 user_public_result_t userCopyDetail(const user_t *user, size_t max_string_bytes, uint64_t deadline_ms,
                                     user_public_detail_t *out, char **password_out);
+user_public_result_t userCopySummary(const user_t *user, bool include_name, uint64_t deadline_ms,
+                                     user_public_summary_t *out);
 
 static inline size_t userIndexHashBytes(const void *bytes, size_t size)
 {
