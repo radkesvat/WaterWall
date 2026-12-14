@@ -267,8 +267,12 @@ typedef unsigned char  BYTE;
 typedef unsigned short WORD;
 typedef void          *HANDLE;
 #include <strings.h>
-#define stricmp  strcasecmp
+#ifndef stricmp
+#define stricmp strcasecmp
+#endif
+#ifndef strnicmp
 #define strnicmp strncasecmp
+#endif
 #endif
 
 // ENDIAN

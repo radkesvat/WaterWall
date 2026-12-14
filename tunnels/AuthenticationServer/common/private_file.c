@@ -459,7 +459,7 @@ int authenticationserverPrivateLock(const char *path, bool create, bool require_
                                 NULL);
     PACL                       acl        = NULL;
     BOOL                       present = FALSE, defaulted = FALSE;
-    BY_HANDLE_FILE_INFORMATION info;
+    BY_HANDLE_FILE_INFORMATION info = {0};
     bool                       ok = handle != INVALID_HANDLE_VALUE && GetFileType(handle) == FILE_TYPE_DISK &&
               privateRegularFileInfo(handle, path, &info) && info.nNumberOfLinks == 1 &&
               GetSecurityDescriptorDacl(security, &present, &acl, &defaulted) && present &&

@@ -121,7 +121,7 @@ bool userActivityTakeLive(user_activity_tracker_t *tracker, user_live_sample_t *
 {
     *samples = NULL;
     *count   = 0;
-    size_t     bytes;
+    size_t     bytes = 0;
     const bool fits =
         tracker->live_count <= limit && memoryTryComputeArraySize(tracker->live_count, sizeof(**samples), &bytes);
     if (fits && bytes != 0)

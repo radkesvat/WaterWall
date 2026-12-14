@@ -446,7 +446,7 @@ static bool storeReplay(void *context, const uint8_t *bytes, size_t length)
                                                               authenticationserverWipeJsonStrings);
     if (record == NULL)
         return false;
-    uint64_t    revision;
+    uint64_t    revision = 0;
     const char *lineage = storeString(record, "lineage");
     bool        ok = lineage != NULL && strcmp(ts->lineage, lineage) == 0 && storeNumber(record, "commit", &revision) &&
               revision > ts->storage->last_replayed;
