@@ -99,3 +99,17 @@ the JSON field map holds its recursive variant through `std::unique_ptr`, avoidi
 incomplete-type instantiation with MSVC and older Clang in C++20. Access and
 insertion follow the upstream fix, preserving repeated-field moves. The source
 cache and runtime protobuf-lite sources remain unchanged.
+
+## Brotli
+
+[`ww/vendor/brotli`](../../vendor/brotli) contains the `c/` tree and
+[MIT license](../../vendor/brotli/LICENSE) from
+[Google Brotli v1.2.1](https://github.com/google/brotli/releases/tag/v1.2.1),
+commit `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`.
+The [source archive](https://codeload.github.com/google/brotli/tar.gz/refs/tags/v1.2.1)
+has SHA-256 `98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f`.
+
+`brotli.cmake` builds one static library for TLS certificate decoding and
+authentication frame compression. Authentication adds the encoder with
+`BROTLI_ENCODER_CLEANUP_ON_OOM` so a workspace budget refusal can fall back
+to raw delivery. The certificate adapter stays in TlsClient.

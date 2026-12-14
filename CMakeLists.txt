@@ -591,6 +591,10 @@ endif()
 #--------------------------------------------------------------------------------
 # Tunnel Libraries
 
+if(INCLUDE_TLS_CLIENT OR INCLUDE_AUTHENTICATION_CLIENT OR INCLUDE_AUTHENTICATION_SERVER)
+  include("${CMAKE_CURRENT_SOURCE_DIR}/ww/cmake/dependencies/brotli.cmake")
+endif()
+
 if(INCLUDE_TLS_CLIENT OR INCLUDE_QUIC_CLIENT OR INCLUDE_QUIC_SERVER OR INCLUDE_GNS_CLIENT OR INCLUDE_GNS_SERVER)
   include("${CMAKE_CURRENT_SOURCE_DIR}/ww/cmake/dependencies/boringssl.cmake")
 endif()

@@ -1,0 +1,3 @@
+# Keep the vendored sources byte-identical to the upstream release.
+DisableFormat: true
+SortIncludes: Never

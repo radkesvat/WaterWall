@@ -24,34 +24,15 @@ set(BUILD_TESTING OFF)
 # Brotli Decompression Library
 #==============================================================================
 
-add_library(BrotliDec OBJECT
-    brotli/dec/bit_reader.c
-    brotli/dec/decode.c
-    brotli/dec/huffman.c
-    brotli/dec/state.c
-    brotli/common/constants.c
-    brotli/common/platform.c
-    brotli/common/context.c
-    brotli/common/transform.c
-    brotli/common/dictionary.c
-)
-
-waterwall_configure_runtime_dependency(BrotliDec)
-
-target_include_directories(BrotliDec PRIVATE 
-    ${CMAKE_CURRENT_SOURCE_DIR}/brotli/include
-)
-
 # Decompress_brotli library depends on BoringSSL (to decompress certificates)
 add_library(DecompressBrotli OBJECT
     common/decompress_brotli.cc
 )
 
 target_compile_features(DecompressBrotli PRIVATE cxx_std_17)
-target_link_libraries(DecompressBrotli PRIVATE waterwall_runtime_options)
+target_link_libraries(DecompressBrotli PRIVATE waterwall_runtime_options WaterWall::Brotli)
 target_include_directories(DecompressBrotli PRIVATE 
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/brotli/include
 )
 
 #==============================================================================
@@ -126,7 +107,7 @@ endif()
 #==============================================================================
 
 target_link_libraries(TlsClient PUBLIC TlsRecordShapingCommon)
-target_link_libraries(TlsClient PRIVATE StreamFragmenter ww BrotliDec DecompressBrotli)
+target_link_libraries(TlsClient PRIVATE StreamFragmenter ww DecompressBrotli WaterWall::Brotli)
 if(NOT APPLE)
     target_precompile_headers(TlsClient REUSE_FROM ww)
 endif()
