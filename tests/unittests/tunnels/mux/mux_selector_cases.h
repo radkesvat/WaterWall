@@ -31,6 +31,18 @@ static const mux_selector_case_t muxSelectorCases[] = {
     {"{\"wire-version\":2,\"flow-control\":\"credit\"}", kMuxCredit, kMuxSelectorBoth, false},
     {"{\"flow-control\":\"credit\",\"wire-version\":2,\"adaptive-window\":true}", kMuxCredit, kMuxSelectorBoth, true},
 
+    {"{\"memory-budget\":9223372036854775807}", kMuxReactive, kMuxSelectorDefault, false},
+    {.json = "{\"memory-budget\":0}"},
+    {.json = "{\"memory-budget\":-1}"},
+    {.json = "{\"memory-budget\":null}"},
+    {.json = "{\"memory-budget\":true}"},
+    {.json = "{\"memory-budget\":\"4294967296\"}"},
+    {.json = "{\"memory-budget\":4294967296.0}"},
+    {.json = "{\"memory-budget\":9223372036854775808}"},
+    {.json = "{\"memory-budget\":4294967296,\"memory-budget\":4294967296}"},
+    {.json = "{\"memory-budget\\u0000other\":4294967296}"},
+    {.json = "{\"memory-budget\":4294967296,\"parent-buffer-limit\":0}"},
+
     // A valid selector cannot mask a conflicting or malformed companion.
     {.json = "{\"flow-control\":\"credit\",\"wire-version\":1}"},
     {.json = "{\"wire-version\":2,\"flow-control\":\"reactive\"}"},

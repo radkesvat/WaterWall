@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MuxCommon/mux_limits.h"
+#include "MuxCommon/mux_memory.h"
 
 /* Keep one protocol value in the instance. The source records only which
  * keys were present, for startup and periodic diagnostics. */
@@ -25,4 +26,5 @@ const char *muxFlowControlName(uint8_t flow_control);
 const char *muxSelectorSourceName(uint8_t source);
 
 /** Apply explicit overrides to the profile defaults and validate the effective limits. */
-bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits);
+bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits,
+                   mux_memory_budget_t *budget);

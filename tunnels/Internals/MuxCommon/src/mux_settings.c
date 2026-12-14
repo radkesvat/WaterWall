@@ -118,7 +118,37 @@ static bool readQueueLimit(const cJSON *settings, const char *role, const char *
     return true;
 }
 
-bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits)
+static bool readMemoryBudget(const cJSON *settings, const char *role, const mux_limits_t *limits,
+                             mux_memory_budget_t *budget)
+{
+    int64_t value = 0;
+    if (! exactSingleSetting(settings, "memory-budget") ||
+        jsonGetObjectIntegerInRange(settings, "memory-budget", 1, INT64_MAX, &value) == kJsonValueInvalid)
+    {
+        LOGF("%s: \"memory-budget\" must be a single positive integer in bytes", role);
+        return false;
+    }
+
+    muxMemoryBudgetInit(budget, (uint64_t) value, limits->parent_buffer_limit, limits->parent_write_limit);
+    if (! budget->limit)
+        return true;
+    if (! limits->parent_buffer_limit)
+    {
+        LOGF("%s: \"memory-budget\" requires a positive \"parent-buffer-limit\"", role);
+        return false;
+    }
+    if (budget->limit < budget->parent_charge)
+    {
+        LOGF("%s: \"memory-budget\" must fit at least one parent (%llu bytes for receive and write limits)",
+             role,
+             (unsigned long long) budget->parent_charge);
+        return false;
+    }
+    return true;
+}
+
+bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control, mux_limits_t *limits,
+                   mux_memory_budget_t *budget)
 {
     if (! readIntegerLimit(settings, role, "max-children", 1, &limits->max_children) ||
         ! readIntegerLimit(settings, role, "parent-write-buffer-limit", 1, &limits->parent_write_limit) ||
@@ -155,5 +185,6 @@ bool muxReadLimits(const cJSON *settings, const char *role, uint8_t flow_control
 
     limits->child_buffer_resume_threshold = min(limits->child_buffer_resume_threshold, limits->child_buffer_limit);
     return readQueueLimit(settings, role, "detached-buffer-limit", 0, &limits->detached_buffer_limit) &&
-           readQueueLimit(settings, role, "detached-child-limit", 0, &limits->detached_child_limit);
+           readQueueLimit(settings, role, "detached-child-limit", 0, &limits->detached_child_limit) &&
+           readMemoryBudget(settings, role, limits, budget);
 }

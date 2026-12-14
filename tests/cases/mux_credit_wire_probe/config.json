@@ -12,6 +12,7 @@
       "type": "MuxServer",
       "settings": {
         "wire-version": 2,
+        "memory-budget": 201326592,
         "max-children": 2,
         "max-live-children": 2,
         "memory-fallback-max-live-children": 2,
@@ -38,7 +39,12 @@
     {
       "name": "mux-client",
       "type": "MuxClient",
-      "settings": {"wire-version": 2, "mode": "fixed-connections-count", "per-worker-connections-count": 1},
+      "settings": {
+        "wire-version": 2,
+        "memory-budget": 100663296,
+        "mode": "fixed-connections-count",
+        "per-worker-connections-count": 1
+      },
       "next": "carrier"
     },
     {

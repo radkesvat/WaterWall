@@ -1,6 +1,6 @@
 /*
- * Covers: MuxClient capacity dispatch, embedded worker state, monotonic rotation,
- * worker/instance isolation, and idle-table parent health.
+ * Covers: MuxClient capacity dispatch, parent memory reservations, monotonic rotation,
+ * embedded worker state, worker/instance isolation, and idle-table parent health.
  * Cases: caseCounterParentRetiresOnlyOnNextSelection, caseTimerParentRetiresOnlyOnNextSelection,
  * caseHardCapIndependentOfMode, caseFixedParentsBalanceRejectAndReuse,
  * caseServerCloseTargetsOnlyIndexedChild, caseProductionHashDispatchAtScale, caseShutdownInventory,
@@ -76,18 +76,29 @@ static void fixtureTrackChild(muxclient_capacity_fixture_t *fixture, line_t *chi
     fixture->children[fixture->child_count++] = child_l;
 }
 
-static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, uint32_t fixed_count)
+static void fixtureBind(muxclient_capacity_fixture_t *fixture)
 {
-    memoryZero(fixture, sizeof(*fixture));
-    twfWorkerEnvSetup(&fixture->env, kClientTestBufferSize, kMuxFrameLength * 2U);
-
     fixture->prev = twfCreatePrevTunnel(&fixture->trace);
-    fixture->mux =
-        tunnelCreate(NULL, sizeof(muxclient_tstate_t) + sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->mux != NULL, "failed to create the MuxClient capacity fixture tunnel");
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->next);
+
+    fixture->chain                      = tunnelchainCreate(1);
+    fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
+    tunnelchainFinalize(fixture->chain);
+    fixture->mux->chain = fixture->chain;
+    twfLinePoolSetup(&fixture->child_lines, fixture->mux->lstate_size, kClientDispatchChildren * 2U);
+    g_client_fixture = fixture;
+}
+
+static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, uint32_t fixed_count)
+{
+    memoryZero(fixture, sizeof(*fixture));
+    twfWorkerEnvSetup(&fixture->env, kClientTestBufferSize, kMuxFrameLength * 2U);
+    fixture->mux =
+        tunnelCreate(NULL, sizeof(muxclient_tstate_t) + sizeof(muxclient_worker_state_t), sizeof(muxclient_lstate_t));
+    fixtureBind(fixture);
 
     muxclient_tstate_t *ts            = tunnelGetState(fixture->mux);
     ts->concurrency_mode              = mode;
@@ -114,13 +125,6 @@ static void fixtureSetup(muxclient_capacity_fixture_t *fixture, uint8_t mode, ui
         ts->fixed_parent_lines        = memoryAllocateZero(sizeof(*ts->fixed_parent_lines) * fixed_count);
         twfRequire(ts->fixed_parent_lines != NULL, "failed to allocate MuxClient fixed-parent selection state");
     }
-
-    fixture->chain                      = tunnelchainCreate(1);
-    fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
-    tunnelchainFinalize(fixture->chain);
-    fixture->mux->chain = fixture->chain;
-    twfLinePoolSetup(&fixture->child_lines, fixture->mux->lstate_size, kClientDispatchChildren * 2U);
-    g_client_fixture    = fixture;
 }
 
 static line_t *fixtureOpenChild(muxclient_capacity_fixture_t *fixture)
@@ -164,12 +168,11 @@ static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
 
     twfRequireNoLeakedBuffers();
     tunnelchainDestroy(fixture->chain);
-    memoryFree(ts->fixed_parent_lines);
 
     memoryFree(fixture->children);
     twfLinePoolTeardown(&fixture->child_lines);
     tunnelDestroy(fixture->prev);
-    tunnelDestroy(fixture->mux);
+    muxclientTunnelDestroy(fixture->mux, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->next);
     g_client_fixture = NULL;
     twfWorkerEnvTeardown(&fixture->env);
@@ -1027,9 +1030,80 @@ static void caseClientFlowControlSettings(void)
 /* Credit cases also use the health fixture's clock and ping helpers. */
 #include "muxclient_credit_cases.h"
 
+static void caseParentMemoryBudget(bool fixed)
+{
+    twfSetCase(fixed ? "MuxClient reuses an admitted Credit Mux parent when the second fixed slot cannot fit"
+                     : "MuxClient keeps a retired counter parent charged until its final output drains");
+    muxclient_capacity_fixture_t f = {0};
+    twfWorkerEnvSetup(&f.env, kClientTestBufferSize, kMuxFrameLength * 2U);
+    const uint32_t previous_profile = GSTATE.ram_profile;
+    GSTATE.ram_profile              = kRamProfileS1Memory;
+    // Exactly one S1 parent fits (8 MiB receive plus 4 MiB write).
+    node_t node = {0};
+    node.node_settings_json =
+        cJSON_Parse(fixed ? "{\"mode\":\"fixed-connections-count\",\"per-worker-connections-count\":2,"
+                            "\"flow-control\":\"credit\",\"memory-budget\":12582912}"
+                          : "{\"mode\":\"counter\",\"connection-capacity\":2,\"memory-budget\":12582912}");
+    twfRequire(node.node_settings_json != NULL, "invalid budget fixture settings");
+    f.mux = muxclientTunnelCreate(&node);
+    fixtureBind(&f);
+    f.mux->onPrepare(f.mux);
+    f.prev->fnFinD = shutdownSourceFinish;
+
+    line_t *first = fixtureOpenChild(&f);
+    twfRequire(lineIsAlive(first) && f.trace.next_init == 1 && f.trace.prev_est == 1,
+               "one-parent budget failed on first selection");
+    muxclient_lstate_t *child   = lineGetState(first, f.mux);
+    muxclient_lstate_t *parent  = child->parent;
+    line_t             *carrier = parent->l;
+    lineRef(carrier);
+    if (fixed)
+        creditClientReply(&f, carrier, 2);
+    line_t *second = fixtureOpenChild(&f);
+    twfRequire(lineIsAlive(second) && ((muxclient_lstate_t *) lineGetState(second, f.mux))->parent == parent,
+               "budget prevented reuse of the admitted parent");
+    line_t *rejected = fixtureOpenChild(&f);
+    twfRequire(! lineIsAlive(rejected) && f.trace.next_init == 1 && f.trace.prev_finish == 1 && f.trace.prev_est == 2,
+               "budget refusal opened another parent or failed to finish only the new child");
+    twfRequire(lineIsAlive(first) && lineIsAlive(second) && lineIsAlive(carrier) && parent->children_count == 2 &&
+                   parent->selection_retired == ! fixed,
+               "budget refusal disturbed existing children or changed parent eligibility");
+
+    const mux_cid_t cid = child->connection_id;
+    fixtureFinishChild(&f, first);
+    lineDestroy(first);
+    if (fixed)
+    {
+        sendParentFrame(&f, carrier, cid, kMuxFlagClose, 0);
+        twfRequire(lineIsAlive(carrier), "fixed carrier closed before Done");
+        sendParentFrame(&f, carrier, cid, kMuxFlagDone, 0);
+    }
+    else
+    {
+        muxclientTunnelDownStreamPause(f.mux, carrier);
+        fixtureFinishChild(&f, second);
+        lineDestroy(second);
+        line_t *early = fixtureOpenChild(&f);
+        twfRequire(lineIsAlive(carrier) && ! lineIsAlive(early) && f.trace.next_init == 1,
+                   "pending final output released the parent reservation early");
+        muxclientTunnelDownStreamResume(f.mux, carrier);
+        twfRequire(! lineIsAlive(carrier), "retired parent survived final output drain");
+        twfRequireLineStateZeroed(carrier, f.mux, "retired parent retained local state");
+    }
+    line_t *replacement = fixtureOpenChild(&f);
+    twfRequire(lineIsAlive(replacement) && f.trace.next_init == (fixed ? 1U : 2U),
+               "released capacity did not admit the next child on the expected carrier");
+    lineUnref(carrier);
+    fixtureTeardown(&f);
+    cJSON_Delete(node.node_settings_json);
+    GSTATE.ram_profile = previous_profile;
+}
+
 int main(void)
 {
     caseEmbeddedWorkerStates();
+    caseParentMemoryBudget(true);
+    caseParentMemoryBudget(false);
     caseClientFlowControlSettings();
     caseCreditPendingSelection(kConcurrencyModeCounter, false);
     caseCreditPendingSelection(kConcurrencyModeTimer, false);

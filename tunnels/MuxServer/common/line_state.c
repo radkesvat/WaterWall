@@ -10,8 +10,10 @@ void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l
     if (! is_child)
     {
         parent_state              = memoryAllocateZero(sizeof(*parent_state));
-        const size_t limit        = ts->flow_control == kMuxCredit ? ts->parent_buffer_limit - 1U : SIZE_MAX;
-        bufferbudgetInit(&parent_state->child_queue_budget, (buffer_budget_cost_t) {SIZE_MAX, limit});
+        parent_state->memory_charge = muxMemoryInitParent(&ts->memory_budget,
+                                                          &parent_state->child_queue_budget,
+                                                          ts->parent_buffer_limit,
+                                                          ts->flow_control == kMuxCredit);
         parent_state->read_stream = splicestreamCreate(lineGetBufferPool(l), kMuxFrameLength);
         bufferqueueInitEmpty(&parent_state->output.pending);
         parent_state->child_map               = muxserver_child_map_t_init();
@@ -157,6 +159,8 @@ void muxserverLinestateDestroy(tunnel_t *t, muxserver_lstate_t *ls)
         muxParentOutputDestroy(&ls->parent_state->output, lineGetBufferPool(ls->l));
         muxserver_child_map_t_drop(&ls->parent_state->child_map);
         splicestreamDestroy(ls->parent_state->read_stream);
+        muxserver_tstate_t *ts = tunnelGetState(t);
+        muxMemoryRelease(&ts->memory_budget, ls->parent_state->memory_charge);
         memoryFree(ls->parent_state);
         ls->parent_state = NULL;
     }

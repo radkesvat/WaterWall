@@ -14,6 +14,11 @@ uses the default 1,024 slots and the server overrides this to two. The
 leaves 1,894 payload blocks per child and 5,913 or 7,957 blocks per parent
 respectively, each carrying 8 KiB.
 
+The M1 receive and write limits reserve 96 MiB per parent. The server's
+192 MiB node budget admits two idle carriers. The third must see EOF before
+it sends a preface. Both admitted carriers remain usable. The client has a
+separate 96 MiB budget and must recover it after carrier loss and timeout.
+
 - `TcpListener → MuxServer → Router → TcpConnector` connects the probe to the
   echo service from [the Reactive Mux admission fixture](../muxserver_admission_idle_probe/).
   Each parent permits two wire sessions. Filling the instance's two live slots

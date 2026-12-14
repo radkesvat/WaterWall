@@ -207,7 +207,7 @@ static void loseParent(tunnel_t *t, line_t *parent, bool notify)
     f.parent = NULL;
 }
 
-static void setupWithWindow(bool adaptive)
+static void setupEngine(bool adaptive, mux_memory_budget_t *budget)
 {
     memoryZero(&f, sizeof(f));
     now_us = 1000000000;
@@ -234,6 +234,7 @@ static void setupWithWindow(bool adaptive)
     bufferbudgetInit(&f.inbound, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = SIZE_MAX});
     const mux_credit_config_t config = {
         .worker           = &f.worker,
+        .memory_budget    = budget,
         .output           = &f.output,
         .stream           = f.stream,
         .pressure         = &f.pressure,
@@ -255,6 +256,11 @@ static void setupWithWindow(bool adaptive)
                    f.local.slots == kLocalSlots && ! muxCreditReady(f.credit),
                "missing initial offer or premature readiness");
     expectQuiet();
+}
+
+static void setupWithWindow(bool adaptive)
+{
+    setupEngine(adaptive, NULL);
 }
 
 static void setup(void)
@@ -723,6 +729,43 @@ static void testReentrantProgress(void)
     teardown();
 }
 
+static void testDeferredInputBudget(void)
+{
+    // The carrier arrives during a sibling close. Its buffer fits the
+    // stream alone, but retaining it alongside the paused CID would not.
+    mux_memory_budget_t budget;
+    const uint32_t      receive = 8U * kWindow;
+    muxMemoryBudgetInit(&budget, receive + kMuxDefaultParentWriteLimit, receive, kMuxDefaultParentWriteLimit);
+    twfRequire(muxMemoryReserveParent(&budget, NULL), "failed to reserve the credit parent");
+    setupEngine(false, &budget);
+    negotiate(1);
+    attach(1);
+    produce(1, 1);
+    expectFrame(1, kMuxFlagOpen, 0);
+    expectFrame(1, kMuxFlagData, 1);
+    muxCreditSetPaused(f.credit, 1, true);
+    expectFrame(1, kMuxFlagFlowPause, 0);
+    receiveFrame(1, kMuxFlagData, kWindow);
+    sbuf_t *buf = sbufCreateWithPadding(receive - kWindow, kPadding);
+    sbufSetLength(buf, kMuxFrameLength);
+    mux_wire_header_t header;
+    muxSetMuxFrameHeader(&header, 1, 1, kMuxFlagData);
+    sbufWrite(buf, &header, kMuxFrameLength);
+    twfRequire(sbufGetQueueCharge(buf) < receive && bufferbudgetGetUsage(&f.inbound).charge >= kWindow,
+               "deferred input did not exercise the combined limit");
+    ++f.close_depth;
+    muxCreditReceive(f.credit, buf);
+    twfRequire(! splicestreamLength(f.stream), "deferred pump accepted excess carrier input");
+    localFinish(1);
+    --f.close_depth;
+    f.expect_loss = true;
+    advanceClock(1);
+    twfRequire(! f.credit && atomicLoadU64Relaxed(&budget.used) == receive, "deferred loss retained staging");
+    teardown();
+    muxMemoryRelease(&budget, receive);
+    muxMemoryCheckEmpty(&budget);
+}
+
 static void testHandshakeExpiry(void)
 {
     setup();
@@ -904,6 +947,7 @@ int main(void)
     TEST_RUN_CASE(testSplitSplice);
 #endif
     TEST_RUN_CASE(testReentrantProgress);
+    TEST_RUN_CASE(testDeferredInputBudget);
     TEST_RUN_CASE(testStagingRefusal);
     TEST_RUN_CASE(testPeerCloseCancelsStaging);
     TEST_RUN_CASE(testHandshakeExpiry);

@@ -143,12 +143,9 @@ bool muxclientQueueChildPayload(tunnel_t *t, line_t *parent_l, muxclient_tstate_
     buf = muxPrepareRetainedCandidate(lineGetBufferPool(parent_l), buf, true);
 
     const size_t candidate_charge  = sbufGetQueueCharge(buf);
-    const bool child_add_overflows = bufferqueueGetCharge(&child_ls->pending_child_data) > SIZE_MAX - candidate_charge;
-    const bool parent_add_overflows =
-        bufferbudgetGetUsage(&parent_ls->parent_state->child_queue_budget).charge > SIZE_MAX - candidate_charge;
-    if (UNLIKELY(child_add_overflows || parent_add_overflows ||
-                 muxQueueChargeWouldReachLimit(
-                     bufferqueueGetCharge(&child_ls->pending_child_data), candidate_charge, ts->child_buffer_limit)))
+    const bool   child_full        = muxQueueChargeWouldReachLimit(
+        bufferqueueGetCharge(&child_ls->pending_child_data), candidate_charge, ts->child_buffer_limit);
+    if (UNLIKELY(child_full || ! bufferqueueTryPushBack(&child_ls->pending_child_data, &buf)))
     {
         lineReuseBuffer(parent_l, buf);
         return muxclientCloseChildForQueueLimit(t,
@@ -156,15 +153,11 @@ bool muxclientQueueChildPayload(tunnel_t *t, line_t *parent_l, muxclient_tstate_
                                                 ts,
                                                 parent_ls,
                                                 child_ls,
-                                                child_add_overflows || parent_add_overflows
-                                                    ? "retained queue-charge accounting cannot represent another entry"
-                                                    : "another retained queue entry would reach its child limit",
+                                                child_full
+                                                    ? "another retained queue entry would reach its child limit"
+                                                    : "another retained queue entry cannot fit the parent budget",
                                                 candidate_charge);
     }
-
-    /* Admitted queue charge also bounds aggregate bytes and entries. The bound
-     * accounting budget has no finite limits, so insertion cannot refuse. */
-    buf = bufferqueuePushBack(&child_ls->pending_child_data, buf);
     assert(sbufGetQueueCharge(buf) == candidate_charge);
     if (child_ls->pressure)
         muxPressureQueue(&parent_ls->parent_state->pressure, &child_ls->pressure->child, &child_ls->pending_child_data);

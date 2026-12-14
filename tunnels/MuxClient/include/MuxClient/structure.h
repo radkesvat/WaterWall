@@ -32,6 +32,7 @@ typedef struct muxclient_parent_state_s
     mux_parent_output_t   output;
     mux_pressure_t        pressure;
     buffer_budget_t       child_queue_budget;
+    uint64_t              memory_charge;
     unsigned              child_close_depth; // A sibling callback can return through this carrier during Close.
     unsigned              receive_depth;     // Nonzero defers enforcement and Resume's kept-byte reparse.
     bool                  receive_enforcing; // Close callbacks may re-enter parser/admission.
@@ -89,6 +90,7 @@ typedef struct muxclient_tstate_s
     uint32_t pong_timeout_ms;
     bool     keepalive;
     bool     adaptive_window;
+    mux_memory_budget_t memory_budget;
     uint32_t child_buffer_limit;
     uint32_t child_buffer_resume_threshold;
     uint32_t parent_buffer_limit;

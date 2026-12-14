@@ -26,6 +26,7 @@ mux_credit_parent_t *muxserverCreateCredit(tunnel_t *t, muxserver_lstate_t *pare
     const mux_credit_config_t config = {
         .worker           = &worker->credit,
         .output           = &state->output,
+        .memory_budget    = ts->memory_budget.limit ? &ts->memory_budget : NULL,
         .stream           = state->read_stream,
         .pressure         = &state->pressure,
         .close_depth      = &worker->close_depth,

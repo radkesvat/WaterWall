@@ -16,7 +16,7 @@ In practice, this node is used together with `MuxServer` on the remote side.
 - Accepts many child lines from the previous node.
 - Reuses a shared parent transport line toward the next node.
 - Wraps child traffic into an internal MUX frame format.
-- Creates a new parent transport line when the current one is exhausted.
+- Tries to open a new parent when the current one is exhausted.
 - Demultiplexes reply frames from the remote `MuxServer` back to the correct child line.
 - Forwards `pause`, `resume`, and `finish` per child stream.
 
@@ -161,6 +161,43 @@ budgets, `max-children` and buffer padding. The two endpoints can use
 different profiles. A smaller receive budget limits the peer's sender
 even when that sender enables `adaptive-window`.
 
+### Node memory budget
+
+Set `settings.memory-budget` to limit the buffer capacity reserved across
+**all workers of this node**. Omit it to leave the limit disabled on any RAM
+profile. The setting works independently on either end of Reactive Mux or
+Credit Mux. It leaves the wire format and credit offer unchanged.
+
+Supply the key once as a positive JSON integer in bytes, up to
+`9223372036854775807`. Each parent reserves the sum of `parent-buffer-limit`
+and `parent-write-buffer-limit` after profile defaults and overrides.
+Startup fails if the receive limit is zero or the budget cannot cover one
+parent.
+
+With the `minimal` defaults, each parent reserves 8 MiB for incoming data
+and 4 MiB for outgoing data.
+Adding `"memory-budget": 16777216` allows one parent across the node and
+leaves 4 MiB for queues retained from earlier parents. Two simultaneous
+parents need at least 24 MiB.
+
+In fixed mode, MuxClient leaves slots empty when the remaining budget is
+too small. It still selects eligible parents on the child's worker.
+Other workers cannot use those parents.
+In any mode, if the worker has no eligible parent and cannot open one,
+MuxClient finishes the new child immediately. Allow for overlapping parents
+during rotation. A retired parent keeps its reservation through cleanup.
+
+With this budget enabled, Reactive Mux closes a child if adding a buffer to
+its queue would bring the total charge of all attached child queues on that
+parent to `parent-buffer-limit` or higher. The combined check for those
+queues and incoming data still runs after parsing.
+
+After parent loss, paused queues and queues awaiting deferred delivery keep
+their actual capacity charge until delivery or discard. This applies even
+when both per-worker detached limits are disabled. Buffers are allocated on
+demand. Budget separately for temporary processing, metadata, pools, other
+nodes and the rest of the process when estimating peak memory.
+
 ### Credit Mux limits
 
 Credit Mux exchanges a 24-byte preface before ordinary frames. Your receive
@@ -260,7 +297,7 @@ bytes and throughput separately, especially on high-delay paths.
 - `per-worker-connections-count` `(integer)`
   Required when `mode` is `"fixed-connections-count"`.
 
-  Number of parent transport lines `MuxClient` keeps available per worker.
+  Number of selectable parent slots per worker.
 
   This value must be greater than `0`.
 
@@ -379,12 +416,17 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
   The resume threshold uses logical payload bytes. Queue-capacity charge is used by the hard retention budgets.
 
+- [`memory-budget`](#node-memory-budget) (integer, bytes, disabled by default)
+  Total buffer capacity reserved across this node's parents and workers,
+  including queues retained after parent loss.
+
 - `parent-buffer-limit` `(integer, bytes, optional)`
   Per-parent queue-capacity budget for incoming assembly plus all attached child queues.
   The default follows `misc.ram-profile`. In Reactive Mux, reaching the limit
   triggers compaction, then shedding of the largest queues, oldest first on
-  ties. Unrelieved pressure closes that parent. Only Reactive Mux permits `0`
-  to disable this budget. Each child remains subject to `child-buffer-limit`.
+  ties. Unrelieved pressure closes that parent. Only Reactive Mux with
+  `memory-budget` omitted permits `0` to disable this budget.
+  Each child remains subject to `child-buffer-limit`.
   The aggregate limit can be lower than the per-child limit.
 
   Each parent has an independent retained-state limit, with transient delivered input excluded from an instantaneous ceiling.
@@ -417,8 +459,11 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 Check each node's INFO startup record in the network log. It reports the
 effective child count limit, receive budgets, child resume threshold, write
-limit, keepalive and statistics switch. With `log-main-line-stats` enabled,
-the periodic parent statistics repeat the protocol fields below.
+limit, keepalive and statistics switch. The startup field `memory-budget=0`
+means that the [node budget](#node-memory-budget) was omitted. A rate-limited
+warning for failed reservations reports the budget, the amount already
+reserved and the cost per parent in bytes. With `log-main-line-stats`
+enabled, the periodic parent statistics repeat the protocol fields below.
 
 | Field | What to check |
 | --- | --- |
@@ -702,7 +747,7 @@ run on every Push or rewrite child/output queues. Remaining pressure sheds the
 largest queued child, preferring the oldest on ties, and rechecks after every
 callback. Several victims may be needed. No victim or no progress closes only
 that parent through normal parent-loss cleanup. A zero parent limit disables
-this combined finite bound; it introduces no other aggregate cap.
+this combined bound and requires omitting [`memory-budget`](#node-memory-budget).
 
 A child queue must stay strictly below `child-buffer-limit`. A separate
 outgoing parent queue can reach `parent-write-buffer-limit` exactly.
@@ -805,16 +850,17 @@ Adapter and peer timeouts remain independent.
 
 ### When a new parent connection is opened
 
-When a child line arrives:
-
-- if there is no reusable parent line for that worker, a new parent line is created
-- if the current parent line is exhausted, a new parent line is created
-- the new parent line is initialized through the next node
-- the child line is then attached to that parent and downstream establishment is reported
+When a child arrives and its worker has no reusable parent, MuxClient tries
+to open one within the [node memory budget](#node-memory-budget). On success
+it initializes the parent through the next node, attaches the child and
+reports establishment downstream.
 
 The first child payload submits `Open` followed by Data. A child that finishes before sending data submits `Open` and `Close`. Transport establishment does not wait for that first payload.
 
-In fixed connection count mode, closed or softly retired slots are refilled on new-child selection. The selectable pool remains capped by `per-worker-connections-count`; softly retired parents have the separate bound described above.
+In fixed mode, MuxClient tries to refill empty slots when choosing a parent
+for a new child. The selectable pool remains capped by
+`per-worker-connections-count`. Softly retired parents have the separate
+bound described above.
 
 ### Exhaustion rules
 
@@ -899,7 +945,7 @@ than forwarding a truncated encoding.
 
 Each child line gets a 32-bit connection id (`cid`). That id is used inside MUX frames so the remote `MuxServer` can map traffic back to the correct child stream.
 
-In timer and counter modes, `MuxClient` keeps one current reusable parent line per worker. The code calls this the unsatisfied line. As long as that parent is still allowed to accept more children, new child lines will join it. If another child arrives while the parent is at `max-children`, the parent is selection-retired, remains alive for current children, and closes after the last child leaves and pending output is handed off; the arriving child uses a new parent.
+In timer and counter modes, `MuxClient` keeps one current reusable parent line per worker. The code calls this the unsatisfied line. As long as that parent is still allowed to accept more children, new child lines will join it. If another child arrives while the parent is at `max-children`, the arriving child needs a new parent. The old parent leaves selection and closes after its last child leaves and pending output is handed off.
 
 In fixed connection count mode, `MuxClient` keeps `per-worker-connections-count` selectable parent slots per worker. It first prefers non-suspect parents below `max-children`, then uses rendezvous hashing within that health group. Each new child receives a worker-local selection key; each parent has a stable identity for its lifetime. Child count is a hard eligibility cap, not a ranking score. Existing children retain their original parent. If all eligible parents are suspect, selection still uses rendezvous among them. If every selectable parent is full or finishing, the new borrowed child receives Finish; no unbounded wait queue is created.
 

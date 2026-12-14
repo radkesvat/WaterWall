@@ -57,6 +57,7 @@ typedef struct muxserver_parent_state_s
 {
     mux_credit_parent_t         *credit;
     buffer_budget_t              child_queue_budget;
+    uint64_t                     memory_charge;
     mux_hold_list_t              local_holds;
     mux_parent_output_t          output;
     mux_pressure_t               pressure;
@@ -89,6 +90,7 @@ static inline bool muxserverAdmissionClosedOnWorker(const muxserver_worker_state
 
 typedef struct muxserver_tstate_s
 {
+    mux_memory_budget_t memory_budget;
     uint32_t child_buffer_limit;
     uint32_t child_buffer_resume_threshold;
     uint32_t parent_buffer_limit;

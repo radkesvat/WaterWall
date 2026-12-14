@@ -85,7 +85,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
     }
 
     if (! muxReadFlowControl(node, "MuxServer", &ts->flow_control, &ts->selector_source, &ts->adaptive_window) ||
-        ! muxReadLimits(settings, "MuxServer", ts->flow_control, &limits))
+        ! muxReadLimits(settings, "MuxServer", ts->flow_control, &limits, &ts->memory_budget))
     {
         tunnelDestroy(t);
         return NULL;
@@ -208,7 +208,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
 
     LOGI("MuxServer: flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s "
          "max-children=%u child-buffer-limit=%u child-buffer-resume-threshold=%u parent-buffer-limit=%u "
-         "parent-write-buffer-limit=%u keepalive=%s log-main-line-stats=%s",
+         "parent-write-buffer-limit=%u keepalive=%s log-main-line-stats=%s memory-budget=%llu",
          muxFlowControlName(ts->flow_control),
          (unsigned) ts->flow_control,
          muxSelectorSourceName(ts->selector_source),
@@ -220,6 +220,7 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
          ts->parent_buffer_limit,
          ts->parent_write_limit,
          boolToYesNo(ts->keepalive),
-         boolToYesNo(ts->log_main_line_stats));
+         boolToYesNo(ts->log_main_line_stats),
+         (unsigned long long) ts->memory_budget.limit);
     return t;
 }

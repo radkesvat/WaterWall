@@ -1065,6 +1065,7 @@ static void caseProfileConfiguration(bool credit)
         twfRequire(mux != NULL, "profile-derived Mux limits were rejected");
         const pq_tstate_t *ts          = tunnelGetState(mux);
         const uint32_t     write_limit = profiles[i].write_mib * kMiB;
+        twfRequire(! ts->memory_budget.limit, "RAM profile enabled a node budget without a setting");
         twfRequire(ts->flow_control == (credit ? kMuxCredit : kMuxReactive), "unexpected flow control");
         twfRequireEqualU32(ts->child_buffer_limit, profiles[i].child_mib * kMiB, "child receive limit drifted");
         twfRequireEqualU32(ts->parent_buffer_limit, profiles[i].parent_mib * kMiB, "parent receive limit drifted");
@@ -1129,6 +1130,15 @@ static void caseProfileConfiguration(bool credit)
     twfRequireEqualU32(ts->parent_write_limit, 6 * kMiB, "write limit override lost");
     twfRequireEqualU32(ts->parent_write_pause_threshold, kMiB, "write override changed default S1 pause");
     twfRequireEqualU32(ts->parent_write_resume_threshold, 256 * kKiB, "write override changed default S1 resume");
+    pqDestroy(mux, wwLifecycleProcessShutdown());
+    cJSON *budget = cJSON_AddNumberToObject(settings, "memory-budget", 22 * kMiB - 1);
+    twfRequire(pqCreate(&node) == NULL, "node budget ignored an effective parent limit");
+    cJSON_SetInt64Value(budget, 22 * kMiB);
+    mux = pqCreate(&node);
+    twfRequire(mux != NULL, "node budget rejected an exact fit");
+    ts = tunnelGetState(mux);
+    twfRequire(ts->memory_budget.limit == 22 * kMiB && ts->memory_budget.parent_charge == 22 * kMiB,
+               "node budget disagrees with overridden parent limits");
     pqDestroy(mux, wwLifecycleProcessShutdown());
     cJSON_Delete(settings);
     twfWorkerEnvTeardown(&env);
@@ -1454,17 +1464,39 @@ static void pqPauseSiblingAfterClose(tunnel_t *t, line_t *l)
     pqSourcePause(t, l);
 }
 
-static void caseQueueLimitCloseCannotReenterChild(void)
+/* The framing fixtures build an empty parent directly, bypassing selection
+ * and server Init. Give that parent the same reservation as a real admission. */
+static void pqBudgetFixtureParent(pq_fixture_t *f, unsigned parents)
 {
-    twfSetCase("incoming queue-limit Close cannot notify or close its destroyed child twice");
+    pq_tstate_t         *ts     = tunnelGetState(f->mux);
+    pq_state_t          *parent = lineGetState(f->parent_l, f->mux);
+    mux_memory_budget_t *budget = &ts->memory_budget;
+    const uint64_t       charge = (uint64_t) ts->parent_buffer_limit + ts->parent_write_limit;
+    muxMemoryBudgetInit(budget, parents * charge, ts->parent_buffer_limit, ts->parent_write_limit);
+    twfRequire(muxMemoryReserveParent(budget, NULL), "failed to reserve fixture parent");
+    parent->parent_state->memory_charge =
+        muxMemoryInitParent(budget, &parent->parent_state->child_queue_budget, ts->parent_buffer_limit, false);
+}
+
+static void caseQueueLimitCloseCannotReenterChild(bool node_budget)
+{
+    twfSetCase(node_budget ? "node reservation bounds attached queues before parsing ends"
+                           : "incoming queue-limit Close cannot notify or close its destroyed child twice");
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
     ts->parent_write_pause_threshold = 1;
     ts->parent_write_resume_threshold = 0;
-    ts->child_buffer_limit           = 1;
     pq_state_t *parent               = lineGetState(f.parent_l, f.mux);
     pq_state_t *child                = lineGetState(f.child_l, f.mux);
+    if (node_budget)
+    {
+        ts->parent_buffer_limit = 1;
+        pqBudgetFixtureParent(&f, 1);
+        ++parent->parent_state->receive_depth;
+    }
+    else
+        ts->child_buffer_limit = 1;
 #ifdef MUX_OUTPUT_CLIENT
     child->open_frame_submitted = true;
 #endif
@@ -1477,6 +1509,8 @@ static void caseQueueLimitCloseCannotReenterChild(void)
     lineRef(f.child_l);
     discard pqQueue(f.mux, f.parent_l, ts, parent, child, makePatternPayload(&f, 1));
     twfRequireLineStateZeroed(f.child_l, f.mux, "queue-limit victim state survived Close");
+    if (node_budget)
+        --parent->parent_state->receive_depth;
     twfRequire(pqPauses == 0, "queue-limit Close notified a child before returning");
     pqDispatchDeferredWork(&f);
     twfRequire(pqPauses == 1, "queue-limit Close lost or repeated the surviving child's Pause");
@@ -2502,6 +2536,8 @@ static void caseOverlappingParentLossQuota(bool count_limit)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts = tunnelGetState(f.mux);
+    pqBudgetFixtureParent(&f, 2);
+    twfRequire(muxMemoryReserveParent(&ts->memory_budget, NULL), "second parent failed to reserve capacity");
 #ifdef MUX_OUTPUT_CLIENT
     line_t *second_parent                                                 = createClientParent(&f);
     ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
@@ -2566,13 +2602,18 @@ static void caseOverlappingParentLossQuota(bool count_limit)
     }
     twfRequire(retained == 2 && f.trace.capture_len == 0,
                "the second parent displaced older data or retained both candidates");
+    twfRequire(atomicLoadU64Relaxed(&ts->memory_budget.used) == 5 * cost,
+               "node charge must include paused and deferred queues and exclude rejected data");
     pqDispatchDeferredWork(&f);
+    twfRequire(atomicLoadU64Relaxed(&ts->memory_budget.used) == 3 * cost,
+               "node failed to release precisely the writable child's backlog");
     twfRequire(pqQuotaWriterCalls == 2 && ! lineIsAlive(pqQuotaWriter) && lineIsAlive(children[0]) &&
                    (lineIsAlive(children[2]) != lineIsAlive(children[3])),
                "writable terminal delivery consumed a blocked child's quota or displaced the older child");
     const unsigned kept = lineIsAlive(children[2]) ? 2 : 3;
     pqChildResume(f.mux, children[0]);
     pqChildResume(f.mux, children[kept]);
+    twfRequire(! atomicLoadU64Relaxed(&ts->memory_budget.used), "node retained charge after detached drain");
     const uint8_t expected[] = {'B', 'B', 'A', (uint8_t) ('A' + kept), (uint8_t) ('A' + kept)};
     twfRequire(f.trace.capture_len == sizeof(expected) && memcmp(f.capture, expected, sizeof(expected)) == 0,
                "overlapping parent loss dropped admitted sibling DATA or forwarded rejected bytes");
@@ -3185,7 +3226,8 @@ static void runParentOutputCases(void)
         }
 #endif
     caseChildCloseKeepsParentParsing();
-    caseQueueLimitCloseCannotReenterChild();
+    caseQueueLimitCloseCannotReenterChild(false);
+    caseQueueLimitCloseCannotReenterChild(true);
     caseParentQueuedChildClose(false);
     caseParentQueuedChildClose(true);
     caseChildCloseRefusalDefersSibling(false);

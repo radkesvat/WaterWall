@@ -49,5 +49,6 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     {
         memoryFree(ts->fixed_parent_lines);
     }
+    muxMemoryCheckEmpty(&ts->memory_budget);
     tunnelDestroy(t);
 }

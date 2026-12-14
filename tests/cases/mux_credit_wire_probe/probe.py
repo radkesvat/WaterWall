@@ -160,6 +160,10 @@ def close_child(sock, cid):
 
 def server_admission():
     with server_connection() as a, server_connection() as b:
+        # Two idle M1 parents reserve the entire node budget before any Open.
+        with connect_with_retry() as third:
+            third.settimeout(2)
+            expect_eof(third)
         first = b"first-before-cap"
         server_echo(a, 2, first)
         server_echo(a, 1, b"opened-out-of-order")

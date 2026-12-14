@@ -124,6 +124,41 @@ budgets, `max-children` and buffer padding. The two endpoints can use
 different profiles. A smaller receive budget limits the peer's sender
 even when that sender enables `adaptive-window`.
 
+### Node memory budget
+
+Set `settings.memory-budget` to limit the buffer capacity reserved across
+**all workers of this node**. Omit it to leave the limit disabled on any RAM
+profile. The setting works independently on either end of Reactive Mux or
+Credit Mux. It leaves the wire format and credit offer unchanged.
+
+Supply the key once as a positive JSON integer in bytes, up to
+`9223372036854775807`. Each parent reserves the sum of `parent-buffer-limit`
+and `parent-write-buffer-limit` after profile defaults and overrides.
+Startup fails if the receive limit is zero or the budget cannot cover one
+parent.
+
+With the `minimal` defaults, each parent reserves 8 MiB for incoming data
+and 4 MiB for outgoing data.
+Adding `"memory-budget": 16777216` allows one parent across the node and
+leaves 4 MiB for queues retained from earlier parents. Two simultaneous
+parents need at least 24 MiB.
+
+If the remaining budget cannot cover another parent, MuxServer immediately
+closes the incoming carrier. Existing parents keep their reservations through
+cleanup. The separate child admission checks, including `memory-reserve` and
+`max-live-children`, still apply to each new Open.
+
+With this budget enabled, Reactive Mux closes a child if adding a buffer to
+its queue would bring the total charge of all attached child queues on that
+parent to `parent-buffer-limit` or higher. The combined check for those
+queues and incoming data still runs after parsing.
+
+After parent loss, paused queues and queues awaiting deferred delivery keep
+their actual capacity charge until delivery or discard. This applies even
+when both per-worker detached limits are disabled. Buffers are allocated on
+demand. Budget separately for temporary processing, metadata, pools, other
+nodes and the rest of the process when estimating peak memory.
+
 ### Credit Mux limits
 
 Credit Mux exchanges a 24-byte preface before ordinary frames. Your receive
@@ -324,12 +359,17 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
   The resume threshold uses logical payload bytes. Queue-capacity charge is used by the hard retention budgets.
 
+- [`memory-budget`](#node-memory-budget) (integer, bytes, disabled by default)
+  Total buffer capacity reserved across this node's parents and workers,
+  including queues retained after parent loss.
+
 - `parent-buffer-limit` `(integer, bytes, optional)`
   Per-parent queue-capacity budget for incoming assembly plus all attached child queues.
   The default follows `misc.ram-profile`. In Reactive Mux, reaching the limit
   triggers compaction, then shedding of the largest queues, oldest first on
-  ties. Unrelieved pressure closes that parent. Only Reactive Mux permits `0`
-  to disable this budget. Each child remains subject to `child-buffer-limit`.
+  ties. Unrelieved pressure closes that parent. Only Reactive Mux with
+  `memory-budget` omitted permits `0` to disable this budget.
+  Each child remains subject to `child-buffer-limit`.
   The aggregate limit can be lower than the per-child limit.
 
   Each parent has an independent retained-state limit, with transient delivered input excluded from an instantaneous ceiling.
@@ -407,8 +447,11 @@ from `parent-buffer-limit`, which bounds incoming assembly plus attached child q
 
 Check each node's INFO startup record in the network log. It reports the
 effective child count limit, receive budgets, child resume threshold, write
-limit, keepalive and statistics switch. With `log-main-line-stats` enabled,
-the periodic parent statistics repeat the protocol fields below.
+limit, keepalive and statistics switch. The startup field `memory-budget=0`
+means that the [node budget](#node-memory-budget) was omitted. A rate-limited
+warning for failed reservations reports the budget, the amount already
+reserved and the cost per parent in bytes. With `log-main-line-stats`
+enabled, the periodic parent statistics repeat the protocol fields below.
 
 | Field | What to check |
 | --- | --- |
@@ -543,7 +586,7 @@ run on every Push or rewrite child/output queues. Remaining pressure sheds the
 largest queued child, preferring the oldest on ties, and rechecks after every
 callback. Several victims may be needed. No victim or no progress closes only
 that parent through normal parent-loss cleanup. A zero parent limit disables
-this combined finite bound; it introduces no other aggregate cap.
+this combined bound and requires omitting [`memory-budget`](#node-memory-budget).
 
 A child queue must stay strictly below `child-buffer-limit`. A separate
 outgoing parent queue can reach `parent-write-buffer-limit` exactly.

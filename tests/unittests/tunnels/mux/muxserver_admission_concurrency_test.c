@@ -1,7 +1,7 @@
 /*
  * Covers: muxserver admission concurrency; the explicit inputs, callbacks and expected results below
  * define this suite.
- * Cases: runAggregateCase
+ * Cases: runAggregateCase, runParentBudgetCase
  * CTest: waterwall.muxserver_admission_concurrency_unit
  */
 #include "MuxServer/structure.h"
@@ -32,6 +32,8 @@ typedef struct admission_race_task_s
 typedef enum admission_race_command_e
 {
     kAdmissionRaceCommandNone,
+    kAdmissionRaceCommandConnect,
+    kAdmissionRaceCommandDisconnect,
     kAdmissionRaceCommandOpen,
     kAdmissionRaceCommandDestroyOne,
     kAdmissionRaceCommandCleanupAndExit,
@@ -57,12 +59,15 @@ struct admission_race_fixture_s
     worker_t                   workers[kRaceWorkers];
     generic_pool_t            *parent_pools[kRaceWorkers];
     tunnel_chain_t            *chain;
+    node_t                     node;
     tunnel_t                  *prev;
     tunnel_t                  *mux;
     tunnel_t                  *next;
     line_t                    *parents[kRaceWorkers];
     mux_cid_t                  current_cid[kRaceWorkers];
     mux_cid_t                  expected_child_close_cid[kRaceWorkers];
+    atomic_uint                established[kRaceWorkers];
+    atomic_uint                refused[kRaceWorkers];
     atomic_uint                admitted[kRaceWorkers];
     atomic_uint                rejected[kRaceWorkers];
     atomic_uint                finished[kRaceWorkers];
@@ -122,6 +127,25 @@ static void racePrevEst(tunnel_t *prev, line_t *parent_l)
     admission_race_fixture_t *fixture = g_race_fixture;
     require(fixture != NULL && prev == fixture->prev && lineIsOnCurrentWorker(parent_l),
             "race parent Est reached the wrong previous tunnel or worker");
+    atomicIncRelaxed(&fixture->established[lineGetWID(parent_l)]);
+}
+
+static void racePrevFinish(tunnel_t *prev, line_t *parent_l)
+{
+    admission_race_fixture_t *fixture = g_race_fixture;
+    const wid_t               wid     = lineGetWID(parent_l);
+    require(fixture != NULL && prev == fixture->prev && lineIsOnCurrentWorker(parent_l) &&
+                fixture->parents[wid] == parent_l,
+            "race parent Finish reached the wrong owner");
+    static const uint8_t empty[sizeof(muxserver_lstate_t)] = {0};
+    TEST_EQUAL_BYTES(TEST_FAILURE_EXIT,
+                     lineGetState(parent_l, fixture->mux),
+                     empty,
+                     sizeof(empty),
+                     "refused parent retained MuxServer state at Finish");
+    atomicIncRelaxed(&fixture->refused[wid]);
+    fixture->parents[wid] = NULL;
+    lineDestroy(parent_l);
 }
 
 static void racePrevPayload(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
@@ -189,9 +213,6 @@ static WTHREAD_ROUTINE(admissionRaceMain)
     admission_race_fixture_t *fixture = task->fixture;
     const wid_t               wid     = task->wid;
     testWorkerBindWID(wid);
-    fixture->parents[wid] = lineCreate(fixture->parent_pools, wid);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->parents[wid]), IP_PROTO_TCP);
-    muxserverTunnelUpStreamInit(fixture->mux, fixture->parents[wid]);
     atomicIncExplicit(&fixture->ready, memory_order_release);
 
     uint32_t observed_generation = 0;
@@ -207,7 +228,16 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         const admission_race_command_t command =
             (admission_race_command_t) atomicLoadExplicit(&fixture->command, memory_order_relaxed);
 
-        if (command == kAdmissionRaceCommandOpen)
+        if (command == kAdmissionRaceCommandConnect && atomicLoadRelaxed(&fixture->established[wid]) == 0)
+        {
+            // After the first race only the refused worker retries.
+            line_t *parent        = lineCreate(fixture->parent_pools, wid);
+            fixture->parents[wid] = parent;
+            addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent), IP_PROTO_TCP);
+            const bool alive = lineCallWithRef(parent, tunnelNextUpStreamInit, fixture->prev);
+            require(alive == (fixture->parents[wid] != NULL), "refusal did not destroy the parent during Init");
+        }
+        else if (command == kAdmissionRaceCommandOpen)
         {
             const uint32_t opens_per_worker =
                 (uint32_t) atomicLoadExplicit(&fixture->opens_per_worker, memory_order_relaxed);
@@ -228,12 +258,18 @@ static WTHREAD_ROUTINE(admissionRaceMain)
             require(fixture->expected_child_close_cid[wid] == 0,
                     "explicit child destruction did not emit its matching Close");
         }
-        else if (command == kAdmissionRaceCommandCleanupAndExit)
+        else if ((command == kAdmissionRaceCommandDisconnect || command == kAdmissionRaceCommandCleanupAndExit) &&
+                 fixture->parents[wid] != NULL)
         {
-            muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
-            muxserverHandleParentLoss(fixture->mux, fixture->parents[wid], false);
+            tunnelNextUpStreamFinish(fixture->prev, fixture->parents[wid]);
+            require(fixture->parents[wid] != NULL, "MuxServer reflected a parent Finish");
             lineDestroy(fixture->parents[wid]);
             fixture->parents[wid] = NULL;
+        }
+
+        if (command == kAdmissionRaceCommandCleanupAndExit)
+        {
+            muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
             muxserverTunnelOnWorkerStop(fixture->mux, wid, wwLifecycleProcessShutdown());
             require(ts->worker_states[wid].detached_registry.count == 0,
                     "aggregate race retained a detached child during teardown");
@@ -252,7 +288,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
     return 0;
 }
 
-static void raceFixtureSetup(admission_race_fixture_t *fixture)
+static void raceFixtureSetup(admission_race_fixture_t *fixture, const char *settings)
 {
     memoryZero(fixture, sizeof(*fixture));
     fixture->wios_master   = masterpoolCreateWithCapacity(32);
@@ -307,47 +343,27 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture)
     }
     testWorkerUnbindWID();
 
+    fixture->node.node_settings_json = cJSON_Parse(settings);
+    require(fixture->node.node_settings_json != NULL, "invalid MuxServer race settings");
     fixture->prev = tunnelCreate(NULL, 0, 0);
-    fixture->mux  = tunnelCreate(NULL,
-                                sizeof(muxserver_tstate_t) + (kRaceWorkers * sizeof(muxserver_worker_state_t)),
-                                sizeof(muxserver_lstate_t));
+    fixture->mux  = muxserverTunnelCreate(&fixture->node);
     fixture->next = tunnelCreate(NULL, 0, 0);
     require(fixture->prev != NULL && fixture->mux != NULL && fixture->next != NULL,
             "failed to create aggregate race tunnels");
     tunnelBind(fixture->prev, fixture->mux);
     tunnelBind(fixture->mux, fixture->next);
     fixture->prev->fnEstD     = racePrevEst;
+    fixture->prev->fnFinD     = racePrevFinish;
     fixture->prev->fnPayloadD = racePrevPayload;
     fixture->next->fnInitU    = raceNextInit;
     fixture->next->fnFinU     = raceNextFinish;
-
-    muxserver_tstate_t *ts            = tunnelGetState(fixture->mux);
-    ts->child_buffer_limit            = kMuxDefaultChildBufferLimit;
-    ts->child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
-    ts->parent_buffer_limit           = kMuxDefaultParentBufferLimit;
-    ts->parent_write_pause_threshold  = kMuxDefaultParentWritePauseThreshold;
-    ts->parent_write_resume_threshold = kMuxDefaultParentWriteResumeThreshold;
-    ts->parent_write_limit            = kMuxDefaultParentWriteLimit;
-    ts->detached_buffer_limit         = kMuxMinimumDetachedBufferLimit;
-    ts->detached_child_limit          = kMuxMinimumDetachedChildLimit;
-    ts->max_children                  = 32;
-    ts->initial_child_idle_timeout_ms = 60000;
-    ts->active_child_idle_timeout_ms  = 60000;
-    ts->memory_high_watermark_percent = 85;
-    ts->memory_low_watermark_percent  = 75;
-    ts->workers_count                 = kRaceWorkers;
-    for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
-    {
-        bufferbudgetInit(&ts->worker_states[wid].detached_registry.queue_budget,
-                         (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-        bufferbudgetInit(&ts->worker_states[wid].pending_close_budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
-    }
 
     fixture->chain                      = tunnelchainCreate(kRaceWorkers);
     fixture->chain->sum_line_state_size = fixture->mux->lstate_size;
     tunnelchainFinalize(fixture->chain);
     fixture->mux->chain = fixture->chain;
-    g_race_fixture      = fixture;
+    fixture->mux->onPrepare(fixture->mux);
+    g_race_fixture = fixture;
 
     for (wid_t wid = 0; wid < kRaceWorkers; ++wid)
     {
@@ -445,7 +461,8 @@ static void raceFixtureTeardown(admission_race_fixture_t *fixture)
     masterpoolMakeEmpty(fixture->wios_master);
     masterpoolDestroy(fixture->wios_master);
     tunnelDestroy(fixture->prev);
-    tunnelDestroy(fixture->mux);
+    muxserverTunnelDestroy(fixture->mux, wwLifecycleProcessShutdown());
+    cJSON_Delete(fixture->node.node_settings_json);
     tunnelDestroy(fixture->next);
     GSTATE.flag_initialized      = false;
     GSTATE.workers               = NULL;
@@ -461,7 +478,10 @@ static void runAggregateCase(system_memory_provider_result_t memory_result, uint
 {
     puts(case_name);
     admission_race_fixture_t fixture;
-    raceFixtureSetup(&fixture);
+    raceFixtureSetup(&fixture, "{\"memory-reserve\":0,\"max-children\":32}");
+    runCommand(&fixture, kAdmissionRaceCommandConnect);
+    require(raceTotal(fixture.established) == kRaceWorkers && raceTotal(fixture.refused) == 0,
+            "absent memory budget restricted parent admission");
     muxserver_tstate_t *ts                = tunnelGetState(fixture.mux);
     ts->max_live_children                 = hard_ceiling;
     ts->memory_fallback_max_live_children = fallback_ceiling;
@@ -510,9 +530,29 @@ static void runAggregateCase(system_memory_provider_result_t memory_result, uint
     raceFixtureTeardown(&fixture);
 }
 
+static void runParentBudgetCase(const char *settings)
+{
+    puts(settings);
+    admission_race_fixture_t fixture;
+    raceFixtureSetup(&fixture, settings);
+    runCommand(&fixture, kAdmissionRaceCommandConnect);
+    require(raceTotal(fixture.established) == 1 && raceTotal(fixture.refused) == kRaceWorkers - 1,
+            "workers did not share the single parent reservation");
+    runCommand(&fixture, kAdmissionRaceCommandDisconnect);
+    runCommand(&fixture, kAdmissionRaceCommandConnect);
+    require(raceTotal(fixture.established) == kRaceWorkers && raceTotal(fixture.refused) == kRaceWorkers - 1,
+            "refused worker could not reuse another worker's released reservation");
+    raceFixtureTeardown(&fixture);
+}
+
 int main(void)
 {
     testCaseSet("muxserver_admission_concurrency_test");
+    const uint32_t previous_profile = GSTATE.ram_profile;
+    GSTATE.ram_profile              = kRamProfileS1Memory;
+    // Exactly one S1 parent (8 MiB input + 4 MiB output), then one byte short of two.
+    runParentBudgetCase("{\"memory-budget\":12582912}");
+    runParentBudgetCase("{\"flow-control\":\"credit\",\"memory-budget\":25165823}");
     runAggregateCase(
         kSystemMemoryProviderOk, 5, 2, 5, "MuxServer production parser races registered workers at the hard ceiling");
     runAggregateCase(kSystemMemoryProviderUnsupported,
@@ -530,6 +570,7 @@ int main(void)
                      3,
                      3,
                      "MuxServer unlimited hard ceiling retains the fallback ceiling across registered workers");
+    GSTATE.ram_profile = previous_profile;
     puts("muxserver_admission_concurrency_test: all cases passed");
     return 0;
 }

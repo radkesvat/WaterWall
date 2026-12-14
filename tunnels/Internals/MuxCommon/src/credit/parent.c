@@ -203,6 +203,8 @@ void muxCreditDrainSessions(mux_credit_worker_t *worker)
 static void freeParent(mux_credit_parent_t *p)
 {
     discardSessions(p);
+    if (p->config.memory_budget)
+        muxMemoryRelease(p->config.memory_budget, p->config.write_limit);
     memoryFree(p);
 }
 
@@ -1068,14 +1070,22 @@ static bool step(mux_credit_parent_t *p)
     return false;
 }
 
+static bool inputRoom(const mux_credit_parent_t *p, size_t *room)
+{
+    const size_t charged = p->inbound ? bufferbudgetGetUsage(p->inbound).charge : 0;
+    if (charged >= p->config.parent_limit)
+        return false;
+    *room = p->config.parent_limit - charged - 1;
+    return true;
+}
+
 static bool settleInput(mux_credit_parent_t *p)
 {
     // At most one incomplete body can survive an exhausted input loop.
     // A yielded turn can also own complete frames awaiting dispatch.
-    const size_t charged = p->inbound ? bufferbudgetGetUsage(p->inbound).charge : 0;
-    if (charged >= p->config.parent_limit)
+    size_t room;
+    if (! inputRoom(p, &room))
         return false;
-    size_t room = p->config.parent_limit - charged - 1;
     if (! p->input_ready)
     {
         if (splicestreamLength(p->config.stream) > kMuxMaxBufferedFrameLength)
@@ -1085,11 +1095,16 @@ static bool settleInput(mux_credit_parent_t *p)
     return splicestreamSettleCharge(p->config.stream, room);
 }
 
+static bool pumpMustDefer(const mux_credit_parent_t *p)
+{
+    return *p->config.close_depth || p->config.output->pumping;
+}
+
 void muxCreditPump(mux_credit_parent_t *p)
 {
     if (! p->started || p->running || p->config.worker->quiesced)
         return;
-    if (*p->config.close_depth || p->config.output->pumping)
+    if (pumpMustDefer(p))
     {
         muxCreditDefer(p);
         return;
@@ -1137,8 +1152,12 @@ void muxCreditStart(mux_credit_parent_t *p)
 
 void muxCreditReceive(mux_credit_parent_t *p, sbuf_t *buf)
 {
-    if (p->input_failed ||
-        ! splicestreamCanAdmit(p->config.stream, buf, p->config.parent_limit, p->config.parent_limit))
+    // A deferred pump cannot settle the stream against attached queues
+    // before returning to the loop. Admit only what can remain queued.
+    size_t     room     = p->config.parent_limit;
+    const bool deferred = p->config.memory_budget && ! p->running && pumpMustDefer(p);
+    if (p->input_failed || (deferred && ! inputRoom(p, &room)) ||
+        ! splicestreamCanAdmit(p->config.stream, buf, p->config.parent_limit, room))
     {
         bufferpoolReuseBuffer(p->pool, buf);
         p->input_failed = true;

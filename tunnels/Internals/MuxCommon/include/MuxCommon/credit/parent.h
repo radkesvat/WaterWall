@@ -2,6 +2,7 @@
 
 #include "MuxCommon/credit/wire.h"
 #include "MuxCommon/mux_child_flow.h"
+#include "MuxCommon/mux_memory.h"
 #include "MuxCommon/mux_pressure.h"
 
 typedef struct mux_credit_parent_s mux_credit_parent_t;
@@ -20,6 +21,7 @@ typedef struct mux_credit_worker_s
 typedef struct mux_credit_config_s
 {
     mux_credit_worker_t *worker;
+    mux_memory_budget_t *memory_budget; // Optional. Owns write_limit until the last pump unwinds.
     mux_parent_output_t *output;
     splice_stream_t     *stream;
     mux_pressure_t      *pressure;

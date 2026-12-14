@@ -43,5 +43,6 @@ void muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
              (unsigned int) atomicLoadRelaxed(&ts->live_children_count));
         abortProgramNow(1);
     }
+    muxMemoryCheckEmpty(&ts->memory_budget);
     tunnelDestroy(t);
 }

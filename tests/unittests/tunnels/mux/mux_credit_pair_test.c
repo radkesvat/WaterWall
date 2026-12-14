@@ -191,7 +191,7 @@ static void wireDown(tunnel_t *wire, line_t *line, sbuf_t *buf)
     tunnelPrevDownStreamPayload(wire, line, buf);
 }
 
-static void setupPair(pair_t *f, bool adaptive_server)
+static void setupPair(pair_t *f, bool adaptive_server, bool one_parent_budget)
 {
     memoryZero(f, sizeof(*f));
     pair = f;
@@ -214,6 +214,15 @@ static void setupPair(pair_t *f, bool adaptive_server)
         cJSON_AddNumberToObject(settings, "max-children", kSlots);
         cJSON_AddNumberToObject(settings, "child-buffer-limit", kChildLimit);
         cJSON_AddNumberToObject(settings, "parent-buffer-limit", adaptive_server ? 16U << 20 : kParentLimit);
+        if (one_parent_budget)
+        {
+            // Both nodes in this process must independently admit one parent.
+            cJSON_AddNumberToObject(settings, "parent-write-buffer-limit", 4U << 20);
+            cJSON_AddNumberToObject(settings, "parent-write-buffer-pause-threshold", 1U << 20);
+            cJSON_AddNumberToObject(settings, "parent-write-buffer-resume-threshold", 0);
+            cJSON_AddNumberToObject(settings, "memory-budget", kParentLimit + (4U << 20));
+            cJSON_AddNumberToObject(settings, "detached-buffer-limit", 0);
+        }
         if (adaptive_server && i == 3)
             cJSON_AddBoolToObject(settings, "adaptive-window", true);
         cJSON_AddBoolToObject(settings, "keepalive", false);
@@ -259,7 +268,7 @@ static void setupPair(pair_t *f, bool adaptive_server)
 
 static void setup(pair_t *f)
 {
-    setupPair(f, false);
+    setupPair(f, false, false);
 }
 
 static void openApplication(stream_t *s)
@@ -430,7 +439,7 @@ static void scarceOpeningCredit(void)
 static void independentSenderWindows(void)
 {
     pair_t f;
-    setupPair(&f, true);
+    setupPair(&f, true, false);
     stream_t *s = &f.streams[0];
     openApplication(s);
     // Withhold the server's Release. An adaptive sender must still accept
@@ -459,10 +468,10 @@ static void independentSenderWindows(void)
     teardown();
 }
 
-static void parentLossAndReplacement(void)
+static void replaceParent(bool budgeted)
 {
     pair_t f;
-    setup(&f);
+    setupPair(&f, false, budgeted);
     stream_t *old = &f.streams[0], *fresh = &f.streams[1];
     old->on_est = 29;
     openApplication(old);
@@ -478,16 +487,68 @@ static void parentLossAndReplacement(void)
     twfRequireOwnedLineReclaimed(f.parent, "lost parent");
     f.parent = NULL;
 
+    if (budgeted)
+    {
+        stream_t *early = &f.streams[2];
+        openApplication(early);
+        twfRequire(f.parents == 1 && ! lineIsAlive(early->app) && lineIsAlive(old->app),
+                   "detached input lost its reservation or was evicted to open a parent");
+        tunnelNextUpStreamResume(f.source, old->app);
+        settle();
+        checkStream(old);
+    }
+
     fresh->on_est  = 17;
     fresh->on_init = 31;
     openApplication(fresh);
     settle();
     twfRequire(f.parents == 2 && fresh->service, "replacement parent failed to create a fresh session");
     checkStream(fresh);
-    tunnelNextUpStreamResume(f.source, old->app);
-    settle();
-    checkStream(old);
+    if (! budgeted)
+    {
+        tunnelNextUpStreamResume(f.source, old->app);
+        settle();
+        checkStream(old);
+    }
     twfRequire(! lineIsAlive(old->app) && lineIsAlive(fresh->app), "detached close affected the replacement CID");
+    teardown();
+}
+
+static void parentLossAndReplacement(void)
+{
+    replaceParent(false);
+    replaceParent(true);
+}
+
+static void loseCarrierDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
+{
+    lineReuseBuffer(parent, buf);
+    tunnelNextUpStreamFinish(wire, parent);
+    tunnelPrevDownStreamFinish(wire, parent);
+    twfRequire(! lineIsAlive(parent), "carrier survived both Finish calls");
+    // The active pump still owns the unsent suffix despite logical death.
+    stream_t *early = &pair->streams[1];
+    openApplication(early);
+    twfRequire(! lineIsAlive(early->app) && pair->parents == 1, "reused staging capacity inside a carrier write");
+}
+
+static void reentrantBudgetRelease(void)
+{
+    pair_t f;
+    setupPair(&f, false, true);
+    openApplication(&f.streams[0]);
+    settle();
+    f.wire->fnPayloadU = loseCarrierDuringWrite;
+    sendBytes(&f.streams[0], true, kMuxMaxDataFrameLength + 1U);
+    twfRequire(! lineIsAlive(f.parent) && ! lineIsAlive(f.streams[0].app), "inline parent loss left lines alive");
+    twfRequireOwnedLineReclaimed(f.parent, "carrier lost inside a write");
+    f.parent            = NULL;
+    f.wire->fnPayloadU  = wireUp;
+    f.streams[2].on_est = 19;
+    openApplication(&f.streams[2]);
+    settle();
+    twfRequire(f.parents == 2 && f.streams[2].service, "pump cleanup failed to return the write reservation");
+    checkStream(&f.streams[2]);
     teardown();
 }
 
@@ -551,6 +612,7 @@ int main(void)
     TEST_RUN_CASE(scarceOpeningCredit);
     TEST_RUN_CASE(independentSenderWindows);
     TEST_RUN_CASE(parentLossAndReplacement);
+    TEST_RUN_CASE(reentrantBudgetRelease);
 #if WW_HAVE_SPLICE
     TEST_RUN_CASE(spliceAndStagedSuffix);
 #endif

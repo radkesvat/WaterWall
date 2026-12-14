@@ -390,21 +390,33 @@ void muxclientUnregisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls)
     state->owned      = false;
 }
 
-static bool muxclientCreateParentLine(tunnel_t *t, wid_t wid, line_t **selection_slot)
+typedef enum
 {
+    kParentCreated,
+    kParentBudgetFull,
+    kParentInitFailed,
+} muxclient_parent_result_t;
+
+static muxclient_parent_result_t muxclientCreateParentLine(tunnel_t *t, wid_t wid, line_t **selection_slot)
+{
+    muxclient_tstate_t *ts = tunnelGetState(t);
+    if (! muxMemoryReserveParent(&ts->memory_budget, tunnelGetNode(t)))
+        return kParentBudgetFull;
+
+    // Line-state destruction settles the reservation, including inline Finish.
     line_t *parent_l = lineCreateForTunnel(t, wid);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parent_l), IP_PROTO_TCP);
     muxclient_lstate_t *parent_ls = lineGetState(parent_l, t);
 
     muxclientLinestateInitialize(t, parent_ls, parent_l, false, 0);
     parent_ls->parent_state->selection_slot = selection_slot;
-    muxclientRegisterParent(tunnelGetState(t), parent_ls);
+    muxclientRegisterParent(ts, parent_ls);
     assert(*selection_slot == NULL);
     *selection_slot = parent_l;
 
     if (! lineCallWithRef(parent_l, tunnelNextUpStreamInit, t))
     {
-        return false;
+        return kParentInitFailed;
     }
 
     if (parent_ls->parent_state->credit != NULL)
@@ -415,10 +427,10 @@ static bool muxclientCreateParentLine(tunnel_t *t, wid_t wid, line_t **selection
         const bool alive = lineIsAlive(parent_l);
         lineUnref(parent_l);
         if (! alive)
-            return false;
+            return kParentInitFailed;
     }
     muxclientScheduleParentStatsLog(t, parent_l);
-    return true;
+    return kParentCreated;
 }
 
 void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t *parent_l,
@@ -518,10 +530,10 @@ static line_t *muxclientGetFixedParentLineForNewChild(tunnel_t *t, muxclient_tst
         // Finish/Init may re-enter selection, close another slot, or quiesce.
         if (muxclientAdmissionClosedOnWorker(worker))
             return NULL;
-        if (*slot == NULL && ! muxclientCreateParentLine(t, wid, slot))
-        {
+        // A budget can fit fewer parents than there are fixed slots.
+        // Keep existing candidates eligible when this slot cannot be filled.
+        if (*slot == NULL && muxclientCreateParentLine(t, wid, slot) == kParentInitFailed)
             return NULL;
-        }
     }
     if (muxclientAdmissionClosedOnWorker(worker))
         return NULL;
@@ -603,7 +615,7 @@ line_t *muxclientGetParentLineForNewChild(tunnel_t *t, line_t *child_l)
 
     if (ts->worker_states[wid].unsatisfied_line == NULL)
     {
-        if (! muxclientCreateParentLine(t, wid, &ts->worker_states[wid].unsatisfied_line))
+        if (muxclientCreateParentLine(t, wid, &ts->worker_states[wid].unsatisfied_line) != kParentCreated)
         {
             return NULL;
         }
@@ -803,7 +815,7 @@ static void muxclientRemoveDetachedChild(muxclient_tstate_t *ts, line_t *child_l
             muxclientLeaveBlockedQuota(worker, bufferqueueGetCharge(&child->pending_child_data));
         muxclientUnregisterDetachedChild(worker, wid);
     }
-    bufferqueueDestroy(&child->pending_child_data);
+    muxDetachedQueueDestroy(&ts->memory_budget, &child->pending_child_data);
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&worker->detached_queue_budget);
     if (UNLIKELY(worker->detached_child_count == 0 && (usage.bytes != 0 || usage.charge != 0)))
     {
@@ -888,13 +900,14 @@ void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool pau
 
 muxclient_child_drain_result_t muxclientDrainDetachedChild(tunnel_t *t, line_t *child_l, muxclient_lstate_t *child_ls)
 {
+    muxclient_tstate_t *ts = tunnelGetState(t);
     assert(lineIsOnCurrentWorker(child_l));
     assert(child_ls->close_state == kMuxClientChildCloseParentGoneDraining);
     assert(child_ls->parent == NULL);
 
     while (! child_ls->paused && bufferqueueGetEntryCount(&child_ls->pending_child_data) > 0)
     {
-        sbuf_t *buf = bufferqueuePopFront(&child_ls->pending_child_data);
+        sbuf_t *buf = muxDetachedQueuePop(&ts->memory_budget, &child_ls->pending_child_data);
 
         if (! lineCallWithRefWithBuf(child_l, tunnelPrevDownStreamPayload, t, buf))
         {
@@ -1105,6 +1118,8 @@ void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent
                        (children == 1 && parent_ls->child_next->deferred_close.line != NULL);
     line_t *immediate_child = NULL;
 
+    discard muxMemoryDetachQueues(
+        &ts->memory_budget, &parent_ls->parent_state->memory_charge, &parent_ls->parent_state->child_queue_budget);
     /* Stage every sibling before the first callback. A child can finish at
      * the adjacent tunnel while waiting; its pending association is cancelable. */
     while (parent_ls->child_next != NULL)

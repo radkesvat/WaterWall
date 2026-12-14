@@ -33,6 +33,7 @@ mux_credit_parent_t *muxclientCreateCredit(tunnel_t *t, muxclient_lstate_t *pare
     const mux_credit_config_t config = {
         .worker           = &ts->worker_states[lineGetWID(parent->l)].credit,
         .output           = &state->output,
+        .memory_budget    = ts->memory_budget.limit ? &ts->memory_budget : NULL,
         .stream           = state->read_stream,
         .pressure         = &state->pressure,
         .close_depth      = &state->child_close_depth,
