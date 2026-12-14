@@ -38,7 +38,10 @@ WATERWALL_TEST_KEEP_RUN_DIR=1 bash tests/run_in_network_namespace.sh \
 ```
 
 The runner uses one worker, one fixed parent, verified 32 KiB SpeedTest
-payloads, production receive limits and the client RAM profile. It enables
+payloads and the `client` RAM profile. Both endpoints in the comparison
+use explicit Mux limits of 10,000 slots, 128 MiB per child and 512 MiB
+each for parent receive and write budgets. This matches the
+[pressure probe](../../cases/mux_parent_pressure_probe/README.md). The runner enables
 main-line statistics, disables `misc.tcp-tune` and leaves TX and child-facing
 socket settings untouched. `--smoke` uses 250 ms warmup and 2 s measurement.
 Without it, warmup is 5 s and measurement defaults to 180 s. Use
@@ -79,7 +82,7 @@ for its baseline comparison.
 - Use `--streams 1` or `--streams 4`, `--direction download`, `upload` or
   `both`, and `--splice on` or `off`. Splice eligibility alone cannot prove
   kernel pipe transfers.
-- `--threshold production` uses default output watermarks.
+- `--threshold production` uses 128 MiB pause and 4 MiB resume watermarks.
   `--threshold reduced` uses 64 KiB pause and 32 KiB resume on both ends.
   These watermarks govern the Reactive Mux encoded FIFO. Credit Mux validates the tuple
   and holds individual writers as soon as their data needs staging.

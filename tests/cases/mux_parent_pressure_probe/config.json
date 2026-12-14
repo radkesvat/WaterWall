@@ -4,11 +4,15 @@
     {"name": "source", "type": "TcpListener", "next": "mux-client", "settings": {"address": "127.0.0.1", "port": 26880}},
     {"name": "mux-client", "type": "MuxClient", "next": "carrier-out", "settings": {
       "mode": "fixed-connections-count", "per-worker-connections-count": 1,
+      "max-children": 10000, "child-buffer-limit": 134217728, "parent-buffer-limit": 536870912,
+      "parent-write-buffer-limit": 536870912,
       "parent-write-buffer-pause-threshold": 65536, "parent-write-buffer-resume-threshold": 32768,
       "log-main-line-stats": true}},
     {"name": "carrier-out", "type": "TcpConnector", "settings": {"address": "127.0.0.1", "port": 26881}},
     {"name": "carrier-in", "type": "TcpListener", "next": "mux-server", "settings": {"address": "127.0.0.1", "port": 26881}},
     {"name": "mux-server", "type": "MuxServer", "next": "destination", "settings": {
+      "max-children": 10000, "child-buffer-limit": 134217728, "parent-buffer-limit": 536870912,
+      "parent-write-buffer-limit": 536870912,
       "parent-write-buffer-pause-threshold": 65536, "parent-write-buffer-resume-threshold": 32768,
       "log-main-line-stats": true}},
     {"name": "destination", "type": "TcpConnector", "settings": {"address": "127.0.0.1", "port": 26882}}

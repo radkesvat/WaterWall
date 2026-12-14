@@ -30,11 +30,14 @@ bash tests/run_test_lane.sh stress build/linux Release --no-tests=error \
   -R '^waterwall\.mux_(credit_)?parent_pressure_(no_splice_)?probe$'
 ```
 
-The default cases select Reactive Mux implicitly and retain the 128 MiB child
-receive budget. Cases with `mux_credit_` in their names select Credit Mux on both
-nodes and use a **scaled** 3 MiB child budget to exercise the credit ceiling
-at loopback rates. Both use 64/32 KiB parent output watermarks and a 512 MiB
-hard write budget. Reactive Mux queues encoded bulk output behind transport
+The runner uses the `client` RAM profile for worker pools. Both Mux nodes
+explicitly use 10,000 slots and 512 MiB each for parent receive and write
+budgets to accommodate the 2,000-child workload and keep the comparisons
+reproducible. The default cases select Reactive Mux implicitly and specify
+a 128 MiB child receive budget. Cases with `mux_credit_` in their names select
+Credit Mux on both nodes and use a **scaled** 3 MiB child budget to exercise the credit ceiling
+at loopback rates. Both use 64/32 KiB parent output watermarks.
+Reactive Mux queues encoded bulk output behind transport
 Pause. Credit Mux keeps the unsent suffix on its CID. Passing a small-budget
 case does not establish a high-rate capacity or latency target.
 
@@ -177,7 +180,7 @@ values relies on this single-worker, single-parent topology. Use
 
 ## Longer comparisons
 
-Use `--threshold production` to omit both write watermarks. Use
+Use `--threshold production` for 128 MiB pause and 4 MiB resume watermarks. Use
 `--parent-rx autotune` to change only the receiving parent socket to
 `"large-recv-buffer": false`. In mixed and download mode this is the client's
 carrier connector. In upload mode it is the server's carrier listener.

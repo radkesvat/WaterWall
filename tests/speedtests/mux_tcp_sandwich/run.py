@@ -81,11 +81,16 @@ def configuration(args):
         if args.adaptive_window:
             mux["adaptive-window"] = True
         mux["log-main-line-stats"] = True
-        # Use the production receive ceilings in both threshold profiles.
-        mux.pop("child-buffer-limit", None)
-        if args.threshold == "reduced":
-            mux["parent-write-buffer-pause-threshold"] = 65536
-            mux["parent-write-buffer-resume-threshold"] = 32768
+        # Match the pressure probe's budgets while keeping client worker pools.
+        reduced = args.threshold == "reduced"
+        mux.update({
+            "max-children": 10000,
+            "child-buffer-limit": 128 << 20,
+            "parent-buffer-limit": 512 << 20,
+            "parent-write-buffer-limit": 512 << 20,
+            "parent-write-buffer-pause-threshold": 65536 if reduced else 128 << 20,
+            "parent-write-buffer-resume-threshold": 32768 if reduced else 4 << 20,
+        })
     if args.parent_rx == "autotune":
         # In a mixed run, vary only the download receiver.
         name = "mux-server-listener" if args.direction == "upload" else "mux-client-to-mux-server"

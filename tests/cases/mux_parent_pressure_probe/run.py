@@ -54,8 +54,8 @@ def main():
             if args.child_limit is not None:
                 settings["child-buffer-limit"] = args.child_limit
             if args.threshold == "production":
-                del settings["parent-write-buffer-pause-threshold"]
-                del settings["parent-write-buffer-resume-threshold"]
+                settings["parent-write-buffer-pause-threshold"] = 128 << 20
+                settings["parent-write-buffer-resume-threshold"] = 4 << 20
         elif node["name"] == ("carrier-in" if args.direction == "upload" else "carrier-out"):
             settings["large-recv-buffer"] = args.parent_rx == "fixed"
 
