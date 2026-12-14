@@ -2,6 +2,67 @@
 
 static const char *kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+static bool fieldNameByte(uint8_t c)
+{
+    static const char punctuation[] = "!#$%&'*+-.^_`|~";
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           memchr(punctuation, c, sizeof(punctuation) - 1) != NULL;
+}
+
+/* Delimit lines by byte count before any C string operation. An empty
+ * value is legal. Only a completely empty line ends the header section. */
+static bool validHeaderBlock(const uint8_t *line, size_t length)
+{
+    const uint8_t *end        = line + length;
+    bool           start_line = true;
+    while (line < end)
+    {
+        const uint8_t *cr = memchr(line, '\r', (size_t) (end - line));
+        if (cr == NULL || end - cr < 2 || cr[1] != '\n')
+            return false;
+        if (line == cr)
+            return ! start_line && cr + 2 == end;
+        if (! start_line)
+        {
+            const uint8_t *name = line;
+            while (line < cr && fieldNameByte(*line))
+                ++line;
+            if (line == name || line == cr || *line != ':')
+                return false;
+            ++line;
+        }
+        for (; line < cr; ++line)
+        {
+            if ((*line < 0x20 && *line != '\t') || *line == 0x7f)
+                return false; /* Includes NUL and bare LF. */
+        }
+        start_line = false;
+        line       = cr + 2;
+    }
+    return false;
+}
+
+bool http1PeekHeader(const buffer_stream_t *stream, char **text, size_t *length)
+{
+    *text   = NULL;
+    *length = 0;
+    if (! bufferstreamFindDoubleCRLF(stream, length))
+        return bufferstreamGetLength(stream) <= kHttp1MaxHeaderBytes;
+    if (*length > kHttp1MaxHeaderBytes)
+        return false;
+
+    char *block = memoryAllocate(*length + 1);
+    bufferstreamCopyBytesAt(stream, 0, (uint8_t *) block, *length);
+    if (! validHeaderBlock((const uint8_t *) block, *length))
+    {
+        memoryFree(block);
+        return false;
+    }
+    block[*length] = '\0';
+    *text          = block;
+    return true;
+}
+
 http1_header_t http1HeaderCreate(void)
 {
     enum

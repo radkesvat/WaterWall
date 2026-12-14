@@ -4,7 +4,7 @@
  * Cases: caseUnpairedDownloadAbsorbsAllCallbacks, casePairedDownloadMapsBackpressureToMain,
  * caseTransportRoleAbsorbsAllCallbacks, caseInitializedRoleForwardsSameLine,
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
- * caseMigrationReplay, caseSplitPathTemplates, caseSplitLongTarget, caseSplitIngressContext
+ * caseMigrationReplay, caseSplitPathTemplates, caseSplitLongTarget, caseSplitHeaderBytes, caseSplitIngressContext
  * Limits: Migration substitutes pipeTo and pipeReplayUpStreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit
@@ -589,13 +589,54 @@ static void finishDuringSplitPause(tunnel_t *t, line_t *main)
     finishServiceFromNext(t, main);
 }
 
-static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
+static void submitSplitBytes(tunnel_t *t, line_t *l, const char *request, size_t length)
 {
-    const size_t length = strlen(request);
-    sbuf_t      *buf    = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
+    sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
     sbufWrite(buf, request, length);
     sbufSetLength(buf, length);
     httpserverTunnelUpStreamPayload(t, l, buf);
+}
+
+static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
+{
+    submitSplitBytes(t, l, request, strlen(request));
+}
+
+static void caseSplitHeaderBytes(void)
+{
+    twfSetCase("HttpServer validates the complete split header before pairing");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.next->fnPayloadU = captureSplitBody;
+    httpserver_tstate_t *ts  = tunnelGetState(fixture.http);
+    ts->split_id_placement   = kHttpSplitPlacementHeader;
+
+    /* A binary body can start with zero in the same delivery as the header. */
+    line_t *upload = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, upload);
+    static const char up[] = "POST /upload HTTP/1.1\r\nHost: example.test\r\nid: pair\r\nContent-Length: 2\r\n\r\n\0";
+    submitSplitBytes(fixture.http, upload, up, sizeof(up) - 1);
+    twfRequire(lineIsAlive(upload), "split header validation included the binary body");
+
+    line_t *invalid = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, invalid);
+    static const char bad[] = "GET /download HTTP/1.1\r\nHost: example.test\r\nid: pair\r\nX-Note: a\0b\r\n\r\n";
+    submitSplitBytes(fixture.http, invalid, bad, sizeof(bad) - 1);
+    requireNoNextCallbacks(&fixture.next_capture, "split published a pair before validating all fields");
+    releaseClosedTransport(invalid);
+    twfRequire(lineIsAlive(upload), "invalid split header closed the waiting upload");
+
+    line_t *download = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, download);
+    static const char down[] = "GET /download HTTP/1.1\r\nHost: example.test\r\nX-Note:\r\nid: pair\r\n\r\n";
+    submitSplitBytes(fixture.http, download, down, sizeof(down) - 1);
+    twfRequireEqualText(fixture.next_capture.events, "IB", "empty field hid the pairing ID or lost the upload body");
+    finishServiceFromNext(fixture.next, fixture.next_capture.lines[0]);
+    dispatchSplitClose(&fixture);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
+    fixtureTeardownSplitPairing(&fixture);
 }
 
 static void caseSplitLongTarget(void)
@@ -1283,6 +1324,7 @@ int main(void)
 {
     caseSplitPathTemplates(false);
     caseSplitPathTemplates(true);
+    caseSplitHeaderBytes();
     caseSplitLongTarget();
     caseServiceFinishesSplit(false, false);
     caseServiceFinishesSplit(true, false);

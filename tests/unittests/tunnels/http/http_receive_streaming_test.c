@@ -226,6 +226,71 @@ static void teardown(void)
     twfWorkerEnvTeardown(&f.env);
 }
 
+#ifndef TEST_HTTP_CLIENT
+static void startRequest(void)
+{
+    static const char start[] = "POST / HTTP/1.1\r\nHost: unit.test\r\n";
+    setup(false);
+    state()->h1_headers_parsed                              = false;
+    state()->h1_body_mode                                   = kHttpServerH1BodyNone;
+    ((http_tstate_t *) tunnelGetState(f.http))->status_code = 200;
+    receiveBytes(start, sizeof(start) - 1);
+}
+
+static void caseHeaderBytes(void)
+{
+    static const char fields[]       = "X-Empty:\r\nX-Note: \t\r\nContent-Length: 2\r\n\r\n\0\xff";
+    static const char nul_value[]    = "X-Note: a\0b\r\nContent-Length: 0\r\n\r\n";
+    static const char nul_name[]     = "X-\0Note: a\r\n\r\n";
+    static const char empty_name[]   = ": a\r\n\r\n";
+    static const char invalid_name[] = "X-Note : a\r\n\r\n";
+    static const char empty_length[] = "Content-Length:\r\n\r\n";
+    static const char bare_lf[]      = "X-Note: a\nb\r\n\r\n";
+    static const char bare_cr[]      = "X-Note: a\rb\r\n\r\n";
+    static const struct
+    {
+        const char *bytes;
+        size_t      length;
+    } invalid[] = {
+        {nul_value, sizeof(nul_value) - 1},
+        {nul_name, sizeof(nul_name) - 1},
+        {empty_name, sizeof(empty_name) - 1},
+        {invalid_name, sizeof(invalid_name) - 1},
+        {empty_length, sizeof(empty_length) - 1},
+        {bare_lf, sizeof(bare_lf) - 1},
+        {bare_cr, sizeof(bare_cr) - 1},
+    };
+
+    twfSetCase("HTTP preserves empty fields and binary data after the header");
+    startRequest();
+    uint8_t captured[2];
+    f.trace.capture          = captured;
+    f.trace.capture_capacity = sizeof(captured);
+    f.next->fnPayloadU       = twfNextPayload;
+    receiveBytes(fields, sizeof(fields) - 1);
+    twfRequire(lineIsAlive(f.line) && f.trace.capture_len == 2 && captured[0] == 0 && captured[1] == 0xff,
+               "an empty field hid Content-Length or binary body bytes changed");
+    twfRequire(state()->h1_body_remaining == 0, "HTTP did not consume the declared body");
+    twfRequire(state()->h1_request_finished, "HTTP ignored the length field after an empty request field");
+    teardown();
+
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); ++i)
+    {
+        twfSetCase("HTTP rejects malformed fields before delivering any body");
+        startRequest();
+        f.prev->fnPayloadD = twfPrevPayload;
+        const size_t split = invalid[i].length - 1;
+        receiveBytes(invalid[i].bytes, split);
+        if (f.trace.prev_finish == 0)
+            receiveBytes(invalid[i].bytes + split, 1);
+        twfRequire(f.trace.prev_finish == 1 && f.trace.next_finish == 1, "HTTP accepted a malformed header");
+        twfRequire(f.calls == 0 && f.trace.prev_payload == 0, "HTTP sent a body or response for a malformed header");
+        twfRequireLineStateZeroed(f.line, f.http, "HTTP retained rejected header state");
+        teardown();
+    }
+}
+#endif
+
 static uint32_t frameHeader(uint8_t *header, uint64_t length, uint8_t opcode)
 {
     header[0] = 0x80U | opcode;
@@ -522,6 +587,9 @@ static void caseHttp2WebSocket(bool coalesced, bool close)
 
 int main(void)
 {
+#ifndef TEST_HTTP_CLIENT
+    caseHeaderBytes();
+#endif
     for (unsigned websocket = 0; websocket < 2; ++websocket)
     {
         for (unsigned coalesced = 0; coalesced < 2; ++coalesced)

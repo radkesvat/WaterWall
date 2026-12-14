@@ -509,29 +509,20 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         return true;
     }
 
-    size_t     header_end = 0;
-    const bool complete   = bufferstreamFindDoubleCRLF(&ls->in_stream, &header_end);
-    if ((complete ? header_end : bufferstreamGetLength(&ls->in_stream)) > kHttp1MaxHeaderBytes)
+    char  *header_text;
+    size_t header_end;
+    if (! http1PeekHeader(&ls->in_stream, &header_text, &header_end))
     {
-        LOGE("HttpServer: request header exceeded maximum size");
+        LOGE("HttpServer: invalid or oversized HTTP/1.1 request header");
         return false;
     }
-
-    if (! complete)
-    {
+    if (header_text == NULL)
         return true;
-    }
 
-    sbuf_t *header_buf = bufferstreamReadExact(&ls->in_stream, header_end);
-
-    char *header_text = memoryAllocate(header_end + 1);
-    memoryCopy(header_text, sbufGetRawPtr(header_buf), header_end);
-    header_text[header_end] = '\0';
+    lineReuseBuffer(l, bufferstreamReadExact(&ls->in_stream, header_end));
 
     httpserver_h1_request_info_t info   = {0};
     const char                  *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
-
-    lineReuseBuffer(l, header_buf);
 
     if (fields == NULL || ! parseHttp1RequestHeaders(fields, &info))
     {

@@ -819,21 +819,15 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         return true;
     }
 
-    size_t     header_end = 0;
-    const bool complete   = bufferstreamFindDoubleCRLF(&ls->in_stream, &header_end);
-    if ((complete ? header_end : bufferstreamGetLength(&ls->in_stream)) > kHttp1MaxHeaderBytes)
+    char  *header_text;
+    size_t header_end;
+    if (! http1PeekHeader(&ls->in_stream, &header_text, &header_end))
     {
-        LOGE("HttpServer: split HTTP/1.1 request header exceeded maximum size");
+        LOGE("HttpServer: invalid or oversized HTTP/1.1 split request header");
         return false;
     }
-    if (! complete)
-    {
+    if (header_text == NULL)
         return true;
-    }
-
-    char *header_text = memoryAllocate(header_end + 1);
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, (uint8_t *) header_text, header_end);
-    header_text[header_end] = '\0';
 
     httpserver_split_request_t info   = {0};
     const char                *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
