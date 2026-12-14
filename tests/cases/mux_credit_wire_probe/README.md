@@ -16,8 +16,11 @@ respectively, each carrying 8 KiB.
 
 The M1 receive and write limits reserve 96 MiB per parent. The server's
 192 MiB node budget admits two idle carriers. The third must see EOF before
-it sends a preface. Both admitted carriers remain usable. The client has a
-separate 96 MiB budget and must recover it after carrier loss and timeout.
+it sends a preface. Both admitted carriers remain usable. Before reusing
+capacity in the next scenario, the probe shuts down each carrier's write
+side and waits for EOF. Otherwise the server can accept the next connection
+while it still counts the previous carriers against the budget. The client
+has a separate 96 MiB budget and must recover it after carrier loss and timeout.
 
 - `TcpListener → MuxServer → Router → TcpConnector` connects the probe to the
   echo service from [the Reactive Mux admission fixture](../muxserver_admission_idle_probe/).

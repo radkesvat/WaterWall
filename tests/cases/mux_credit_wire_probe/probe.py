@@ -158,6 +158,12 @@ def close_child(sock, cid):
     sock.sendall(frame(DONE, cid))
 
 
+def close_parent(sock):
+    # A local close can race the next accept while the server still charges this parent.
+    sock.shutdown(socket.SHUT_WR)
+    expect_eof(sock)
+
+
 def server_admission():
     with server_connection() as a, server_connection() as b:
         # Two idle M1 parents reserve the entire node budget before any Open.
@@ -179,6 +185,8 @@ def server_admission():
         server_echo(a, 5, b"reclaimed-slot")
         close_child(a, 5)
         close_child(a, 2)
+        close_parent(a)
+        close_parent(b)
 
 
 def server_credit():
@@ -195,6 +203,7 @@ def server_credit():
         sock.sendall(release(1, WINDOW))
         verify_data(sock, 1, tail)
         close_child(sock, 1)
+        close_parent(sock)
 
 
 def server_errors():
