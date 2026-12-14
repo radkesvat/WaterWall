@@ -1493,6 +1493,12 @@ set(MI_SECURE OFF)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc)
 
+if(XCODE)
+    # Xcode requires the same sources in every configuration. Use mimalloc's
+    # complete single translation unit for Debug as well as Release.
+    set_property(TARGET mimalloc-static PROPERTY SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc/src/static.c")
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     # When mimalloc needs libatomic, -static-libgcc/-static-libstdc++ do not
     # make that dependency static.
