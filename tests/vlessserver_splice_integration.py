@@ -102,9 +102,12 @@ def shared_bandwidth_tcp(client, backend, header):
                             "patch": {"limit": {"bandwidth": {"u": str(rate), "d": str(rate)}}}})
                         deadline = time.monotonic() + 8
                         while True:
-                            status = query("auth-client", "status", {})
-                            if int(status["applied_config_revision"]) >= int(changed["config_revision"]):
-                                assert status["can_authenticate"], "refresh lost cached admission"
+                            # Live edits advance policy without replacing the client's full image.
+                            status = query("auth-db", "status", {"include_sync": True})
+                            if (int(status["config_revision"]) >= int(changed["config_revision"])
+                                    and status["sync"]["policy_lag"] == ["0"]):
+                                client_status = query("auth-client", "status", {})
+                                assert client_status["can_authenticate"], "refresh lost cached admission"
                                 return
                             assert time.monotonic() < deadline, "bandwidth edit did not reach the live client"
                             time.sleep(.02)
@@ -168,7 +171,7 @@ def run(binary, mode, enabled, fallback_delay=7):
                 {"name": "bandwidth-api", "type": "APIServer", "settings": {"clients": [
                     {"name": "bandwidth-test", "token": api.TOKEN, "allow": [
                         {"config": "vless-server-splice", "node": "auth-db",
-                         "operations": ["get-user", "update-user"]},
+                         "operations": ["get-user", "update-user", "status"]},
                         {"config": "vless-server-splice", "node": "auth-client", "operations": ["status"]}]}]}},
             ])
         if local_fallback:

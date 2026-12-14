@@ -92,8 +92,7 @@ def inputs(root, args):
         allowed = ([{"config": "vmess-client-interop", "node": name, "operations": ["stats"]}
                     for name in ("vmess-client", "vmess-server")] if args.scenario == "stats" else [
             {"config": "vmess-client-interop", "node": "auth-db",
-             "operations": ["get-user", "change-user-password"]},
-            {"config": "vmess-client-interop", "node": "auth-client", "operations": ["status"]},
+             "operations": ["get-user", "change-user-password", "status"]},
         ])
         nodes.extend([
             node("admin-listener", "TcpListener", {"address": HOST, "port": API_PORT}, "admin"),
@@ -366,10 +365,13 @@ def rotate(root, args, waterwall, backend):
     deadline = time.monotonic() + 10
     while True:
         response = call(HOST, API_PORT, {"id": "refresh", "auth": {"client": "admin", "token": TOKEN},
-            "selector": {"config": "vmess-client-interop", "node": "auth-client"}, "operation": "status",
-            "content_type": "application/json", "body_encoding": "utf8", "body": "{}"}, timeout=5)
-        assert response["error"] is None and response["result"]["code"] == 0, "client status query failed"
-        if int(json.loads(decode_result(response["result"]))["applied_config_revision"]) >= int(updated["config_revision"]):
+            "selector": {"config": "vmess-client-interop", "node": "auth-db"}, "operation": "status",
+            "content_type": "application/json", "body_encoding": "utf8", "body": '{"include_sync":true}'}, timeout=5)
+        assert response["error"] is None and response["result"]["code"] == 0, "server status query failed"
+        status = json.loads(decode_result(response["result"]))
+        # Wait for the sole subscriber to acknowledge the live policy change.
+        if (int(status["config_revision"]) >= int(updated["config_revision"])
+                and status["sync"]["policy_lag"] == ["0"]):
             break
         waterwall.check_running("WaterWall exited during credential refresh")
         if time.monotonic() >= deadline:
