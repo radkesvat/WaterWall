@@ -88,7 +88,10 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 - `key-file` `(string)`
   Path to the server private key PEM file.
 
-Both fields are required. If either one is missing or invalid, tunnel creation fails.
+Use readable, nonempty regular files. Put the server certificate first in `cert-file`, followed by any
+intermediate certificates. The private key in `key-file` must match that first certificate. If startup fails,
+check the path and read permissions for the file named in the error. For a key mismatch, check that you
+selected the matching pair and that the server certificate comes first.
 
 ### Optional `settings` Fields
 

@@ -123,10 +123,25 @@ void opensslGlobalCleanup(void)
     GSTATE.openssl_dedicated_memory = NULL;
 }
 
-typedef void *ssl_ctx_t; ///> SSL_CTX
-
 ssl_ctx_t sslCtxNew(ssl_ctx_opt_t *param)
 {
+    ssl_ctx_status_t status;
+    ssl_ctx_t        ctx = sslCtxNewWithStatus(param, &status);
+    /* Keep file diagnostics for callers that do not request a status. */
+    if (status == kSslCtxCaFailed)
+        LOGE("TLS: could not load CA certificates from the configured file or directory");
+    else if (status == kSslCtxCertificateFailed)
+        LOGE("TLS: could not load the PEM certificate chain");
+    else if (status == kSslCtxPrivateKeyFailed)
+        LOGE("TLS: could not load the PEM private key");
+    else if (status == kSslCtxKeyMismatch)
+        LOGE("TLS: private key does not match the certificate");
+    return ctx;
+}
+
+ssl_ctx_t sslCtxNewWithStatus(const ssl_ctx_opt_t *param, ssl_ctx_status_t *status)
+{
+    assert(status != NULL);
     assert(GSTATE.flag_openssl_initialized); // always done, manually checking is datarace
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
@@ -136,6 +151,7 @@ ssl_ctx_t sslCtxNew(ssl_ctx_opt_t *param)
 #endif
     if (ctx == NULL)
     {
+        *status = kSslCtxCreateFailed;
         return NULL;
     }
     int         mode    = SSL_VERIFY_NONE;
@@ -153,35 +169,38 @@ ssl_ctx_t sslCtxNew(ssl_ctx_opt_t *param)
         }
         if (ca_file || ca_path)
         {
-            // SSL_CTX_load_verify_file(ctx, ca_path);
-
             if (! SSL_CTX_load_verify_locations(ctx, ca_file, ca_path))
             {
-                LOGE("OpenSSL Error: ssl ca_file/ca_path failed");
+                *status = kSslCtxCaFailed;
                 goto ssl_ctx_error;
             }
         }
 
         if (param->crt_file && *param->crt_file)
         {
-            // openssl forces pem for a chained cert!
             if (! SSL_CTX_use_certificate_chain_file(ctx, param->crt_file))
             {
-                LOGE("OpenSSL Error: ssl certificate file error");
+                *status = kSslCtxCertificateFailed;
                 goto ssl_ctx_error;
             }
         }
 
         if (param->key_file && *param->key_file)
         {
+            ERR_clear_error();
             if (! SSL_CTX_use_PrivateKey_file(ctx, param->key_file, SSL_FILETYPE_PEM))
             {
-                LOGE("OpenSSL Error: ssl private key file error");
+                /* OpenSSL can reject a mismatched key during installation, before the explicit check. */
+                const unsigned long error    = ERR_peek_last_error();
+                const int           reason   = ERR_GET_REASON(error);
+                const bool          mismatch = ERR_GET_LIB(error) == ERR_LIB_X509 &&
+                                      (reason == X509_R_KEY_VALUES_MISMATCH || reason == X509_R_KEY_TYPE_MISMATCH);
+                *status = mismatch ? kSslCtxKeyMismatch : kSslCtxPrivateKeyFailed;
                 goto ssl_ctx_error;
             }
             if (! SSL_CTX_check_private_key(ctx))
             {
-                LOGE("OpenSSL Error: ssl private key file check failed");
+                *status = kSslCtxKeyMismatch;
                 goto ssl_ctx_error;
             }
         }
@@ -225,6 +244,7 @@ ssl_ctx_t sslCtxNew(ssl_ctx_opt_t *param)
 
     SSL_CTX_set_verify(ctx, mode, NULL);
 
+    *status = kSslCtxOk;
     return ctx;
 ssl_ctx_error:
     SSL_CTX_free(ctx);

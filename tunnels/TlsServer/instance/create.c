@@ -2,6 +2,8 @@
 
 #include "loggers/network_logger.h"
 
+#include <openssl/err.h>
+
 enum
 {
     kTlsServerDefaultSessionCacheSize                 = 20480,
@@ -365,7 +367,47 @@ static bool parseSettings(tlsserver_tstate_t *ts, node_t *node, const cJSON *set
     return parseAlpns(ts, settings) && parseFallbackNode(ts, node, settings);
 }
 
-static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
+/* Check both paths once before creating worker contexts. OpenSSL still parses each complete file. */
+static bool checkCredentialFile(const char *setting, const char *path)
+{
+    struct stat info;
+    if (stat(path, &info) != 0)
+    {
+        const int error = errno;
+        /* A PEM pasted into a path setting must never be echoed in a diagnostic. */
+        if (strstr(path, "-----BEGIN ") != NULL || strpbrk(path, "\r\n") != NULL)
+            LOGF("TlsServer: %s must be a file path. Save the PEM data in a file and use its path.", setting);
+        else if (error == ENOENT)
+            LOGF("TlsServer: %s \"%s\" not found. Check the file path.", setting, path);
+        else
+            LOGF("TlsServer: cannot access %s \"%s\" (%s)", setting, path, strerror(error));
+        return false;
+    }
+    if (! S_ISREG(info.st_mode))
+    {
+        LOGF("TlsServer: %s \"%s\" must point to a regular file", setting, path);
+        return false;
+    }
+
+    FILE *file = fopen(path, "rb");
+    if (file == NULL)
+    {
+        LOGF("TlsServer: cannot open %s \"%s\" for reading (%s)", setting, path, strerror(errno));
+        return false;
+    }
+    const bool readable = fgetc(file) != EOF;
+    if (! readable)
+    {
+        if (ferror(file))
+            LOGF("TlsServer: cannot read %s \"%s\" (%s)", setting, path, strerror(errno));
+        else
+            LOGF("TlsServer: %s \"%s\" is empty", setting, path);
+    }
+    fclose(file);
+    return readable;
+}
+
+static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts, int worker)
 {
     ssl_ctx_opt_t params = {.crt_file    = ts->cert_file,
                             .key_file    = ts->key_file,
@@ -374,11 +416,32 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
                             .verify_peer = 0,
                             .endpoint    = kSslServer};
 
-    SSL_CTX *ctx = (SSL_CTX *) sslCtxNew(&params);
+    ssl_ctx_status_t status;
+    SSL_CTX         *ctx = sslCtxNewWithStatus(&params, &status);
     if (ctx == NULL)
     {
-        LOGE("TlsServer: failed to create SSL_CTX with cert-file=\"%s\" key-file=\"%s\"", ts->cert_file, ts->key_file);
-        tlsserverPrintSSLError();
+        switch (status)
+        {
+        case kSslCtxCertificateFailed:
+            LOGF("TlsServer: cannot load cert-file \"%s\". Check that it contains a valid PEM certificate chain, "
+                 "starting with the server certificate.",
+                 ts->cert_file);
+            break;
+        case kSslCtxPrivateKeyFailed:
+            LOGF("TlsServer: cannot load key-file \"%s\". Check that it contains a valid PEM private key "
+                 "and that any passphrase is correct.",
+                 ts->key_file);
+            break;
+        case kSslCtxKeyMismatch:
+            LOGF("TlsServer: the private key in key-file \"%s\" does not match the first certificate in cert-file "
+                 "\"%s\".",
+                 ts->key_file,
+                 ts->cert_file);
+            break;
+        default:
+            goto fail;
+        }
+        ERR_clear_error();
         return NULL;
     }
 
@@ -475,6 +538,7 @@ static SSL_CTX *createServerSslContext(tlsserver_tstate_t *ts)
     return ctx;
 
 fail:
+    LOGF("TlsServer: failed to create OpenSSL server context for worker %d", worker);
     tlsserverPrintSSLError();
     SSL_CTX_free(ctx);
     return NULL;
@@ -506,7 +570,8 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
         goto fail;
     }
 
-    if (! parseSettings(ts, node, settings))
+    if (! parseSettings(ts, node, settings) || ! checkCredentialFile("cert-file", ts->cert_file) ||
+        ! checkCredentialFile("key-file", ts->key_file))
         goto fail;
 
     if (ts->fallback_node != NULL)
@@ -546,10 +611,9 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
 
     for (int i = 0; i < worker_count; ++i)
     {
-        ts->threadlocal_ssl_contexts[i] = createServerSslContext(ts);
+        ts->threadlocal_ssl_contexts[i] = createServerSslContext(ts, i);
         if (ts->threadlocal_ssl_contexts[i] == NULL)
         {
-            LOGF("TlsServer: failed to create OpenSSL server context for worker %d", i);
             goto fail;
         }
         if (ts->verbose)

@@ -25,7 +25,19 @@ typedef struct
 
 typedef void *ssl_ctx_t; ///> SSL_CTX
 
+typedef enum
+{
+    kSslCtxOk,
+    kSslCtxCreateFailed,
+    kSslCtxCaFailed,
+    kSslCtxCertificateFailed,
+    kSslCtxPrivateKeyFailed,
+    kSslCtxKeyMismatch
+} ssl_ctx_status_t;
+
 ssl_ctx_t sslCtxNew(ssl_ctx_opt_t *param);
+/* The caller reports the failure and consumes any OpenSSL errors. */
+ssl_ctx_t sslCtxNewWithStatus(const ssl_ctx_opt_t *param, ssl_ctx_status_t *status);
 void      printSSLState(const SSL *ssl);
 void      printSSLError(void);
 void      printSSLErrorAndAbort(void);

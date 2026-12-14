@@ -3,31 +3,111 @@
  * and TLS 1.3 ticket issuance with and without the internal cache.
  * Setup: The real constructor loads the tls_roundtrip certificate and key. Each
  * negotiation uses a fresh OpenSSL client and server connected by a BIO pair.
- * Cases: testNegotiation, testSettings, testInvalidSettings.
+ * Cases: testNegotiation, testSettings, testInvalidSettings, testCredentialFiles.
  * Checks: Negotiated ALPN, outgoing NewSessionTicket messages, parsed settings,
- * constructor refusal, and OpenSSL runtime initialization and cleanup.
+ * constructor refusal, credential diagnostics, and OpenSSL runtime initialization and cleanup.
  * Limits: No sockets, line callbacks or cross-worker operations.
  * CTest: waterwall.tlsserver_alpn_unit
  */
 #include "TlsServer/structure.h"
 
+#include "loggers/network_logger.h"
 #include "test_assert.h"
+
+#include <openssl/err.h>
+#include <openssl/pem.h>
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
-static tunnel_t *createServer(node_t *node, const char *json)
+static tunnel_t *createServerWithFiles(node_t *node, const char *json, const char *cert, const char *key)
 {
     static char name[]   = "server";
     static char type[]   = "TlsServer";
     cJSON      *settings = cJSON_Parse(json);
-    require(settings != NULL && cJSON_AddStringToObject(settings, "cert-file", TLSSERVER_TEST_CERT_FILE) != NULL &&
-                cJSON_AddStringToObject(settings, "key-file", TLSSERVER_TEST_KEY_FILE) != NULL,
+    require(settings != NULL && cJSON_AddStringToObject(settings, "cert-file", cert) != NULL &&
+                cJSON_AddStringToObject(settings, "key-file", key) != NULL,
             "could not prepare TlsServer settings");
     *node            = (node_t) {.name = name, .type = type, .node_settings_json = settings};
     tunnel_t *server = tlsserverTunnelCreate(node);
     cJSON_Delete(settings);
     node->node_settings_json = NULL;
     return server;
+}
+
+static tunnel_t *createServer(node_t *node, const char *json)
+{
+    return createServerWithFiles(node, json, TLSSERVER_TEST_CERT_FILE, TLSSERVER_TEST_KEY_FILE);
+}
+
+static char credential_error[4096];
+
+static void captureCredentialError(int level, const char *message, int length)
+{
+    require(level == LOG_LEVEL_FATAL && credential_error[0] == '\0', "expected a single fatal credential diagnostic");
+    require(length > 0 && (size_t) length < sizeof(credential_error), "unexpected diagnostic length");
+    memoryCopy(credential_error, message, (size_t) length);
+    credential_error[length] = '\0';
+}
+
+static void expectCredentialError(const char *cert, const char *key, const char *setting, const char *reason)
+{
+    testCaseSet(reason);
+    node_t node;
+    credential_error[0] = '\0';
+    ERR_clear_error();
+    require(createServerWithFiles(&node, "{}", cert, key) == NULL, "accepted invalid TLS credentials");
+    const char *path = strcmp(setting, "cert-file") == 0 ? cert : key;
+    require(strstr(credential_error, setting) && strstr(credential_error, reason),
+            "credential diagnostic omitted the setting or cause");
+    if (! strchr(path, '\n'))
+        require(strstr(credential_error, path) != NULL, "credential diagnostic omitted the path");
+    require(! strstr(credential_error, "error:") && ! strstr(credential_error, "private-data") && ! ERR_peek_error(),
+            "credential failure exposed file contents or leaked OpenSSL errors");
+}
+
+static void testCredentialFiles(void)
+{
+    logger_t *logger = createNetworkLogger(NULL, false);
+    require(logger != NULL, "credential logger setup failed");
+    loggerSetHandler(logger, captureCredentialError);
+    loggerSetLevel(logger, LOG_LEVEL_ERROR);
+
+    expectCredentialError("missing.crt", TLSSERVER_TEST_KEY_FILE, "cert-file", "not found");
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, "missing.key", "key-file", "not found");
+    /* Both paths must be checked before OpenSSL tries to parse this key as a certificate. */
+    expectCredentialError(TLSSERVER_TEST_KEY_FILE, "missing.key", "key-file", "not found");
+    expectCredentialError(".", TLSSERVER_TEST_KEY_FILE, "cert-file", "regular file");
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, ".", "key-file", "regular file");
+
+    const char *path = "tlsserver-test.pem";
+    FILE       *file = fopen(path, "wbx");
+    require(file != NULL && fclose(file) == 0, "could not create empty PEM fixture");
+    expectCredentialError(path, TLSSERVER_TEST_KEY_FILE, "cert-file", "empty");
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, path, "key-file", "empty");
+    static const char broken_cert[] = "-----BEGIN CERTIFICATE-----\nprivate-data\n-----END CERTIFICATE-----\n";
+    static const char broken_key[]  = "-----BEGIN PRIVATE KEY-----\nprivate-data\n-----END PRIVATE KEY-----\n";
+    require(writeFile(path, broken_cert, sizeof(broken_cert) - 1), "could not write broken certificate");
+    expectCredentialError(path, TLSSERVER_TEST_KEY_FILE, "cert-file", "PEM");
+    require(writeFile(path, broken_key, sizeof(broken_key) - 1), "could not write broken key");
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, path, "key-file", "PEM");
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, broken_key, "key-file", "file path");
+    expectCredentialError(TLSSERVER_TEST_KEY_FILE, TLSSERVER_TEST_CERT_FILE, "cert-file", "PEM");
+
+    /* A different RSA key can fail during the load, before SSL_CTX_check_private_key. */
+    EVP_PKEY_CTX *generator = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY     *other     = NULL;
+    require(generator && EVP_PKEY_keygen_init(generator) == 1 && EVP_PKEY_keygen(generator, &other) == 1,
+            "could not generate unrelated key");
+    file = fopen(path, "wb");
+    require(file && PEM_write_PrivateKey(file, other, NULL, NULL, 0, NULL, NULL) == 1 && fclose(file) == 0,
+            "could not write unrelated key");
+    EVP_PKEY_free(other);
+    EVP_PKEY_CTX_free(generator);
+    expectCredentialError(TLSSERVER_TEST_CERT_FILE, path, "key-file", "does not match");
+    require(strstr(credential_error, "cert-file") && strstr(credential_error, TLSSERVER_TEST_CERT_FILE),
+            "mismatch did not identify both files");
+    require(remove(path) == 0, "could not remove PEM fixture");
+    networkloggerDestroy();
 }
 
 static void countTickets(int write_p, int version, int type, const void *buf, size_t length, SSL *ssl, void *arg)
@@ -187,6 +267,7 @@ int main(void)
     testNegotiation("{\"session-tickets\":false}", both, "http/1.1", false);
     testSettings();
     testInvalidSettings();
+    testCredentialFiles();
     GSTATE.workers_count = saved_workers;
 
     wCryptoGlobalCleanup();
