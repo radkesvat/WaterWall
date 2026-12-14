@@ -854,8 +854,10 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
             lineUnref(parents[instance][wid]);
         }
         twfRequireEqualU32(masterpoolGetCheckedOut(lines[wid].master), 0, "worker retained pooled lines");
-        twfLinePoolTeardown(&lines[wid]);
     }
+    // Both workers' final lineUnref calls read the item size from line_pools[0].
+    twfLinePoolTeardown(&lines[0]);
+    twfLinePoolTeardown(&lines[1]);
     for (unsigned instance = 0; instance < 2; ++instance)
     {
         tunnelDestroy(muxes[instance]);

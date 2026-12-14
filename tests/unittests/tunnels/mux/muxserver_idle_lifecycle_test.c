@@ -672,8 +672,10 @@ static void caseWorkerDrainIsLocal(void)
         muxserverTunnelUpStreamFinish(mux, parents[wid]);
         lineDestroy(parents[wid]);
         twfRequireEqualU32(masterpoolGetCheckedOut(lines[wid].master), 0, "worker retained pooled lines");
-        twfLinePoolTeardown(&lines[wid]);
     }
+    // Both workers' final lineUnref calls read the item size from line_pools[0].
+    twfLinePoolTeardown(&lines[0]);
+    twfLinePoolTeardown(&lines[1]);
     muxserverTunnelOnStop(mux, wwLifecycleProcessShutdown());
     tunnelDestroy(mux);
     tunnelDestroy(next);

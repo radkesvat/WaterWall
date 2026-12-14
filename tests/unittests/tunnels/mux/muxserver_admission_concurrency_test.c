@@ -300,7 +300,9 @@ static void raceFixtureSetup(admission_race_fixture_t *fixture)
                                                  .buffer_pool = fixture->pools[wid],
                                                  .wios_pool   = fixture->wios_pools[wid]};
         fixture->parent_pools[wid] = genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(
-            fixture->parent_master, sizeof(line_t) + sizeof(muxserver_lstate_t), 4);
+            fixture->parent_master,
+            sizeof(line_t) + tunnelGetCorrectAlignedLineStateSize(sizeof(muxserver_lstate_t)),
+            4);
         require(fixture->parent_pools[wid] != NULL, "failed to create race parent line pool");
     }
     testWorkerUnbindWID();
