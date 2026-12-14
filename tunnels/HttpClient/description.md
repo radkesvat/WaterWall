@@ -127,20 +127,13 @@ See [Configuration](#configuration) for defaults and conditional requirements an
 - `http-version` `(number or string)`
   Selects request protocol mode.
 
-  Supported values:
-  - `1`
-  - `2`
-  - `"1.1"`
-  - `"http1"`
-  - `"http1.1"`
-  - `"2"`
-  - `"http2"`
-  - `"h2"`
-  - `"both"`
-  - `"auto"`
-  - `"1.1+2"`
+  Omit `http-version` for direct HTTP/2. Numeric values must equal `1`, `1.1`
+  or `2` (including `2.0`). Other numbers such as `1.5`, unsupported strings
+  and other JSON types fail at startup.
 
-  Current default: HTTP/2 mode.
+  - HTTP/1.1 uses `"1"`, `"1.1"`, `"http1"` or `"http1.1"`
+  - HTTP/2 uses `"2"`, `"2.0"`, `"http2"` or `"h2"`
+  - `"both"`, `"any"`, `"auto"` or `"1.1+2"` select the opening protocol from the upgrade settings
 
 #### HTTP metadata
 
@@ -176,6 +169,12 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   A `HEAD` response cannot carry tunnel data. Only the upload half of a split
   connection can use `HEAD`.
 
+  For HTTP body transport, `HttpClient` rejects `method: "CONNECT"` at startup
+  when using direct HTTP/2 or upgrading to `h2c`. Ordinary HTTP/2 CONNECT omits
+  the path and scheme that this transport sends. Use `POST` on both nodes.
+  The client accepts `CONNECT` for HTTP/1.1 and custom raw upgrades, but an
+  `HttpServer` set to `"both"` still accepts direct HTTP/2 and rejects that method.
+
   In `websocket` mode this field is ignored:
   - HTTP/1.1 WebSocket uses `GET`
   - HTTP/2 WebSocket uses extended `CONNECT`
@@ -200,6 +199,12 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   Extra request headers.
 
   Each key is the header name and each value must be a string.
+  Set `Accept` in `headers` to choose the response media types. Header names
+  are case-insensitive. On HTTP/1.1, the corresponding `upload-headers`,
+  `download-headers` or `upgrade-request-headers` value overrides the top-level
+  value for that request. HTTP/1.1 defaults to `*/*`. HTTP/2 sends `Accept`
+  only when configured in `headers`, including on the tunnel stream after h2c.
+
   HTTP/2 includes all eligible string headers. It skips pseudo-headers such as `:status` and connection-specific fields such as `Upgrade`.
 
 #### Upgrade and WebSocket
@@ -245,7 +250,7 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   Optional `Origin` header for the WebSocket opening handshake.
 
 - `websocket-subprotocol` `(string)`
-  Optional WebSocket subprotocol to request.
+  One requested WebSocket subprotocol. The server must return the entire value with the same capitalization.
 
 - `websocket-extensions` `(string)`
   Optional `Sec-WebSocket-Extensions` header to send.
@@ -307,7 +312,10 @@ applies to data held at one time, so transfers may exceed it in total.
 #### Closing and diagnostics
 
 - `close-drain-timeout-ms` `(integer)`
-  Fixed allowance after application Finish to drain accepted HTTP/2 uploads, including pending h2c or HTTP/2 WebSocket handshakes. Default `30000`; allowed range `1..86400000`. Traffic and progress do not extend it. It does not add a drain wait to ordinary HTTP/1.1 or split mode.
+  Maximum time in milliseconds to finish an HTTP/2 upload or reply to a WebSocket
+  Close over HTTP/2. Includes pending h2c and WebSocket handshakes. The default
+  is `30000`. Use an integer from `1` through `86400000`. HTTP/1.1-only and split
+  connections have no such wait.
 
 - `stay-alive` `(boolean)`
   Keeps an established HTTP/2 session open after application `Finish` and successful handoff of the final `END_STREAM`. Default `false`.
@@ -365,6 +373,13 @@ With `http1-mode = "split"`, `HttpClient` creates two upstream transport lines f
 - upload line: sends request body chunks to the server
 - download line: sends a bodyless request and receives response body chunks
 
+Both connections inherit the application's source address, peer port, listener
+port and user entries. Each starts with its own TCP destination and no line mark.
+`HttpClient` sends the upload header and then the download header before
+releasing queued upload data. The two connections can still arrive at the
+server in either order. An early application Pause applies to the download
+unless a later Resume cancels it.
+
 For each main line, `HttpClient` generates a fresh 128-bit CSPRNG pairing identifier from two `fastRand64()` values (16 bytes from the thread's ChaCha20 stream), formatted as exactly 32 lowercase hexadecimal characters.
 
 The two HTTP requests carry the same generated identifier plus a direction marker. The identifier is ordinary routing metadata used to match the two transport halves at the server. If the deployment needs protected transport, add TLS or another security node such as `TlsClient` or `EncryptionClient`. By default these are query parameters, for example:
@@ -414,8 +429,11 @@ Upgrade requests carry no body. Ordinary HTTP/1.1 requests with a body use chunk
 - request headers include `Transfer-Encoding: chunked`
 - each upstream payload buffer becomes one or more complete chunks, each with at most 16,372 body bytes
 - each chunk's size prefix, body and trailing CRLF are handed to the next node together; an empty payload emits nothing
-- upstream `Finish` sends the final `0\r\n\r\n` chunk
+- once the full header goes out, upstream `Finish` sends the rest of the accepted body in order, then one final `0\r\n\r\n` chunk
 - response body bytes may arrive before that final chunk, so HTTP/1.1 request and response bodies can stream concurrently on the same connection
+
+If the application closes while the request header is still incomplete,
+`HttpClient` closes the transport without appending body bytes or a final chunk.
 
 Completing a framed response body is recorded internally. The Waterwall line remains open until the transport closes.
 
@@ -442,9 +460,16 @@ When `websocket` mode is enabled:
 - ping and pong are handled internally
 - close frames are consumed internally and converted to Waterwall `Finish`
 
-Both HTTP versions reject negotiated WebSocket extensions. If the HTTP/2 handshake
-response arrives together with Close, the client replies with Close and discards
-queued application bytes. It sends no data frames after Close.
+Both HTTP versions skip interim responses such as `103 Early Hints` and reject
+negotiated WebSocket extensions. If the HTTP/1.1 `101` or successful HTTP/2
+CONNECT response arrives with a Close frame, `HttpClient` replies with Close
+and discards queued application bytes. It sends no application frames after Close.
+
+On an established HTTP/1.1 WebSocket, an application `Finish` sends accepted
+frames in order before Close. On HTTP/2, a peer Close releases the application
+while the carrier waits for credit to send a masked Close reply. Its last DATA
+frame carries `END_STREAM`. A peer Close ends the carrier even with
+`stay-alive` enabled.
 
 ### HTTP/2 behavior
 
@@ -470,11 +495,25 @@ These framing choices reduce specific visible record-boundary differences. They 
 Incoming HTTP/2 bytes are fed to nghttp2 in 16 KiB slices. This is intentionally smaller than 32 KiB so large Waterwall
 buffers cannot trigger old nghttp2 receive-side stalls observed with oversized `nghttp2_session_mem_recv2()` calls.
 
-Upstream `Finish` becomes an empty DATA frame with `END_STREAM`, or `END_STREAM` is attached to the last DATA frame when appropriate.
+A server can send a complete response and then reset the stream with
+`NO_ERROR` to stop the upload. `HttpClient` delivers that completed response
+to the open application before closing. A response `END_STREAM` alone
+allows the upload to continue.
+
+For an ordinary upload, credit for exactly the remaining body is enough.
+If the last body byte already used the available credit when the application
+finishes, the client can end the stream with an empty trailing HEADERS block.
 
 For HTTP/2-capable configurations, HttpClient creates its own carrier line during `Init` and borrows the application line. The application may close and release its line while the carrier finishes sending bytes already accepted by HttpClient. This also covers an h2c handshake and WebSocket-over-HTTP/2 handshake that is still pending. Ordinary HTTP/1.1, HTTP/1.1 split mode and custom raw upgrades keep their existing line behavior.
 
-The first application `Finish` starts a fixed `close-drain-timeout-ms` deadline, default **30000 ms**. Accepted upload bytes remain in order before the WebSocket close frame, when applicable, and HTTP/2 `END_STREAM`. The carrier continues reading `WINDOW_UPDATE` and other control frames; response-body bytes are discarded after the application closes. Traffic, extra credit and upload progress do not restart the deadline. Expiry drops the unsent remainder and closes the carrier. Peer cancellation, carrier loss and program shutdown also settle the retained upload immediately. A normal response `END_STREAM` alone does not cancel an unfinished upload.
+The first application `Finish` or incoming WebSocket Close over HTTP/2 starts
+one fixed `close-drain-timeout-ms` deadline. On application `Finish`, the
+carrier sends accepted upload bytes in order before any WebSocket Close and
+HTTP/2 `END_STREAM`. It keeps reading `WINDOW_UPDATE` and other control frames
+and discards response bodies once the application closes. Traffic, extra
+credit and upload progress never extend the deadline. Expiry drops the unsent
+remainder and closes the carrier. Stream cancellation, carrier loss and
+shutdown also end the wait.
 
 During shutdown, the owner loop determines when new HTTP/2 carriers and split
 transports stop opening. Worker Stop settles any split closes still queued after
@@ -489,7 +528,8 @@ payload and **8 MiB** of buffer charge.
 
 By default, handing the final HTTP/2 frames to the next node finishes the carrier. A TCP adapter then follows its
 own close policy, which defaults to bounded linger for eligible ordinary sockets on Linux.
-The upload deadline covers local handoff. With `"stay-alive": true`, the timer stops at handoff and the HTTP/2 session stays open.
+The upload deadline covers local handoff. With `"stay-alive": true`, a successful
+application-initiated close stops the timer and keeps the HTTP/2 session open.
 This models the HTTP/2 session that Chrome can keep after a tab closes. `HttpClient` still answers peer `PING` frames and
 discards any remaining response body. Each later application connection gets a new session.
 Placing `MuxClient` before `HttpClient` lets its children share one HTTP/2 stream while the mux parent is open.
@@ -539,7 +579,7 @@ Supported response body modes are:
 
 Special cases handled in the code:
 
-- `1xx` informational responses are skipped
+- interim responses are skipped while `101` is reserved for an expected protocol switch
 - `204` and `304` are treated as bodyless
 - a split upload with `HEAD` has a bodyless response
 

@@ -83,7 +83,7 @@ def wait_for(predicate, failure, timeout=5):
         time.sleep(0.01)
 
 
-def begin(listener, port=APPLICATION_PORT, websocket=False, tls_context=None):
+def begin(listener, port=APPLICATION_PORT, websocket=False, tls_context=None, receive_window=RECEIVE_WINDOW):
     application = connect_application(port)
     try:
         peer, _ = listener.accept()
@@ -92,7 +92,7 @@ def begin(listener, port=APPLICATION_PORT, websocket=False, tls_context=None):
             peer = tls_context.wrap_socket(peer, server_side=True)
             assert peer.selected_alpn_protocol() == "h2"
         require(exact(peer, len(PREFACE)) == PREFACE)
-        settings = struct.pack("!HI", 4, RECEIVE_WINDOW)
+        settings = struct.pack("!HI", 4, receive_window)
         if websocket:
             settings += struct.pack("!HI", 8, 1)  # SETTINGS_ENABLE_CONNECT_PROTOCOL.
         peer.sendall(frame(4, 0, 0, settings))
@@ -162,12 +162,13 @@ def begin_blocked_upload(listener, port=APPLICATION_PORT, tls_context=None):
 
 
 def finish_upload(peer, stream, received):
+    # Grant exactly the remaining bytes. The last provider must carry END_STREAM.
     peer.sendall(frame(8, 0, 0, struct.pack("!I", len(BODY)))
-                 + frame(8, 0, stream, struct.pack("!I", len(BODY))))
-    while True:
+                 + frame(8, 0, stream, struct.pack("!I", len(BODY) - len(received))))
+    while len(received) < len(BODY):
         kind, flags, _ = read_upload_frame(peer, stream, received)
-        if kind == 0 and flags & 1:
-            break
+        if kind == 0:
+            assert bool(flags & 1) == (len(received) == len(BODY)), "final DATA must carry END_STREAM"
     assert received == BODY, f"upload changed or truncated: {len(received)} bytes"
 
 
@@ -337,6 +338,43 @@ def expect_eof(peer, message, timeout=2):
     require(peer.recv(1) == b"", message)
 
 
+def run_completed_response_reset(listener):
+    application, peer, stream = begin(listener)
+    with application, peer:
+        # A complete response can end an ongoing upload with RST_STREAM(NO_ERROR).
+        # One write allows both events to reach the same receive callback.
+        body = b"final response"
+        peer.sendall(frame(1, 4, stream, b"\x88") + frame(0, 1, stream, body)
+                     + frame(3, 0, stream, struct.pack("!I", 0)))
+        require(exact(application, len(body)) == body, "NO_ERROR reset dropped the completed response")
+        expect_eof(application, "application stayed open after the completed response and reset")
+        expect_eof(peer, "client continued sending after the upload was canceled")
+    print("completed response preserved before NO_ERROR reset", flush=True)
+
+
+def run_websocket_peer_close(listener):
+    # A masked empty Close needs two header bytes and four mask bytes.
+    for window in (0, 1, 6):
+        application, peer, stream = begin(listener, WEBSOCKET_APPLICATION_PORT, websocket=True,
+                                          receive_window=window)
+        with application, peer:
+            peer.sendall(frame(1, 4, stream, b"\x88") + frame(0, 1, stream, b"\x88\x00"))
+            expect_eof(application, "peer Close left the application open")
+            wire = bytearray()
+            if window < 6:
+                # The carrier must still process control frames after application EOF.
+                barrier(peer, stream, wire, b"ws-close")
+                assert len(wire) == window, "Close reply did not use exactly the initial credit"
+                peer.sendall(frame(8, 0, stream, struct.pack("!I", 6 - window)))
+            while len(wire) < 6:
+                kind, flags, _ = read_upload_frame(peer, stream, wire)
+                if kind == 0:
+                    assert bool(flags & 1) == (len(wire) == 6), "Close must end on its last DATA frame"
+            assert len(wire) == 6 and wire[:2] == b"\x88\x80", "expected one complete masked Close"
+            expect_eof(peer, "missing carrier EOF after WebSocket Close")
+    print("WebSocket peer Close with zero, partial and exact send credit", flush=True)
+
+
 def run_reset(listener, application_closed):
     if application_closed:
         peer, stream, received, _ = begin_blocked_upload(listener)
@@ -401,6 +439,8 @@ def main():
         run_stay_alive(listener)
         run_close_before_upgrade(listener)
         run_close_before_websocket_handshake(listener)
+        run_websocket_peer_close(listener)
+        run_completed_response_reset(listener)
         run_timeout(listener, active=False)
         run_timeout(listener, active=True)
         run_reset(listener, application_closed=False)

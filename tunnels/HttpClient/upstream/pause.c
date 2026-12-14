@@ -22,6 +22,9 @@ void httpclientTunnelUpStreamPause(tunnel_t *t, line_t *l)
     // response fast enough, so we must slow the response producer: the download transport.
     if (ls->split_role == kHttpClientSplitRoleMain)
     {
+        /* During upload Init there is no download yet. Once download Init
+         * starts, immediate relay supersedes the pending notification. */
+        ls->application_read_paused = ls->split_download_line == NULL;
         if (ls->split_download_line != NULL)
         {
             tunnelNextUpStreamPause(t, ls->split_download_line);

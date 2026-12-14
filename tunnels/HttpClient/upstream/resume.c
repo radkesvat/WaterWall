@@ -22,6 +22,7 @@ void httpclientTunnelUpStreamResume(tunnel_t *t, line_t *l)
     // (the download transport).
     if (ls->split_role == kHttpClientSplitRoleMain)
     {
+        ls->application_read_paused = false;
         if (ls->split_download_line != NULL)
         {
             tunnelNextUpStreamResume(t, ls->split_download_line);

@@ -22,9 +22,10 @@ by a PING round trip establishes that the application Finish has completed.
 
 Cases verify:
 
-- Later WINDOW_UPDATE grants deliver the exact accepted body, END_STREAM, and TCP
-  EOF. Response DATA arriving after application Finish is discarded safely; the
-  response's own END_STREAM does not cancel the remaining upload.
+- The peer grants just enough stream credit to complete the accepted body.
+  The last nonempty DATA carries END_STREAM, followed by TCP EOF. Response
+  DATA arriving after application Finish is discarded safely. The response's
+  own END_STREAM does not cancel the remaining upload.
 - With `stay-alive` enabled, the peer receives the exact upload and END_STREAM.
   It completes the response and receives a PING acknowledgment. A new application
   uses a separate carrier. The first session still answers PING after its original
@@ -39,6 +40,13 @@ Cases verify:
   pending payload. After a successful response, independently decoded masked
   binary frames must reproduce the exact body, followed by a WebSocket close,
   HTTP/2 END_STREAM, and EOF.
+- A peer WebSocket Close ends the application immediately. With zero or one
+  byte of credit, the carrier answers PING and waits for the remaining credit.
+  With exactly six bytes available, either initially or after WINDOW_UPDATE,
+  the masked Close ends in DATA with END_STREAM, followed by carrier EOF.
+- The peer writes a complete response and RST_STREAM(NO_ERROR) together.
+  The application must see the exact response body before EOF. The native
+  wire profile fixture controls receive boundaries independently of TCP.
 - With `stay-alive` enabled, silent peers still trigger the autonomous 1000 ms
   deadline for an unfinished upload. PING and one-byte window
   grants every 100 ms cause replies and real upload progress but cannot extend

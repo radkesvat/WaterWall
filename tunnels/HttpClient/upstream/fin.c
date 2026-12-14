@@ -23,32 +23,17 @@ void httpclientTunnelUpStreamFinish(tunnel_t *t, line_t *l)
 
     ls->prev_finished = true;
 
-    if (ts->websocket_enabled && ls->websocket_active)
+    /* Finish on this borrowed line cannot wait for the active writer to
+     * return. Settle its remaining input before the terminal chunk or Close. */
+    if (ls->runtime_proto == kHttpClientRuntimeHttp1 && ! ls->startup_in_progress &&
+        (! ts->websocket_enabled || ls->websocket_active))
     {
-        if (! httpclientTransportSendWebSocketClose(t, l, ls))
-        {
+        if (! httpclientTransportDrainHttp1Upload(t, l, ls))
             goto failed;
-        }
-
-        if (ls->runtime_proto == kHttpClientRuntimeHttp2 &&
-            ! httpclientTransportSendHttp2DataFrame(t, l, ls, NULL, true))
-        {
+        const bool sent = ts->websocket_enabled ? httpclientTransportSendWebSocketClose(t, l, ls)
+                                                : httpclientTransportSendHttp1FinalChunk(t, l);
+        if (! sent)
             goto failed;
-        }
-    }
-    else if (! ts->websocket_enabled && ls->runtime_proto == kHttpClientRuntimeHttp1 && ! ls->startup_in_progress)
-    {
-        if (! httpclientTransportSendHttp1FinalChunk(t, l))
-        {
-            goto failed;
-        }
-    }
-    else if (! ts->websocket_enabled && ls->runtime_proto == kHttpClientRuntimeHttp2)
-    {
-        if (! httpclientTransportSendHttp2DataFrame(t, l, ls, NULL, true))
-        {
-            goto failed;
-        }
     }
 
     httpclientLinestateDestroy(ls);

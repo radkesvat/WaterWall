@@ -58,6 +58,15 @@ bool h2DataTryAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream)
     return true;
 }
 
+bool h2DataEndOnLastPayload(h2_data_queue_t *queue)
+{
+    h2_data_item_t *last = queue->tail != NULL ? queue->tail : queue->active;
+    if (last == NULL || last->payload == NULL || last->offset == sbufGetLength(last->payload))
+        return false;
+    last->end_stream = true;
+    return true;
+}
+
 static ssize_t h2DataReadCallback(nghttp2_session *session, int32_t stream_id, uint8_t *buf, size_t length,
                                   uint32_t *data_flags, nghttp2_data_source *source, void *user_data)
 {
@@ -105,10 +114,10 @@ h2_data_result_t h2DataTrySubmit(h2_data_queue_t *queue, nghttp2_session *sessio
 
     h2_data_item_t       *item     = queue->head;
     nghttp2_data_provider provider = {.source = {.ptr = queue}, .read_callback = h2DataReadCallback};
-    uint8_t               flags    = item->end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
-    /* submit_data copies the provider without invoking its read callback. Keep
-     * the front in place on DATA_EXIST; publish active before the caller pumps. */
-    int rc = nghttp2_submit_data(session, flags, stream_id, &provider);
+    /* A blocked provider may become the last upload after submission. Let
+     * the EOF read decide by setting NO_END_STREAM on every nonterminal item.
+     * submit_data copies the provider without invoking its read callback. */
+    int rc = nghttp2_submit_data(session, NGHTTP2_FLAG_END_STREAM, stream_id, &provider);
     if (rc == NGHTTP2_ERR_DATA_EXIST)
     {
         return (h2_data_result_t) {.status = H2_DATA_BLOCKED, .nghttp2_error = rc};

@@ -44,6 +44,10 @@ void h2DataInit(h2_data_queue_t *queue, buffer_pool_t *pool, uint32_t max_read, 
  * unchanged and the caller owns the rejected payload. NULL is a zero-cost provider. */
 bool h2DataTryAppend(h2_data_queue_t *queue, sbuf_t *payload, bool end_stream);
 
+/* Finish on the last pending or partially read provider. False means no
+ * remaining payload can carry END_STREAM. Do not append after success. */
+bool h2DataEndOnLastPayload(h2_data_queue_t *queue);
+
 /* The caller establishes stream/HEADERS readiness. Does not pump the session.
  * IDLE: active provider or empty queue. BLOCKED: DATA_EXIST, front unchanged.
  * STARTED: session borrows the active provider. FAILED: rejected item released;

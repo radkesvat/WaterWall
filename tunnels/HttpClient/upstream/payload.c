@@ -37,9 +37,9 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    /* A Close reply can reenter before Finish propagates. Do not admit or
-     * encode new application bytes once the peer has closed the WebSocket. */
-    if (ls->websocket_close_received)
+    /* A Close reply or final response delivery can reenter before Finish
+     * propagates. The peer has already stopped accepting the upload. */
+    if (ls->websocket_close_received || ls->h2_stream_failed)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -49,7 +49,7 @@ void httpclientTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     /* Older readiness input stays ahead of input nested in its replay. HTTP/1
      * chunk and raw-upgrade serializers keep their stricter nested admission. */
-    if (ls->runtime_proto != kHttpClientRuntimeUpgradedRaw && ! ls->h1_write_in_progress &&
+    if (ls->runtime_proto != kHttpClientRuntimeUpgradedRaw && (ts->websocket_enabled || ! ls->h1_write_in_progress) &&
         (ls->pending_up_draining || bufferqueueGetEntryCount(&ls->pending_up) != 0))
     {
         if (! httpclientQueuePendingUp(l, ls, buf) || ! httpclientTransportFlushPendingUp(t, l, ls))

@@ -14,10 +14,11 @@ typedef struct httpclient_h1_response_info_s
     bool    has_content_length;
     bool    has_sec_websocket_accept;
     bool    has_sec_websocket_protocol;
+    bool    sec_websocket_protocol_matches;
     bool    has_sec_websocket_extensions;
     int64_t content_length;
     char    sec_websocket_accept[128];
-    char    sec_websocket_protocol[128];
+    size_t  sec_websocket_protocol_length;
     char    sec_websocket_extensions[256];
     char    upgrade_value[256];
 } httpclient_h1_response_info_t;
@@ -227,8 +228,18 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
              boolToTrueFalse(upgrade_requested && ! custom_upgrade));
     }
 
+    /* A split half or opening Upgrade can override the common Accept for this request only. */
+    const cJSON *request_headers = upgrade_requested ? ts->upgrade_request_headers : NULL;
+    if (split_mode)
+        request_headers =
+            ls->split_role == kHttpClientSplitRoleDownload ? ts->split_download_headers : ts->split_upload_headers;
+    const char *accept = cJSON_GetStringValue(cJSON_GetObjectItem(request_headers, "Accept"));
+    if (accept == NULL)
+        accept = cJSON_GetStringValue(cJSON_GetObjectItem(ts->headers, "Accept"));
+
     if (! http1Append(&out, " HTTP/1.1\r\nHost: %s\r\n", ts->authority) ||
-        ! http1Append(&out, "User-Agent: %s\r\n", ts->user_agent) || ! http1Append(&out, "Accept: */*\r\n"))
+        ! http1Append(&out, "User-Agent: %s\r\n", ts->user_agent) ||
+        ! http1Append(&out, "Accept: %s\r\n", accept == NULL ? "*/*" : accept))
         goto too_large;
 
     if (websocket_mode)
@@ -272,17 +283,18 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
                  ! http1Append(&out, "Upgrade: %s\r\n", ts->upgrade_protocol))
             goto too_large;
 
-        if (cJSON_IsObject(ts->upgrade_request_headers))
+        if (cJSON_IsObject(request_headers))
         {
-            cJSON *header = NULL;
-            cJSON_ArrayForEach(header, ts->upgrade_request_headers)
+            const cJSON *header = NULL;
+            cJSON_ArrayForEach(header, request_headers)
             {
                 if (! cJSON_IsString(header) || header->valuestring == NULL || header->string == NULL)
                 {
                     continue;
                 }
 
-                if (httpShouldSkipUpgradeExtraHeader(header->string) || httpclientIsBodyFramingHeader(header->string))
+                if (httpShouldSkipUpgradeExtraHeader(header->string) || httpclientIsBodyFramingHeader(header->string) ||
+                    stringAsciiCaseEquals(header->string, "accept"))
                 {
                     continue;
                 }
@@ -314,13 +326,8 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
 
     if (! appendExtraHeaders(&out, ts->headers, upgrade_requested, websocket_mode))
         goto too_large;
-    if (split_mode)
-    {
-        const cJSON *extra =
-            ls->split_role == kHttpClientSplitRoleDownload ? ts->split_download_headers : ts->split_upload_headers;
-        if (! appendExtraHeaders(&out, extra, false, false))
-            goto too_large;
-    }
+    if (split_mode && ! appendExtraHeaders(&out, request_headers, false, false))
+        goto too_large;
     if (! http1Append(&out, "\r\n"))
         goto too_large;
 
@@ -334,10 +341,14 @@ bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l)
     if (! ok || ls->split_retiring)
         return false;
 
-    ls->startup_in_progress  = startup_in_progress;
-    ls->h1_write_in_progress = false;
+    ls->startup_in_progress = startup_in_progress;
     if (split_mode && ls->split_role == kHttpClientSplitRoleUpload)
+    {
+        /* split.c releases the upload FIFO after both complete request headers. */
         ls->split_upload_started = true;
+        return true;
+    }
+    ls->h1_write_in_progress = false;
     if (custom_upgrade && ls->runtime_proto == kHttpClientRuntimeUpgradedRaw)
         return httpclientTransportFinishCustomUpgrade(t, l, ls);
 
@@ -356,11 +367,29 @@ bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
     return sendTextUp(t, l, "0\r\n\r\n");
 }
 
-static bool httpclientSendHttp1ChunkedInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload)
+bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     buffer_pool_t *pool = lineGetBufferPool(l);
-    while (sbufGetLength(payload) > 0)
+    while (! ls->websocket_close_sent)
     {
+        sbuf_t *payload      = ls->h1_active_upload;
+        ls->h1_active_upload = NULL;
+        if (payload == NULL)
+            payload = bufferqueuePopFront(&ls->pending_up);
+        if (payload == NULL)
+            break;
+        if (ls->websocket_active)
+        {
+            if (! httpclientTransportSendWebSocketData(t, l, ls, payload))
+                return false;
+            continue;
+        }
+        if (sbufGetLength(payload) == 0)
+        {
+            bufferpoolReuseBuffer(pool, payload);
+            continue;
+        }
+
         uint32_t body_len = min(sbufGetLength(payload), (uint32_t) kHttpClientHttp1ChunkBodyBytes);
         char     chunk_prefix[16];
         int      prefix_len = snprintf(chunk_prefix, sizeof(chunk_prefix), "%x\r\n", body_len);
@@ -393,22 +422,12 @@ static bool httpclientSendHttp1ChunkedInput(tunnel_t *t, line_t *l, httpclient_l
         }
         memoryCopy(sbufGetMutablePtr(framed) + framed_len - 2, "\r\n", 2);
 
-        if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, framed))
-        {
-            if (payload != NULL)
-                bufferpoolReuseBuffer(pool, payload);
+        /* A source Finish can take over this exact write during the
+         * handoff. A transport Finish instead releases the suffix. */
+        ls->h1_active_upload = payload;
+        if (! httpclientSendRawUp(t, l, ls, framed))
             return false;
-        }
-        if (! httpclientCanSendUpstream(ls))
-        {
-            if (payload != NULL)
-                bufferpoolReuseBuffer(pool, payload);
-            return false;
-        }
-        if (payload == NULL)
-            return true;
     }
-    bufferpoolReuseBuffer(pool, payload);
     return true;
 }
 
@@ -445,17 +464,15 @@ bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *
     /* A nested delivery must follow the entire older input, including its last
      * chunk. These admitted batches finish within this synchronous dispatch. */
     ls->h1_write_in_progress = true;
-    do
-    {
-        if (! httpclientSendHttp1ChunkedInput(t, l, ls, payload))
-            return false;
-        payload = bufferqueuePopFront(&ls->pending_up);
-    } while (payload != NULL);
+    ls->h1_active_upload     = payload;
+    if (! httpclientTransportDrainHttp1Upload(t, l, ls))
+        return false;
     ls->h1_write_in_progress = false;
     return true;
 }
 
-static bool parseHttp1ResponseHeaders(const char *headers, httpclient_h1_response_info_t *info)
+static bool parseHttp1ResponseHeaders(const char *headers, const char *expected_protocol,
+                                      httpclient_h1_response_info_t *info)
 {
     assert(headers != NULL && info != NULL);
 
@@ -560,8 +577,13 @@ static bool parseHttp1ResponseHeaders(const char *headers, httpclient_h1_respons
             }
             else if (stringAsciiCaseEquals(key, "Sec-WebSocket-Protocol"))
             {
+                size_t len = strlen(value);
+                while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t'))
+                    --len;
                 info->has_sec_websocket_protocol = true;
-                snprintf(info->sec_websocket_protocol, sizeof(info->sec_websocket_protocol), "%s", value);
+                info->sec_websocket_protocol_length = len;
+                info->sec_websocket_protocol_matches =
+                    httpclientWebSocketProtocolMatches(expected_protocol, value, len);
             }
             else if (stringAsciiCaseEquals(key, "Sec-WebSocket-Extensions"))
             {
@@ -600,8 +622,9 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
         memoryCopy(header_text, sbufGetRawPtr(header_buf), header_end);
         header_text[header_end] = '\0';
 
+        const httpclient_tstate_t    *ts = tunnelGetState(t);
         httpclient_h1_response_info_t info;
-        bool                          parsed_ok = parseHttp1ResponseHeaders(header_text, &info);
+        bool parsed_ok = parseHttp1ResponseHeaders(header_text, ts->websocket_subprotocol, &info);
 
         lineReuseBuffer(l, header_buf);
 
@@ -612,7 +635,12 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
             return false;
         }
 
-        httpclient_tstate_t *ts = tunnelGetState(t);
+        if (info.status_code >= 100 && info.status_code < 200 && info.status_code != 101)
+        {
+            memoryFree(header_text);
+            continue;
+        }
+
         if (ts->websocket_enabled)
         {
             if (ts->verbose)
@@ -623,7 +651,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                      boolToTrueFalse(info.connection_upgrade),
                      boolToTrueFalse(info.upgrade_websocket),
                      httpclientLogTextBytes(info.has_sec_websocket_accept ? info.sec_websocket_accept : NULL),
-                     httpclientLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL),
+                     info.sec_websocket_protocol_length,
                      httpclientLogTextBytes(info.has_sec_websocket_extensions ? info.sec_websocket_extensions : NULL));
             }
 
@@ -653,12 +681,11 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
 
             if (ts->websocket_subprotocol != NULL)
             {
-                if (! info.has_sec_websocket_protocol ||
-                    ! stringAsciiCaseEquals(info.sec_websocket_protocol, ts->websocket_subprotocol))
+                if (! info.sec_websocket_protocol_matches)
                 {
                     LOGE("HttpClient: websocket subprotocol negotiation failed expected_bytes=%zu got_bytes=%zu",
                          httpclientLogTextBytes(ts->websocket_subprotocol),
-                         httpclientLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL));
+                         info.sec_websocket_protocol_length);
                     memoryFree(header_text);
                     return false;
                 }
@@ -666,7 +693,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
             else if (info.has_sec_websocket_protocol)
             {
                 LOGE("HttpClient: websocket server selected an unexpected subprotocol_bytes=%zu",
-                     httpclientLogTextBytes(info.sec_websocket_protocol));
+                     info.sec_websocket_protocol_length);
                 memoryFree(header_text);
                 return false;
             }
@@ -686,15 +713,11 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
             if (ts->verbose)
             {
                 LOGD("HttpClient: websocket HTTP/1.1 handshake accepted protocol_bytes=%zu",
-                     httpclientLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL));
+                     info.sec_websocket_protocol_length);
             }
 
-            if (! httpclientTransportFlushPendingUp(t, l, ls))
-            {
-                memoryFree(header_text);
-                return false;
-            }
-
+            /* The receive loop releases the upload only after decoding the
+             * complete delivery, including a possible peer Close. */
             memoryFree(header_text);
             return httpclientTransportDrainWebSocketDown(t, l, ls);
         }
@@ -747,12 +770,6 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
             memoryFree(header_text);
             LOGE("HttpClient: unexpected HTTP/1.1 101 response");
             return false;
-        }
-
-        if (info.status_code >= 100 && info.status_code < 200)
-        {
-            memoryFree(header_text);
-            continue;
         }
 
         if (ls->runtime_proto == kHttpClientRuntimeWaitUpgrade)

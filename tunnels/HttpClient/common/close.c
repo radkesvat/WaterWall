@@ -43,6 +43,42 @@ void httpclientCancelCloseDrain(httpclient_lstate_t *ls)
     }
 }
 
+bool httpclientBeginCloseDrain(httpclient_lstate_t *ls)
+{
+    assert(ls->line_role == kHttpClientLineCarrier);
+    if (ls->close_drain_timer != NULL)
+        return httpclientCloseDrainAllowed(ls);
+
+    const httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
+    assert(ts->close_drain_timeout_ms > 0);
+    ls->close_drain_deadline_ms = getHRTimeUs() / 1000 + ts->close_drain_timeout_ms;
+    ls->close_drain_timer =
+        wtimerAdd(getWorkerLoop(lineGetWID(ls->line)), closeDrainTimeout, ts->close_drain_timeout_ms, 1);
+    if (ls->close_drain_timer == NULL)
+        return false;
+    weventSetUserData(ls->close_drain_timer, ls);
+    return true;
+}
+
+static void detachApplication(httpclient_lstate_t *ls)
+{
+    httpclient_lstate_t *app_ls = lineGetState(ls->application_line, ls->tunnel);
+    ls->application_line        = NULL;
+    ls->prev_finished           = true;
+    httpclientLinestateDestroy(app_ls);
+}
+
+/* Release the detached application's hold so WINDOW_UPDATE can finish
+ * the upload. Resume can synchronously close the carrier. */
+static void releaseApplicationRead(httpclient_lstate_t *ls)
+{
+    if (ls->application_read_paused)
+    {
+        ls->application_read_paused = false;
+        tunnelNextUpStreamResume(ls->tunnel, ls->line);
+    }
+}
+
 void httpclientApplicationFinish(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls  = lineGetState(application, t);
@@ -53,28 +89,13 @@ void httpclientApplicationFinish(tunnel_t *t, line_t *application)
         return;
     }
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
-    httpclient_tstate_t *ts      = tunnelGetState(t);
     lineRef(carrier);
-    ls->application_line = NULL;
-    ls->prev_finished    = true;
-    httpclientLinestateDestroy(app_ls);
-
-    assert(ts->close_drain_timeout_ms > 0);
-    ls->close_drain_deadline_ms = getHRTimeUs() / 1000 + ts->close_drain_timeout_ms;
-    ls->close_drain_timer =
-        wtimerAdd(getWorkerLoop(lineGetWID(carrier)), closeDrainTimeout, ts->close_drain_timeout_ms, 1);
-    if (ls->close_drain_timer == NULL)
+    detachApplication(ls);
+    if (! httpclientBeginCloseDrain(ls))
         httpclientCarrierClose(t, carrier);
     else
     {
-        weventSetUserData(ls->close_drain_timer, ls);
-        /* The detached application no longer consumes responses. Release its
-         * read hold so WINDOW_UPDATE can finish the accepted upload. */
-        if (ls->application_read_paused)
-        {
-            ls->application_read_paused = false;
-            tunnelNextUpStreamResume(t, carrier);
-        }
+        releaseApplicationRead(ls);
         if (lineIsAlive(carrier))
             httpclientProgressClose(t, carrier, ls);
     }
@@ -92,8 +113,7 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
         goto close;
 
     httpclient_tstate_t *ts = tunnelGetState(t);
-    if (ls->runtime_proto == kHttpClientRuntimeUnknown || ls->runtime_proto == kHttpClientRuntimeWaitUpgrade ||
-        ls->runtime_proto == kHttpClientRuntimeAfterUpgrade || (ts->websocket_enabled && ! ls->websocket_active))
+    if (! ls->h2_request_headers_sent || (ts->websocket_enabled && ! ls->websocket_active))
         goto waiting;
     if (! httpclientTransportFlushPendingUp(t, l, ls))
         goto close;
@@ -101,26 +121,32 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     if (! ls->fin_sent)
     {
         ls->fin_sent = true;
-        if (ts->websocket_enabled && ! httpclientTransportSendWebSocketClose(t, l, ls))
-            goto close;
-        if (ls->runtime_proto == kHttpClientRuntimeHttp2)
-        {
-            if (! httpclientTransportSendHttp2DataFrame(t, l, ls, NULL, true))
-                goto close;
-        }
-        else if (! ts->websocket_enabled && ! httpclientTransportSendHttp1FinalChunk(t, l))
+        const bool sent = ts->websocket_enabled ? httpclientTransportSendWebSocketClose(t, l, ls)
+                                                : httpclientTransportSendHttp2DataFrame(t, l, ls, NULL, true);
+        if (! sent)
             goto close;
     }
-    if (ls->runtime_proto == kHttpClientRuntimeHttp2)
+    if (! ls->h2_end_stream_emitted && ls->application_line != NULL)
     {
-        if (! ls->h2_end_stream_emitted)
-            goto waiting;
-        if (ts->stay_alive)
-        {
-            /* The upload is complete. Keep the owned session reading control frames. */
-            httpclientCancelCloseDrain(ls);
-            goto waiting;
-        }
+        /* A peer Close can leave its reply waiting for credit. Finish the
+         * application now, keeping only the independently owned carrier. */
+        assert(ls->websocket_close_received);
+        line_t *application = ls->application_line;
+        detachApplication(ls);
+        tunnelPrevDownStreamFinish(t, application);
+        if (! lineIsAlive(l))
+            goto done;
+        releaseApplicationRead(ls);
+        if (! lineIsAlive(l))
+            goto done;
+    }
+    if (! ls->h2_end_stream_emitted)
+        goto waiting;
+    if (ts->stay_alive && ! ls->websocket_close_received)
+    {
+        /* The upload is complete. Keep the owned session reading control frames. */
+        httpclientCancelCloseDrain(ls);
+        goto waiting;
     }
 close:
     if (lineIsAlive(l))

@@ -33,6 +33,13 @@ bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t le
         sbufSetLength(buf, chunk);
         sbufWriteLarge(buf, ptr, chunk);
 
+        /* Source Finish may arrive during the final request-header handoff.
+         * Keep the writer guard for nested input, but only a partial header
+         * still precludes synchronous completion on the borrowed line. */
+        if (ls->startup_in_progress && rem == chunk && ls->line_role == kHttpClientLineDirect &&
+            ls->split_role == kHttpClientSplitRoleNone)
+            ls->startup_in_progress = false;
+
         if (! lineCallWithRefWithBuf(l, tunnelNextUpStreamPayload, t, buf))
         {
             return false;

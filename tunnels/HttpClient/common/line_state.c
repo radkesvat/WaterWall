@@ -38,6 +38,8 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
+    if (ls->h1_active_upload != NULL)
+        bufferpoolReuseBuffer(ls->in_stream.pool, ls->h1_active_upload);
     httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
     bufferqueueDestroy(&ls->pending_up);

@@ -141,6 +141,7 @@ typedef struct httpclient_lstate_s
     nghttp2_session *session;
 
     buffer_stream_t in_stream;
+    sbuf_t         *h1_active_upload; // Current HTTP/1 body or its unsent suffix, ahead of pending_up.
     buffer_queue_t  pending_up;
     buffer_budget_t pending_up_budget;
     context_queue_t events_down;
@@ -159,7 +160,7 @@ typedef struct httpclient_lstate_s
 
     int  websocket_h2_status_code;
     char websocket_key[32];
-    char websocket_h2_protocol[128];
+    size_t websocket_h2_protocol_length;
 
     httpclient_split_role_t split_role;
     line_t                 *split_main_line;
@@ -176,6 +177,7 @@ typedef struct httpclient_lstate_s
     bool close_driving : 1;
     bool h2_end_stream_emitted : 1;
     bool h2_stream_failed : 1;
+    bool h2_completed_response_reset : 1;
     bool h2_error_goaway : 1;
     bool h2_source_paused : 1;
     bool next_paused : 1;
@@ -193,6 +195,7 @@ typedef struct httpclient_lstate_s
     bool websocket_h2_request_submitted : 1;
     bool websocket_h2_status_seen : 1;
     bool websocket_h2_protocol_seen : 1;
+    bool websocket_h2_protocol_matches : 1;
     bool websocket_h2_extensions_seen : 1;
     bool h1_write_in_progress : 1;
     bool h2_request_headers_sent : 1;
@@ -253,6 +256,7 @@ void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
 void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
 void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
+bool httpclientBeginCloseDrain(httpclient_lstate_t *ls);
 void httpclientCancelCloseDrain(httpclient_lstate_t *ls);
 void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientRefreshHttp2SourcePressure(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
@@ -265,9 +269,16 @@ size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
 bool httpclientTransportSendHttp1RequestHeaders(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
 bool httpclientTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
+bool httpclientTransportDrainHttp1Upload(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportSendWebSocketData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload);
 bool httpclientTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
+
+/* Compare the complete case-sensitive token while its header storage is borrowed. */
+static inline bool httpclientWebSocketProtocolMatches(const char *expected, const void *value, size_t length)
+{
+    return expected != NULL && strlen(expected) == length && memoryCompare(expected, value, length) == 0;
+}
 
 bool httpclientBuildHttp2Headers(httpclient_tstate_t *ts);
 void httpclientTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks);

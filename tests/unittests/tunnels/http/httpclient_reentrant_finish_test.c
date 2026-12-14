@@ -5,7 +5,7 @@
  * caseSplitFinishAbsorbsCompanionBackpressure, caseSplitFailureClosesSiblingDuringFinish,
  * caseSplitFinishClosesSiblingDuringFinalPayload, caseSplitUploadFinishKeepsTheResponse,
  * caseSplitPayloadDistinguishesUploadAndDownloadRoles, caseSplitRetiringDownloadRecyclesLateInput,
- * caseSplitUploadFinishDuringDownloadInit
+ * caseSplitUploadFinishDuringDownloadInit, caseStartupOrdering
  * CTest: waterwall.httpclient_reentrant_finish_unit
  */
 /*
@@ -767,11 +767,24 @@ static void caseSplitRetiringDownloadRecyclesLateInput(void)
     splitFixtureTeardown(&fixture);
 }
 
+typedef enum split_startup_pressure_e
+{
+    kNoPressure,
+    kEarlyPause,
+    kEarlyResume,
+    kPauseDuringDownloadInit,
+    kResumeDuringDownloadInit,
+    kCloseDuringReplay
+} split_startup_pressure_t;
+
 typedef struct httpclient_startup_fixture_s
 {
     httpclient_split_fixture_t base;
     char                       wire[2048];
     size_t                     wire_length;
+    char                       download[512];
+    size_t                     download_length;
+    split_startup_pressure_t   pressure;
     unsigned                   finish_at;
     bool                       in_init, injected, transport_finished;
 } httpclient_startup_fixture_t;
@@ -795,6 +808,36 @@ static void startupEst(tunnel_t *prev, line_t *line)
     tunnelNextUpStreamPayload(prev, line, startupPayload(line, "first"));
 }
 
+static void checkTransportIngress(line_t *line, line_t *main)
+{
+    const address_context_t *src    = lineGetSourceAddressContext(line);
+    const address_context_t *source = lineGetSourceAddressContext(main);
+    const address_context_t *dest   = lineGetDestinationAddressContext(line);
+    twfRequire(src->port == 8443 && line->routing_context.local_listener_port == 8443 &&
+                   line->routing_context.peer_source_port == 4040 && src->proto_tcp && addresscontextIsIp(src) &&
+                   ipAddrEqualsExact(&src->ip_address, &source->ip_address),
+               "split transport Init lost application source or observed ports");
+    twfRequire(src->domain != NULL && src->domain != source->domain && ! src->domain_resolved,
+               "split transport Init lost independent observed name storage or its resolution marker");
+    twfRequireEqualText(src->domain, "peer.example", "split transport Init changed the observed source name");
+    twfRequire(lineHasAuthenticatedUsername(line, "test-user") &&
+                   lineGetAuthenticatedUsername(line) != lineGetAuthenticatedUsername(main),
+               "split transport Init lost the independent user copy");
+    twfRequire(addresscontextGetTransportOffer(dest) == kAddressContextTransportTcp && dest->port == 0 &&
+                   ! addresscontextIsIp(dest) && lineGetMark(line) == NULL,
+               "split transport inherited application destination or mark");
+}
+
+static void startupPause(tunnel_t *next, line_t *line)
+{
+    httpclient_startup_fixture_t *f = startup_fixture;
+    twfRequire(line == f->base.download_line && f->wire_length == 0 && f->download_length == 0,
+               "pending application Pause missed the download startup boundary");
+    twfNextPause(next, line);
+    if (f->pressure == kCloseDuringReplay)
+        tunnelPrevDownStreamFinish(next, line);
+}
+
 static void startupInit(tunnel_t *next, line_t *line)
 {
     httpclient_startup_fixture_t *f  = startup_fixture;
@@ -805,7 +848,23 @@ static void startupInit(tunnel_t *next, line_t *line)
     else
         f->base.upload_line = line;
     if (line != f->base.main_line)
+    {
         lineRef(line);
+        checkTransportIngress(line, f->base.main_line);
+        if (line == f->base.upload_line && f->pressure != kNoPressure)
+        {
+            tunnelNextUpStreamPause(f->base.prev, f->base.main_line);
+            if (f->pressure == kEarlyResume)
+                tunnelNextUpStreamResume(f->base.prev, f->base.main_line);
+        }
+        if (line == f->base.download_line)
+        {
+            if (f->pressure == kPauseDuringDownloadInit)
+                tunnelNextUpStreamPause(f->base.prev, f->base.main_line);
+            if (f->pressure == kResumeDuringDownloadInit)
+                tunnelNextUpStreamResume(f->base.prev, f->base.main_line);
+        }
+    }
     f->in_init = true;
     tunnelPrevDownStreamEst(next, line);
     f->in_init = false;
@@ -814,15 +873,28 @@ static void startupInit(tunnel_t *next, line_t *line)
 static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
     httpclient_startup_fixture_t *f = startup_fixture;
-    twfRequire(! f->transport_finished || (f->finish_at == 3 && f->base.download_line != NULL),
+    twfRequire(! f->transport_finished || (f->finish_at >= 3 && f->base.download_line != NULL),
                "HttpClient sent startup output after the exact transport finished");
     if (line == f->base.download_line)
     {
+        const size_t length = sbufGetLength(buf);
+        twfRequire(length < sizeof(f->download) - f->download_length, "download header capture overflow");
+        memoryCopy(f->download + f->download_length, sbufGetRawPtr(buf), length);
+        f->download_length += length;
         lineReuseBuffer(line, buf);
+        if (f->download_length == length)
+            tunnelNextUpStreamPayload(f->base.prev, f->base.main_line, startupPayload(f->base.main_line, "last"));
+        if (f->finish_at == 4 && strstr(f->download, "\r\n\r\n") != NULL)
+        {
+            f->transport_finished = true;
+            finishSplitMainFromOwner(f->base.prev, f->base.main_line);
+        }
         return;
     }
     twfRequire(line == f->base.upload_line, "startup output used an unexpected line");
     const bool body   = strstr(f->wire, "\r\n\r\n") != NULL;
+    if (body && f->base.download_line != NULL)
+        twfRequire(strstr(f->download, "\r\n\r\n") != NULL, "upload body preceded the complete download header");
     size_t     length = sbufGetLength(buf);
     twfRequire(length < sizeof(f->wire) - f->wire_length, "startup wire capture overflow");
     memoryCopy(f->wire + f->wire_length, sbufGetRawPtr(buf), length);
@@ -853,9 +925,13 @@ static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
     }
 }
 
-static void caseStartupOrdering(bool split, unsigned finish_at)
+static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pressure_t pressure)
 {
-    const char *finish_names[] = {"FIFO payload", "header peer Finish", "body peer Finish", "header source Finish"};
+    const char *finish_names[] = {"FIFO payload",
+                                  "header peer Finish",
+                                  "body peer Finish",
+                                  "header source Finish",
+                                  "download header source Finish"};
     char        case_name[128];
     snprintf(
         case_name, sizeof(case_name), "HttpClient %s startup: %s", split ? "split" : "direct", finish_names[finish_at]);
@@ -863,6 +939,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at)
     httpclient_startup_fixture_t f   = {0};
     startup_fixture                  = &f;
     f.finish_at                      = finish_at;
+    f.pressure                       = pressure;
     httpclient_split_fixture_t *base = &f.base;
     twfWorkerEnvSetup(&base->env, kTestLargeBufferSize, 96);
     cJSON *settings = cJSON_Parse(split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
@@ -878,6 +955,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at)
     base->prev->fnFinD     = finishSplitMainAtOwner;
     base->prev->fnEstD     = startupEst;
     base->next->fnInitU    = startupInit;
+    base->next->fnPauseU   = startupPause;
     base->next->fnPayloadU = startupCapture;
     tunnelBind(base->prev, base->http);
     tunnelBind(base->http, base->next);
@@ -888,19 +966,76 @@ static void caseStartupOrdering(bool split, unsigned finish_at)
     base->http->chain     = chain;
     base->main_line       = twfLinePoolCreateLine(&base->transport_lines);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(base->main_line), IP_PROTO_TCP);
+    if (split)
+    {
+        address_context_t *source = lineGetSourceAddressContext(base->main_line);
+        twfRequire(addresscontextSetIpAddressPortProtocol(source, "192.0.2.10", 8443, IP_PROTO_TCP) &&
+                       addresscontextSetObservedDomain(source, (const uint8_t *) "peer.example", 12) &&
+                       addresscontextSetIpAddressPortProtocol(
+                           lineGetDestinationAddressContext(base->main_line), "192.0.2.20", 443, IP_PROTO_TCP),
+                   "failed to set application endpoint context");
+        source->domain_resolved                              = false;
+        base->main_line->routing_context.local_listener_port = 8443;
+        base->main_line->routing_context.peer_source_port    = 4040;
+        const line_mark_t mark                               = {{0x12, 0x34}};
+        lineSetMark(base->main_line, &mark);
+        lineAddAuthenticatedCredentials(base->main_line, "test-user", NULL);
+    }
     lineRef(base->main_line);
 
     httpclientTunnelUpStreamInit(base->http, base->main_line);
 
     twfRequireEqualU32(base->trace.prev_est, 1, "startup did not forward the mapped Est exactly once");
-    twfRequire(f.injected, "startup did not exercise header-output reentry");
-    if (finish_at == 0)
+    if (pressure != kCloseDuringReplay)
+        twfRequire(f.injected, "startup did not exercise header-output reentry");
+    if (pressure != kNoPressure)
+    {
+        const char *expected[] = {[kEarlyPause]               = "IIeU",
+                                  [kEarlyResume]              = "IIe",
+                                  [kPauseDuringDownloadInit]  = "IIUe",
+                                  [kResumeDuringDownloadInit] = "IIRe",
+                                  [kCloseDuringReplay]        = "IIeUf"};
+        twfRequireEqualText(
+            base->trace.seq, expected[pressure], "split startup lost or duplicated application pressure");
+    }
+    if (pressure == kCloseDuringReplay)
+    {
+        twfRequire(! lineIsAlive(base->main_line) && ! lineIsAlive(base->download_line) && f.wire_length == 0 &&
+                       f.download_length == 0,
+                   "closing the download during Pause replay allowed startup output");
+    }
+    else if (finish_at == 0)
     {
         twfRequire(lineIsAlive(base->main_line), "startup closed a valid application");
         twfRequire(strncmp(f.wire, "POST ", 5) == 0, "HTTP body preceded its opening request header");
         const char *body = strstr(f.wire, "\r\n\r\n");
-        twfRequire(body != NULL && strcmp(body + 4, "5\r\nfirst\r\n5\r\nlater\r\n") == 0,
+        const char *expected = split ? "5\r\nfirst\r\n5\r\nlater\r\n4\r\nlast\r\n" : "5\r\nfirst\r\n5\r\nlater\r\n";
+        twfRequire(body != NULL && strcmp(body + 4, expected) == 0,
                    "startup payload interleaved with the header, remained queued, or lost FIFO order");
+    }
+    else if (split && finish_at == 2)
+    {
+        /* Both requests are open before the first upload chunk. An upload
+         * Finish now leaves the download available for the response tail. */
+        twfRequire(f.transport_finished && lineIsAlive(base->main_line) && lineIsAlive(base->download_line),
+                   "upload Finish discarded the already open download");
+        tunnelPrevDownStreamPayload(
+            base->next,
+            base->download_line,
+            startupPayload(base->download_line, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"));
+        twfRequireEqualU32(base->trace.prev_payload_bytes, 1, "upload Finish lost the download response tail");
+        tunnelPrevDownStreamFinish(base->next, base->download_line);
+        twfRequire(! lineIsAlive(base->main_line), "download Finish did not settle the application");
+    }
+    else if (finish_at == 4)
+    {
+        twfRequire(f.transport_finished && ! lineIsAlive(base->main_line) && base->trace.next_finish == 0,
+                   "source Finish did not detach both transports for deferred close");
+        twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0 && base->trace.next_finish == 2,
+                   "deferred upload and download close did not complete");
+        const char *body = strstr(f.wire, "\r\n\r\n");
+        twfRequire(body != NULL && strcmp(body + 4, "5\r\nfirst\r\n5\r\nlater\r\n4\r\nlast\r\n0\r\n\r\n") == 0,
+                   "deferred upload close lost pending input before the final chunk");
     }
     else
     {
@@ -987,8 +1122,14 @@ int main(void)
     TEST_RUN_CASE(caseSplitRetiringDownloadRecyclesLateInput);
     for (unsigned finish_at = 0; finish_at < 4; ++finish_at)
     {
-        caseStartupOrdering(true, finish_at);
-        caseStartupOrdering(false, finish_at);
+        caseStartupOrdering(true, finish_at, kNoPressure);
+        caseStartupOrdering(false, finish_at, kNoPressure);
     }
+    caseStartupOrdering(true, 4, kNoPressure);
+    caseStartupOrdering(true, 0, kEarlyPause);
+    caseStartupOrdering(true, 0, kEarlyResume);
+    caseStartupOrdering(true, 0, kPauseDuringDownloadInit);
+    caseStartupOrdering(true, 0, kResumeDuringDownloadInit);
+    caseStartupOrdering(true, 0, kCloseDuringReplay);
     return 0;
 }

@@ -91,6 +91,12 @@ static bool httpclientSendWebSocketFrame(tunnel_t *t, line_t *l, httpclient_lsta
     httpclientMaskWebSocketPayload(payload, mask_key);
     sbufShiftLeft(payload, header_len);
     sbufWrite(payload, header, header_len);
+    if (opcode == kWebSocketOpcodeClose && ls->runtime_proto == kHttpClientRuntimeHttp2)
+    {
+        /* Credit may end exactly at the last masked Close byte. */
+        ls->fin_sent = true;
+        return httpclientTransportSendHttp2DataFrame(t, l, ls, payload, true);
+    }
     return httpclientSendRawUp(t, l, ls, payload);
 }
 
@@ -141,6 +147,17 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
             /* Publish terminal state before the reply can reenter. */
             ls->websocket_close_received = true;
             ls->websocket_close_sent     = true;
+            if (ls->runtime_proto == kHttpClientRuntimeHttp2)
+            {
+                bufferqueueDestroy(&ls->pending_up);
+                bufferstreamEmpty(&ls->in_stream);
+                if (! httpclientBeginCloseDrain(ls))
+                {
+                    if (payload != NULL)
+                        lineReuseBuffer(l, payload);
+                    return false;
+                }
+            }
         }
         if (reply)
         {

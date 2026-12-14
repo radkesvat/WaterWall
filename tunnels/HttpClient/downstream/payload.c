@@ -43,12 +43,7 @@ static void processPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineUnref(l);
             return;
         }
-        if (ts->websocket_enabled && ls->websocket_active && ls->websocket_close_received)
-        {
-            httpclientTransportCloseBothDirections(t, l, ls);
-            lineUnref(l);
-            return;
-        }
+        /* The owned carrier drains a Close reply under its original deadline. */
         lineUnref(l);
         return;
     }
@@ -191,6 +186,17 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
+    /* A WebSocket handshake and peer Close may share one delivery across
+     * several receive slices. Keep nested writes behind the startup queue
+     * until all of that input has been decoded. */
+    const httpclient_tstate_t *ts                = tunnelGetState(t);
+    const bool                 opening_websocket = ts->websocket_enabled && ! ls->websocket_active;
+    if (opening_websocket)
+    {
+        assert(! ls->pending_up_draining);
+        ls->pending_up_draining = true;
+    }
+
     sbuf_t *slice;
     while ((slice = httpReceiveNext(&ls->receive, lineGetBufferPool(l))) != NULL)
     {
@@ -215,10 +221,20 @@ void httpclientTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
     }
-    if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw && ! httpclientTransportFinishCustomUpgrade(t, l, ls) &&
-        lineIsAlive(l) && ls->line != NULL)
+    if (opening_websocket)
+    {
+        ls->pending_up_draining = false;
+        if (ls->websocket_active && ! httpclientTransportFlushPendingUp(t, l, ls))
+        {
+            failAndCloseD(t, l, ls);
+            lineUnref(l);
+            return;
+        }
+    }
+    else if (ls->runtime_proto == kHttpClientRuntimeUpgradedRaw && ! httpclientTransportFinishCustomUpgrade(t, l, ls) &&
+             lineIsAlive(l) && ls->line != NULL)
         rejectInput(t, l, ls);
-    if (lineIsAlive(l))
+    if (lineIsAlive(l) && ls->line != NULL)
         httpclientProgressClose(t, l, ls);
     lineUnref(l);
 }

@@ -199,6 +199,16 @@ static h2_data_result_t httpclientSubmitNextHttp2Data(httpclient_lstate_t *ls)
     return result;
 }
 
+/* nghttp2 labels only the first response block HCAT_RESPONSE. After 1xx,
+ * HCAT_HEADERS may carry another interim response or the final handshake.
+ * Once the final response arrives, trailers cannot renegotiate it. */
+static bool isResponseHeaderBlock(const httpclient_lstate_t *ls, const nghttp2_frame *frame)
+{
+    return ! ls->h2_headers_received && frame->hd.type == NGHTTP2_HEADERS &&
+           (frame->headers.cat == NGHTTP2_HCAT_RESPONSE || frame->headers.cat == NGHTTP2_HCAT_HEADERS) &&
+           (ls->h2_stream_id == 0 || frame->hd.stream_id == ls->h2_stream_id);
+}
+
 static int httpclientOnHeaderCallback(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name,
                                       size_t namelen, const uint8_t *value, size_t valuelen, uint8_t flags,
                                       void *userdata)
@@ -214,12 +224,7 @@ static int httpclientOnHeaderCallback(nghttp2_session *session, const nghttp2_fr
     httpclient_lstate_t *ls = (httpclient_lstate_t *) userdata;
     httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
 
-    if (! ts->websocket_enabled || frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_RESPONSE)
-    {
-        return 0;
-    }
-
-    if (ls->h2_stream_id != 0 && frame->hd.stream_id != ls->h2_stream_id)
+    if (! ts->websocket_enabled || ! isResponseHeaderBlock(ls, frame))
     {
         return 0;
     }
@@ -237,10 +242,10 @@ static int httpclientOnHeaderCallback(nghttp2_session *session, const nghttp2_fr
 
     if (namelen == 22 && memoryCompare(name, "sec-websocket-protocol", 22) == 0)
     {
-        size_t copy_len = min(valuelen, sizeof(ls->websocket_h2_protocol) - 1U);
-        memoryCopy(ls->websocket_h2_protocol, value, copy_len);
-        ls->websocket_h2_protocol[copy_len] = '\0';
-        ls->websocket_h2_protocol_seen      = true;
+        ls->websocket_h2_protocol_seen   = true;
+        ls->websocket_h2_protocol_length = valuelen;
+        ls->websocket_h2_protocol_matches =
+            httpclientWebSocketProtocolMatches(ts->websocket_subprotocol, value, valuelen);
         return 0;
     }
 
@@ -273,7 +278,7 @@ static int httpclientOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
     /* A detached upload still needs to see a peer Close, even in the same
      * delivery as CONNECT success. Discard its decoded body at handoff. */
     const httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
-    if (ls->prev_finished && (! ts->websocket_enabled || ls->websocket_close_sent))
+    if (ls->websocket_close_received || (ls->prev_finished && (! ts->websocket_enabled || ls->websocket_close_sent)))
         return 0;
 
     buffer_pool_t *pool      = lineGetBufferPool(ls->line);
@@ -324,34 +329,30 @@ static int httpclientOnFrameRecvCallback(nghttp2_session *session, const nghttp2
         ls->h2_error_goaway     = ts->stay_alive;
     }
 
-    if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_RESPONSE)
+    if (isResponseHeaderBlock(ls, frame))
     {
         if (ls->h2_stream_id == 0)
-        {
             ls->h2_stream_id = frame->hd.stream_id;
-        }
 
-        if (frame->hd.stream_id == ls->h2_stream_id)
+        const httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
+        if (ts->websocket_enabled)
         {
-            ls->h2_headers_received = true;
-            httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
-            if (ts->websocket_enabled)
+            if (ls->websocket_h2_status_code >= 100 && ls->websocket_h2_status_code < 200)
             {
-                bool protocol_ok = true;
-                if (ts->websocket_subprotocol != NULL)
-                {
-                    protocol_ok = ls->websocket_h2_protocol_seen &&
-                                  stringAsciiCaseEquals(ls->websocket_h2_protocol, ts->websocket_subprotocol);
-                }
-                else if (ls->websocket_h2_protocol_seen)
-                {
-                    protocol_ok = false;
-                }
-
-                ls->websocket_active = ls->websocket_h2_status_seen && ls->websocket_h2_status_code == 200 &&
-                                       protocol_ok && ! ls->websocket_h2_extensions_seen;
+                ls->websocket_h2_status_code      = 0;
+                ls->websocket_h2_status_seen      = false;
+                ls->websocket_h2_protocol_seen    = false;
+                ls->websocket_h2_protocol_matches = false;
+                ls->websocket_h2_protocol_length  = 0;
+                ls->websocket_h2_extensions_seen  = false;
+                return 0;
             }
+            const bool protocol_ok = ts->websocket_subprotocol != NULL ? ls->websocket_h2_protocol_matches
+                                                                       : ! ls->websocket_h2_protocol_seen;
+            ls->websocket_active = ls->websocket_h2_status_seen && ls->websocket_h2_status_code == 200 && protocol_ok &&
+                                   ! ls->websocket_h2_extensions_seen;
         }
+        ls->h2_headers_received = true;
     }
 
     if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
@@ -377,7 +378,11 @@ static int httpclientOnStreamClosedCallback(nghttp2_session *session, int32_t st
 
     if (stream_id == ls->h2_stream_id)
     {
-        /* A reset can carry NO_ERROR. Only two complete body directions are a clean close. */
+        /* RFC 9113 section 8.1 lets a peer stop an outstanding upload with
+         * NO_ERROR after its final response. Preserve the decoded reply even
+         * when its END_STREAM and the reset are in the same receive batch. */
+        ls->h2_completed_response_reset =
+            error_code == NGHTTP2_NO_ERROR && ls->response_complete && ! ls->h2_end_stream_emitted;
         ls->h2_stream_failed = error_code != NGHTTP2_NO_ERROR || ! ls->h2_end_stream_emitted || ! ls->response_complete;
     }
 
@@ -435,6 +440,7 @@ bool httpclientBuildHttp2Headers(httpclient_tstate_t *ts)
                                  {":authority", ts->authority},
                                  {"sec-websocket-version", ws ? "13" : NULL},
                                  {"user-agent", ts->user_agent},
+                                 {"accept", cJSON_GetStringValue(cJSON_GetObjectItem(ts->headers, "Accept"))},
                                  {"origin", ts->websocket_origin},
                                  {"sec-websocket-protocol", ts->websocket_subprotocol},
                                  {"sec-websocket-extensions", ts->websocket_extensions},
@@ -650,6 +656,23 @@ bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_ls
              boolToTrueFalse(end_stream));
     }
 
+    if (end_stream && payload == NULL)
+    {
+        if (h2DataEndOnLastPayload(&ls->h2_data))
+            return sendNghttp2Outbound(t, l, ls);
+
+        /* All payload has already been serialized. nghttp2 defers even an
+         * empty DATA provider at zero credit. Empty trailers end the request
+         * without consuming either window or bypassing session accounting. */
+        if (nghttp2_session_get_remote_window_size(ls->session) <= 0 ||
+            nghttp2_session_get_stream_remote_window_size(ls->session, ls->h2_stream_id) <= 0)
+        {
+            if (nghttp2_submit_trailer(ls->session, ls->h2_stream_id, NULL, 0) != 0)
+                return false;
+            return sendNghttp2Outbound(t, l, ls);
+        }
+    }
+
     if (! h2DataTryAppend(&ls->h2_data, payload, end_stream))
     {
         lineReuseBuffer(l, payload);
@@ -676,7 +699,11 @@ static bool drainDownEvents(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     if (ls->h2_stream_failed)
+    {
+        if (ls->h2_completed_response_reset)
+            discard drainDownEvents(t, l, ls);
         return false;
+    }
     if (! httpclientTransportMaybeSubmitWebSocketHttp2Request(t, l, ls))
     {
         return false;
@@ -705,7 +732,7 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
              boolToTrueFalse(ls->websocket_h2_status_seen),
              ls->websocket_h2_status_code,
              boolToTrueFalse(ls->websocket_h2_protocol_seen),
-             httpclientLogTextBytes(ls->websocket_h2_protocol_seen ? ls->websocket_h2_protocol : NULL),
+             ls->websocket_h2_protocol_length,
              boolToTrueFalse(ls->websocket_h2_extensions_seen));
         return false;
     }
@@ -716,13 +743,9 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
         {
             LOGD("HttpClient: websocket HTTP/2 handshake accepted stream_id=%d protocol_bytes=%zu",
                  ls->h2_stream_id,
-                 httpclientLogTextBytes(ls->websocket_h2_protocol_seen ? ls->websocket_h2_protocol : NULL));
+                 ls->websocket_h2_protocol_length);
         }
         if (! httpclientTransportDrainWebSocketDown(t, l, ls))
-        {
-            return false;
-        }
-        if (! httpclientTransportFlushPendingUp(t, l, ls))
         {
             return false;
         }
@@ -764,14 +787,13 @@ bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate
 
         ptr += (size_t) ret;
         len -= (uint32_t) ret;
-        /* Drain decoded events outside nghttp2 before feeding another slice. */
+        /* Drain decoded events outside nghttp2. Even after WebSocket Close,
+         * a later slice may contain WINDOW_UPDATE for the pending reply. */
         if (! httpclientTransportDrainHttp2Received(t, l, ls))
         {
             bufferpoolReuseBuffer(pool, buf);
             return false;
         }
-        if (ls->websocket_close_received)
-            break;
     }
 
     bufferpoolReuseBuffer(pool, buf);
