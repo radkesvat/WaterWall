@@ -143,13 +143,23 @@ static bool parseHttp1SplitSettings(httpclient_tstate_t *ts, const cJSON *settin
 
 static bool validateResponseMethod(const httpclient_tstate_t *ts)
 {
+    if (ts->websocket_enabled)
+        return true;
+
     /* Only the download half of a split tunnel carries response data. */
     const bool             split  = ts->h1_transport_mode == kHttpH1TransportSplit;
     const enum http_method method = split ? ts->split_download_method_enum : ts->method_enum;
-    if (! ts->websocket_enabled && method == kHttpHead)
+    if (method == kHttpHead)
     {
         LOGF("JSON Error: HttpClient->settings->%s cannot be HEAD because the tunnel needs a response body",
              split ? "split.download-method" : "method");
+        return false;
+    }
+    /* Direct HTTP/2 and h2c both send :path and :scheme, which ordinary CONNECT forbids. */
+    if (method == kHttpConnect && httpclientUsesOwnedCarrier(ts))
+    {
+        LOGF("JSON Error: HttpClient->settings->method cannot be CONNECT for HTTP/2 body transport. "
+             "Use POST or set http-version to 1");
         return false;
     }
     return true;

@@ -114,6 +114,56 @@ static void checkCommonLimits(void)
     }
 }
 
+static void checkVersions(void)
+{
+    static const struct
+    {
+        const char         *json;
+        http_version_mode_t mode;
+    } accepted[] = {
+        {"{}", kHttpVersionModeBoth},
+        {"{\"http-version\":1}", kHttpVersionModeHttp1},
+        {"{\"http-version\":1.1}", kHttpVersionModeHttp1},
+        {"{\"http-version\":2}", kHttpVersionModeHttp2},
+        {"{\"http-version\":2.0}", kHttpVersionModeHttp2},
+        {"{\"http-version\":\"http1.1\"}", kHttpVersionModeHttp1},
+        {"{\"http-version\":\"h2\"}", kHttpVersionModeHttp2},
+        {"{\"http-version\":\"auto\"}", kHttpVersionModeBoth},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(accepted); ++i)
+    {
+        testCaseSet(accepted[i].json);
+        cJSON *settings = cJSON_Parse(accepted[i].json);
+        TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
+        http_version_mode_t mode;
+        TEST_REQUIRE(TEST_FAILURE_EXIT,
+                     httpParseVersion(settings, "HTTP", kHttpVersionModeBoth, &mode) && mode == accepted[i].mode,
+                     "wrong HTTP version");
+        cJSON_Delete(settings);
+    }
+
+    static const char *const rejected[] = {
+        "{\"http-version\":1.5}",
+        "{\"http-version\":2.5}",
+        "{\"http-version\":3}",
+        "{\"http-version\":true}",
+        "{\"http-version\":null}",
+        "{\"http-version\":[]}",
+        "{\"http-version\":{}}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(rejected); ++i)
+    {
+        testCaseSet(rejected[i]);
+        cJSON *settings = cJSON_Parse(rejected[i]);
+        TEST_REQUIRE(TEST_FAILURE_EXIT, settings != NULL, "invalid fixture JSON");
+        http_version_mode_t mode;
+        TEST_REQUIRE(TEST_FAILURE_EXIT,
+                     ! httpParseVersion(settings, "HTTP", kHttpVersionModeBoth, &mode),
+                     "accepted unsupported HTTP version");
+        cJSON_Delete(settings);
+    }
+}
+
 static void checkSettings(node_t *node, const char *json, bool valid)
 {
     testCaseSet(json);
@@ -130,6 +180,16 @@ static void checkSettings(node_t *node, const char *json, bool valid)
 static void checkMethods(node_t *node)
 {
     checkSettings(node, "{\"host\":\"example.test\",\"method\":\"POST\"}", true);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":1,\"method\":\"CONNECT\"}", true);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":2,\"method\":\"CONNECT\"}", false);
+    checkSettings(node, "{\"host\":\"example.test\",\"http-version\":\"both\",\"method\":\"CONNECT\"}", false);
+    checkSettings(node,
+                  "{\"host\":\"example.test\",\"http-version\":\"both\",\"upgrade\":false,"
+                  "\"upgrade-protocol\":\"raw\",\"method\":\"CONNECT\"}",
+                  false);
+    checkSettings(
+        node, "{\"host\":\"example.test\",\"http-version\":2,\"websocket\":true,\"method\":\"CONNECT\"}", true);
+
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":1,\"method\":\"HEAD\"}", false);
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":2,\"method\":\"HEAD\"}", false);
     checkSettings(node, "{\"host\":\"example.test\",\"http-version\":\"both\",\"method\":\"HEAD\"}", false);
@@ -156,9 +216,14 @@ static void checkMethods(node_t *node)
 int main(void)
 {
     checkCommonLimits();
+    checkVersions();
+    /* A custom upgrade keeps the client on HTTP/1. The server still accepts direct HTTP/2. */
+    const char *raw_connect = "{\"host\":\"example.test\",\"http-version\":\"both\",\"upgrade-protocol\":\"raw\","
+                              "\"method\":\"CONNECT\"}";
 #ifdef WW_TEST_HTTP_SERVER
     node_t server = nodeHttpServerGet();
     checkMethods(&server);
+    checkSettings(&server, raw_connect, false);
 
     checkSettings(&server, "{\"status\":100}", false);
     checkSettings(&server, "{\"status\":101}", false);
@@ -179,6 +244,7 @@ int main(void)
 #ifdef WW_TEST_HTTP_CLIENT
     node_t client = nodeHttpClientGet();
     checkMethods(&client);
+    checkSettings(&client, raw_connect, true);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":0}", false);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":1}", true);
     checkSettings(&client, "{\"host\":\"example.test\",\"port\":65535}", true);

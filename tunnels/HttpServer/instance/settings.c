@@ -200,6 +200,13 @@ static bool validateResponseSettings(const httpserver_tstate_t *ts)
              split ? "split.download-method" : "method");
         return false;
     }
+    /* Ordinary HTTP/2 CONNECT omits :path. Even with a custom upgrade, "both" accepts direct HTTP/2. */
+    if (method == kHttpConnect && ts->version_mode != kHttpVersionModeHttp1)
+    {
+        LOGF("JSON Error: HttpServer->settings->method cannot be CONNECT for HTTP/2 body transport. "
+             "Use POST or set http-version to 1");
+        return false;
+    }
 
     const int status = ts->status_code;
     if (status < kHttpStatusOK || status == kHttpStatusNoContent || status == kHttpStatusResetContent ||

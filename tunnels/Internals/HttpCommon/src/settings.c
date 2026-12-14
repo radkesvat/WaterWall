@@ -45,25 +45,27 @@ bool httpParsePlacement(const cJSON *split, const char *node, const char *key, h
 bool httpParseVersion(const cJSON *settings, const char *node, http_version_mode_t fallback, http_version_mode_t *out)
 {
     const cJSON *hv = cJSON_GetObjectItemCaseSensitive(settings, "http-version");
+    if (hv == NULL)
+    {
+        *out = fallback;
+        return true;
+    }
 
     if (cJSON_IsNumber(hv))
     {
-        if (hv->valueint == 1)
+        /* valueint truncates fractional versions, including unsupported ones. */
+        if (hv->valuedouble == 1.0 || hv->valuedouble == 1.1)
         {
             *out = kHttpVersionModeHttp1;
             return true;
         }
-        if (hv->valueint == 2)
+        if (hv->valuedouble == 2.0)
         {
             *out = kHttpVersionModeHttp2;
             return true;
         }
-
-        LOGF("JSON Error: %s->settings->http-version only supports 1 or 2 as number", node);
-        return false;
     }
-
-    if (cJSON_IsString(hv) && hv->valuestring != NULL)
+    else if (cJSON_IsString(hv) && hv->valuestring != NULL)
     {
         static const char *const h1_aliases[]   = {"1.1", "http1", "http1.1", "1"};
         static const char *const h2_aliases[]   = {"2", "2.0", "http2", "h2"};
@@ -84,13 +86,10 @@ bool httpParseVersion(const cJSON *settings, const char *node, http_version_mode
             *out = kHttpVersionModeBoth;
             return true;
         }
-
-        LOGF("JSON Error: %s->settings->http-version string supports: 1.1, 2, both", node);
-        return false;
     }
 
-    *out = fallback;
-    return true;
+    LOGF("JSON Error: %s->settings->http-version must be 1, 1.1, 2 or a supported string such as 'both'", node);
+    return false;
 }
 
 bool httpParseHttp1Mode(const cJSON *settings, const char *node, http_h1_transport_mode_t *out)
