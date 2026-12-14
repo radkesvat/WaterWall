@@ -1494,8 +1494,8 @@ set(MI_SECURE OFF)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
-    # Mimalloc exports -latomic whenever it is available, even from its static
-    # target. -static-libgcc/-static-libstdc++ do not make that dependency static.
+    # When mimalloc needs libatomic, -static-libgcc/-static-libstdc++ do not
+    # make that dependency static.
     get_directory_property(mimalloc_atomic_library
         DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc" DEFINITION MI_LIB_ATOMIC)
     if(mimalloc_atomic_library)
@@ -1519,6 +1519,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
             set_property(TARGET mimalloc-static PROPERTY ${link_property} "${mimalloc_static_libraries}")
         endforeach()
     endif()
+endif()
+
+if(WIN32)
+    # Avoid a weak std::get_new_handler definition that can collide with the
+    # C++ runtime on COFF. WaterWall uses mimalloc's C allocation API.
+    target_compile_definitions(mimalloc-static PRIVATE MI_NO_CXX_NEW_HANDLER=1)
 endif()
 
 if(MINGW)

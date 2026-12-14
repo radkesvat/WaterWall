@@ -1,23 +1,21 @@
-v 3.5.1
-Upstream: https://github.com/microsoft/mimalloc/releases/tag/v3.5.1
-Commit: 34fbd7e7cd4627424490afe19b20f8066bfc537d
+v 3.7.2
+Upstream: https://github.com/microsoft/mimalloc/releases/tag/v3.7.2
+Commit: d152301e379fd5040408a9a1f60b4b0db9811ab4
 
-Applied local compatibility patches
+WaterWall uses unmodified upstream sources. Keep these checks when updating.
 
-Windows clang/MinGW new-handler compatibility:
-- Status: applied to src/alloc.c.
-- The weak std::get_new_handler fallback is limited to non-Windows targets.
-- Windows uses the existing NULL fallback because COFF linkers do not reliably
-  coalesce the weak fallback with the C++ runtime definition.
-- WaterWall does not use mimalloc's mi_new APIs.
-- Reapply this guard when updating the vendored mimalloc sources.
+Windows Clang/MinGW linking
+- ww/CMakeLists.txt defines MI_NO_CXX_NEW_HANDLER=1 privately on mimalloc-static
+  for Windows. In src/alloc/alloc.c this prevents a weak std::get_new_handler
+  definition from colliding with the C++ runtime on COFF. WaterWall uses the
+  C allocation API and supplies its own global C++ operators.
+- Keep ERROR_COMMITMENT_MINIMUM=635L for MinGW headers that omit the Windows
+  error code used by src/prim/windows/prim.c.
 
-Idempotent automatic process initialization:
-- Status: applied to src/init.c.
-- Windows MinGW/Clang can invoke the loader hook from both TLS callbacks and a
-  compiler constructor. Guard the whole hook with mimalloc's mi_atomic_do_once,
-  not only mi_process_init, so output setup and other loader work run once.
-- Duplicate output initialization otherwise flushes a stray newline to stderr
-  before main, breaking ordinary/packed startup equivalence.
-- Keep the existing packed-application output comparison exact; reapply this
-  guard when updating mimalloc unless upstream provides equivalent protection.
+Automatic process initialization
+- Upstream src/heap/process.c guards the entire _mi_auto_process_init hook
+  with mi_atomic_do_once, including _mi_options_post_init. Guarding only
+  mi_process_init can leave a stray newline on stderr before main if the
+  loader hook runs twice.
+- Keep the exact ordinary/packed output comparison in
+  tests/windows_packed_application_test.py, including --version.

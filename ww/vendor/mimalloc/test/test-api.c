@@ -11,7 +11,7 @@ terms of the MIT license. A copy of the license can be found in the file
 /*
 Testing allocators is difficult as bugs may only surface after particular
 allocation patterns. The main approach to testing _mimalloc_ is therefore
-to have extensive internal invariant checking (see `page_is_valid` in `page.c`
+to have extensive internal invariant checking (see `page_is_valid` in `alloc/page.c`
 for example), which is enabled in debug mode with `-DMI_DEBUG_FULL=ON`.
 The main testing is then to run `mimalloc-bench` [1] using full invariant checking
 to catch any potential problems over a wide range of intensive allocation bench
@@ -26,15 +26,20 @@ we therefore test the API over various inputs. Please add more tests :-)
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <errno.h>
+#include <string.h>
 
 #ifdef __cplusplus
+#include <new>
 #include <vector>
 #endif
 
 #include "mimalloc.h"
+#include "mimalloc-stats.h"
 // #include "mimalloc/internal.h"
 #include "mimalloc/types.h" // for MI_DEBUG and MI_PAGE_MAX_OVERALLOC_ALIGN
+#include "mimalloc/prim/prim-mte.h"  // mi_ptr_with_memtag, mi_ptr_memtag, mi_ptr_memtag_meta
 
 #include "testhelper.h"
 
@@ -55,43 +60,100 @@ bool test_stl_theap_allocator3(void);
 bool test_stl_theap_allocator4(void);
 
 static bool test_zero_aligned_first(void);
+static bool test_aligned_all(void);
+static bool test_heap_destroy_xthread_free(void);
+static bool test_heap_destroy_stale_theap(void);
+static bool test_thread_done_no_reinit(void);
+static bool test_collect_fresh_thread(void);
+static bool test_thread_heap_release(void);
+static bool test_heap_delete_concurrent_free(void);
+#ifdef __cplusplus
+static bool test_new_first(void);
+#endif
+
+#if !MI_QSBR
+static void mi_cdecl qsbr_record_error(int err, void* arg) {
+  *(int*)arg = err;
+}
+#endif
 
 static bool mem_has_vals(const uint8_t* p, size_t size, uint8_t val) {
   if (p==NULL) return false;
-  for (size_t i = 0; i < size; ++i) {
-    if (p[i] != val) return false;
-  }
-  return true;
+  if (size==0) return true;
+  return (p[0] == val && memcmp(p, p + 1, size - 1) == 0);  // all bytes equal the first one (fast even in debug builds)
 }
 static bool mem_is_zero(const void* p, size_t size) {
   return mem_has_vals((const uint8_t*)p,size,0);
 }
 
+// size sweeps use a larger odd multiple of the step beyond the smallest sizes (so all residues
+// modulo the power-of-two alignments are still covered); with `MI_TEST_LIGHT` the steps are larger
+// and repeated tests run fewer iterations (and even fewer with `MI_TEST_LIGHT=2`)
+#if MI_TEST_LIGHT >= 2
+#define MI_TEST_SIZE_STEP(size,step)  ((size) < 64 ? (step) : 15*(step))
+#define MI_TEST_LARGE_STEP            (6*1024)
+#define MI_TEST_ITERS(n)              ((n)/8)
+#elif MI_TEST_LIGHT
+#define MI_TEST_SIZE_STEP(size,step)  ((size) < 128 ? (step) : 7*(step))
+#define MI_TEST_LARGE_STEP            (3*1024)
+#define MI_TEST_ITERS(n)              ((n)/4)
+#else
+#define MI_TEST_SIZE_STEP(size,step)  ((size) < 256 ? (step) : 3*(step))
+#define MI_TEST_LARGE_STEP            (1024)
+#define MI_TEST_ITERS(n)              (n)
+#endif
+// small size sweeps stay dense around the `MI_SMALL_SIZE_MAX` boundary
+#define MI_TEST_SMALL_SIZE_STEP(size) ((size) + 8 >= MI_SMALL_SIZE_MAX && (size) <= MI_SMALL_SIZE_MAX + 8 ? 1 : MI_TEST_SIZE_STEP(size,1))
+
 // ---------------------------------------------------------------------------
 // Main testing
 // ---------------------------------------------------------------------------
 int main(void) {
+  mi_options_print();
   mi_option_disable(mi_option_verbose);
 
-  #if 1
-  #if defined(__cplusplus) && !defined(_MSC_VER)
-  CHECK_BODY("c++ new-handler") {
-    std::set_new_handler([]{ throw std::bad_alloc(); });
-    void* p = mi_new_nothrow(SIZE_MAX/2);
-    result = (p==NULL);
-  }
-  CHECK_BODY("c++ new handler2") {
-    try {
-      void* p = mi_new_n(SIZE_MAX/2, 4);
-      (void)(p);
-      result = false;
+  CHECK_BODY("pointer-address-and-memtag") {
+    uint8_t area[128];
+    for (size_t tag = 0; tag < 16; tag++) {
+      void* p = mi_ptr_with_memtag(area, tag);
+      void* q = mi_ptr_with_addr(p, mi_addr(area) + 32);
+      result = result && mi_addr(p) == mi_addr(area) && mi_addr(q) == mi_addr(area + 32);
+      #if MI_MTE
+      result = result && mi_ptr_memtag(p) == tag;
+      #else
+      result = result && mi_ptr_memtag(p) == 0;
+      #endif
+      result = result && mi_ptr_memtag(q) == mi_ptr_memtag(p);
+      result = result && mi_ptr_memtag_meta(q) == area + 32;
     }
-    catch(std::bad_alloc) {
-      result = true;
+    #if MI_MTE
+    // Ignored pointer bits are not logical memory-tag bits.
+    void* p = (void*)((uintptr_t)mi_ptr_with_memtag(area, 5) | (~MI_PTR_ADDR_MASK & ~MI_PTR_MEMTAG_MASK));
+    result = result && mi_addr(p) == mi_addr(area) && mi_ptr_memtag(p) == 5;
+    result = result && mi_ptr_with_memtag(p, 0xF5) == mi_ptr_with_memtag(area, 5);
+    #endif
+  };
+  CHECK_BODY("pointer-pack-rederive") {
+    uint8_t area[128];
+    for (size_t tag = 0; tag < 16; tag++) {
+      void* p = mi_ptr_with_memtag(mi_ptr_bounded(area + 32, 16), tag);
+      void* auth = mi_ptr_with_memtag(area, tag ^ 1);
+      void* unpacked = mi_ptr_unpack(auth, mi_ptr_pack(p));
+      void* derived = mi_ptr_rederive(auth, p);
+      result = result && mi_addr(unpacked) == mi_addr(p) && mi_addr(derived) == mi_addr(p);
+      result = result && mi_ptr_memtag(unpacked) == mi_ptr_memtag(p) && mi_ptr_memtag(derived) == mi_ptr_memtag(p);
+      // Recover authority before moving outside the user's bounds.
+      void* base = mi_ptr_with_addr(derived, mi_addr(area));
+      result = result && mi_addr(base) == mi_addr(area) && mi_ptr_memtag(base) == mi_ptr_memtag(p);
+      #if MI_CHERI
+      result = result && __builtin_cheri_tag_get(unpacked) && __builtin_cheri_tag_get(base);
+      result = result && __builtin_cheri_base_get(unpacked) == __builtin_cheri_base_get(auth);
+      result = result && __builtin_cheri_length_get(unpacked) == __builtin_cheri_length_get(auth);
+      result = result && __builtin_cheri_base_get(base) == __builtin_cheri_base_get(auth);
+      result = result && __builtin_cheri_length_get(base) == __builtin_cheri_length_get(auth);
+      #endif
     }
-  }
-  #endif
-  #endif
+  };
 
   // ---------------------------------------------------
   // Malloc
@@ -115,28 +177,38 @@ int main(void) {
   #endif
   CHECK_BODY("calloc-overflow") {
     // use (size_t)&mi_calloc to get some number without triggering compiler warnings
-    result = (mi_calloc((size_t)&mi_calloc,SIZE_MAX/1000) == NULL);
+    result = (mi_calloc((size_t)&mi_calloc | 1024,SIZE_MAX/1000) == NULL);  // `| 1024` as on wasm function pointers are small indices
   };
   CHECK_BODY("malloc-large") {   // see PR #544.
     void* p = mi_malloc(67108872);
     mi_free(p);
   };
-  
+  CHECK_BODY("malloc-size") {
+    void* p = mi_malloc(42);
+    result = (mi_malloc_size(p) >= 42 && mi_malloc_usable_size(p) >= 42);
+    mi_free(p);
+  };
+
   CHECK_BODY("calloc0") {
     void* p = mi_calloc(0,1000);
-    const size_t usable = mi_usable_size(p);    
+    const size_t usable = mi_usable_size(p);
     result = (usable <= 16);
     mi_free(p);
   };
-  
+
   CHECK_BODY("mi_urealloc_invalid") {
     void* p = mi_malloc(64);
     size_t pre, post;
-    void* q = mi_urealloc((char*)p + 3, 32, &pre, &post);
-    mi_free(p);
-    result = (q==NULL || q==(uint8_t*)p+3);
+    void* q = mi_urealloc((char*)p + 3, 58, &pre, &post);  // stays in place in release (no interior pointer check)
+    const bool moved = (q!=NULL && q!=(uint8_t*)p+3);      // can move if `p` is guarded (as guarded pages allow interior pointers)
+    mi_free(moved ? q : p);                                // if moved, `p` was freed by the realloc
+    #if MI_GUARDED
+    result = true;
+    #else
+    result = !moved;
+    #endif
   }
-  
+
   // ---------------------------------------------------
   // Extended
   // ---------------------------------------------------
@@ -193,6 +265,20 @@ int main(void) {
     }
     result = ok;
   };
+  CHECK_BODY("free-size-aligned-overaligned") { // issue #1400
+    const size_t size = 8;
+    const size_t alignment = 16 * 1024;
+    void* p[200];
+    bool ok = true;
+    for (size_t i = 0; i < 200; i++) {
+      p[i] = mi_malloc_aligned(size, alignment);
+      ok = ok && (p[i] != NULL) && ((uintptr_t)p[i] % alignment == 0);
+    }
+    for (size_t i = 0; i < 200; i++) {
+      mi_free_sized_aligned(p[i], size, alignment);
+    }
+    result = ok;
+  };
   CHECK_BODY("malloc-aligned5") {
     void* p = mi_malloc_aligned(4097,4096);
     size_t usable = mi_usable_size(p);
@@ -234,7 +320,7 @@ int main(void) {
     }
     result = ok;
   };
-  
+
   CHECK_BODY("malloc-aligned9") { // test large alignments
     bool ok = true;
     void* p[8];
@@ -258,7 +344,7 @@ int main(void) {
     }
     result = ok;
   };
-  
+
   CHECK_BODY("malloc-aligned9a") { // test large alignments
     void* p = mi_zalloc_aligned(1024 * 1024, 2);
     mi_free(p);
@@ -266,7 +352,7 @@ int main(void) {
     mi_free(p);
     result = true;
   };
-  
+
   CHECK_BODY("malloc-aligned10") {
     bool ok = true;
     void* p[10+1];
@@ -292,10 +378,10 @@ int main(void) {
     result = (((uintptr_t)p % 0x100) == 0); // #602
     mi_free(p);
   }
-  
+
   CHECK_BODY("mimalloc-aligned13") {
     bool ok = true;
-    for( size_t size = 1; size <= (MI_SMALL_SIZE_MAX * 2) && ok; size++ ) {
+    for( size_t size = 1; size <= (MI_SMALL_SIZE_MAX * 2) && ok; size += MI_TEST_SMALL_SIZE_STEP(size) ) {
       for(size_t align = 1; align <= size && ok; align *= 2 ) {
         void* p[10];
         for(int i = 0; i < 10 && ok; i++) {
@@ -305,21 +391,39 @@ int main(void) {
         for(int i = 0; i < 10 && ok; i++) {
           mi_free(p[i]);
         }
-        /*
-        if (ok && align <= size && ((size + MI_PADDING_SIZE) & (align-1)) == 0) {
-          size_t bsize = mi_good_size(size);
-          ok = (align <= bsize && (bsize & (align-1)) == 0);
-        }
-        */
       }
     }
     result = ok;
+  }
+  CHECK_BODY("mimalloc-size-aligned14") {
+    bool ok = true;
+    for( size_t size = 1; size <= (MI_SMALL_SIZE_MAX * 2) && ok; size += MI_TEST_SMALL_SIZE_STEP(size) ) {
+      for(size_t align = 1; align <= 16*size && ok; align *= 2) {
+        void* p[10];
+        for(int i = 0; i < 10 && ok; i++) {
+          p[i] = mi_malloc_aligned(size,align);;
+          ok = (p[i] != NULL && ((uintptr_t)(p[i]) % align) == 0);
+        }
+        for(int i = 0; i < 10 && ok; i++) {
+          mi_free_sized_aligned(p[i],size,align);
+        }
+      }
+    }
+    result = ok;
+  }
+  CHECK_BODY("mimalloc-aligned15") {
+    result = test_aligned_all();
   }
   CHECK_BODY("malloc-aligned-at1") {
     void* p = mi_malloc_aligned_at(48,32,0); result = (p != NULL && ((uintptr_t)(p) + 0) % 32 == 0); mi_free(p);
   };
   CHECK_BODY("malloc-aligned-at2") {
     void* p = mi_malloc_aligned_at(50,32,8); result = (p != NULL && ((uintptr_t)(p) + 8) % 32 == 0); mi_free(p);
+  };
+  CHECK_BODY("realloc-aligned-from-offset") {  // realloc to a small alignment must realign a pointer allocated at an offset
+    void* p = mi_malloc_aligned_at(16,16,4);
+    void* q = mi_realloc_aligned(p,16,sizeof(void*));
+    result = (p != NULL && q != NULL && (uintptr_t)q % sizeof(void*) == 0); mi_free(q);
   };
   CHECK_BODY("memalign1") {
     void* p;
@@ -341,12 +445,22 @@ int main(void) {
       memset(junk, 0xAB, size);
       mi_free(junk);
       uint8_t* z = (uint8_t*)mi_theap_zalloc_csize(theap, size);
-      for (size_t i = 0; i < size; i++) {
-        if (z[i] != 0) { ok = false; break; }
-      }
+      ok = mem_is_zero(z, size);
       mi_free(z);
     }
     result = ok;
+  };
+  CHECK_BODY("csize-small") {
+    // the small branch of the csize helpers (and `mi_malloc_tp`) calls the wsize allocation
+    // functions, which must be exported to link against the shared library (issue #1512)
+    mi_theap_t* theap = mi_theap_get_default();
+    uint8_t* p1 = (uint8_t*)mi_malloc_csize(24);
+    uint8_t* p2 = (uint8_t*)mi_zalloc_csize(24);
+    uint8_t* p3 = (uint8_t*)mi_theap_malloc_csize(theap, 24);
+    uint8_t* p4 = (uint8_t*)mi_theap_zalloc_csize(theap, 24);
+    result = (p1 != NULL && p3 != NULL && mem_is_zero(p2, 24) && mem_is_zero(p4, 24));
+    mi_free_csize(p1, 24); mi_free_csize(p2, 24);
+    mi_free_csize(p3, 24); mi_free_csize(p4, 24);
   };
   CHECK_BODY("zalloc-aligned-small1") {
     size_t zalloc_size = MI_SMALL_SIZE_MAX / 2;
@@ -358,8 +472,8 @@ int main(void) {
     size_t zalloc_size = MI_SMALL_SIZE_MAX / 2;
     uint8_t* p = (uint8_t*)mi_zalloc_aligned(zalloc_size, MI_MAX_ALIGN_SIZE * 2);
     result = mem_is_zero(p, zalloc_size);
+    p = (uint8_t*)mi_rezalloc_aligned(p, zalloc_size, 3*zalloc_size, MI_MAX_ALIGN_SIZE * 2);
     zalloc_size *= 3;
-    p = (uint8_t*)mi_rezalloc_aligned(p, zalloc_size, MI_MAX_ALIGN_SIZE * 2);
     result = result && mem_is_zero(p, zalloc_size);
     mi_free(p);
   };
@@ -370,13 +484,39 @@ int main(void) {
     void* ptr = mi_zalloc_aligned(n, alignment);
     assert(mem_is_zero(ptr,n));
     memset(ptr,123,n/2);
-    
-    ptr = mi_rezalloc_aligned(ptr, n/2, alignment);
+
+    ptr = mi_rezalloc_aligned(ptr, n, n/2, alignment);
     assert(mem_has_vals((uint8_t*)ptr,n/2,123));
-    
-    ptr = mi_rezalloc_aligned(ptr, n, alignment);
+
+    ptr = mi_rezalloc_aligned(ptr, n/2, n, alignment);
     assert(mem_has_vals((uint8_t*)ptr,n/2,123));
-    result = mem_is_zero((uint8_t*)ptr + n/2, n/2);    
+    result = mem_is_zero((uint8_t*)ptr + n/2, n/2);
+    mi_free(ptr);
+  }
+
+  #if !MI_QSBR
+  CHECK_BODY("heap-qsbr-unavailable") {
+    int err = 0;
+    mi_register_error(&qsbr_record_error, &err);
+    mi_heap_t* heap = mi_heap_new_qsbr();
+    mi_register_error(NULL, NULL);
+    result = (heap == NULL && err == ENOSYS);
+    if (heap != NULL) { mi_heap_destroy(heap); }
+  }
+  #endif
+
+  CHECK_BODY("heap_aligned1") {
+    mi_heap_t* heap = mi_heap_new();
+    const size_t alignment = 128 * 1024;  // 128 KiB
+    const size_t buffer_size = 1 * 1024 * 1024;  // 1 MiB
+    void* buffer = mi_heap_malloc_aligned(heap, buffer_size, alignment);
+    bool nonnull = (buffer != NULL);
+    assert(nonnull);
+    const bool is_aligned = ((uintptr_t)buffer % alignment) == 0;
+    assert(is_aligned);
+    mi_free(buffer);
+    mi_heap_destroy(heap);
+    result = (nonnull && is_aligned);
   }
 
   // ---------------------------------------------------
@@ -401,30 +541,150 @@ int main(void) {
     mi_free(q);
   };
 
+  CHECK_BODY("realloc-shrink") {  // issue #1488
+    void* p = mi_malloc(4096);
+    const size_t size = mi_usable_size(p);
+    void* q = mi_realloc(p, size - size/16);          // little waste: stays in place
+    result = (q == p);
+    void* r = mi_realloc(q, size/2 + 16);              // too much waste: shrinks
+    result = result && (r != NULL && mi_usable_size(r) < size - size/8);
+    void* s = mi_realloc_aligned(r, 4096, 64);
+    const size_t asize = mi_usable_size(s);
+    void* t = mi_realloc_aligned(s, asize/2 + 16, 64);
+    result = result && (t != NULL && mi_usable_size(t) < asize - asize/8 && ((uintptr_t)t % 64) == 0);
+    mi_free(t);
+  };
+
+  CHECK_BODY("realloc-shrink-huge") {
+    const size_t size = 8*MI_MiB;
+    uint8_t* p = (uint8_t*)mi_malloc(size);
+    memset(p, 1, size);
+    const size_t half = mi_usable_size(p)/2 + 1;      // (the usable size can be larger with guarded sampling)
+    uint8_t* q = (uint8_t*)mi_realloc(p, half);       // huge and at least half: stays in place and resets the tail
+    #if defined(__wasi__) || defined(__EMSCRIPTEN__)
+    const bool in_place = false;                        // unless the OS cannot reset memory
+    #else
+    const bool in_place = true;
+    #endif
+    result = ((q == p) == in_place && q[0] == 1 && q[half - 1] == 1);
+    uint8_t* volatile qv = q;                           // hide the alloc_size of `q` from fortified `memset`
+    memset(qv, 2, mi_usable_size(q));                   // the tail stays accessible
+    uint8_t* r = (uint8_t*)mi_realloc(q, size/8);      // less than half: copies
+    result = result && (r != NULL && r != q && r[0] == 2 && r[size/8 - 1] == 2);
+    mi_free(r);
+  };
+
   CHECK_BODY("reallocarray-null-sizezero") {
     void* p = mi_reallocarray(NULL,0,16);  // issue #574
     result = (p != NULL && errno == 0);
     mi_free(p);
   };
 
+  CHECK_BODY("reallocarray-overflow") {
+    uint8_t* p = (uint8_t*)mi_malloc(32);
+    if (p == NULL) { result = false; }
+    else {
+      memset(p, 0x5A, 32);
+      errno = 0;
+      void* q = mi_reallocarray(p, SIZE_MAX / 2 + 1, 2);
+      result = (q == NULL && errno == ENOMEM && mem_has_vals(p, 32, 0x5A));
+      mi_free(q == NULL ? p : q);
+    }
+  };
+
+  CHECK_BODY("reallocarr-grow") {
+    void* p = mi_malloc(32);
+    if (p == NULL) { result = false; }
+    else {
+      memset(p, 0x5A, 32);
+      int err = mi_reallocarr(&p, 64, 2);
+      result = (err == 0 && mi_usable_size(p) >= 128 && mem_has_vals((uint8_t*)p, 32, 0x5A));
+      mi_free(p);
+    }
+  };
+
+  CHECK_BODY("reallocarr-zero-count") {
+    void* p = mi_malloc(32);
+    if (p == NULL) { result = false; }
+    else {
+      int err = mi_reallocarr(&p, 0, 2);
+      result = (err == 0 && p == NULL);
+      mi_free(p);
+    }
+  };
+
+  CHECK_BODY("reallocarr-zero-size") {
+    void* p = mi_malloc(32);
+    if (p == NULL) { result = false; }
+    else {
+      int err = mi_reallocarr(&p, 2, 0);
+      result = (err == 0 && p == NULL);
+      mi_free(p);
+    }
+  };
+
+  CHECK_BODY("realloc-aligned-other-heap") {
+    mi_heap_t* heap = mi_heap_new();
+    void* p = mi_heap_malloc_aligned(heap, 100, 64);
+    void* q = mi_realloc_aligned(p, 100, 64);  // fits in place but must move to the default heap
+    result = (q != NULL && mi_heap_of(q) != heap);
+    mi_free(q);
+    mi_heap_delete(heap);
+  };
+
+  CHECK_BODY("reallocarr-overflow") {
+    void* p = mi_malloc(32);
+    if (p == NULL) { result = false; }
+    else {
+      memset(p, 0x5A, 32);
+      void* original = p;
+      int err = mi_reallocarr(&p, SIZE_MAX / 2 + 1, 2);
+      result = (err == EOVERFLOW && p == original && mem_has_vals((uint8_t*)p, 32, 0x5A));
+      mi_free(original);
+    }
+  };
+
   CHECK_BODY("realloc-guarded") {      // issue #1304
  	  void* shared_ptr = NULL;
-    for (int iterations = 0; iterations < 64; ++iterations) {
+    for (int iterations = 0; iterations < MI_TEST_ITERS(64); ++iterations) {
       for (int i = 0; i < 1024; ++i) {
         shared_ptr = mi_realloc(shared_ptr, i * 64);
       }
     }
+    mi_free(shared_ptr);
   }
 
   // ---------------------------------------------------
   // Small allocations
   // ---------------------------------------------------
+  CHECK_BODY("guarded-api-small-free") {
+    mi_heap_t* heap = mi_heap_new();
+    mi_theap_t* theap = (heap == NULL ? NULL : mi_heap_get_theap(heap));
+    if (theap == NULL) { result = false; }
+    else {
+      void* blocks[128];
+      mi_theap_guarded_set_size_bound(theap, 0, MI_SMALL_SIZE_MAX);
+      mi_theap_guarded_set_sample_rate(theap, 1, 1);
+      for (size_t i = 0; i < 128; i++) {
+        blocks[i] = mi_theap_malloc(theap, MI_SMALL_SIZE_MAX);
+        if (blocks[i] == NULL) { result = false; }
+        else { memset(blocks[i], 0x5A, MI_SMALL_SIZE_MAX); }
+      }
+      mi_theap_guarded_set_sample_rate(theap, 0, 0);
+      for (size_t i = 0; i < 128; i++) {
+        if (i % 2 == 0) { mi_free_small(blocks[i]); }
+        else { mi_free_sized(blocks[i], MI_SMALL_SIZE_MAX); }
+      }
+    }
+    if (heap != NULL) { mi_heap_delete(heap); }
+  }
+
   CHECK_BODY("free_small1") {
     for(size_t n = 1; n < MI_SMALL_SIZE_MAX; n *=2) {
       const size_t size = n*sizeof(int);
       int* p = (int*)mi_zalloc(size);
       p[n-1] = 42;
-      mi_free_size(p,size);
+      mi_free_sized(p,size);
     }
   }
 
@@ -433,11 +693,11 @@ int main(void) {
       const size_t size = n*sizeof(int);
       int* p = (int*)mi_zalloc(size);
       p[n-1] = 42;
-      p = (int*)mi_rezalloc(p, size + MI_SMALL_SIZE_MAX);
-      mi_free_size(p,size + MI_SMALL_SIZE_MAX);
+      p = (int*)mi_rezalloc(p, size, size + MI_SMALL_SIZE_MAX);
+      mi_free_sized(p,size + MI_SMALL_SIZE_MAX);
     }
   }
-  
+
   CHECK_BODY("free_small3") {
     for(size_t n = 1; n < MI_SMALL_SIZE_MAX/sizeof(int); n *=2) {
       const size_t size = n*sizeof(int);
@@ -445,6 +705,12 @@ int main(void) {
       p[n-1] = 42;
       mi_free_small(p);
     }
+  }
+
+  CHECK_BODY("free_small_null") {  // the nullable variants accept NULL
+    mi_free_small(NULL);
+    mi_free_small_local(NULL);
+    result = (errno == 0);
   }
 
   CHECK_BODY("free_small4") {
@@ -459,26 +725,151 @@ int main(void) {
   // Returned block sizes
   // ---------------------------------------------------
   CHECK_BODY("umalloc1") {
-    for(size_t size = 1; size <= 32*MI_MiB; size *= 2 ) {
+    for(size_t size = 0; size <= 32*MI_MiB; size = (size==0 ? 1 : 2*size) ) {
       size_t bsize;
       void* p = mi_umalloc(size,&bsize);
-      assert(bsize >= size);
+      result = result && (bsize >= size && bsize == mi_usable_size(p));
       size_t pre_size;
       size_t post_size;
       p = mi_urealloc(p, size + 1024, &pre_size, &post_size);
-      assert(pre_size == bsize);
-      assert(post_size >= size + 1024);
+      result = result && (pre_size == bsize && post_size >= size + 1024 && post_size == mi_usable_size(p));
       size_t fsize;
       mi_ufree(p,&fsize);
-      assert(fsize == post_size);
+      result = result && (fsize == post_size);
     }
   }
+  CHECK_BODY("umalloc-aligned") {
+    for (size_t align = 1; result && align <= 4*MI_MiB; align *= 4) {
+      for (size_t size = 1; result && size <= MI_MiB; size = 3*size + 1) {
+        size_t psize = 0;
+        void* p = mi_umalloc_aligned(size, align, &psize);
+        result = (p != NULL && psize >= size && psize == mi_usable_size(p));
+        memset(p, 0x5A, psize);  // the full usable size must be writable
+        size_t qsize = 0;
+        void* q = mi_uzalloc_aligned(size, align, &qsize);
+        result = result && (q != NULL && qsize == mi_usable_size(q));
+        size_t pre = 0, post = 0;
+        q = mi_urealloc(q, size/2 + 1, &pre, &post);
+        result = result && (pre == qsize && post == mi_usable_size(q));
+        size_t apre = 0, apost = 0;
+        q = mi_urealloc_aligned(q, 2*size, align, &apre, &apost);
+        result = result && (q != NULL && ((uintptr_t)q % align) == 0 && apre == post && apost >= 2*size && apost == mi_usable_size(q));
+        post = apost;
+        size_t fsize = 0;
+        mi_ufree(p, &fsize);
+        result = result && (fsize == psize);
+        mi_ufree(q, &fsize);
+        result = result && (fsize == post);
+      }
+    }
+  }
+  CHECK_BODY("good-size") {
+    mi_heap_t* heap = mi_heap_new();
+    mi_theap_t* theap = (heap == NULL ? NULL : mi_heap_get_theap(heap));
+    if (theap == NULL) { result = false; }
+    else {
+      mi_theap_guarded_set_sample_rate(theap, 0, 0);  // guarded blocks have a different block size
+      for (size_t size = 1; result && size <= 64*MI_MiB; size = (size*5)/4 + 1) {
+        const size_t gsize = mi_good_size(size);
+        void* p = mi_theap_malloc(theap, size);
+        void* q = mi_theap_malloc(theap, gsize);
+        // the good size fits in the same block, and is exactly its usable size
+        result = (gsize >= size && mi_allocated_size(q) == mi_allocated_size(p) && mi_usable_size(q) == gsize);
+        mi_free(p);
+        mi_free(q);
+      }
+      mi_heap_delete(heap);
+    }
+  }
+  CHECK_BODY("ucalloc-nomem") {
+    size_t bsize = 42;
+    void* p = mi_ucalloc(SIZE_MAX/4, 4, &bsize);
+    result = (p == NULL && bsize == 42);
+  }
 
-  #if (MI_INTPTR_SIZE > 4)
+  #if (MI_SIZE_SIZE > 4)
   CHECK_BODY("arena_reserve") {
     result = (0==mi_reserve_os_memory(16*MI_GiB,false,true));
   }
+
+  #if TEST_ARENAS // normally disabled as it takes long and consumes a lot of memory
+  CHECK_BODY("arena_reserve_child") {
+    // With the following setup, the arena size is 24 GiB and the total
+    // allocation requires over 16 GiB. mimalloc arena internally creates
+    // child arenas once the arena size is over 16 GiB so this test will
+    // trigger the creation and access to child arenas to ensure the arena
+    // traversal and space accounting works as expected.
+    const size_t arena_size = 24 * MI_GiB;
+    const size_t allocation_size = 63 * MI_MiB;
+    const size_t allocation_count = 272;
+    const size_t alignment = mi_arena_min_alignment();
+
+    mi_arena_id_t arena_id = NULL;
+    bool ok = (0==mi_reserve_os_memory_ex(arena_size,false /* commit */,false /* allow large */,
+                                 true /* exclusive */, &arena_id));
+    if (!ok) {
+      fprintf(stderr, "failed to register the 24 GiB arena\n");
+      ok = true; // don't fail the test on small machines
+    }
+    else {
+      mi_heap_t* heap = mi_heap_new_in_arena(arena_id);
+      for (size_t i = 0; i < allocation_count && ok; i++) {
+        void* p = mi_heap_malloc(heap, allocation_size);
+        if (p == NULL) {
+          fprintf(stderr, "allocation %zu failed after %zu MiB; child arena was not used\n", i, i * allocation_size / MI_MiB);
+          ok = false;
+        }
+        if (!mi_arena_contains(arena_id, p)) {
+          fprintf(stderr, "allocation %zu came from outside the requested arena\n", i);
+          ok = false;
+        }
+      }
+      fprintf(stderr, "allocated %zu MiB from the parent arena and its children\n", allocation_count * allocation_size / MI_MiB);
+      mi_heap_destroy(heap);
+    }
+    // mi_arena_destroy(arena_id);
+    result = ok;
+  }
   #endif
+  #endif
+
+
+  // ---------------------------------------------------
+  // C++
+  // ---------------------------------------------------
+
+  #if defined(__cplusplus) && !defined(_MSC_VER)
+  CHECK_BODY("c++ new-handler") {
+    std::set_new_handler([]{ throw std::bad_alloc(); });
+    void* p = mi_new_nothrow(SIZE_MAX/2);
+    result = (p==NULL);
+  }
+  CHECK_BODY("c++ new handler2") {
+    try {
+      void* p = mi_new_n(SIZE_MAX/2, 4);
+      (void)(p);
+      result = false;
+    }
+    catch(const std::bad_alloc&) {
+      result = true;
+    }
+  }
+  #endif
+
+  CHECK_BODY("stats-json-exact-buffer") {  // the output fits exactly in a buffer of its length + 1
+    // (the process info in the output can change between calls so we retry until the length is the same)
+    bool exact = false;
+    for (int i = 0; i < 100 && !exact; i++) {
+      char* json = mi_stats_get_json(0, NULL);
+      if (json == NULL) break;
+      const size_t len = strlen(json);
+      char* buf = (char*)mi_malloc(len + 1);
+      exact = (buf != NULL && mi_stats_get_json(len + 1, buf) == buf && strlen(buf) == len);
+      mi_free(buf);
+      mi_free(json);
+    }
+    result = exact;
+  }
 
   // ---------------------------------------------------
   // Heaps
@@ -495,11 +886,11 @@ int main(void) {
   CHECK_BODY("heap-os2") {
     // @zoxc opus bug #3.
     mi_collect(true);
-    mi_stats_t_decl(stats0); 
+    mi_stats_t_decl(stats0);
     mi_stats_get(&stats0);
 
     mi_heap_t* h = mi_heap_new();
-    long failed = 0;      
+    long failed = 0;
     for(int i = 0; i < 10; i++) {
       int* p = (int*)mi_heap_malloc_aligned(h, 1<<20, 2<<20);   // forced OS allocation
       if (p==NULL) {
@@ -512,12 +903,30 @@ int main(void) {
     mi_heap_destroy(h);
 
     mi_collect(true);
-    mi_stats_t_decl(stats1); 
-    mi_stats_get(&stats1);    
-    result = (stats0.pages.current == stats1.pages.current);    
+    mi_stats_t_decl(stats1);
+    mi_stats_get(&stats1);
+    result = (stats0.pages.current == stats1.pages.current);
     if (!result) {
       fprintf(stderr, "heap-os2: pages: %ld != %ld (failed: %ld)\n", (long)stats0.pages.current, (long)stats1.pages.current, failed);
     }
+  }
+
+  CHECK_BODY("heap-destroy-os-pages") {   // regular OS-backed owned pages must not be orphaned on heap destroy
+    mi_collect(true);
+    mi_stats_t_decl(stats0);
+    mi_stats_get(&stats0);
+    mi_option_set(mi_option_disallow_arena_alloc, 1);   // force all pages to be OS allocated
+    mi_heap_t* h = mi_heap_new();
+    bool allocated = true;
+    for (int i = 0; i < 1000; i++) {  // owned OS-backed pages with live blocks
+      if (mi_heap_malloc(h, 48) == NULL) { allocated = false; }
+    }
+    mi_heap_destroy(h);
+    mi_option_set(mi_option_disallow_arena_alloc, 0);
+    mi_collect(true);
+    mi_stats_t_decl(stats1);
+    mi_stats_get(&stats1);
+    result = allocated && (stats0.pages.current == stats1.pages.current);  // orphaned if destroy missed the owned OS pages
   }
 
   #define NHEAPS (1000)
@@ -530,7 +939,51 @@ int main(void) {
     }
     for (size_t i = 0; i < NHEAPS; i++) {
       mi_heap_destroy(heaps[i]);
-    }  
+    }
+  }
+
+  CHECK_BODY("subproc-destroy-keeps-thread-locals") {  // destroying another subproc must not release the caller's thread locals or the fast key
+    mi_heap_t* const h2 = mi_heap_new();
+    mi_theap_t* const t2 = mi_heap_get_theap(h2);
+    mi_theap_t* const tmain = mi_heap_get_theap(mi_heap_main());
+    mi_subproc_destroy(mi_subproc_new());
+    mi_heap_t* const h3 = mi_heap_new();
+    mi_theap_t* const t3 = mi_heap_get_theap(h3);
+    mi_subproc_destroy(mi_subproc_new());
+    mi_heap_t* const h4 = mi_heap_new();
+    mi_theap_t* const t4 = mi_heap_get_theap(h4);
+    result = (t2!=NULL && t3!=NULL && t4!=NULL && t2!=t3 && t3!=t4);
+    for (int i = 0; i < 100 && result; i++) {
+      result = (mi_heap_get_theap(h2)==t2 && mi_heap_get_theap(h3)==t3 && mi_heap_get_theap(h4)==t4 && mi_heap_get_theap(mi_heap_main())==tmain);
+    }
+    mi_heap_delete(h4);
+    mi_heap_delete(h3);
+    mi_heap_delete(h2);
+  }
+  CHECK_BODY("theap-get-heap") {
+    mi_heap_t* const heap = mi_heap_new();
+    result = (mi_theap_get_heap(mi_heap_get_theap(heap)) == heap &&
+              mi_theap_get_heap(mi_theap_get_default()) == mi_heap_main() &&
+              mi_theap_get_heap(NULL) == NULL);
+    mi_heap_delete(heap);
+  }
+  CHECK_THREADS_BODY("heap-destroy-xthread-free") {   // destroy a heap with live blocks and pending cross-thread frees
+    result = test_heap_destroy_xthread_free();
+  }
+  CHECK_THREADS_BODY("heap-destroy-stale-theap") {    // a thread's cached theap must not survive the destroy of its heap
+    result = test_heap_destroy_stale_theap();
+  }
+  CHECK_THREADS_BODY("thread-done-no-reinit") {      // allocation after `mi_thread_done` (e.g. in thread-local destructors) must not re-initialize the thread
+    result = test_thread_done_no_reinit();
+  }
+  CHECK_THREADS_BODY("collect-fresh-thread") {       // `mi_collect` on a thread without a theap still purges the arenas
+    result = test_collect_fresh_thread();
+  }
+  CHECK_THREADS_BODY("thread-heap-release") {        // after `mi_thread_heap_release` a thread can still free but no longer allocate in the heap
+    result = test_thread_heap_release();
+  }
+  CHECK_THREADS_BODY("heap-delete-concurrent-free") { // delete a heap while other threads free its blocks
+    result = test_heap_delete_concurrent_free();
   }
 
   //CHECK("theap_destroy", test_theap1());
@@ -538,20 +991,26 @@ int main(void) {
   //CHECK("theap_arena_destroy", test_theap_arena_destroy());
   //CHECK("theap_arena_delete", test_theap_arena_delete());
 
-  
+
   // ---------------------------------------------------
   // Threads
   // ---------------------------------------------------
-  CHECK_BODY("zero_aligned_first") {
+  CHECK_THREADS_BODY("thread_zero_aligned_first") {
     result = mi_run_on_thread(&test_zero_aligned_first);
   }
-  
+
+  #ifdef __cplusplus
+  CHECK_THREADS_BODY("thread_new_first") {
+    result = mi_run_on_thread(&test_new_first);
+  }
+  #endif
+
   //mi_stats_print(NULL);
 
   // ---------------------------------------------------
   // various
   // ---------------------------------------------------
-  #if !defined(MI_TRACK_ASAN)   // realpath may leak with ASAN enabled (as the ASAN allocator intercepts it)
+  #if !MI_TRACK_ASAN && !defined(__wasi__)  // realpath may leak with ASAN enabled (as the ASAN allocator intercepts it), and is not available on WASI
   CHECK_BODY("realpath") {
     char* s = mi_realpath( ".", NULL );
     // printf("realpath: %s\n",s);
@@ -723,4 +1182,358 @@ static bool test_zero_aligned_first(void) {
 }
 
 
+// ---------------------------------------------------------------------------
+// Aligned allocation for all size classes and alignments up to 4KiB (including huge blocks).
+// Keeps several blocks live so alignment is checked beyond the first block in a page.
+// ---------------------------------------------------------------------------
 
+static bool test_aligned_check(size_t size, size_t align, bool zero) {
+  void* p[8];
+  bool ok = true;
+  for (int i = 0; i < 8; i++) {
+    p[i] = (zero ? mi_zalloc_aligned(size, align) : mi_malloc_aligned(size, align));
+    if (p[i] == NULL || ((uintptr_t)p[i] % align) != 0 || mi_usable_size(p[i]) < size || (zero && !mem_is_zero(p[i], size))) {
+      ok = false;
+    }
+    if (p[i] != NULL) { memset(p[i], 0xAB, size); }
+  }
+  for (int i = 0; i < 8; i++) {
+    mi_free(p[i]);
+  }
+  return ok;
+}
+
+static bool test_aligned_all(void) {
+  bool ok = true;
+  for (size_t size = 0; size <= 300*1024 && ok; size += MI_TEST_SIZE_STEP(size, (size < 16*1024 ? 8 : 512))) {
+    for (size_t align = 8; align <= 4096 && ok; align *= 2) {
+      ok = test_aligned_check(size, align, ((size/8) & 1) != 0);
+    }
+  }
+  for (size_t size = 4*1024*1024 - 4096; size <= 4*1024*1024 + 3*4096 && ok; size += MI_TEST_LARGE_STEP) {
+    for (size_t align = 8; align <= 4096 && ok; align *= 2) {
+      ok = test_aligned_check(size, align, false);
+    }
+  }
+  return ok;
+}
+
+
+#ifdef __cplusplus
+static bool test_new_first(void) {
+  char* p = (char*)mi_new(20);
+  bool res = (p != NULL && (uintptr_t)(p) % 16 == 0);
+  mi_free_csize(p,20);
+  return res;
+}
+#endif
+
+
+
+// ---------------------------------------------------------------------------
+// Heap destroy with blocks that were freed by another thread (and not yet collected).
+// The destroyed pages still have live blocks; the pending thread-free block must
+// not be reported as "corrupted meta-data in thread-free list".
+// ---------------------------------------------------------------------------
+
+static void* xthread_free_block;
+static long  xthread_efault_count;
+
+static bool xthread_free_fun(void) {
+  mi_free(xthread_free_block);            // pushes onto the thread-free list of a page owned by the main thread
+  return true;
+}
+
+static void xthread_count_efault(int err, void* arg) {
+  (void)arg;
+  if (err == EFAULT) { xthread_efault_count++; }
+}
+
+static bool test_heap_destroy_xthread_free(void) {
+  mi_heap_t* heap = mi_heap_new();
+  if (heap == NULL) return false;
+  void* live = mi_heap_malloc(heap, 32);  // stays live, so the page is destroyed rather than freed
+  xthread_free_block = mi_heap_malloc(heap, 32);
+  if (live == NULL || xthread_free_block == NULL) return false;
+  if (!mi_run_on_thread(&xthread_free_fun)) return false;
+
+  xthread_efault_count = 0;
+  mi_register_error(&xthread_count_efault, NULL);  // the default handler aborts in debug mode
+  mi_heap_destroy(heap);
+  mi_register_error(NULL, NULL);
+  return (xthread_efault_count == 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// A thread that last allocated from a heap keeps that theap in its `_mi_theap_cached`.
+// If another thread destroys the heap and a new heap is allocated at the same address,
+// the stale cached theap must not be used for the new heap (it has `tld==NULL` and its
+// pages were destroyed).
+// ---------------------------------------------------------------------------
+
+// run `fun(id)` on a fresh thread (see `test_thread_start`)
+typedef struct test_worker_s {
+  void (*fun)(size_t id);
+  size_t id;
+} test_worker_t;
+
+typedef struct test_gate_s {
+  int step;
+  #ifdef _WIN32
+  CRITICAL_SECTION   lock;
+  CONDITION_VARIABLE cond;
+  #else
+  pthread_mutex_t    lock;
+  pthread_cond_t     cond;
+  #endif
+} test_gate_t;
+
+#ifdef _WIN32
+static void test_gate_init(test_gate_t* g) { g->step = 0; InitializeCriticalSection(&g->lock); InitializeConditionVariable(&g->cond); }
+static void test_gate_done(test_gate_t* g) { DeleteCriticalSection(&g->lock); }
+static void test_gate_set(test_gate_t* g, int step) {
+  EnterCriticalSection(&g->lock); g->step = step; LeaveCriticalSection(&g->lock);
+  WakeAllConditionVariable(&g->cond);
+}
+static void test_gate_wait(test_gate_t* g, int step) {
+  EnterCriticalSection(&g->lock);
+  while (g->step < step) { SleepConditionVariableCS(&g->cond, &g->lock, INFINITE); }
+  LeaveCriticalSection(&g->lock);
+}
+typedef HANDLE test_thread_t;
+static DWORD WINAPI test_thread_entry(LPVOID arg) { const test_worker_t* w = (const test_worker_t*)arg; w->fun(w->id); return 0; }
+static bool test_thread_start(test_thread_t* t, const test_worker_t* w) {
+  *t = CreateThread(NULL, 0, &test_thread_entry, (LPVOID)w, 0, NULL);
+  return (*t != NULL);
+}
+static void test_thread_join(test_thread_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+#else
+static void test_gate_init(test_gate_t* g) { g->step = 0; pthread_mutex_init(&g->lock, NULL); pthread_cond_init(&g->cond, NULL); }
+static void test_gate_done(test_gate_t* g) { pthread_cond_destroy(&g->cond); pthread_mutex_destroy(&g->lock); }
+static void test_gate_set(test_gate_t* g, int step) {
+  pthread_mutex_lock(&g->lock); g->step = step; pthread_mutex_unlock(&g->lock);
+  pthread_cond_broadcast(&g->cond);
+}
+static void test_gate_wait(test_gate_t* g, int step) {
+  pthread_mutex_lock(&g->lock);
+  while (g->step < step) { pthread_cond_wait(&g->cond, &g->lock); }
+  pthread_mutex_unlock(&g->lock);
+}
+typedef pthread_t test_thread_t;
+static void* test_thread_entry(void* arg) { const test_worker_t* w = (const test_worker_t*)arg; w->fun(w->id); return NULL; }
+static bool test_thread_start(test_thread_t* t, const test_worker_t* w) {
+  return (pthread_create(t, NULL, &test_thread_entry, (void*)w) == 0);
+}
+static void test_thread_join(test_thread_t t) { pthread_join(t, NULL); }
+#endif
+
+static test_gate_t stale_gate;
+static mi_heap_t*  stale_heap;       // published through the gate
+static bool        stale_result;
+
+static void stale_theap_worker(size_t id) {
+  (void)id;
+  void* p = mi_heap_malloc(stale_heap, 16);  // creates this thread's theap of `stale_heap` (may leave the main theap cached)
+  mi_free(p);
+  p = mi_heap_malloc(stale_heap, 16);        // now `_mi_theap_cached` is this thread's theap of `stale_heap`
+  test_gate_set(&stale_gate, 1);
+  test_gate_wait(&stale_gate, 2);            // meanwhile: heap destroyed, new heap (likely) at the same address
+  void* q = mi_heap_malloc(stale_heap, 16);  // must not use the cached theap of the destroyed heap
+  stale_result = (p != NULL && q != NULL && mi_heap_contains(stale_heap, q));
+  mi_free(q);
+}
+
+#define STALE_MAX_HEAPS (1000)
+
+static bool test_heap_destroy_stale_theap(void) {
+  test_gate_init(&stale_gate);
+  mi_heap_t* const destroyed = mi_heap_new();
+  if (destroyed == NULL) return false;
+  stale_heap = destroyed;
+  stale_result = false;
+
+  test_thread_t thread;
+  const test_worker_t worker = { &stale_theap_worker, 0 };
+  if (!test_thread_start(&thread, &worker)) return false;
+  test_gate_wait(&stale_gate, 1);
+  mi_heap_destroy(destroyed);
+
+  // allocate heaps until one reuses the address of the destroyed heap
+  mi_heap_t* heaps[STALE_MAX_HEAPS];
+  size_t count = 0;
+  bool reused = false;
+  while (count < STALE_MAX_HEAPS) {
+    mi_heap_t* const heap = mi_heap_new();
+    if (heap == NULL) break;
+    heaps[count++] = heap;
+    if (heap == destroyed) { reused = true; break; }
+  }
+  if (count == 0) return false;
+  stale_heap = heaps[count-1];
+
+  test_gate_set(&stale_gate, 2);
+  test_thread_join(thread);
+  for (size_t i = 0; i < count; i++) { mi_heap_destroy(heaps[i]); }
+  test_gate_done(&stale_gate);
+
+  if (!reused) { fprintf(stderr, "(heap address not reused, inconclusive) "); }
+  return stale_result;
+}
+
+
+// ---------------------------------------------------------------------------
+// Allocation after `mi_thread_done` must work without re-initializing the thread
+// (which would leak as the thread-done hooks may have already run).
+// ---------------------------------------------------------------------------
+
+static int64_t current_threads(void) {
+  mi_stats_t_decl(stats);
+  mi_stats_get(&stats);
+  return stats.threads.current;
+}
+
+static bool thread_done_no_reinit_fun(void) {
+  mi_free(mi_malloc(32));  // ensure the thread is initialized
+  mi_heap_t* const other = mi_heap_new();
+  if (other == NULL) return false;
+  const int64_t threads = current_threads();
+  mi_thread_done();
+  bool ok = (current_threads() == threads - 1);
+  void* p = mi_malloc(64);
+  void* q = mi_zalloc_aligned(100, 256);
+  void* r = mi_malloc(1000000);
+  ok = ok && p != NULL && q != NULL && r != NULL && mem_is_zero(q, 100) && ((uintptr_t)q % 256) == 0;
+  mi_heap_t* heap = mi_heap_main();
+  void* s = mi_heap_malloc(heap, 32);
+  ok = ok && s != NULL;
+  ok = ok && mi_heap_malloc(other, 32) == NULL;  // other heaps cannot allocate on a done thread
+  mi_free(p); mi_free(q); mi_free(r); mi_free(s);
+  ok = ok && (current_threads() == threads - 1);
+  mi_thread_init();  // explicit re-initialization is allowed
+  ok = ok && (current_threads() == threads);
+  void* t = mi_malloc(32);
+  ok = ok && t != NULL;
+  mi_free(t);
+  mi_heap_delete(other);
+  return ok;
+}
+
+static bool test_thread_done_no_reinit(void) {
+  return mi_run_on_thread(&thread_done_no_reinit_fun);
+}
+
+
+// ---------------------------------------------------------------------------
+// `mi_collect` on a thread without a theap still purges the arenas
+// ---------------------------------------------------------------------------
+
+static int64_t current_arena_purges(void) {
+  mi_stats_t_decl(stats);
+  mi_stats_get(&stats);
+  return stats.arena_purges.total;
+}
+
+static bool collect_fresh_thread_fun(void) {
+  mi_collect(true);  // the first call into mimalloc on this thread
+  return true;
+}
+
+static bool test_collect_fresh_thread(void) {
+  mi_free(mi_malloc(MI_MiB));  // a huge page; its arena range is scheduled for a delayed purge (by default)
+  const int64_t purges = current_arena_purges();
+  if (!mi_run_on_thread(&collect_fresh_thread_fun)) return false;
+  if (current_arena_purges() > purges) return true;
+  mi_collect(true);  // nothing was purged: fail only if there was something to purge
+  if (current_arena_purges() > purges) return false;
+  fprintf(stderr, "(nothing to purge, inconclusive) ");
+  return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// After `mi_thread_heap_release` a thread can still free blocks but no longer allocate in the heap
+// (and no theap is created again). The blocks can still be freed after the heap is deleted.
+// ---------------------------------------------------------------------------
+
+static mi_heap_t* release_heap;
+static void*      release_blocks[64];
+
+static bool thread_heap_release_fun(void) {
+  for (int i = 0; i < 64; i++) {
+    release_blocks[i] = mi_heap_malloc(release_heap, 16 + i);
+    if (release_blocks[i] == NULL) return false;
+  }
+  mi_free(release_blocks[0]); release_blocks[0] = NULL;
+  mi_thread_heap_release(release_heap);
+  bool ok = (mi_heap_malloc(release_heap, 16) == NULL && mi_heap_malloc(release_heap, 100000) == NULL);
+  mi_free(release_blocks[1]); release_blocks[1] = NULL;
+  mi_thread_heap_release(release_heap);  // releasing again is allowed
+  ok = ok && (mi_heap_malloc(release_heap, 16) == NULL);
+  return ok;
+}
+
+static bool test_thread_heap_release(void) {
+  release_heap = mi_heap_new();
+  if (release_heap == NULL) return false;
+  mi_thread_heap_release(release_heap);  // never used in this thread
+  bool ok = (mi_heap_malloc(release_heap, 16) == NULL);
+  ok = ok && mi_run_on_thread(&thread_heap_release_fun);
+  mi_heap_delete(release_heap);
+  for (int i = 0; i < 64; i++) { mi_free(release_blocks[i]); }
+  return ok;
+}
+
+
+// ---------------------------------------------------------------------------
+// Delete a heap while other threads concurrently free its blocks. The delete must
+// claim each page before moving it, and retry pages briefly owned by a concurrent free.
+// ---------------------------------------------------------------------------
+
+#define DELETE_FREE_THREADS (4)
+#define DELETE_FREE_BLOCKS  (4096)
+
+static mi_heap_t* delete_free_heap;
+static void*      delete_free_blocks[DELETE_FREE_THREADS][DELETE_FREE_BLOCKS];
+
+static void delete_free_alloc_worker(size_t id) {
+  for (size_t i = 0; i < DELETE_FREE_BLOCKS; i++) {
+    const size_t size = (i % 100 == 0 ? 100000 + i : (i % 10 == 0 ? 2000 + i : 8 + i % 256));
+    delete_free_blocks[id][i] = mi_heap_malloc(delete_free_heap, size);
+  }
+  for (size_t i = 0; i < DELETE_FREE_BLOCKS; i += 3) {
+    mi_free(delete_free_blocks[id][i]);
+    delete_free_blocks[id][i] = NULL;
+  }
+  mi_thread_heap_release(delete_free_heap);
+}
+
+static void delete_free_worker(size_t id) {
+  for (size_t i = 0; i < DELETE_FREE_BLOCKS; i++) {
+    mi_free(delete_free_blocks[id][i]);
+  }
+}
+
+static bool test_heap_delete_concurrent_free(void) {
+  const long disallow_arena_alloc = mi_option_get(mi_option_disallow_arena_alloc);
+  for (int iter = 0; iter < MI_TEST_ITERS(20); iter++) {
+    mi_option_set(mi_option_disallow_arena_alloc, iter % 2);  // odd iterations use OS allocated pages
+    delete_free_heap = mi_heap_new();
+    if (delete_free_heap == NULL) return false;
+    test_thread_t threads[DELETE_FREE_THREADS];
+    test_worker_t workers[DELETE_FREE_THREADS];
+    for (size_t i = 0; i < DELETE_FREE_THREADS; i++) {
+      workers[i].fun = &delete_free_alloc_worker; workers[i].id = i;
+      if (!test_thread_start(&threads[i], &workers[i])) return false;
+    }
+    for (size_t i = 0; i < DELETE_FREE_THREADS; i++) { test_thread_join(threads[i]); }
+    for (size_t i = 0; i < DELETE_FREE_THREADS; i++) {
+      workers[i].fun = &delete_free_worker;
+      if (!test_thread_start(&threads[i], &workers[i])) return false;
+    }
+    mi_heap_delete(delete_free_heap);
+    for (size_t i = 0; i < DELETE_FREE_THREADS; i++) { test_thread_join(threads[i]); }
+  }
+  mi_option_set(mi_option_disallow_arena_alloc, disallow_arena_alloc);
+  return true;
+}

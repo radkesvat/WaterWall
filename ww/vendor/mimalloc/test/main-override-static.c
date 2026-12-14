@@ -50,11 +50,11 @@ int main() {
   // double_free1();
   // double_free2();
   // corrupt_free();
+  // invalid_free();
   // block_overflow1();
   // block_overflow2();
-  test_canary_leak();
+  // test_canary_leak();
   // test_aslr();
-  // invalid_free();
   // test_reserved();
   // negative_stat();
   // test_theap_walk();
@@ -263,16 +263,16 @@ static void test_manage_os_memory(void) {
   void* ptr = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   mi_arena_id_t arena_id;
   mi_manage_os_memory_ex(ptr, size, true /* committed */, true /* pinned */, false /* is zero */, -1 /* numa node */, true /* exclusive */, &arena_id);
-  mi_heap_t* cuda_theap = mi_heap_new_in_arena(arena_id);    // you can do this in any thread
+  mi_heap_t* cuda_heap = mi_heap_new_in_arena(arena_id);    // you can do this in any thread
 
   // now allocate only in the cuda arena
-  void* p1 = mi_heap_malloc(cuda_theap, 8);
-  int* p2  = mi_heap_malloc_tp(int,cuda_theap);
+  void* p1 = mi_heap_malloc(cuda_heap, 8);
+  int* p2  = mi_heap_malloc_tp(int,cuda_heap);
   *p2 = 42;
 
   // and maybe set the cuda theap as the default theap? (but careful as now `malloc` will allocate in the cuda theap as well)
   {
-    mi_theap_t* prev_default_theap = mi_theap_set_default(mi_heap_theap(cuda_theap));
+    mi_theap_t* prev_default_theap = mi_theap_set_default(mi_heap_get_theap(cuda_heap));
     void* p3 = mi_malloc(8);  // allocate in the cuda theap
     mi_free(p3);
   }
@@ -308,7 +308,6 @@ static void test_dep(void) {
 // Experiment with huge OS pages
 #if 0
 
-#include <mimalloc/types.h>
 #include <mimalloc/internal.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -347,9 +346,9 @@ static void test_large_pages(void) {
 #if 0
 #include <stdint.h>
 #include <stdbool.h>
-#include <mimalloc/bits.h>
+#include <mimalloc/arch.h>
 
-#define MI_LARGE_WSIZE_MAX (4*1024*1024 / MI_INTPTR_SIZE)
+#define MI_LARGE_WSIZE_MAX (4*1024*1024 / MI_SIZE_SIZE)
 
 #define MI_BIN_HUGE 100
 //#define MI_ALIGN2W
@@ -390,10 +389,10 @@ static inline uint8_t mi_bsr32(uint32_t x) {
 // Bit scan reverse: return the index of the highest bit.
 uint8_t _mi_bsr(uintptr_t x) {
   if (x == 0) return 0;
-  #if MI_INTPTR_SIZE==8
+  #if MI_SIZE_SIZE==8
   uint32_t hi = (x >> 32);
   return (hi == 0 ? mi_bsr32((uint32_t)x) : 32 + mi_bsr32(hi));
-  #elif MI_INTPTR_SIZE==4
+  #elif MI_SIZE_SIZE==4
   return mi_bsr32(x);
   #else
   # error "define bsr for non-32 or 64-bit platforms"
