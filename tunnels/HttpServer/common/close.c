@@ -4,7 +4,7 @@
 
 void httpserverStartCloseDrain(httpserver_lstate_t *ls)
 {
-    assert(ls->next_finished && ls->runtime_proto == kHttpServerRuntimeHttp2);
+    assert(ls->next_finished && ls->line_role == kHttpServerLineWire);
     if (ls->close_drain_deadline_ms != 0)
     {
         return;
@@ -20,7 +20,7 @@ bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls)
     {
         return true;
     }
-    LOGW("HttpServer: HTTP/2 response drain timed out");
+    LOGW("HttpServer: response drain timed out");
     return false;
 }
 
@@ -44,7 +44,7 @@ static void closeDrainTimeout(wtimer_t *timer)
     }
     else
     {
-        LOGW("HttpServer: HTTP/2 response drain timed out");
+        LOGW("HttpServer: response drain timed out");
     }
 
     httpserverTransportClosePrevDirection(ls->tunnel, ls->line, ls);
@@ -57,7 +57,7 @@ bool httpserverArmCloseDrain(httpserver_lstate_t *ls)
     const uint64_t now = getHRTimeUs() / 1000;
     if (now >= ls->close_drain_deadline_ms)
     {
-        LOGW("HttpServer: HTTP/2 response drain timed out");
+        LOGW("HttpServer: response drain timed out");
         return false;
     }
     wloop_t       *loop      = getWorkerLoop(lineGetWID(ls->line));

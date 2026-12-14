@@ -181,7 +181,7 @@ static bool httpserverTransportEnsureHttp2SessionInternal(tunnel_t *t, line_t *l
 
 static bool validateWebSocketHttp2Request(const httpserver_tstate_t *ts, const httpserver_lstate_t *ls)
 {
-    if (! ls->websocket_h2_method_seen || ! ls->websocket_h2_protocol_seen || ! ls->websocket_h2_path_seen ||
+    if (! ls->websocket_h2_method_seen || ! ls->websocket_h2_protocol_seen || ! ls->h2_path_matches ||
         ! ls->websocket_h2_authority_seen || ! ls->websocket_h2_version_seen)
     {
         return false;
@@ -189,7 +189,6 @@ static bool validateWebSocketHttp2Request(const httpserver_tstate_t *ts, const h
 
     if (! stringAsciiCaseEquals(ls->websocket_h2_method, "CONNECT") ||
         ! stringAsciiCaseEquals(ls->websocket_h2_protocol, "websocket") ||
-        stringCompare(ls->websocket_h2_path, ts->expected_path) != 0 ||
         ! httpserverAuthorityMatchesExpectedHost(ts->expected_host, ls->websocket_h2_authority) ||
         stringCompare(ls->websocket_h2_version, "13") != 0)
     {
@@ -226,12 +225,11 @@ static bool validateHttp2Request(const httpserver_tstate_t *ts, const httpserver
         return false;
     }
 
-    if (ts->expected_path != NULL && ts->expected_path[0] != '\0' &&
-        (! ls->websocket_h2_path_seen || stringCompare(ts->expected_path, ls->websocket_h2_path) != 0))
+    if (ts->expected_path != NULL && ts->expected_path[0] != '\0' && ! ls->h2_path_matches)
     {
         LOGW("HttpServer: HTTP/2 path mismatch, expected_bytes=%zu got_bytes=%zu",
              httpserverLogTextBytes(ts->expected_path),
-             httpserverLogTextBytes(ls->websocket_h2_path_seen ? ls->websocket_h2_path : NULL));
+             ls->h2_path_length);
         return false;
     }
 
@@ -293,10 +291,11 @@ static int httpserverOnHeaderCallback(nghttp2_session *session, const nghttp2_fr
     }
     else if (namelen == 5 && memoryCompare(name, ":path", 5) == 0)
     {
-        size_t copy_len = min(valuelen, sizeof(ls->websocket_h2_path) - 1U);
-        memoryCopy(ls->websocket_h2_path, value, copy_len);
-        ls->websocket_h2_path[copy_len] = '\0';
-        ls->websocket_h2_path_seen      = true;
+        /* nghttp2 owns this span. Compare it in full while the callback has it. */
+        const httpserver_tstate_t *ts = tunnelGetState(ls->tunnel);
+        ls->h2_path_length            = valuelen;
+        ls->h2_path_matches           = ts->expected_path != NULL && strlen(ts->expected_path) == valuelen &&
+                              memoryCompare(ts->expected_path, value, valuelen) == 0;
     }
     else if (namelen == 10 && memoryCompare(name, ":authority", 10) == 0)
     {
@@ -430,7 +429,7 @@ static int httpserverOnFrameRecvCallback(nghttp2_session *session, const nghttp2
                      "protocol_bytes=%zu",
                      ls->h2_stream_id,
                      httpserverLogTextBytes(ls->websocket_h2_authority),
-                     httpserverLogTextBytes(ls->websocket_h2_path),
+                     ls->h2_path_length,
                      httpserverLogTextBytes(ls->websocket_h2_subprotocol_seen ? ls->websocket_h2_subprotocol : NULL));
             }
         }
@@ -695,7 +694,7 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
                  "origin_bytes=%zu subprotocol_bytes=%zu",
                  httpserverLogTextBytes(ls->websocket_h2_method_seen ? ls->websocket_h2_method : NULL),
                  httpserverLogTextBytes(ls->websocket_h2_protocol_seen ? ls->websocket_h2_protocol : NULL),
-                 httpserverLogTextBytes(ls->websocket_h2_path_seen ? ls->websocket_h2_path : NULL),
+                 ls->h2_path_length,
                  httpserverLogTextBytes(ls->websocket_h2_authority_seen ? ls->websocket_h2_authority : NULL),
                  httpserverLogTextBytes(ls->websocket_h2_version_seen ? ls->websocket_h2_version : NULL),
                  httpserverLogTextBytes(ls->websocket_h2_origin_seen ? ls->websocket_h2_origin : NULL),
@@ -767,8 +766,6 @@ bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate
             bufferpoolReuseBuffer(pool, buf);
             return false;
         }
-        if (ls->websocket_close_received)
-            break;
     }
 
     bufferpoolReuseBuffer(pool, buf);

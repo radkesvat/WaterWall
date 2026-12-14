@@ -2,10 +2,17 @@
 
 #include "loggers/network_logger.h"
 
+/* A delayed request can select HTTP/1 or Upgrade before the due timer
+ * runs. Check at each new handoff, never partway through a frame. */
+static bool canStartOutput(httpserver_lstate_t *ls)
+{
+    return httpserverCanSendDownstream(ls) && (ls->close_drain_deadline_ms == 0 || httpserverCloseDrainAllowed(ls));
+}
+
 bool httpserverSendBytesDown(tunnel_t *t, line_t *l, const void *data, uint32_t len)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    if (UNLIKELY(! httpserverCanSendDownstream(ls)))
+    if (UNLIKELY(! canStartOutput(ls)))
     {
         return false;
     }
@@ -52,7 +59,7 @@ bool httpserverSendBytesDown(tunnel_t *t, line_t *l, const void *data, uint32_t 
 
 bool httpserverSendRawDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
 {
-    if (UNLIKELY(! httpserverCanSendDownstream(ls)))
+    if (UNLIKELY(! canStartOutput(ls)))
     {
         if (buf != NULL)
         {
@@ -150,8 +157,27 @@ static bool sendResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sb
     if (ls->websocket_active)
         return httpserverTransportSendWebSocketData(t, l, ls, buf);
     if (ls->runtime_proto == kHttpServerRuntimeHttp1)
-        return httpserverTransportSendHttp1ChunkedPayload(t, l, buf);
+        return httpserverTransportSendHttp1Chunk(t, l, buf);
     return httpserverSendRawDown(t, l, ls, buf);
+}
+
+bool httpserverTransportDrainResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+{
+    assert(ls->pending_down_draining);
+    /* Each encoder owns its input before calling out. A chunk encoder can
+     * publish an unsent suffix here before handing off a complete chunk. */
+    while (! ls->websocket_close_sent)
+    {
+        sbuf_t *payload         = ls->pending_down_active;
+        ls->pending_down_active = NULL;
+        if (payload == NULL)
+            payload = bufferqueuePopFront(&ls->pending_down);
+        if (payload == NULL)
+            break;
+        if (! sendResponseBody(t, l, ls, payload))
+            return false;
+    }
+    return true;
 }
 
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
@@ -173,8 +199,8 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
         return payload == NULL || httpserverTransportQueuePendingDown(l, ls, payload);
     }
 
-    /* A ready delivery can be larger than the backlog allowance. Keep it
-     * local when first, and retain older queued data through header output. */
+    /* A ready delivery can be larger than the backlog allowance. Publish
+     * it separately and retain older queued data through header output. */
     if (bufferqueueGetEntryCount(&ls->pending_down) != 0)
     {
         if (payload != NULL && ! httpserverTransportQueuePendingDown(l, ls, payload))
@@ -184,23 +210,10 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
     else if (payload == NULL && ls->split_role != kHttpServerSplitRoleDownload)
         return true;
 
-    buffer_pool_t *pool       = lineGetBufferPool(l);
+    ls->pending_down_active   = payload;
     ls->pending_down_draining = true;
-    if (! sendResponseHeaders(t, l, ls))
-    {
-        if (payload != NULL)
-            bufferpoolReuseBuffer(pool, payload);
+    if (! sendResponseHeaders(t, l, ls) || ! httpserverTransportDrainResponseBody(t, l, ls))
         return false;
-    }
-
-    /* Nested writes join the same FIFO until the prefix, body and suffix
-     * of the entire older input have all been handed off. */
-    if (payload != NULL && ! sendResponseBody(t, l, ls, payload))
-        return false;
-    /* A nested peer Close can leave the independent HTTP/2 wire alive. */
-    while (! ls->websocket_close_sent && (payload = bufferqueuePopFront(&ls->pending_down)) != NULL)
-        if (! sendResponseBody(t, l, ls, payload))
-            return false;
 
     ls->pending_down_draining = false;
     return true;

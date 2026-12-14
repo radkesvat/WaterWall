@@ -5,14 +5,14 @@
 
 typedef struct httpserver_h1_request_info_s
 {
-    char method[32];
-    char path[2048];
-    char host[512];
-    char upgrade_value[256];
-    char http2_settings[512];
-    char sec_websocket_key[128];
-    char sec_websocket_protocol[256];
-    char origin[512];
+    const char *method;
+    const char *path;
+    char        host[512];
+    char        upgrade_value[256];
+    char        http2_settings[512];
+    char        sec_websocket_key[128];
+    char        sec_websocket_protocol[256];
+    char        origin[512];
 
     bool    transfer_chunked;
     bool    connection_upgrade;
@@ -29,6 +29,30 @@ typedef struct httpserver_h1_request_info_s
     int64_t content_length;
     int     sec_websocket_version;
 } httpserver_h1_request_info_t;
+
+/* Borrow the complete request target from the bounded header. Keep the first
+ * CRLF intact for httpFindHeaderValue() and the upgrade and split checks. */
+const char *httpserverParseRequestLine(char *headers, const char **method, const char **path)
+{
+    const char *line_end = strstr(headers, "\r\n");
+    if (line_end == NULL)
+        return NULL;
+
+    char *verb     = headers + strspn(headers, " \t");
+    char *verb_end = verb + strcspn(verb, " \t\r\n");
+    if (verb_end == verb || verb_end >= line_end)
+        return NULL;
+    char *target     = verb_end + strspn(verb_end, " \t");
+    char *target_end = target + strcspn(target, " \t\r\n");
+    if (target_end == target || target_end >= line_end)
+        return NULL;
+
+    *verb_end   = '\0';
+    *target_end = '\0';
+    *method     = verb;
+    *path       = target;
+    return line_end;
+}
 
 static const char *httpserverUpgradeProtocol(const httpserver_tstate_t *ts)
 {
@@ -94,7 +118,16 @@ static bool sendHeaders(tunnel_t *t, line_t *l, http1_header_t *out, const cJSON
                 return false;
         }
     }
-    return http1Append(out, "\r\n") && httpserverSendBytesDown(t, l, out->data, (uint32_t) out->length);
+    if (! http1Append(out, "\r\n"))
+        return false;
+    if (upgrade)
+        return httpserverSendBytesDown(t, l, out->data, (uint32_t) out->length);
+
+    /* A nested same-line Finish may start the body as soon as the previous
+     * tunnel receives the headers. Hand off this bounded block whole. */
+    sbuf_t *buf = httpFrameBuffer(lineGetBufferPool(l), out->length);
+    sbufAppendBytesInPlace(buf, out->data, out->length);
+    return httpserverSendRawDown(t, l, lineGetState(l, t), buf);
 }
 
 bool httpserverTransportSendHttp1ResponseHeaders(tunnel_t *t, line_t *l)
@@ -139,102 +172,62 @@ bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l)
     return sendTextDown(t, l, "0\r\n\r\n");
 }
 
-bool httpserverTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload)
+bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
 {
     buffer_pool_t       *pool = lineGetBufferPool(l);
     httpserver_lstate_t *ls   = lineGetState(l, t);
-    if (UNLIKELY(! httpserverCanSendDownstream(ls)))
-    {
-        bufferpoolReuseBuffer(pool, payload);
-        return false;
-    }
-
-    uint32_t payload_len = sbufGetLength(payload);
-    if (payload_len == 0)
+    const uint32_t       length = sbufGetLength(payload);
+    if (length == 0)
     {
         bufferpoolReuseBuffer(pool, payload);
         return true;
     }
 
-    char chunk_prefix[32];
-    int  prefix_len = snprintf(chunk_prefix, sizeof(chunk_prefix), "%x\r\n", payload_len);
-
-    if (prefix_len <= 0)
+    /* A uint32_t length takes at most eight hex digits and a CRLF. Reuse
+     * even a large ready input when it fits. Bound each fallback allocation
+     * to one 16 KiB chunk and publish any remainder before calling out. */
+    enum
     {
-        if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, payload))
-        {
-            return false;
-        }
-        return httpserverCanSendDownstream(ls);
-    }
+        kMaxPrefix    = 10,
+        kFallbackBody = 16 * 1024 - kMaxPrefix - 2
+    };
+    static_assert((unsigned) kMaxPrefix <= kHttpServerRequiredPaddingLeft, "HTTP chunk exceeds HttpServer padding");
+    const size_t   headroom = sbufGetHeadroom(payload);
+    const size_t   tailroom = sbufGetTailroom(payload);
+    const uint32_t body_len = headroom >= kMaxPrefix && tailroom >= 2 ? length : min(length, (uint32_t) kFallbackBody);
+    char           prefix[kMaxPrefix + 1];
+    const int      prefix_len = snprintf(prefix, sizeof(prefix), "%x\r\n", body_len);
+    assert(prefix_len > 0 && (size_t) prefix_len < sizeof(prefix));
 
-    if (sbufGetHeadroom(payload) >= (uint32_t) prefix_len)
+    sbuf_t *frame;
+    if (length == body_len && headroom >= (size_t) prefix_len && tailroom >= 2)
     {
-        sbufShiftLeft(payload, prefix_len);
-        sbufWrite(payload, chunk_prefix, prefix_len);
+        frame = payload;
+        sbufShiftLeft(frame, prefix_len);
+        sbufWrite(frame, prefix, prefix_len);
     }
     else
     {
-        if (! httpserverSendBytesDown(t, l, chunk_prefix, (uint32_t) prefix_len))
-        {
+        frame = httpFrameBuffer(pool, prefix_len + body_len + 2);
+        sbufSetRecalculateChecksum(frame, sbufGetRecalculateChecksum(payload));
+        sbufAppendBytesInPlace(frame, prefix, prefix_len);
+        sbufAppendBytesInPlace(frame, sbufGetRawPtr(payload), body_len);
+        if (body_len == length)
             bufferpoolReuseBuffer(pool, payload);
-            return false;
-        }
-    }
-
-    bool appended_tail = sbufTryAppendBytesInPlace(payload, "\r\n", 2);
-
-    if (! lineCallWithRefWithBuf(l, tunnelPrevDownStreamPayload, t, payload))
-    {
-        return false;
-    }
-
-    if (UNLIKELY(! httpserverCanSendDownstream(ls)))
-    {
-        return false;
-    }
-
-    if (! appended_tail)
-    {
-        if (! sendTextDown(t, l, "\r\n"))
+        else
         {
-            return false;
+            sbufShiftRight(payload, body_len);
+            ls->pending_down_active = payload;
         }
     }
-
-    return true;
+    sbufAppendBytesInPlace(frame, "\r\n", 2);
+    return httpserverSendRawDown(t, l, ls, frame);
 }
 
-static bool parseHttp1RequestHeaders(const char *headers, httpserver_h1_request_info_t *info)
+static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_info_t *info)
 {
-    assert(headers != NULL && info != NULL);
-
-    *info = (httpserver_h1_request_info_t) {0};
-
-    char *tmp = stringDuplicate(headers);
-
-    char *line_end = strstr(tmp, "\r\n");
-    if (line_end == NULL)
-    {
-        memoryFree(tmp);
-        return false;
-    }
-
-    *line_end = '\0';
-
-    char method[sizeof(info->method)] = {0};
-    char path[sizeof(info->path)]     = {0};
-
-    if (sscanf(tmp, "%31s %2047s HTTP/%*d.%*d", method, path) != 2)
-    {
-        memoryFree(tmp);
-        return false;
-    }
-
-    snprintf(info->method, sizeof(info->method), "%s", method);
-    snprintf(info->path, sizeof(info->path), "%s", path);
-
-    char *line = line_end + 2;
+    char *tmp  = stringDuplicate(fields + 2);
+    char *line = tmp;
     while (*line != '\0')
     {
         char *next = strstr(line, "\r\n");
@@ -535,12 +528,12 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
     memoryCopy(header_text, sbufGetRawPtr(header_buf), header_end);
     header_text[header_end] = '\0';
 
-    httpserver_h1_request_info_t info;
-    bool                         parsed_ok = parseHttp1RequestHeaders(header_text, &info);
+    httpserver_h1_request_info_t info   = {0};
+    const char                  *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
 
     lineReuseBuffer(l, header_buf);
 
-    if (! parsed_ok)
+    if (fields == NULL || ! parseHttp1RequestHeaders(fields, &info))
     {
         memoryFree(header_text);
         LOGE("HttpServer: invalid HTTP/1.1 request headers");
@@ -581,20 +574,17 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         ls->h1_headers_parsed = true;
         ls->websocket_active  = true;
 
-        if (! sendSwitchingProtocols(t, l, "websocket", info.sec_websocket_key))
-        {
-            memoryFree(header_text);
-            return false;
-        }
-
+        /* The complete 101 uses the same handoff boundary as ordinary
+         * response headers. A nested Finish can take over the queued frames. */
         ls->h1_response_headers_sent = true;
-
-        if (! httpserverTransportFlushPendingDown(t, l, ls))
+        ls->pending_down_draining    = true;
+        if (! sendSwitchingProtocols(t, l, "websocket", info.sec_websocket_key) ||
+            ! httpserverTransportDrainResponseBody(t, l, ls))
         {
             memoryFree(header_text);
             return false;
         }
-
+        ls->pending_down_draining = false;
         memoryFree(header_text);
         return httpserverTransportDrainWebSocketUp(t, l, ls);
     }
@@ -624,7 +614,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
         const bool  matches  = h2c ? info.connection_http2_settings && info.upgrade_h2c && info.has_http2_settings
                                    : stringAsciiCaseContainsToken(info.upgrade_value, protocol);
         const bool  accepted = ts->version_mode == kHttpVersionModeBoth && ts->enable_upgrade && matches &&
-                              httpValidateRequiredHeaders(header_text, ts->upgrade_request_headers);
+                              httpValidateRequiredHeaders(fields, ts->upgrade_request_headers);
         memoryFree(header_text);
         if (! accepted)
         {

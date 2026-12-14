@@ -82,6 +82,7 @@ typedef struct httpserver_lstate_s
     uint64_t         close_drain_deadline_ms;
 
     buffer_stream_t in_stream;
+    sbuf_t         *pending_down_active; // Ready input or its remaining suffix, ahead of the backlog.
     buffer_queue_t  pending_down;
     buffer_budget_t pending_down_budget;
     context_queue_t events_up;
@@ -90,6 +91,7 @@ typedef struct httpserver_lstate_s
     httpserver_runtime_proto_t runtime_proto;
 
     int32_t h2_stream_id;
+    size_t  h2_path_length;
 
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
@@ -100,7 +102,6 @@ typedef struct httpserver_lstate_s
 
     char websocket_h2_method[16];
     char websocket_h2_protocol[32];
-    char websocket_h2_path[2048];
     char websocket_h2_authority[512];
     char websocket_h2_version[16];
     char websocket_h2_subprotocol[256];
@@ -124,6 +125,7 @@ typedef struct httpserver_lstate_s
     bool h2_response_headers_sent : 1;
     bool h2_request_finished : 1;
     bool h2_request_rejected : 1;
+    bool h2_path_matches : 1;
     bool h2_stream_closed : 1;
     bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
@@ -138,7 +140,6 @@ typedef struct httpserver_lstate_s
     bool websocket_close_received : 1;
     bool websocket_h2_method_seen : 1;
     bool websocket_h2_protocol_seen : 1;
-    bool websocket_h2_path_seen : 1;
     bool websocket_h2_authority_seen : 1;
     bool websocket_h2_version_seen : 1;
     bool websocket_h2_subprotocol_seen : 1;
@@ -243,7 +244,7 @@ bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *ac
 
 bool httpserverTransportSendHttp1ResponseHeaders(tunnel_t *t, line_t *l);
 bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
-bool httpserverTransportSendHttp1ChunkedPayload(tunnel_t *t, line_t *l, sbuf_t *payload);
+bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload);
 bool httpserverTransportSendWebSocketData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportSendWebSocketClose(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
@@ -260,6 +261,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 /* Takes ownership on both success and refusal; the caller closes on refusal. */
 bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
+bool httpserverTransportDrainResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportQueueUpgradePayload(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);
@@ -271,16 +273,31 @@ void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_l
 void httpserverTransportCloseNextDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 void httpserverTransportClosePrevDirection(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
-/* Owner-worker HTTP/2 completion deadline; failure means cancel this response. */
+/* A "both" wire can still switch to h2c while its first header is incomplete. */
+static inline bool httpserverRequestReady(const httpserver_lstate_t *ls)
+{
+    return ls->runtime_proto == kHttpServerRuntimeHttp2 ? ls->h2_stream_id > 0 : ls->h1_headers_parsed;
+}
+
+static inline bool httpserverWireWaitingForRequest(const httpserver_lstate_t *ls)
+{
+    return ls->line_role == kHttpServerLineWire && ! httpserverRequestReady(ls) &&
+           bufferbudgetGetUsage(&ls->pending_down_budget).bytes != 0;
+}
+
+/* Owner-worker completion deadline for an independent wire. */
 void httpserverStartCloseDrain(httpserver_lstate_t *ls);
 bool httpserverCloseDrainAllowed(httpserver_lstate_t *ls);
 bool httpserverArmCloseDrain(httpserver_lstate_t *ls);
 void httpserverCancelCloseDrain(httpserver_lstate_t *ls);
 
+void httpserverCopyObservedIpDomain(address_context_t *dest, const address_context_t *source);
+
 /* Independent HTTP/2-capable wire/service lifetimes. */
 bool httpserverServiceStart(tunnel_t *t, line_t *wire);
 void httpserverServiceFinish(tunnel_t *t, line_t *service);
 void httpserverServiceClose(tunnel_t *t, line_t *service, bool notify_next);
+void httpserverWireDetachService(tunnel_t *t, httpserver_lstate_t *ls);
 void httpserverWireClose(tunnel_t *t, line_t *wire, bool notify_prev);
 void httpserverFinishResponse(tunnel_t *t, line_t *wire);
 void httpserverResumeInput(tunnel_t *t, line_t *wire);

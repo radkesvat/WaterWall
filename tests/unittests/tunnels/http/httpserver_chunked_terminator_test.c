@@ -4,7 +4,7 @@
  * Cases: caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes,
  * caseBodylessRequestStaysOpenForResponse, caseHeaderLimitExcludesDeliveredBody,
  * caseCustomUpgradeBypassesAfterReentrantTails, caseChunkedSuffixTailroom,
- * HTTP/1 and HTTP/2 method mismatch diagnostics with safe protocol names.
+ * HTTP/1 and HTTP/2 method mismatch diagnostics and complete path matching with and without WebSocket.
  * CTest: waterwall.httpserver_chunked_terminator_unit
  */
 /*
@@ -108,20 +108,23 @@ static void fixtureTeardown(httpserver_chunked_fixture_t *fixture)
     }
     twfRequireNoLeakedBuffers();
 
-    if (fixture->chain != NULL)
+    if (fixture->lines.master != NULL)
     {
-        httpserver_tstate_t *ts = tunnelGetState(fixture->http);
-        httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
-        twfRequire(! lineIsAlive(fixture->line) && ! lineIsAlive(fixture->service),
-                   "raw upgrade retained a wire or owned service");
-        twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "raw wire leaked a reference");
-        twfRequireEqualU32(twfLineRefCount(fixture->service), 1, "raw service leaked a reference");
+        if (fixture->chain != NULL)
+        {
+            httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+            httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
+            twfRequire(! lineIsAlive(fixture->service), "raw upgrade retained an owned service");
+            twfRequireEqualU32(twfLineRefCount(fixture->service), 1, "raw service leaked a reference");
+            lineUnref(fixture->service);
+            httpserverSplitDestroyWorkers(ts);
+            memoryFree(fixture->chain);
+        }
+        twfRequire(! lineIsAlive(fixture->line), "wire owner did not retire the line");
+        twfRequireEqualU32(twfLineRefCount(fixture->line), 1, "wire leaked a reference");
         lineUnref(fixture->line);
-        lineUnref(fixture->service);
-        twfRequire(masterpoolGetCheckedOut(fixture->lines.master) == 0, "raw upgrade leaked a pooled line");
-        httpserverSplitDestroyWorkers(ts);
+        twfRequire(masterpoolGetCheckedOut(fixture->lines.master) == 0, "HttpServer leaked a pooled line");
         twfLinePoolTeardown(&fixture->lines);
-        memoryFree(fixture->chain);
     }
     else
         twfLineDestroy(fixture->line);
@@ -240,25 +243,17 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
     fixtureTeardown(&fixture);
 }
 
-static void caseMethodMismatchDiagnostics(bool http2, const char *method, const char *expected_label)
+static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool http2, const char *method,
+                                  const char *path)
 {
-    twfSetCase(http2 ? "HttpServer HTTP/2 method rejection diagnostics"
-                     : "HttpServer HTTP/1 method rejection diagnostics");
-    httpserver_chunked_fixture_t fixture;
-    fixtureSetup(&fixture);
-    httpserver_tstate_t *ts                = tunnelGetState(fixture.http);
-    httpserver_lstate_t *ls                = lineGetState(fixture.line, fixture.http);
-    char                 expected_method[] = "GET";
-    ts->expected_method                    = expected_method;
-    method_log_count                       = 0;
-    method_log[0]                          = '\0';
-
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
     if (http2)
     {
         twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
         ts->h2_limits = (h2_limits_t) {kH2DataDefaultLimit, 1048576, 1048576};
         httpserverTransportInitializeHttp2Callbacks(ts->cbs);
-        twfRequire(httpserverTransportPrepareHttp2Session(fixture.http, fixture.line, ls),
+        twfRequire(httpserverTransportPrepareHttp2Session(fixture->http, fixture->line, ls),
                    "HTTP/2 session preparation failed");
         nghttp2_session_callbacks *callbacks = NULL;
         nghttp2_session           *peer      = NULL;
@@ -269,10 +264,13 @@ static void caseMethodMismatchDiagnostics(bool http2, const char *method, const 
         nghttp2_nv headers[] = {
             {(uint8_t *) ":method", (uint8_t *) method, 7, strlen(method), NGHTTP2_NV_FLAG_NONE},
             {(uint8_t *) ":scheme", (uint8_t *) "http", 7, 4, NGHTTP2_NV_FLAG_NONE},
-            {(uint8_t *) ":path", (uint8_t *) "/", 5, 1, NGHTTP2_NV_FLAG_NONE},
+            {(uint8_t *) ":path", (uint8_t *) path, 5, strlen(path), NGHTTP2_NV_FLAG_NONE},
             {(uint8_t *) ":authority", (uint8_t *) "unit.test", 10, 9, NGHTTP2_NV_FLAG_NONE},
+            {(uint8_t *) ":protocol", (uint8_t *) "websocket", 9, 9, NGHTTP2_NV_FLAG_NONE},
+            {(uint8_t *) "sec-websocket-version", (uint8_t *) "13", 21, 2, NGHTTP2_NV_FLAG_NONE},
         };
-        twfRequire(nghttp2_submit_request2(peer, NULL, headers, ARRAY_SIZE(headers), NULL, NULL) == 1,
+        const size_t count = ts->websocket_enabled ? ARRAY_SIZE(headers) : 4;
+        twfRequire(nghttp2_submit_request2(peer, NULL, headers, count, NULL, NULL) == 1,
                    "peer request submission failed");
         for (;;)
         {
@@ -284,24 +282,61 @@ static void caseMethodMismatchDiagnostics(bool http2, const char *method, const 
             twfRequire(nghttp2_session_mem_recv2(ls->session, wire, (size_t) length) == length,
                        "server could not process the HTTP/2 request");
         }
-        twfRequire(ls->h2_request_rejected, "HTTP/2 method mismatch was accepted");
+        twfRequire(ls->h2_stream_id == 1, "HTTP/2 request did not reach HttpServer");
         nghttp2_session_del(peer);
         nghttp2_session_callbacks_del(ts->cbs);
         ts->cbs = NULL;
+        return ts->websocket_enabled ? ls->websocket_active : ! ls->h2_request_rejected;
     }
-    else
-    {
-        char request[256];
-        int  length = snprintf(request, sizeof(request), "%s / HTTP/1.1\r\nHost: unit.test\r\n\r\n", method);
-        twfRequire(length > 0 && (size_t) length < sizeof(request), "HTTP/1 fixture request overflow");
-        ls->h1_headers_parsed = false;
-        sbuf_t *input         = bufferpoolGetLargeBuffer(fixture.env.pool);
-        sbufSetLength(input, (size_t) length);
-        sbufWrite(input, request, (size_t) length);
-        bufferstreamPush(&ls->in_stream, input);
-        twfRequire(! httpserverTransportHandleHttp1RequestHeaderPhase(fixture.http, fixture.line, ls),
-                   "HTTP/1 method mismatch was accepted");
-    }
+
+    char        request[kTestLargeBufferSize];
+    const char *extra = ts->websocket_enabled ? "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+                                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                                "Sec-WebSocket-Version: 13\r\n"
+                                              : "";
+    int length = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: unit.test\r\n%s\r\n", method, path, extra);
+    twfRequire(length > 0 && (size_t) length < sizeof(request), "HTTP/1 fixture request overflow");
+    ls->h1_headers_parsed = false;
+    sbuf_t *input         = bufferpoolGetLargeBuffer(fixture->env.pool);
+    sbufSetLength(input, (size_t) length);
+    sbufWrite(input, request, (size_t) length);
+    bufferstreamPush(&ls->in_stream, input);
+    return httpserverTransportHandleHttp1RequestHeaderPhase(fixture->http, fixture->line, ls);
+}
+
+static void casePathMatching(bool http2, bool websocket, size_t length, bool match)
+{
+    twfSetCase(http2 ? "HttpServer checks the complete HTTP/2 path" : "HttpServer checks the complete HTTP/1 path");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetup(&fixture);
+    char path[2049];
+    twfRequire(length > 0 && length < sizeof(path), "invalid fixture target length");
+    memorySet(path, 'x', length);
+    path[0]                 = '/';
+    path[length]            = '\0';
+    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+    ts->expected_path       = stringDuplicate(path);
+    ts->websocket_enabled   = websocket;
+    if (! match)
+        path[length - 1] = 'y';
+    const char *method = websocket && http2 ? "CONNECT" : "GET";
+    twfRequire(fixtureAcceptsRequest(&fixture, http2, method, path) == match, "long path comparison failed");
+    memoryFree(ts->expected_path);
+    fixtureTeardown(&fixture);
+}
+
+static void caseMethodMismatchDiagnostics(bool http2, const char *method, const char *expected_label)
+{
+    twfSetCase(http2 ? "HttpServer HTTP/2 method rejection diagnostics"
+                     : "HttpServer HTTP/1 method rejection diagnostics");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetup(&fixture);
+    httpserver_tstate_t *ts                = tunnelGetState(fixture.http);
+    char                 expected_method[] = "GET";
+    ts->expected_method                    = expected_method;
+    method_log_count                       = 0;
+    method_log[0]                          = '\0';
+    twfRequire(! fixtureAcceptsRequest(&fixture, http2, method, "/"), "method mismatch was accepted");
 
     char expected[96];
     snprintf(expected, sizeof(expected), "expected=GET got=%s", expected_label);
@@ -404,10 +439,23 @@ static void upgradeDuringNextInit(tunnel_t *next, line_t *line)
         twfRequire(! lineIsAlive(line), "nested raw service Finish returned with a live owned line");
 }
 
-static void upgradeWireFinish(tunnel_t *prev, line_t *line)
+static void finishOwnedWire(tunnel_t *prev, line_t *line)
 {
     twfPrevFinish(prev, line);
     lineDestroy(line);
+}
+
+static void fixtureSetupOwnedWire(httpserver_chunked_fixture_t *fixture)
+{
+    fixtureSetup(fixture);
+    httpserverLinestateDestroy(lineGetState(fixture->line, fixture->http));
+    twfLineDestroy(fixture->line);
+    twfLinePoolSetup(&fixture->lines, fixture->http->lstate_size, 8);
+    fixture->line = twfLinePoolCreateLine(&fixture->lines);
+    lineRef(fixture->line);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
+    fixture->prev->fnFinD = finishOwnedWire;
+    fixture->retired      = true;
 }
 
 static void drainUpgradeSiblingClose(httpserver_chunked_fixture_t *fixture)
@@ -422,20 +470,12 @@ static void caseCustomUpgradeKeepsIndependentLifetimes(unsigned stop)
 {
     twfSetCase("HttpServer custom upgrade preserves independent service and wire with nested tails");
     httpserver_chunked_fixture_t fixture;
-    fixtureSetup(&fixture);
-    httpserverLinestateDestroy(lineGetState(fixture.line, fixture.http));
-    twfLineDestroy(fixture.line);
-    twfLinePoolSetup(&fixture.lines, fixture.http->lstate_size, 8);
-    fixture.line = twfLinePoolCreateLine(&fixture.lines);
-    lineRef(fixture.line);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.line), IP_PROTO_TCP);
+    fixtureSetupOwnedWire(&fixture);
     fixture.chain                = memoryAllocateZero(sizeof(*fixture.chain) + sizeof(generic_pool_t *));
     fixture.chain->workers_count = 1;
     fixture.chain->line_pools[0] = fixture.lines.pools[0];
     fixture.http->chain          = fixture.chain;
     httpserverSplitInitWorkers(tunnelGetState(fixture.http));
-    fixture.prev->fnFinD = upgradeWireFinish;
-    fixture.retired      = true;
     upgrade_fixture      = &fixture;
     upgrade_up_len = upgrade_down_len = 0;
     memoryZero(upgrade_up, sizeof(upgrade_up));
@@ -527,20 +567,20 @@ static bool    chunked_payload_seen, chunked_close_after_payload;
 
 static void chunkedPayloadSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
-    const bool payload = buf == chunked_payload;
-    if (payload)
+    twfRequire(! chunked_payload_seen, "HTTP chunk required more than one callback");
+    chunked_payload_seen = true;
+    if (chunked_payload != NULL)
     {
-        twfRequire(! chunked_payload_seen, "HTTP chunk payload was delivered twice");
-        chunked_payload_seen = true;
-        chunked_payload      = NULL;
+        twfRequire(buf == chunked_payload, "HTTP chunk replaced a payload with enough headroom and tailroom");
+        chunked_payload = NULL;
         twfRequire(sbufGetTotalCapacity(buf) == chunked_payload_capacity,
                    "HTTP chunk suffix changed the payload allocation capacity");
         twfRequire(sbufGetHeadroom(buf) == chunked_payload_headroom,
                    "HTTP chunk suffix changed the expected payload cursor");
-        twfRequire(sbufGetRecalculateChecksum(buf), "HTTP chunk suffix lost the payload checksum request");
     }
+    twfRequire(sbufGetRecalculateChecksum(buf), "HTTP chunk suffix lost the payload checksum request");
     twfPrevPayload(prev, line, buf);
-    if (payload && chunked_close_after_payload)
+    if (chunked_close_after_payload)
         tunnelUpStreamFin(prev->next, line);
 }
 
@@ -573,13 +613,14 @@ static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separa
     twfRequire((sbufGetHeadroom(payload) < (size_t) prefix_length) == separate_prefix,
                "HTTP chunk fixture did not force the selected prefix path");
 
-    chunked_payload                = payload;
+    const bool in_place            = ! separate_prefix && tailroom >= 2;
+    chunked_payload                = in_place ? payload : NULL;
     chunked_payload_capacity       = sbufGetTotalCapacity(payload);
     chunked_payload_headroom       = sbufGetHeadroom(payload) - (separate_prefix ? 0 : (size_t) prefix_length);
     chunked_payload_seen           = false;
     chunked_close_after_payload    = close_after_payload;
     const uint32_t recycled_before = twfRecycleCount();
-    const bool     sent            = httpserverTransportSendHttp1ChunkedPayload(fixture.http, fixture.line, payload);
+    const bool     sent            = httpserverTransportSendHttp1Chunk(fixture.http, fixture.line, payload);
     fixture.retired                = close_after_payload;
     twfRequire(sent == ! close_after_payload, "HTTP chunk send ignored downstream callback closure");
     twfRequire(chunked_payload_seen && chunked_payload == NULL, "HTTP chunk replaced or did not transfer its payload");
@@ -588,16 +629,12 @@ static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separa
     size_t  expected_length                     = (size_t) prefix_length + payload_length;
     memoryCopy(expected, prefix, (size_t) prefix_length);
     memorySet(expected + prefix_length, 'B', payload_length);
-    if (! close_after_payload)
-    {
-        memoryCopy(expected + expected_length, "\r\n", 2);
-        expected_length += 2;
-    }
+    memoryCopy(expected + expected_length, "\r\n", 2);
+    expected_length += 2;
     twfRequire(fixture.trace.capture_len == expected_length && memoryEqual(wire, expected, expected_length),
                "HTTP chunk suffix changed wire bytes or escaped after callback closure");
-    const uint32_t callbacks = 1 + (separate_prefix ? 1 : 0) + (! close_after_payload && tailroom < 2 ? 1 : 0);
-    twfRequireEqualU32(fixture.trace.prev_payload, callbacks, "HTTP chunk used the wrong suffix fallback");
-    twfRequireEqualU32(twfRecycleCount() - recycled_before, callbacks, "HTTP chunk buffers did not settle once");
+    twfRequireEqualU32(fixture.trace.prev_payload, 1, "HTTP chunk was split across handoffs");
+    twfRequireEqualU32(twfRecycleCount() - recycled_before, in_place ? 1 : 2, "HTTP chunk buffers did not settle once");
     twfRequireEqualU32(fixture.trace.next_finish,
                        close_after_payload ? 1 : 0,
                        "HTTP chunk callback closure did not finish next exactly once");
@@ -658,14 +695,14 @@ static void nestedResponseDuringDirectWrite(tunnel_t *prev, line_t *line, sbuf_t
     const unsigned callback = twfTrace(prev)->prev_payload;
     if (callback <= 2)
     {
-        /* First the response headers, then the separate prefix of chunk A. */
+        /* First the response headers, then the complete chunk A. */
         tunnelDownStreamPayload(prev->next, line, pendingBuffer(line, 1, 1, callback == 1 ? 'B' : 'C'));
     }
 }
 
 static void caseDirectResponseReentry(void)
 {
-    twfSetCase("HttpServer serializes nested replies behind ready response headers and a split chunk");
+    twfSetCase("HttpServer serializes nested replies behind ready response headers and a complete chunk");
     httpserver_chunked_fixture_t fixture;
     fixtureSetup(&fixture);
     uint8_t wire[256]                                                   = {0};
@@ -674,7 +711,7 @@ static void caseDirectResponseReentry(void)
     fixture.prev->fnPayloadD                                            = nestedResponseDuringDirectWrite;
     ((httpserver_tstate_t *) tunnelGetState(fixture.http))->status_code = 200;
     sbuf_t *body                                                        = pendingBuffer(fixture.line, 1, 1, 'A');
-    twfRequire(sbufGetHeadroom(body) == 0, "direct fixture requires a separate chunk prefix");
+    twfRequire(sbufGetHeadroom(body) == 0, "direct fixture requires the chunk fallback");
     tunnelDownStreamPayload(fixture.http, fixture.line, body);
     const char *separator = strstr((const char *) wire, "\r\n\r\n");
     twfRequire(separator != NULL, "direct response omitted headers");
@@ -686,6 +723,109 @@ static void caseDirectResponseReentry(void)
     fixtureTeardown(&fixture);
 }
 
+static unsigned finish_on_write;
+
+static void finishFromPause(tunnel_t *next, line_t *line)
+{
+    tunnelPrevDownStreamFinish(next, line);
+    twfRequire(! lineIsAlive(line), "nested Finish returned before the wire owner destroyed the line");
+    twfRequireLineStateZeroed(line, next->prev, "nested Finish retained the HTTP response");
+}
+
+static void pauseDuringResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    twfPrevPayload(prev, line, buf);
+    if (twfTrace(prev)->prev_payload == 1)
+        tunnelDownStreamPayload(prev->next, line, pendingBuffer(line, 1, 1, 'B'));
+    if (twfTrace(prev)->prev_payload == finish_on_write)
+        tunnelNextUpStreamPause(prev, line);
+}
+
+static void caseFinishDuringResponse(bool queued, bool during_body)
+{
+    twfSetCase("HttpServer completes accepted HTTP/1 bytes synchronously on Finish during a response");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetupOwnedWire(&fixture);
+    uint8_t wire[24576]            = {0};
+    fixture.trace.capture          = wire;
+    fixture.trace.capture_capacity = sizeof(wire) - 1;
+    fixture.prev->fnPayloadD       = pauseDuringResponse;
+    fixture.next->fnPauseU         = finishFromPause;
+    httpserver_tstate_t *ts        = tunnelGetState(fixture.http);
+    ts->status_code                = 200;
+    /* A response header larger than the pool tier must also be handed off
+     * whole before a callback can start final output. */
+    char field[kTestLargeBufferSize + 1] = {0};
+    memorySet(field, 'x', sizeof(field) - 1);
+    cJSON *headers = cJSON_CreateObject();
+    twfRequire(cJSON_AddStringToObject(headers, "X-Test", field) != NULL, "test response header setup failed");
+    ts->headers     = headers;
+    finish_on_write = during_body ? 2 : 1;
+    tunnelUpStreamInit(fixture.http, fixture.line);
+    const char *request = "POST / HTTP/1.1\r\nHost: unit.test\r\nContent-Length: 1\r\n\r\n";
+    if (! queued)
+        fixtureFeed(&fixture, request);
+    const unsigned length = during_body ? 16373 : 1;
+    tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, length, length, 'A'));
+    if (queued)
+        fixtureFeed(&fixture, request);
+    const char *body = strstr((const char *) wire, "\r\n\r\n");
+    twfRequire(body != NULL, "response headers were truncated");
+    body += 4;
+    if (during_body)
+    {
+        twfRequire(strncmp(body, "3ff4\r\n", 6) == 0, "unexpected fallback chunk length");
+        body += 6;
+        twfRequire(strspn(body, "A") == 16372, "incomplete first response chunk");
+        body += 16372;
+        twfRequire(strncmp(body, "\r\n", 2) == 0, "truncated first response chunk suffix");
+        body += 2;
+    }
+    twfRequireEqualText(body, "1\r\nA\r\n1\r\nB\r\n0\r\n\r\n", "Finish overtook accepted response bytes");
+    twfRequireEqualU32(fixture.trace.prev_finish, 1, "response did not finish exactly once");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "response reflected Finish toward its sender");
+    fixtureTeardown(&fixture);
+    cJSON_Delete(headers);
+}
+
+static void closeDuringUpgrade(tunnel_t *prev, line_t *line, sbuf_t *buf)
+{
+    twfPrevPayload(prev, line, buf);
+    tunnelNextUpStreamFinish(prev, line);
+    lineDestroy(line);
+}
+
+static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
+{
+    twfSetCase("HttpServer completes accepted WebSocket data on Finish during the HTTP/1 upgrade reply");
+    httpserver_chunked_fixture_t fixture;
+    fixtureSetupOwnedWire(&fixture);
+    uint8_t wire[512]              = {0};
+    fixture.trace.capture          = wire;
+    fixture.trace.capture_capacity = sizeof(wire) - 1;
+    fixture.prev->fnPayloadD       = wire_closes ? closeDuringUpgrade : pauseDuringResponse;
+    fixture.next->fnPauseU         = finishFromPause;
+    ((httpserver_tstate_t *) tunnelGetState(fixture.http))->websocket_enabled = true;
+    finish_on_write                                                           = 1;
+    tunnelUpStreamInit(fixture.http, fixture.line);
+    tunnelDownStreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, 1, 1, 'A'));
+    fixtureFeed(&fixture,
+                "GET / HTTP/1.1\r\nHost: unit.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    const uint8_t expected[] = {0x82, 1, 'A', 0x82, 1, 'B', 0x88, 0};
+    const char   *separator  = strstr((const char *) wire, "\r\n\r\n");
+    twfRequire(separator != NULL, "missing WebSocket response headers");
+    const size_t body_length = fixture.trace.capture_len - (size_t) (separator + 4 - (const char *) wire);
+    if (wire_closes)
+        twfRequire(body_length == 0, "WebSocket frames escaped after the wire closed");
+    else
+        twfRequire(body_length == sizeof(expected) && memcmp(separator + 4, expected, sizeof(expected)) == 0,
+                   "WebSocket Close overtook accepted data");
+    twfRequireEqualU32(fixture.trace.prev_finish, wire_closes ? 0 : 1, "WebSocket did not settle the wire once");
+    twfRequireEqualU32(fixture.trace.next_finish, wire_closes ? 1 : 0, "WebSocket did not settle the backend once");
+    fixtureTeardown(&fixture);
+}
+
 static unsigned pending_drain_mode;
 static bool     pending_header_seen, pending_body_seen;
 
@@ -693,7 +833,7 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
     tunnel_t            *http   = prev->next;
     httpserver_lstate_t *ls     = lineGetState(line, http);
-    bool                 body_a = sbufGetLength(buf) == 3 && memcmp(sbufGetRawPtr(buf), "A\r\n", 3) == 0;
+    bool                 body_a = sbufGetLength(buf) == 6 && memcmp(sbufGetRawPtr(buf), "1\r\nA\r\n", 6) == 0;
     twfPrevPayload(prev, line, buf);
     if (! pending_header_seen)
     {
@@ -764,7 +904,7 @@ static void casePendingDrainReentry(unsigned mode)
         fixture.retired = true;
         twfRequireEqualU32(fixture.trace.next_finish, 1, "closing header callback did not finish next");
         twfRequireEqualU32(fixture.trace.prev_finish, mode == 1 ? 1 : 0, "closing header callback reflected Finish");
-        twfRequireEqualU32(fixture.trace.prev_payload, mode == 3 ? 3 : 1, "body escaped after callback closure");
+        twfRequireEqualU32(fixture.trace.prev_payload, mode == 3 ? 2 : 1, "body escaped after callback closure");
     }
     fixtureTeardown(&fixture);
 }
@@ -774,11 +914,23 @@ int main(void)
     logger_t *logger = createNetworkLogger(NULL, false);
     twfRequire(logger != NULL, "network logger setup failed");
     loggerSetHandler(logger, captureMethodLog);
+    caseFinishDuringResponse(false, false);
+    caseFinishDuringResponse(true, false);
+    caseFinishDuringResponse(false, true);
+    caseFinishDuringResponse(true, true);
+    caseFinishDuringWebSocketUpgrade(false);
+    caseFinishDuringWebSocketUpgrade(true);
     for (unsigned http2 = 0; http2 < 2; ++http2)
     {
         caseMethodMismatchDiagnostics(http2 != 0, "PUT", "PUT");
         /* Fit the HTTP/2 parser's 15-byte method field so this tests redaction, not truncation. */
         caseMethodMismatchDiagnostics(http2 != 0, "PRIVATE-123", "<unknown>");
+        for (unsigned websocket = 0; websocket < 2; ++websocket)
+        {
+            casePathMatching(http2 != 0, websocket != 0, 2047, true);
+            casePathMatching(http2 != 0, websocket != 0, 2048, true);
+            casePathMatching(http2 != 0, websocket != 0, 2048, false);
+        }
     }
     caseChunkedSuffixTailroom(2, false, false, false);
     caseChunkedSuffixTailroom(1, true, false, false);

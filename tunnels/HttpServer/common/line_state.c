@@ -42,6 +42,8 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
+    if (ls->pending_down_active != NULL)
+        bufferpoolReuseBuffer(ls->in_stream.pool, ls->pending_down_active);
     httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
     bufferstreamDestroy(&ls->in_stream);
     bufferqueueDestroy(&ls->pending_down);

@@ -49,6 +49,13 @@ static bool httpserverSendWebSocketControlFrame(tunnel_t *t, line_t *l, httpserv
     sbufAppendBytesInPlace(buf, header, header_len);
     if (payload_len != 0)
         sbufAppendBytesInPlace(buf, payload, payload_len);
+    if (opcode == kWebSocketOpcodeClose && ls->runtime_proto == kHttpServerRuntimeHttp2)
+    {
+        /* Credit can end exactly at the last Close byte. End this provider
+         * instead of requiring a subsequent empty DATA frame. */
+        ls->fin_sent = true;
+        return httpserverTransportSendHttp2DataFrame(t, l, ls, buf, true);
+    }
     return httpserverSendRawDown(t, l, ls, buf);
 }
 
@@ -128,6 +135,15 @@ bool httpserverTransportDrainWebSocketUp(tunnel_t *t, line_t *l, httpserver_lsta
             /* Publish terminal state before the reply can reenter. */
             ls->websocket_close_received = true;
             ls->websocket_close_sent     = true;
+            if (ls->runtime_proto == kHttpServerRuntimeHttp2)
+            {
+                /* The service has no further input or output. The independent
+                 * wire still needs control frames until its reply is sent. */
+                httpserverWireDetachService(t, ls);
+                httpserverStartCloseDrain(ls);
+                if (ls->h2_sending)
+                    httpserverQueueClose(t, l, kHttpServerSplitCloseResponse);
+            }
         }
         buffer_pool_t *pool = lineGetBufferPool(l);
         bool           ok   = true;

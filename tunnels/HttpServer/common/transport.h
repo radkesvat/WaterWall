@@ -19,6 +19,7 @@ static inline bool httpserverCanSendDownstream(const httpserver_lstate_t *ls)
 }
 
 bool        httpserverShouldSkipExtraHeader(const char *name, bool websocket_mode);
+const char *httpserverParseRequestLine(char *headers, const char **method, const char **path);
 const char *httpserverLogMethod(const char *method);
 bool        httpserverSendNghttp2Outbound(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool        httpserverPrepareH2c(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, const char *h2_settings_value);

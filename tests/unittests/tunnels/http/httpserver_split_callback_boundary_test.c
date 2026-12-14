@@ -4,7 +4,7 @@
  * Cases: caseUnpairedDownloadAbsorbsAllCallbacks, casePairedDownloadMapsBackpressureToMain,
  * caseTransportRoleAbsorbsAllCallbacks, caseInitializedRoleForwardsSameLine,
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
- * caseMigrationReplay, caseSplitPathTemplates
+ * caseMigrationReplay, caseSplitPathTemplates, caseSplitLongTarget, caseSplitIngressContext
  * Limits: Migration substitutes pipeTo and pipeReplayUpStreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit
@@ -591,10 +591,43 @@ static void finishDuringSplitPause(tunnel_t *t, line_t *main)
 
 static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
 {
-    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
-    sbufWrite(buf, request, strlen(request));
-    sbufSetLength(buf, strlen(request));
+    const size_t length = strlen(request);
+    sbuf_t      *buf    = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
+    sbufWrite(buf, request, length);
+    sbufSetLength(buf, length);
     httpserverTunnelUpStreamPayload(t, l, buf);
+}
+
+static void caseSplitLongTarget(void)
+{
+    twfSetCase("HttpServer matches a split query ID after a long path");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD     = recordOwnedTransportFinish;
+    fixture.next->fnPayloadU = captureSplitBody;
+    httpserver_tstate_t *ts  = tunnelGetState(fixture.http);
+    char                 path[2048];
+    memorySet(path, 'x', sizeof(path));
+    path[0]                = '/';
+    path[sizeof(path) - 1] = '\0';
+    ts->split_upload_path  = path;
+
+    line_t *upload   = createObservedTransport(&fixture);
+    line_t *download = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, upload);
+    httpserverSplitUpStreamInit(fixture.http, download);
+    char      request[kTestLargeBufferSize];
+    const int length = snprintf(
+        request, sizeof(request), "POST %s?id=pair HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\nq", path);
+    twfRequire(length > 0 && (size_t) length < sizeof(request), "split fixture request overflow");
+    submitSplitRequest(fixture.http, upload, request);
+    submitSplitRequest(fixture.http, download, "GET /download?id=pair HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    twfRequireEqualText(fixture.next_capture.events, "IB", "long split request lost its pairing ID or body");
+    finishServiceFromNext(fixture.next, fixture.next_capture.lines[0]);
+    dispatchSplitClose(&fixture);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
+    fixtureTeardownSplitPairing(&fixture);
 }
 
 static void caseSplitPathTemplates(bool download_first)
@@ -884,6 +917,74 @@ static void caseInBandRequestClosesService(bool chunked)
     twfRequire(capture.upload_finishes == 0 && capture.download_finishes == 1,
                "download completion renotified the uploaded request");
     teardownSplitClose(&fixture, main);
+}
+
+static void checkSplitIngressAtInit(tunnel_t *next, line_t *main)
+{
+    callbackCaptureInit(next, main);
+    httpserver_lstate_t     *ls     = lineGetState(main, next->prev);
+    line_t                  *upload = ls->split_upload_line;
+    const address_context_t *source = lineGetSourceAddressContext(upload);
+    const address_context_t *src    = lineGetSourceAddressContext(main);
+    const address_context_t *dest   = lineGetDestinationAddressContext(main);
+    twfRequire(src->port == 8443 && main->routing_context.local_listener_port == 8443 &&
+                   main->routing_context.peer_source_port == 4040,
+               "split service Init lost the upload listener or peer port");
+    twfRequire(addresscontextIsIp(src) && src->proto_tcp && ipAddrEqualsExact(&src->ip_address, &source->ip_address),
+               "split service Init lost the upload source address");
+    twfRequire(src->domain != NULL && src->domain != source->domain && ! src->domain_resolved,
+               "split service Init lost independent observed name storage or its resolution marker");
+    twfRequireEqualText(src->domain, "peer.example", "split service Init changed the observed source name");
+    twfRequire(lineGetMark(main) != NULL && memcmp(lineGetMark(main), lineGetMark(upload), sizeof(line_mark_t)) == 0,
+               "split service Init lost the upload line mark");
+    const user_handle_t *user = lineGetCurrentUser(main);
+    twfRequire(lineGetUserAuthCount(main) == 1 && user != NULL && user->generation == 3 && user->user_id == 42 &&
+                   lineHasAuthenticatedUsername(main, "upload-user") &&
+                   lineGetAuthenticatedUsername(main) != lineGetAuthenticatedUsername(upload),
+               "split service Init did not inherit the upload user independently");
+    twfRequire(addresscontextGetTransportOffer(dest) == kAddressContextTransportTcp && dest->port == 0 &&
+                   ! addresscontextIsIp(dest) && ! lineIsEstablished(main),
+               "split service inherited the transport destination or establishment state");
+}
+
+static void caseSplitIngressContext(bool download_first)
+{
+    twfSetCase("HttpServer split uses the upload ingress for service routing in either arrival order");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD        = recordOwnedTransportFinish;
+    fixture.next->fnInitU       = checkSplitIngressAtInit;
+    line_t            *upload   = createObservedTransport(&fixture);
+    line_t            *download = createObservedTransport(&fixture);
+    address_context_t *source   = lineGetSourceAddressContext(upload);
+    twfRequire(addresscontextSetIpAddressPortProtocol(source, "192.0.2.10", 8443, IP_PROTO_TCP) &&
+                   addresscontextSetObservedDomain(source, (const uint8_t *) "peer.example", 12) &&
+                   addresscontextSetIpAddressPortProtocol(
+                       lineGetDestinationAddressContext(upload), "192.0.2.20", 443, IP_PROTO_TCP),
+               "failed to initialize the upload address");
+    source->domain_resolved                     = false;
+    upload->routing_context.local_listener_port = 8443;
+    upload->routing_context.peer_source_port    = 4040;
+    const line_mark_t mark                      = {{0x12, 0x34}};
+    lineSetMark(upload, &mark);
+    lineMarkEstablished(upload);
+    const user_handle_t user = {.generation = 3, .user_id = 42};
+    lineAddUser(upload, &user, "upload-user", NULL);
+    lineAddAuthenticatedCredentials(download, "download-user", NULL);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(download), IP_PROTO_TCP);
+    tunnelNextUpStreamInit(fixture.prev, upload);
+    tunnelNextUpStreamInit(fixture.prev, download);
+    const char *get = "GET /download?id=close HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    submitSplitRequest(
+        fixture.http, download_first ? download : upload, download_first ? get : kIncompleteUploadRequest);
+    submitSplitRequest(
+        fixture.http, download_first ? upload : download, download_first ? kIncompleteUploadRequest : get);
+    twfRequireEqualText(fixture.next_capture.events, "I", "split service must initialize exactly once");
+    finishServiceFromNext(fixture.next, fixture.next_capture.lines[0]);
+    dispatchSplitClose(&fixture);
+    releaseClosedTransport(upload);
+    releaseClosedTransport(download);
+    fixtureTeardownSplitPairing(&fixture);
 }
 
 static void casePendingDownloadPressure(bool download_first, bool cancel_before_pairing,
@@ -1182,6 +1283,7 @@ int main(void)
 {
     caseSplitPathTemplates(false);
     caseSplitPathTemplates(true);
+    caseSplitLongTarget();
     caseServiceFinishesSplit(false, false);
     caseServiceFinishesSplit(true, false);
     caseServiceFinishesSplit(false, true);
@@ -1199,6 +1301,8 @@ int main(void)
     caseMigrationReplay(true, true, kMigrationDestroyed, 1);
     caseMigrationReplay(true, true, kMigrationDetached, 1);
     caseMigrationReplay(true, false, kMigrationDetached, 3);
+    caseSplitIngressContext(false);
+    caseSplitIngressContext(true);
     casePendingDownloadPressure(false, false, NULL, false, "IUB");
     casePendingDownloadPressure(true, true, NULL, false, "IB");
     casePendingDownloadPressure(true, false, httpserverTunnelUpStreamPause, false, "IUB");

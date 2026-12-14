@@ -1,16 +1,16 @@
 #include "HttpCommon/http1.h"
-#include "structure.h"
+#include "transport.h"
 
 #include "loggers/network_logger.h"
 
 typedef struct httpserver_split_request_s
 {
-    char    method[32];
-    char    path[2048];
-    char    host[512];
-    bool    transfer_chunked;
-    bool    has_content_length;
-    int64_t content_length;
+    const char *method;
+    const char *path;
+    char        host[512];
+    bool        transfer_chunked;
+    bool        has_content_length;
+    int64_t     content_length;
 } httpserver_split_request_t;
 
 bool httpserverSplitIsEnabled(tunnel_t *t)
@@ -200,26 +200,8 @@ static bool splitQueryValue(const char *path, const char *name, char *out, size_
     return false;
 }
 
-static bool splitParseRequest(const char *headers, httpserver_split_request_t *info)
+static bool splitParseHeaders(const char *headers, httpserver_split_request_t *info)
 {
-    *info = (httpserver_split_request_t) {0};
-
-    char *tmp      = stringDuplicate(headers);
-    char *line_end = strstr(tmp, "\r\n");
-    if (line_end == NULL)
-    {
-        memoryFree(tmp);
-        return false;
-    }
-    *line_end = '\0';
-
-    if (sscanf(tmp, "%31s %2047s HTTP/%*d.%*d", info->method, info->path) != 2)
-    {
-        memoryFree(tmp);
-        return false;
-    }
-    memoryFree(tmp);
-
     httpFindHeaderValue(headers, "Host", info->host, sizeof(info->host));
 
     char value[256];
@@ -628,7 +610,14 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
         return false;
     }
 
+    /* The upload carries the request's ingress identity in either arrival order.
+     * The service gets a fresh TCP destination independent of both transports. */
     line_t *main_line = lineCreateForTunnel(t, wid);
+    lineCopyIngressContext(main_line, upload_line);
+    httpserverCopyObservedIpDomain(lineGetSourceAddressContext(main_line), lineGetSourceAddressContext(upload_line));
+    const line_mark_t *mark = lineGetMark(upload_line);
+    if (mark != NULL)
+        lineSetMark(main_line, mark);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main_line), IP_PROTO_TCP);
     httpserver_lstate_t *mls = lineGetState(main_line, t);
     httpserverLinestateInitialize(mls, t, main_line);
@@ -846,8 +835,9 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     bufferstreamCopyBytesAt(&ls->in_stream, 0, (uint8_t *) header_text, header_end);
     header_text[header_end] = '\0';
 
-    httpserver_split_request_t info;
-    if (! splitParseRequest(header_text, &info))
+    httpserver_split_request_t info   = {0};
+    const char                *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
+    if (fields == NULL || ! splitParseHeaders(fields, &info))
     {
         LOGE("HttpServer: invalid split HTTP/1.1 request headers");
         memoryFree(header_text);
@@ -856,7 +846,7 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 
     httpserver_split_role_t role;
     hash_t                  hash;
-    if (! splitMatchRequest(tunnelGetState(t), &info, header_text, &role, &hash))
+    if (! splitMatchRequest(tunnelGetState(t), &info, fields, &role, &hash))
     {
         memoryFree(header_text);
         return false;

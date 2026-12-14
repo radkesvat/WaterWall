@@ -4,6 +4,7 @@
  * Cases: Reentrant final writes, deferred carrier close/reset, later DATA and queued DATA after service Finish;
  * graceful GOAWAY on the accepted stream, fixed drain deadlines, timer refusal and quiesced cleanup; service context
  * publication, inline Init Finish, independent sibling cancellation, refused admission and worker Stop settlement;
+ * early responses before detection or CONNECT, WebSocket Close under partial credit,
  * constructor callback registration, immutable callback tables and HTTP/2 DATA admission during a credit stall.
  * CTest: waterwall.httpserver_reentrant_finish_unit
  */
@@ -538,6 +539,16 @@ static nghttp2_ssize deferRequestBody(nghttp2_session *session, int32_t stream_i
     return NGHTTP2_ERR_DEFERRED;
 }
 
+static void fixtureCreatePeer(httpserver_fixture_t *fixture, uint32_t window)
+{
+    nghttp2_session_callbacks *callbacks = NULL;
+    twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "peer callbacks allocation failed");
+    twfRequire(nghttp2_session_client_new(&fixture->peer, callbacks, NULL) == 0, "peer session allocation failed");
+    nghttp2_session_callbacks_del(callbacks);
+    nghttp2_settings_entry settings = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, window};
+    twfRequire(nghttp2_submit_settings(fixture->peer, NGHTTP2_FLAG_NONE, &settings, 1) == 0, "peer SETTINGS failed");
+}
+
 static void fixturePrepareHttp2(httpserver_fixture_t *fixture, bool blocked_response)
 {
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
@@ -550,12 +561,7 @@ static void fixturePrepareHttp2(httpserver_fixture_t *fixture, bool blocked_resp
     twfRequire(httpserverServiceStart(fixture->http, fixture->line), "HTTP/2 service did not initialize");
     twfRequire(fixture->service != NULL && lineIsAlive(fixture->service), "HTTP/2 service missing after Init");
 
-    nghttp2_session_callbacks *callbacks = NULL;
-    twfRequire(nghttp2_session_callbacks_new(&callbacks) == 0, "peer callbacks allocation failed");
-    twfRequire(nghttp2_session_client_new(&fixture->peer, callbacks, NULL) == 0, "peer session allocation failed");
-    nghttp2_session_callbacks_del(callbacks);
-    nghttp2_settings_entry settings = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, blocked_response ? 0 : 65535};
-    twfRequire(nghttp2_submit_settings(fixture->peer, NGHTTP2_FLAG_NONE, &settings, 1) == 0, "peer SETTINGS failed");
+    fixtureCreatePeer(fixture, blocked_response ? 0 : 65535);
     nghttp2_nv headers[] = {
         {(uint8_t *) ":method", (uint8_t *) "GET", 7, 3, NGHTTP2_NV_FLAG_NONE},
         {(uint8_t *) ":scheme", (uint8_t *) "http", 7, 4, NGHTTP2_NV_FLAG_NONE},
@@ -652,6 +658,12 @@ static void caseWebSocketDataWithoutHeadroom(void)
     fixtureTeardown(&fixture);
 }
 
+/* Empty SETTINGS and HEADERS with indexed POST, http and / plus a literal authority. */
+static const uint8_t kOpeningRequest[] = HTTP2_MAGIC "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+                                                     "\x00\x00\x0e\x01\x04\x00\x00\x00\x01"
+                                                     "\x83\x86\x84\x01\x09"
+                                                     "unit.test";
+
 static void fixtureDetectHttp2(httpserver_fixture_t *fixture, uint32_t split)
 {
     fixtureSetup(fixture);
@@ -662,19 +674,14 @@ static void fixtureDetectHttp2(httpserver_fixture_t *fixture, uint32_t split)
     ts->expected_path       = (char *) "/";
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
 
-    /* Empty SETTINGS and HEADERS with indexed POST, http and / plus a literal authority. */
-    static const uint8_t request[] = HTTP2_MAGIC "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
-                                                 "\x00\x00\x0e\x01\x04\x00\x00\x00\x01"
-                                                 "\x83\x86\x84\x01\x09"
-                                                 "unit.test";
     if (split != 0)
     {
-        fixtureFeedWire(fixture, request, split);
+        fixtureFeedWire(fixture, kOpeningRequest, split);
         twfRequire(lineIsAlive(fixture->line) && ls->runtime_proto == kHttpServerRuntimeUnknown &&
                        bufferstreamGetLength(&ls->in_stream) == split,
                    "server consumed a partial HTTP/2 preface as an HTTP/1 request");
     }
-    fixtureFeedWire(fixture, request + split, sizeof(request) - 1 - split);
+    fixtureFeedWire(fixture, kOpeningRequest + split, sizeof(kOpeningRequest) - 1 - split);
     twfRequire(lineIsAlive(fixture->line) && ls->runtime_proto == kHttpServerRuntimeHttp2 && ls->h2_stream_id == 1 &&
                    ! ls->h2_request_rejected,
                "server did not preserve the complete HTTP/2 opening request");
@@ -928,7 +935,7 @@ static void fixtureIncreaseResponseWindow(httpserver_fixture_t *fixture, uint32_
     httpserverTunnelUpStreamPayload(fixture->http, fixture->line, input);
 }
 
-static void fixtureRequireCompleteResponse(httpserver_fixture_t *fixture)
+static void fixtureRequireResponse(httpserver_fixture_t *fixture, const uint8_t *expected, uint32_t size)
 {
     uint32_t body_bytes  = 0;
     uint32_t end_streams = 0;
@@ -942,21 +949,23 @@ static void fixtureRequireCompleteResponse(httpserver_fixture_t *fixture)
         twfRequire(header.length <= fixture->trace.capture_len - offset, "truncated response frame body");
         if (header.type == kHttP2Data)
         {
-            twfRequire(header.stream_id == 1, "response used a different HTTP/2 stream");
+            twfRequire(header.stream_id == 1 && end_streams == 0 && header.length <= size - body_bytes,
+                       "unexpected HTTP/2 response DATA");
             for (uint32_t i = 0; i < header.length; ++i)
             {
-                twfRequire(fixture->trace.capture[offset + i] == 0x5a, "response bytes changed while draining");
+                twfRequire(fixture->trace.capture[offset + i] == (expected ? expected[body_bytes + i] : 0x5a),
+                           "response bytes changed while draining");
             }
             body_bytes += header.length;
             if (header.flags & kHttP2FlagEndStream)
             {
                 ++end_streams;
-                twfRequireEqualU32(body_bytes, kHttp2BodySize, "END_STREAM preceded the complete response");
+                twfRequireEqualU32(body_bytes, size, "END_STREAM preceded the complete response");
             }
         }
         offset += header.length;
     }
-    twfRequireEqualU32(body_bytes, kHttp2BodySize, "WINDOW_UPDATE did not release the complete response");
+    twfRequireEqualU32(body_bytes, size, "incomplete HTTP/2 response");
     twfRequireEqualU32(end_streams, 1, "response did not emit exactly one END_STREAM");
 }
 
@@ -989,7 +998,7 @@ static void caseHttp2DiscardsRequestAfterServiceFinish(bool queued_before_finish
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "discarded request DATA interrupted response drain");
     fixtureIncreaseResponseWindow(&fixture, 65535);
 
-    fixtureRequireCompleteResponse(&fixture);
+    fixtureRequireResponse(&fixture, NULL, kHttp2BodySize);
     twfRequire(lineHasPeerWriteShutdown(fixture.line) == fallback_peer_half_closed,
                "HttpServer changed the carrier's peer write-shutdown marker");
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "completed response did not close the carrier exactly once");
@@ -1010,6 +1019,207 @@ static void fixtureRequireDrainClosed(httpserver_fixture_t *fixture, uint32_t in
     twfRequire(wloopNTimers(fixture->env.loop) == 0, "drain failure retained its timer");
     fixtureAdvanceTo(fixture, now_us + UINT64_C(1000000));
     twfRequireEqualU32(fixture->trace.prev_finish, 1, "drain failure notified the carrier again after cleanup");
+}
+
+static void fixtureSendPeerOutput(httpserver_fixture_t *fixture)
+{
+    for (;;)
+    {
+        const uint8_t      *wire = NULL;
+        const nghttp2_ssize n    = nghttp2_session_mem_send2(fixture->peer, &wire);
+        twfRequire(n >= 0, "peer serialization failed");
+        if (n == 0)
+            return;
+        twfRequire(lineIsAlive(fixture->line), "wire closed before peer output");
+        fixtureFeedWire(fixture, wire, (uint32_t) n);
+    }
+}
+
+static void fixtureStartWebSocketHttp2(httpserver_fixture_t *fixture, uint32_t window)
+{
+    fixtureSetup(fixture);
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    ts->websocket_enabled   = true;
+    ts->expected_path       = (char *) "/";
+    fixtureStartCapable(fixture, kHttpVersionModeHttp2);
+    forced_send_chunk_size = kTestLargeBufferSize;
+    fixtureCreatePeer(fixture, window);
+    uint8_t startup[256];
+    fixture->prev->fnPayloadD       = twfPrevPayload;
+    fixture->trace.capture          = startup;
+    fixture->trace.capture_capacity = sizeof(startup);
+    fixtureSendPeerOutput(fixture);
+    twfRequire(nghttp2_session_mem_recv2(fixture->peer, startup, fixture->trace.capture_len) ==
+                       (nghttp2_ssize) fixture->trace.capture_len &&
+                   nghttp2_session_get_remote_settings(fixture->peer, NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) == 1,
+               "peer did not receive extended CONNECT support");
+    fixture->trace.capture     = NULL;
+    fixture->trace.capture_len = 0;
+}
+
+static void fixtureSendConnect(httpserver_fixture_t *fixture)
+{
+    const nghttp2_nv headers[] = {
+        {(uint8_t *) ":method", (uint8_t *) "CONNECT", 7, 7, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":scheme", (uint8_t *) "http", 7, 4, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":path", (uint8_t *) "/", 5, 1, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":authority", (uint8_t *) "unit.test", 10, 9, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":protocol", (uint8_t *) "websocket", 9, 9, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) "sec-websocket-version", (uint8_t *) "13", 21, 2, NGHTTP2_NV_FLAG_NONE},
+    };
+    twfRequire(nghttp2_submit_headers(
+                   fixture->peer, NGHTTP2_FLAG_END_HEADERS, -1, NULL, headers, ARRAY_SIZE(headers), NULL) == 1,
+               "peer CONNECT failed");
+    fixtureSendPeerOutput(fixture);
+}
+
+static void caseWebSocketPeerClose(uint32_t window, bool expire)
+{
+    twfSetCase("HttpServer echoes WebSocket Close under HTTP/2 credit before finishing the wire");
+    httpserver_fixture_t fixture;
+    fixtureStartWebSocketHttp2(&fixture, window);
+    fixtureSendConnect(&fixture);
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    twfRequire(ls->websocket_active && ls->h2_response_headers_sent, "CONNECT did not open a WebSocket");
+    uint8_t captured[128];
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+    /* Masked Close, code 1000. The final DATA must fit exactly the granted credit. */
+    const uint8_t close[] = {
+        0, 0, 8, NGHTTP2_DATA, NGHTTP2_FLAG_END_STREAM, 0, 0, 0, 1, 0x88, 0x82, 1, 2, 3, 4, 0x03 ^ 1, 0xe8 ^ 2};
+    const uint8_t reply[] = {0x88, 2, 0x03, 0xe8};
+    fixtureFeedWire(&fixture, close, sizeof(close));
+    if (window < sizeof(reply))
+    {
+        twfRequire(lineIsAlive(fixture.line) && ls->close_drain_timer != NULL && ls->service_line == NULL &&
+                       h2DataPendingBytes(&ls->h2_data) == sizeof(reply) - window,
+                   "peer Close discarded a blocked reply or kept the service attached");
+        const uint64_t deadline = ls->close_drain_deadline_ms;
+        fixtureAdvanceTo(&fixture, now_us);
+        twfRequire(! lineIsAlive(fixture.service) && fixture.trace.next_finish == 1,
+                   "waiting for response credit kept the service open");
+        if (expire)
+            fixtureAdvanceTo(&fixture, deadline * 1000 + 1000);
+        else
+            fixtureIncreaseResponseWindow(&fixture, sizeof(reply) - window);
+    }
+    if (! expire)
+        fixtureRequireResponse(&fixture, reply, sizeof(reply));
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_finish == 1, "Close did not settle the wire once");
+    fixtureAdvanceTo(&fixture, now_us);
+    twfRequire(! lineIsAlive(fixture.service) && fixture.trace.next_finish == 1,
+               "Close did not settle the service once");
+    fixtureTeardown(&fixture);
+}
+
+static void peerCloseDuringData(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+{
+    httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
+    twfPrevPayload(prev, wire, buf);
+    if (fixture->trace.capture_len != 2)
+        return;
+    /* A peer Close arrives during the first piece of an outbound DATA frame. */
+    const uint8_t close[] = {0, 0, 6, NGHTTP2_DATA, 0, 0, 0, 0, 1, 0x88, 0x80, 1, 2, 3, 4};
+    fixtureFeedWire(fixture, close, sizeof(close));
+    twfRequire(lineIsAlive(wire) && fixture->trace.prev_finish == 0, "nested Close interrupted a DATA frame");
+}
+
+static void caseWebSocketPeerCloseDuringData(void)
+{
+    twfSetCase("HttpServer completes an active HTTP/2 span before a nested WebSocket Close");
+    httpserver_fixture_t fixture;
+    fixtureStartWebSocketHttp2(&fixture, 65535);
+    fixtureSendConnect(&fixture);
+    uint8_t captured[128];
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+    fixture.prev->fnPayloadD       = peerCloseDuringData;
+    forced_send_chunk_size         = kForcedSendChunkSize;
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.service, fixturePayload(&fixture, 1));
+    fixtureAdvanceTo(&fixture, now_us);
+    const uint8_t expected[] = {0x82, 1, 'Z', 0x88, 0};
+    fixtureRequireResponse(&fixture, expected, sizeof(expected));
+    twfRequire(fixture.trace.prev_finish == 1 && fixture.trace.next_finish == 1, "nested Close did not settle once");
+    fixtureTeardown(&fixture);
+}
+
+static void caseServiceFinishesBeforeConnect(bool queued, bool expire)
+{
+    twfSetCase("HttpServer retains accepted data through delayed extended CONNECT and HTTP/2 credit");
+    httpserver_fixture_t fixture;
+    fixtureStartWebSocketHttp2(&fixture, 0);
+    uint8_t captured[256];
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.service, fixturePayload(&fixture, 5));
+    const uint32_t initial_refc = twfLineRefCount(fixture.line);
+    httpserverTunnelDownStreamFinish(fixture.http, fixture.service);
+    twfRequire(! lineIsAlive(fixture.service) && lineIsAlive(fixture.line),
+               "early service Finish lost line separation");
+    if (queued)
+        fixtureSendConnect(&fixture);
+    fixtureAdvanceTo(&fixture, now_us);
+    httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+    twfRequire(lineIsAlive(fixture.line) && ls->close_drain_timer != NULL, "early Finish lost the queued response");
+    uint64_t deadline = ls->close_drain_deadline_ms;
+    if (expire)
+        fixtureAdvanceTo(&fixture, deadline * 1000 + 1000);
+    else
+    {
+        if (! queued)
+        {
+            fixtureAdvanceTo(&fixture, now_us + 100000);
+            fixtureSendConnect(&fixture);
+        }
+        twfRequire(ls->websocket_active && ls->close_drain_deadline_ms == deadline && timer_add_calls == 1,
+                   "CONNECT failed or restarted the drain deadline");
+        const uint8_t expected[] = {0x82, 5, 'Z', 'Z', 'Z', 'Z', 'Z', 0x88, 0};
+        fixtureIncreaseResponseWindow(&fixture, sizeof(expected));
+        fixtureRequireResponse(&fixture, expected, sizeof(expected));
+    }
+    fixtureRequireDrainClosed(&fixture, initial_refc);
+    fixtureTeardown(&fixture);
+}
+
+static void caseServiceFinishesBeforeDetection(bool http1, bool expire)
+{
+    twfSetCase("HttpServer keeps a greeting before protocol detection in both mode");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    fixtureStartCapable(&fixture, kHttpVersionModeBoth);
+    forced_send_chunk_size         = kTestLargeBufferSize;
+    uint8_t captured[256]          = {0};
+    fixture.prev->fnPayloadD       = twfPrevPayload;
+    fixture.trace.capture          = captured;
+    fixture.trace.capture_capacity = sizeof(captured);
+    httpserverTunnelDownStreamPayload(fixture.http, fixture.service, fixturePayload(&fixture, 5));
+    fixtureFinishService(&fixture);
+    twfRequire(lineIsAlive(fixture.line), "wire discarded output before detection");
+    if (http1)
+    {
+        static const uint8_t request[] = "POST / HTTP/1.1\r\nHost: unit.test\r\n\r\n";
+        fixtureFeedWire(&fixture, request, sizeof(request) - 3);
+        twfRequire(lineIsAlive(fixture.line) && fixture.trace.capture_len == 0, "partial request released output");
+        if (expire)
+        {
+            /* The input event wins dispatch ahead of the timer in this turn. */
+            httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
+            now_us                  = ls->close_drain_deadline_ms * 1000;
+        }
+        fixtureFeedWire(&fixture, request + sizeof(request) - 3, 2);
+        if (expire)
+            twfRequire(fixture.trace.capture_len == 0, "late HTTP/1 request released expired bytes");
+        else
+            twfRequire(strstr((const char *) captured, "\r\n\r\n5\r\nZZZZZ\r\n0\r\n\r\n") != NULL,
+                       "HTTP/1 lost the greeting or the terminal chunk");
+    }
+    else
+    {
+        fixtureFeedWire(&fixture, kOpeningRequest, sizeof(kOpeningRequest) - 1);
+        fixtureRequireResponse(&fixture, NULL, 5);
+    }
+    twfRequire(fixture.trace.prev_finish == 1 && fixture.trace.next_finish == 0, "early response Finish mismatch");
+    fixtureTeardown(&fixture);
 }
 
 static void caseHttp2GracefulGoAwayPreservesAcceptedResponse(void)
@@ -1045,7 +1255,7 @@ static void caseHttp2GracefulGoAwayPreservesAcceptedResponse(void)
                "graceful GOAWAY called the retired service");
 
     fixtureIncreaseResponseWindow(&fixture, 65535);
-    fixtureRequireCompleteResponse(&fixture);
+    fixtureRequireResponse(&fixture, NULL, kHttp2BodySize);
     fixtureRequireDrainClosed(&fixture, initial_refc);
     fixtureTeardown(&fixture);
 }
@@ -1133,7 +1343,7 @@ static void caseHttp2FinishReleasesCarrier(enum carrier_resume_case mode)
     {
         if (mode == kCarrierAlreadyResumed)
             offerCarrierCredit(&fixture, 65535);
-        fixtureRequireCompleteResponse(&fixture);
+        fixtureRequireResponse(&fixture, NULL, kHttp2BodySize);
         twfRequireEqualU32(fixture.trace.prev_finish, 1, "complete response did not finish the carrier");
     }
     twfRequire(fixture.trace.next_payload == 0 && fixture.trace.next_finish == 0,
@@ -1414,6 +1624,17 @@ int main(void)
     caseHttp2CallbacksInitializedAtConstruction("2");
     caseHttp2CallbacksInitializedAtConstruction("both");
     caseHttp2UpgradeKeepsCallbacksImmutable();
+    caseWebSocketPeerClose(0, false);
+    caseWebSocketPeerClose(1, false);
+    caseWebSocketPeerClose(4, false);
+    caseWebSocketPeerClose(0, true);
+    caseWebSocketPeerCloseDuringData();
+    caseServiceFinishesBeforeConnect(true, false);
+    caseServiceFinishesBeforeConnect(false, false);
+    caseServiceFinishesBeforeConnect(false, true);
+    caseServiceFinishesBeforeDetection(false, false);
+    caseServiceFinishesBeforeDetection(true, false);
+    caseServiceFinishesBeforeDetection(true, true);
     caseWebSocketPongClosesWire();
     caseWebSocketDataWithoutHeadroom();
     caseFragmentedHttp2Preface();

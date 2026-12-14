@@ -21,14 +21,7 @@ static void processHttp2(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t
         return;
     }
 
-    if (ls->next_finished)
-    {
-        if (ls->h2_end_stream_emitted)
-            httpserverFinishResponse(t, l);
-        return;
-    }
-
-    if (ls->websocket_active && (ls->websocket_close_received || ls->h2_request_finished))
+    if (! ls->next_finished && ls->websocket_active && ls->h2_request_finished)
         httpserverTransportCloseBothDirections(t, l, ls);
 }
 
@@ -162,6 +155,16 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         if (! lineIsAlive(l) || ls->line == NULL)
         {
             return false;
+        }
+        /* A delayed request can select HTTP/1, raw Upgrade or HTTP/2. Once
+         * ready, finish the detached wire and let its existing deadline cover
+         * any outstanding DATA credit. A queued sibling owns its own turn. */
+        if (ls->line_role == kHttpServerLineWire && ls->next_finished && ls->split_close == kHttpServerSplitCloseNone &&
+            httpserverRequestReady(ls))
+        {
+            httpserverFinishResponse(t, l);
+            if (! lineIsAlive(l) || ls->line == NULL)
+                return false;
         }
         size_t limit = kHttpReceiveStreamBytes;
         if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_headers_parsed && ls->split_main_line == NULL)

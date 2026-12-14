@@ -12,6 +12,22 @@ static void failAndCloseD(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     httpserverTransportClosePrevDirection(t, l, ls);
 }
 
+static void waitForWireInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
+{
+    ls->finish_dispatching = false;
+    /* Opening HEADERS and later WINDOW_UPDATE share one fixed deadline. */
+    if (ls->close_drain_timer == NULL && ! httpserverArmCloseDrain(ls))
+    {
+        failAndCloseD(t, l, ls);
+    }
+    else if (ls->service_read_paused)
+    {
+        /* Resume can finish or cancel this drain inline. */
+        ls->service_read_paused = false;
+        tunnelPrevDownStreamResume(t, l);
+    }
+}
+
 void httpserverTunnelDownStreamFinish(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
@@ -41,6 +57,10 @@ void httpserverFinishResponse(tunnel_t *t, line_t *l)
         return;
     }
 
+    /* A control frame may advance only part of a blocked final provider. */
+    if (ls->fin_sent && ! ls->h2_end_stream_emitted && ls->close_drain_timer != NULL)
+        return;
+
     lineRef(l);
 
     ls->next_finished      = true;
@@ -51,7 +71,22 @@ void httpserverFinishResponse(tunnel_t *t, line_t *l)
         httpserverStartCloseDrain(ls);
     }
 
-    if (! httpserverTransportFlushPendingDown(t, l, ls))
+    /* The backend can send a greeting and close before the client opens
+     * the request. Keep accepted bytes on the independent wire only. */
+    if (httpserverWireWaitingForRequest(ls))
+    {
+        waitForWireInput(t, l, ls);
+        lineUnref(l);
+        return;
+    }
+
+    /* A direct HTTP/1 owner must receive Finish before we return. Take over
+     * the suspended writer at the next complete chunk, ahead of the FIFO. */
+    const bool nested_write = ls->line_role == kHttpServerLineDirect && ls->runtime_proto == kHttpServerRuntimeHttp1 &&
+                              ls->pending_down_draining;
+    const bool drained =
+        nested_write ? httpserverTransportDrainResponseBody(t, l, ls) : httpserverTransportFlushPendingDown(t, l, ls);
+    if (! drained)
     {
         failAndCloseD(t, l, ls);
         lineUnref(l);
@@ -65,17 +100,6 @@ void httpserverFinishResponse(tunnel_t *t, line_t *l)
             failAndCloseD(t, l, ls);
             lineUnref(l);
             return;
-        }
-
-        if (ls->runtime_proto == kHttpServerRuntimeHttp2 && ! ls->fin_sent)
-        {
-            ls->fin_sent = true;
-            if (! httpserverTransportSendHttp2DataFrame(t, l, ls, NULL, true))
-            {
-                failAndCloseD(t, l, ls);
-                lineUnref(l);
-                return;
-            }
         }
     }
     else if (ls->runtime_proto == kHttpServerRuntimeHttp1)
@@ -124,18 +148,7 @@ void httpserverFinishResponse(tunnel_t *t, line_t *l)
 
     if (ls->runtime_proto == kHttpServerRuntimeHttp2 && ! ls->h2_end_stream_emitted)
     {
-        ls->finish_dispatching = false;
-        if (! httpserverArmCloseDrain(ls))
-        {
-            failAndCloseD(t, l, ls);
-        }
-        else if (ls->service_read_paused)
-        {
-            /* WINDOW_UPDATE may be waiting behind the retired service's
-             * read hold. Resume can finish or cancel this drain inline. */
-            ls->service_read_paused = false;
-            tunnelPrevDownStreamResume(t, l);
-        }
+        waitForWireInput(t, l, ls);
         lineUnref(l);
         return;
     }
