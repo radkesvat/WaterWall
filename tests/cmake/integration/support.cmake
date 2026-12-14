@@ -13,6 +13,14 @@ add_test(NAME waterwall.api_admin_client
 set_tests_properties(waterwall.api_admin_client PROPERTIES
   TIMEOUT 10 LABELS "test-harness;api")
 
+if(TARGET WaterwallAccounts)
+  add_test(NAME waterwall.authentication_offline
+    COMMAND "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/authentication_offline_test.py"
+      "$<TARGET_FILE:WaterwallAccounts>")
+  set_tests_properties(waterwall.authentication_offline PROPERTIES
+    TIMEOUT 40 LABELS "test-harness;authentication;storage")
+endif()
+
 add_test(NAME waterwall.ci_artifacts_and_debugger
   COMMAND "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ci_artifacts_and_debugger_test.py")
 set_tests_properties(waterwall.ci_artifacts_and_debugger PROPERTIES
