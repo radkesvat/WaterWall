@@ -1,3 +1,6 @@
+#include "AuthenticationServer/live.h"
+#include "policy.h"
+#include "store_internal.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -34,6 +37,12 @@ static void authenticationserverSessionFree(authenticationserver_tstate_t *ts, a
     assert(session != NULL);
 
     authenticationserverSnapshotRelease(ts, session);
+    authenticationserverLiveDestroy(ts, session);
+    if (session->subscriber)
+    {
+        session->accounting_client->subscribed = false;
+        lineUnref(session->subscriber);
+    }
     authenticationserverSessionDestroyFields(session);
     memoryFree(session);
 }
@@ -192,7 +201,7 @@ authenticationserver_session_t *authenticationserverSessionCreate(tunnel_t *t, c
     if (resume_epoch == NULL)
     {
         uint8_t epoch[64];
-        if (! authenticationserverGenerateUniqueToken(t, epoch))
+        if (! authenticationserverGenerateUniqueToken(t, epoch) || ! authenticationserverStoreEnroll(ts, client, epoch))
         {
             authenticationserverSessionFree(ts, session);
             return NULL;
@@ -244,6 +253,7 @@ static void authenticationserverSessionRemoveAtLocked(authenticationserver_tstat
     assert(index < ts->sessions_count);
 
     // sessions[0..sessions_count) is compact and populated; active-range loops rely on this.
+    authenticationserverLiveDetachLocked(ts, ts->sessions[index]);
     authenticationserverSessionFree(ts, ts->sessions[index]);
 
     const uint32_t last_index = ts->sessions_count - 1U;
@@ -267,6 +277,7 @@ static void authenticationserverSessionsRemoveClientLocked(authenticationserver_
         authenticationserver_session_t *session = ts->sessions[i];
         if (LIKELY(session->client_name != NULL) && stringCompare(session->client_name, client_name) == 0)
         {
+            authenticationserverPolicyEndSessionLocked(ts, session);
             authenticationserverSessionRemoveAtLocked(ts, i);
             ++removed_count;
             continue;
@@ -287,7 +298,7 @@ void authenticationserverSessionsExpireIdle(tunnel_t *t)
     authenticationserver_tstate_t *ts            = tunnelGetState(t);
     uint32_t                       expired_count = 0;
 
-    rwlockWriteLock(&ts->state_lock);
+    authenticationserverStoreWriteLock(ts);
     const uint32_t now_ms = getTickMS();
     authenticationserverSnapshotsExpire(ts, getHRTimeUs() / 1000U);
     for (uint32_t i = 0; i < ts->sessions_count;)
@@ -305,10 +316,11 @@ void authenticationserverSessionsExpireIdle(tunnel_t *t)
         LOGI("AuthenticationServer: deauthenticated inactive auth client \"%s\" after %u ms idle",
              session->client_name != NULL ? session->client_name : "",
              (unsigned int) idle_ms);
+        authenticationserverPolicyEndSessionLocked(ts, session);
         authenticationserverSessionRemoveAtLocked(ts, i);
         ++expired_count;
     }
-    rwlockWriteUnlock(&ts->state_lock);
+    authenticationserverStoreWriteUnlock(ts);
 
     if (UNLIKELY(expired_count > 0))
     {
@@ -372,4 +384,21 @@ void authenticationserverAuthClientsDestroy(authenticationserver_tstate_t *ts)
     memoryFree(ts->auth_clients);
     ts->auth_clients       = NULL;
     ts->auth_clients_count = 0;
+}
+
+void authenticationserverSessionDetach(authenticationserver_lstate_t *ls)
+{
+    tunnel_t *t = ls->subscription;
+    if (! t)
+        return;
+    ls->subscription                  = NULL;
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    authenticationserverStoreWriteLock(ts);
+    for (uint32_t i = 0; i < ts->sessions_count; ++i)
+        if (wCryptoEqual(ts->sessions[i]->token, ls->session_token, sizeof(ls->session_token)))
+        {
+            authenticationserverSessionRemoveAtLocked(ts, i);
+            break;
+        }
+    authenticationserverStoreWriteUnlock(ts);
 }

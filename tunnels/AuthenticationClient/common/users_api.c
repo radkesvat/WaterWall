@@ -14,7 +14,23 @@ typedef enum authenticationclient_first_usage_push_result_e
 static bool authenticationclientHandleCurrentLocked(authenticationclient_tstate_t *ts, const user_handle_t *handle)
 {
     user_t *user = ts->users == NULL ? NULL : usersLookupByIdentifier(ts->users, handle->user_id);
-    return user != NULL && handle->generation >= user->runtime.identity_generation_floor;
+    return user != NULL && handle->generation <= atomicLoadU64(&ts->users_generation) &&
+           handle->generation >= user->runtime.identity_generation_floor;
+}
+
+void authenticationclientRegisterPolicyListener(tunnel_t *t, authenticationclient_policy_listener_t *listener)
+{
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    assert(listener->owner != NULL && listener->post != NULL);
+    listener->next       = ts->policy_listeners;
+    ts->policy_listeners = listener;
+}
+
+void authenticationclientNotifyPolicy(authenticationclient_tstate_t *ts, uint64_t id)
+{
+    for (authenticationclient_policy_listener_t *listener = ts->policy_listeners; listener != NULL;
+         listener                                         = listener->next)
+        listener->post(listener->owner, id);
 }
 
 authenticationclient_state_t authenticationclientGetState(tunnel_t *t)
@@ -415,13 +431,9 @@ bool authenticationclientUserHandleIsLive(tunnel_t *t, const user_handle_t *hand
     uint64_t                       now_ms = authenticationclientLocalTimeMS();
 
     rwlockReadLock(&ts->users_lock);
-    user_t *user = NULL;
-    if (LIKELY(ts->users != NULL) && handle->generation == atomicLoadU64(&ts->users_generation))
-    {
-        user = usersLookupByIdentifier(ts->users, handle->user_id);
-    }
-    live = user != NULL && ! authenticationclientIdDetachedLocked(ts, handle->user_id) &&
-           ! userRuntimeShouldClose(user, now_ms);
+    live = authenticationclientHandleCurrentLocked(ts, handle) &&
+           ! authenticationclientIdDetachedLocked(ts, handle->user_id) &&
+           ! usersRuntimeShouldCloseByIdentifier(ts->users, handle->user_id, now_ms);
     rwlockReadUnlock(&ts->users_lock);
 
     return live;
@@ -513,7 +525,6 @@ bool authenticationclientUserCanStartSession(tunnel_t *t, const user_handle_t *h
     mutexLock(&ts->control_mutex);
     rwlockReadLock(&ts->users_lock);
     const bool eligible =
-        handle->generation <= atomicLoadU64(&ts->users_generation) &&
         authenticationclientCanAdmitHandleLocked(ts, handle) &&
         ! usersRuntimeShouldCloseByIdentifier(ts->users, handle->user_id, authenticationclientLocalTimeMS());
     rwlockReadUnlock(&ts->users_lock);
@@ -605,7 +616,7 @@ static void authenticationclientFirstUsagePushOnWorker0(void *worker_ptr, void *
             ts->first_usage_push_deferred = true;
         }
         mutexUnlock(&ts->control_mutex);
-        if (! deferred)
+        if (! deferred && ! ts->distributed)
         {
             authenticationclientResetFirstUsagePushState(t);
         }
@@ -696,7 +707,7 @@ static bool authenticationclientAccountTraffic(tunnel_t *t, const user_handle_t 
         if (result == kAuthenticationClientFirstUsagePushNotReady)
         {
             rwlockReadLock(&ts->users_lock);
-            if (ts->users != NULL)
+            if (authenticationclientHandleCurrentLocked(ts, handle))
             {
                 usersResetFirstUsagePushRequestByIdentifier(ts->users, handle->user_id);
             }
@@ -814,7 +825,7 @@ bool authenticationclientUserObservePayload(tunnel_t *t, const user_handle_t *ha
         authenticationclientRequestFirstUsagePush(t) == kAuthenticationClientFirstUsagePushNotReady)
     {
         rwlockReadLock(&ts->users_lock);
-        if (ts->users != NULL)
+        if (authenticationclientHandleCurrentLocked(ts, handle))
             usersResetFirstUsagePushRequestByIdentifier(ts->users, handle->user_id);
         rwlockReadUnlock(&ts->users_lock);
     }

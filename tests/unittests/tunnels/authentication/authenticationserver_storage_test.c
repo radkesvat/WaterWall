@@ -5,6 +5,7 @@
 #include "AuthenticationServer/edit_token.h"
 #include "AuthenticationServer/structure.h"
 #include "common/private_file.h"
+#include "common/store_internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
@@ -56,6 +57,7 @@ static bool     inspect_owned_credentials;
 static char    *read_watch, *password_watch, *serialized_watch;
 static size_t   read_watch_length, password_watch_length, serialized_watch_length;
 static unsigned owned_credentials_wiped;
+static authenticationserver_tstate_t *probe_usage_sync;
 
 int __real_pthread_rwlock_init(pthread_rwlock_t *lock, const pthread_rwlockattr_t *attr);
 int __wrap_pthread_rwlock_init(pthread_rwlock_t *lock, const pthread_rwlockattr_t *attr);
@@ -318,6 +320,15 @@ int __wrap_fsync(int fd)
 {
     struct stat info;
     twfRequire(fstat(fd, &info) == 0, "sync received invalid descriptor");
+    if (probe_usage_sync != NULL)
+    {
+        authenticationserver_tstate_t *ts = probe_usage_sync;
+        probe_usage_sync                  = NULL;
+        twfRequire(! authenticationserverStoreTryWriteLock(ts), "usage flush admitted a competing writer");
+        twfRequire(rwlockTryReadLock(&ts->state_lock) && ts->store.stats_revision == 1 && ts->commit_revision == 2,
+                   "usage flush blocked the prior committed read");
+        rwlockReadUnlock(&ts->state_lock);
+    }
     if (S_ISDIR(info.st_mode))
     {
         ++directory_syncs;
@@ -615,14 +626,21 @@ static void testCommit(mode_t mask, fault_t selected, bool was_dirty)
     if (selected == kHistory)
         ts->normal_backups_path = stringDuplicate("/nonexistent-waterwall-test-directory");
     ts->normal_backups_count_limit               = 10;
-    ts->auth_clients_count                       = 4;
+    authenticationserver_auth_client_t clients[4] = {0};
+    clients[2].subscribed                         = true;
+    clients[2].installed_revision                 = 3;
+    ts->policy_revision                           = 5;
+    ts->auth_clients                              = clients;
+    ts->auth_clients_count                        = 4;
     ts->sessions_count                           = 5; /* Retained records, not live connections. */
     ts->store.config_revision                    = 84;
     ts->store.stats_revision                     = 1902;
     authenticationserver_status_t initial_status = statusSnapshot(server);
     twfRequire(initial_status.database_loaded && initial_status.user_count == 1 &&
                    initial_status.configured_producer_count == 4 && initial_status.session_record_count == 5 &&
-                   initial_status.config_revision == 84 && initial_status.stats_revision == 1902,
+                   initial_status.config_revision == 84 && initial_status.stats_revision == 1902 &&
+                   initial_status.sync.count == 4 && initial_status.sync.locations[2].subscribed &&
+                   initial_status.sync.locations[2].lag == 2,
                "status scalars did not describe the protected server state");
     twfRequire(initial_status.primary_save_last_result == kAuthenticationServerSaveNotAttempted &&
                    ! initial_status.primary_save_last_attempt_valid && ! initial_status.primary_save_last_success_valid,
@@ -1900,6 +1918,201 @@ static void testDatabaseBomAndDiagnostics(void)
     twfRequire(closedir(dir) == 0 && rmdir(directory) == 0, "diagnostic directory cleanup failed");
 }
 
+static bool openManagedStore(authenticationserver_tstate_t *ts, authenticationserver_auth_client_t *client)
+{
+    memoryZero(ts, sizeof(*ts));
+    ts->db_path               = primary;
+    ts->store.config_revision = ts->store.stats_revision = 1;
+    ts->auth_clients                                     = client;
+    ts->auth_clients_count                               = 1;
+    memoryZero(client->accounting_epoch, sizeof(client->accounting_epoch));
+    client->last_sequence = 0;
+    memoryZero(client->last_digest, sizeof(client->last_digest));
+    authenticationserverInitializeExportLimit(ts);
+    twfRequire(rwlockTryInit(&ts->state_lock) && usersCreate(&ts->store.users), "managed database allocation failed");
+    return authenticationserverStoreOpen(ts);
+}
+
+static void closeManagedStore(authenticationserver_tstate_t *ts)
+{
+    /* Simulate process loss without running shutdown checkpointing. */
+    authenticationserverStoreClose(ts);
+    rwlockDestroy(&ts->state_lock);
+    usersDestroy(&ts->store.users);
+    memoryFree(ts->backup_path);
+}
+
+static void checkJournalRetirement(authenticationserver_tstate_t *ts, authenticationserver_auth_client_t *client)
+{
+    const uint64_t commit = ts->commit_revision;
+    const uint64_t config = ts->store.config_revision;
+    const uint64_t stats  = ts->store.stats_revision;
+    uint8_t        digest[SHA256_DIGEST_SIZE];
+    memoryCopy(digest, client->last_digest, sizeof(digest));
+
+    authenticationserverStoreWriteLock(ts);
+    fault = kSync;
+    twfRequire(! authenticationserverStoreRetire(ts, 42, 1) && fault == kNone && ts->commit_revision == commit &&
+                   usersLookupByPassword(&ts->store.users, "pass") != NULL && usersValidate(&ts->store.users),
+               "refused retirement removed the account or advanced the checkpoint");
+    twfRequire(authenticationserverStoreRetire(ts, 42, 1) && ts->commit_revision == commit + 1 &&
+                   usersLookupByIdentifier(&ts->store.users, 42) == NULL &&
+                   usersLookupByPassword(&ts->store.users, "pass") == NULL,
+               "committed retirement left an account index live");
+    ++ts->store.config_revision;
+    authenticationserverStoreWriteUnlock(ts);
+    closeManagedStore(ts);
+    twfRequire(openManagedStore(ts, client) && ts->commit_revision == commit + 1 &&
+                   ts->store.config_revision == config + 1 && ts->store.stats_revision == stats &&
+                   usersLookupByIdentifier(&ts->store.users, 42) == NULL && usersValidate(&ts->store.users),
+               "retired account returned after journal replay");
+
+    authenticationserverStoreWriteLock(ts);
+    cJSON *replacement = cJSON_Parse("{\"id\":42,\"password\":\"new-buyer\"}");
+    twfRequire(replacement != NULL && authenticationserverStorePrepare(ts) &&
+                   usersAddUserFromJsonChecked(&ts->store.users, replacement) == kUsersAddResultOk &&
+                   authenticationserverStoreCommitCreate(ts, 42),
+               "replacement creation failed");
+    authenticationserverWipeJsonStrings(replacement);
+    cJSON_Delete(replacement);
+    ++ts->store.config_revision;
+    twfRequire(! authenticationserverStoreRetire(ts, 42, 1) && ts->commit_revision == commit + 2,
+               "a stale retirement affected the replacement");
+    authenticationserverStoreWriteUnlock(ts);
+    closeManagedStore(ts);
+    twfRequire(openManagedStore(ts, client) && ts->commit_revision == commit + 2 &&
+                   ts->store.config_revision == config + 2 && ts->store.stats_revision == stats &&
+                   client->last_sequence == 1 && memoryEqual(client->last_digest, digest, sizeof(digest)),
+               "retirement and recreation replay changed the producer checkpoint");
+    const user_t *current = usersLookupByIdentifierConst(&ts->store.users, 42);
+    twfRequire(current != NULL && current->membership == commit + 2 && current->timeinfo.first_usage_at_ms == 0 &&
+                   usersLookupByPassword(&ts->store.users, "new-buyer") == current &&
+                   usersLookupByPassword(&ts->store.users, "pass") == NULL && usersValidate(&ts->store.users),
+               "replacement replay inherited the retired account's identity or first use");
+}
+
+static void testJournalReplay(void)
+{
+    char directory[] = "/tmp/waterwall-account-store-XXXXXX";
+    twfRequire(mkdtemp(directory) != NULL, "managed store directory creation failed");
+    snprintf(primary, sizeof(primary), "%s/users.json", directory);
+    char wal[600], lock[600], backup[600];
+    snprintf(wal, sizeof(wal), "%s.wal", primary);
+    snprintf(lock, sizeof(lock), "%s.wal.lock", primary);
+    snprintf(backup, sizeof(backup), "%s.backup", primary);
+    static const char initial[] = "{\"users\":[{\"id\":42,\"name\":\"alice\",\"password\":\"pass\"}]}";
+    twfRequire(authenticationserverPrivateWrite(primary, initial, sizeof(initial) - 1), "managed store seed failed");
+
+    authenticationserver_tstate_t      ts, duplicate;
+    char                               producer[] = "west";
+    authenticationserver_auth_client_t client     = {.name = producer};
+    twfRequire(openManagedStore(&ts, &client) && ! openManagedStore(&duplicate, &client),
+               "exclusive store lock failed");
+    closeManagedStore(&duplicate);
+    char lineage[33];
+    memoryCopy(lineage, ts.lineage, sizeof(lineage));
+    uint8_t epoch[64];
+    memset(epoch, 'b', sizeof(epoch));
+    twfRequire(authenticationserverStoreEnroll(&ts, &client, epoch), "initial durable enrollment failed");
+    memoryCopy(client.accounting_epoch, epoch, sizeof(epoch));
+    char          batch[512];
+    int           length = snprintf(batch,
+                          sizeof(batch),
+                          "{\"epoch\":\"%.*s\",\"sequence\":1,\"users\":[{\"id\":42,\"membership\":1,"
+                                    "\"up\":11,\"down\":\"18446744073709551615\",\"first-usage-at-ms\":900}]}",
+                          64,
+                          epoch);
+    sha256_hash_t digest;
+    twfRequire(length > 0 && (size_t) length < sizeof(batch) &&
+                   wCryptoSHA256(&digest, (const uint8_t *) batch, (size_t) length) == kWCryptoOk,
+               "durable batch setup failed");
+    fault = kSync;
+    twfRequire(! authenticationserverStoreUsage(
+                   &ts, &client, 1, digest.bytes, (const uint8_t *) batch, (uint32_t) length, 800) &&
+                   fault == kNone && ts.commit_revision == 2,
+               "failed sync advanced checkpoint");
+    authenticationserverStoreWriteLock(&ts);
+    probe_usage_sync = &ts;
+    twfRequire(authenticationserverStoreUsage(
+                   &ts, &client, 1, digest.bytes, (const uint8_t *) batch, (uint32_t) length, 800) &&
+                   probe_usage_sync == NULL,
+               "durable batch append failed");
+    authenticationserverStoreWriteUnlock(&ts);
+    /* Kill immediately after the flush, before applying to memory or ACK. */
+    closeManagedStore(&ts);
+    FILE *tail = fopen(wal, "ab");
+    twfRequire(tail != NULL && fwrite("WWJ1", 1, 4, tail) == 4 && fclose(tail) == 0, "torn tail setup failed");
+    twfRequire(openManagedStore(&ts, &client) && strcmp(ts.lineage, lineage) == 0 && ts.commit_revision == 3 &&
+                   ts.store.stats_revision == 2 && client.last_sequence == 1 &&
+                   memoryEqual(client.last_digest, digest.bytes, 32),
+               "replay lost lineage, revisions or checkpoint");
+    user_t *user = usersLookupByIdentifier(&ts.store.users, 42);
+    twfRequire(user != NULL && user->membership == 1 && user->stats.traffic.u == 11 &&
+                   user->stats.traffic.d == UINT64_MAX && user->timeinfo.first_usage_at_ms == 800,
+               "journal lost charges or clamped first-use time");
+
+    authenticationserver_edit_t edit = {0};
+    twfRequire(authenticationserverStoreBeginEdit(&ts, 42, &edit) &&
+                   usersChangePassword(&ts.store.users, user, "proposed"),
+               "credential edit setup failed");
+    fault = kSync;
+    twfRequire(! authenticationserverStoreCommitEdit(&ts, 42, &edit, false) && fault == kNone &&
+                   usersLookupByPassword(&ts.store.users, "pass") == user &&
+                   usersLookupByPassword(&ts.store.users, "proposed") == NULL && ts.commit_revision == 3 &&
+                   usersValidate(&ts.store.users),
+               "failed credential change left altered indexes");
+    authenticationserverStoreEndEdit(&edit);
+    edit = (authenticationserver_edit_t) {0};
+    twfRequire(authenticationserverStoreBeginEdit(&ts, 42, &edit) &&
+                   usersTryResetTrafficByIdentifier(&ts.store.users, 42, 0) == kUsersUpdateResultOk,
+               "reset setup failed");
+    fault = kSync;
+    twfRequire(! authenticationserverStoreCommitEdit(&ts, 42, &edit, true) && fault == kNone &&
+                   user->stats.traffic.u == 11 && user->stats.traffic.d == UINT64_MAX && ts.commit_revision == 3 &&
+                   usersValidate(&ts.store.users),
+               "failed reset did not roll back");
+    authenticationserverStoreEndEdit(&edit);
+    edit = (authenticationserver_edit_t) {0};
+    twfRequire(authenticationserverStoreBeginEdit(&ts, 42, &edit) &&
+                   usersTryResetTrafficByIdentifier(&ts.store.users, 42, 0) == kUsersUpdateResultOk &&
+                   authenticationserverStoreCommitEdit(&ts, 42, &edit, true),
+               "durable reset failed");
+    authenticationserverStoreEndEdit(&edit);
+    closeManagedStore(&ts);
+    twfRequire(openManagedStore(&ts, &client) && ts.commit_revision == 4 && ts.store.config_revision == 2 &&
+                   ts.store.stats_revision == 3 && client.last_sequence == 1,
+               "reset discarded producer checkpoint");
+    user = usersLookupByIdentifier(&ts.store.users, 42);
+    twfRequire(user != NULL && user->stats.traffic.u == 0 && user->stats.traffic.d == 0 &&
+                   user->timeinfo.first_usage_at_ms == 800,
+               "replay resurrected cleared traffic");
+
+    /* Crash after publishing a primary but before compacting the journal. */
+    char  *suffix;
+    size_t suffix_len;
+    twfRequire(authenticationserverPrivateRead(wal, &suffix, &suffix_len) == kAuthenticationServerPrivateReadSuccess &&
+                   authenticationserverSaveDatabaseLocked(&ts),
+               "checkpoint save failed");
+    closeManagedStore(&ts);
+    twfRequire(authenticationserverPrivateWrite(wal, suffix, suffix_len) && openManagedStore(&ts, &client) &&
+                   ts.commit_revision == 4 && ts.store.stats_revision == 3 && client.last_sequence == 1 &&
+                   usersLookupByIdentifier(&ts.store.users, 42)->stats.traffic.d == 0,
+               "checkpoint prefix was replayed twice");
+    checkJournalRetirement(&ts, &client);
+    twfRequire(authenticationserverSaveDatabaseLocked(&ts), "replacement checkpoint save failed");
+    closeManagedStore(&ts);
+    suffix[suffix_len - 1] ^= 1;
+    twfRequire(authenticationserverPrivateWrite(wal, suffix, suffix_len) && ! openManagedStore(&ts, &client),
+               "corrupt complete journal record was accepted");
+    closeManagedStore(&ts);
+    memorySecureZero(suffix, suffix_len);
+    memoryFree(suffix);
+    twfRequire(remove(wal) == 0 && ! openManagedStore(&ts, &client), "missing managed journal was treated as empty");
+    closeManagedStore(&ts);
+    twfRequire(remove(primary) == 0 && remove(backup) == 0 && remove(lock) == 0 && rmdir(directory) == 0,
+               "managed store cleanup failed");
+}
+
 int main(void)
 {
     twfSetCase("authenticationserver private storage and commit");
@@ -1922,6 +2135,7 @@ int main(void)
     testCalendarWeeksAndLayouts();
     testCleanPeriodicSaving();
     testOwnedDatabaseCredentialWiping();
+    testJournalReplay();
     twfRequire(private_writes > 0, "no actual private file writes were exercised");
     userTestRuntimeCleanup();
     networkloggerDestroy();

@@ -54,10 +54,12 @@ def request(identifier, operation, body=None, *, monitor=False, editor=False, cr
 
 
 def query(stream, reader, identifier, operation, body=None, *, monitor=False, editor=False, creator=False,
-          password_admin=False, error=None,
+          password_admin=False, feed=False, error=None,
           max_envelope=1024 * 1024):
     envelope = request(identifier, operation, body, monitor=monitor, editor=editor, creator=creator,
                        password_admin=password_admin)
+    if feed:
+        envelope["auth"] = {"client": "reader", "token": "42" * 32}
     stream.sendall(frame(envelope))
     value = response(reader, identifier, max_envelope)
     require(value["error"] is None, "Server operation produced a gateway error")
@@ -98,8 +100,10 @@ def check_status(value, sessions, users=3, *, dirty=False):
                            "session_record_count", "config_revision", "stats_revision", "primary_save", "edit_token", "audit"},
             "Status field allowlist changed")
     check_token(value)
-    require(value["database_dirty"] is dirty and value["primary_checkpoint_valid"] is False,
-            "Persistence dirty/checkpoint status changed without a primary save")
+    # This fixture starts with a plain import. Enrollment checkpoints it once
+    # before the first journal append and leaves the new epoch dirty.
+    require(value["database_dirty"] is dirty and value["primary_checkpoint_valid"] is (sessions > 0),
+            "Persistence dirty/checkpoint status did not match enrollment")
     require(value["audit"] == {"enabled": False, "healthy": True, "queued_records": "0",
                                 "written_records": "0", "dropped_records": "0", "suppressed_rejections": "0", "write_failures": "0",
                                 "last_error": None}, "Disabled audit status changed")
@@ -108,8 +112,14 @@ def check_status(value, sessions, users=3, *, dirty=False):
             and value["session_record_count"] == str(sessions), "Incorrect server counts")
     for field in ("config_revision", "stats_revision"):
         decimal(value[field])
-    require(value["primary_save"] == {"last_result": "not_attempted", "last_attempt_age_ms": None,
-                                      "last_success_age_ms": None}, "Read view initiated a save")
+    save = value["primary_save"]
+    if sessions:
+        require(save["last_result"] == "success" and save["last_attempt_age_ms"] == save["last_success_age_ms"],
+                "Initial enrollment did not checkpoint the imported database")
+        decimal(save["last_success_age_ms"])
+    else:
+        require(save == {"last_result": "not_attempted", "last_attempt_age_ms": None,
+                         "last_success_age_ms": None}, "Read view initiated a save")
 
 
 def check_detail(value, identifier):
@@ -171,6 +181,47 @@ def protocol_request(stream, reader, request_type, correlation, body, token=byte
     return message[25:], config_revision, stats_revision
 
 
+def feed_query(stream, reader, identifier, body):
+    value = query(stream, reader, identifier, "get-user-changes", body, feed=True)
+    require(set(value) == {"mode", "part", "watermark", "total", "server_time_ms", "accounting_time_ms",
+                           "coverage", "readers", "changes", "continuation", "cursor"},
+            "Unexpected change metadata")
+    for field in ("part", "watermark", "total", "server_time_ms", "accounting_time_ms"):
+        decimal(value[field])
+    require((value["cursor"] is None) != (value["continuation"] is None),
+            "Only final parts may issue a new reader position")
+    require(re.fullmatch("[0-9a-f]{64}", value["cursor"] or value["continuation"]),
+            "Noncanonical feed token")
+    require(value["coverage"]["contributing"] == "0", "No location sent a measurement")
+    for row in value["changes"]:
+        allowed = {"kind", "id", "membership", "eligible", "usage", "activity"}
+        if row["kind"] == "replace":
+            allowed.add("summary")
+            require(set(row["summary"]) == SUMMARY_FIELDS and row["summary"]["usage"] == row["usage"],
+                    "Feed disclosed a private field or inconsistent usage")
+        require(set(row) == allowed and isinstance(row["eligible"], bool) and row["activity"] is None,
+                "Missing coverage must not be reported as a zero rate")
+        decimal(row["id"])
+        decimal(row["membership"])
+        leaves_are_decimal(row["usage"])
+    return value
+
+
+def check_feed_permissions(stream, reader, continuation):
+    for identifier, role in (("auditor", {}), ("editor", {"editor": True})):
+        envelope = request(identifier, "get-user-changes", {"continuation": continuation}, **role)
+        stream.sendall(frame(envelope))
+        denied = response(reader, identifier)
+        require(denied["error"]["code"] == "forbidden" and denied["result"] is None,
+                "List or edit access implicitly granted the public feed")
+    envelope = request("reader-denied", "list-users")
+    envelope["auth"] = {"client": "reader", "token": "42" * 32}
+    stream.sendall(frame(envelope))
+    denied = response(reader, "reader-denied")
+    require(denied["error"]["code"] == "forbidden" and denied["result"] is None,
+            "The public feed granted another roster operation")
+
+
 def main():
     with connect() as stream, stream.makefile("rb") as reader:
         before = query(stream, reader, "initial", "status")
@@ -218,19 +269,31 @@ def main():
                 "Read permissions granted an implicit write permission")
         check_status(query(stream, reader, "monitor-status", "status", monitor=True), 0)
 
+        baseline = feed_query(stream, reader, "baseline", {"limit": 1})
+        require(baseline["mode"] == "baseline" and baseline["part"] == "1" and baseline["total"] == "3"
+                and baseline["changes"][0]["id"] == LARGE_ID, "Missing first baseline part")
+        check_feed_permissions(stream, reader, baseline["continuation"])
+
+        # Refuse the membership-free format before enrolling a producer.
+        with connect(29382) as old, old.makefile("rb") as old_reader:
+            rejected, _, _ = protocol_request(old, old_reader, 10, 1,
+                                               {"name": "fixture-writer", "secret": "NeverExposeProducerSecret"},
+                                               expected=255)
+            require(rejected == b"unsupported-sync-protocol", "Incompatible producer enrolled")
+        check_status(query(stream, reader, "unchanged-enrollment", "status"), 0)
         with connect(29382) as control, control.makefile("rb") as control_reader:
             session, _, _ = protocol_request(control, control_reader, 10, 1,
-                                             {"name": "fixture-writer", "secret": "NeverExposeProducerSecret"},
-                                             expected=4)
-            require(len(session) == 128, "Authentication session/epoch missing")
-            token, epoch = session[:64], session[64:].decode("ascii")
-            check_status(query(stream, reader, "session-status", "status"), 1)
+                                             {"name": "fixture-writer", "secret": "NeverExposeProducerSecret",
+                                              "sync": 2, "brotli": False}, expected=4)
+            require(len(session) == 190 and session[176:178] == bytes((2, 0)), "Authentication session/epoch missing")
+            token, epoch = session[:64], session[64:128].decode("ascii")
+            check_status(query(stream, reader, "session-status", "status"), 1, dirty=True)
             require(token.decode("ascii") not in json.dumps(full) and epoch not in json.dumps(full),
                     "Account detail exposed authentication state")
 
             # A real accepted usage batch changes only the statistics revision.
             batch = json.dumps({"epoch": epoch, "sequence": "1", "users": [
-                {"id": all_ids[1], "up": "13", "down": "29",
+                {"id": all_ids[1], "membership": "1", "up": "13", "down": "29",
                  "first-usage-at-ms": first["accounting_time_ms"]}]}, separators=(",", ":")).encode("utf-8")
             _, config_revision, stats_revision = protocol_request(control, control_reader, 11, 2, batch, token)
             require(str(config_revision) == first["config_revision"]
@@ -263,10 +326,31 @@ def main():
             restarted = check_page(query(stream, reader, "restart", "list-users"))
             require(len(restarted["users"]) == 3 and restarted["next_cursor"] is None,
                     "New traversal failed after configuration edit")
+            # Membership, balance and coverage are frozen through the terminal part.
+            middle = feed_query(stream, reader, "middle", {"continuation": baseline["continuation"]})
+            require(middle["part"] == "2" and middle["changes"][0]["usage"] == {"u": "0", "d": "0"},
+                    "A later batch crossed the baseline watermark")
+            terminal = feed_query(stream, reader, "last", {"continuation": middle["continuation"]})
+            retry = feed_query(stream, reader, "retry", {"continuation": middle["continuation"]})
+            require(terminal == retry and terminal["part"] == "3"
+                    and terminal["watermark"] == baseline["watermark"] and terminal["cursor"] is not None,
+                    "Lost terminal response could not be recovered")
+            delta = feed_query(stream, reader, "after-commit", {"cursor": terminal["cursor"]})
+            by_id = {row["id"]: row for row in delta["changes"]}
+            require(delta["mode"] == "delta" and delta["total"] == "2"
+                    and by_id[LARGE_ID]["summary"]["name_preview"] == "Alice edited"
+                    and by_id[MAX_ID]["usage"] == {"u": "13", "d": "29"},
+                    "Delta omitted an edit or replayed a charge")
+            unchanged = feed_query(stream, reader, "empty-delta", {"cursor": delta["cursor"]})
+            require(unchanged["total"] == "0" and not unchanged["changes"], "Empty poll duplicated an update")
             conditional_edits(stream, reader, control, control_reader, token, edited)
             create_accounts(stream, reader, control, control_reader, token)
             password_changes(stream, reader, control, control_reader, token, epoch)
             check_status(query(stream, reader, "final", "status"), 1, 7, dirty=True)
+            after = feed_query(stream, reader, "after-admin", {"cursor": unchanged["cursor"]})
+            by_id = {row["id"]: row for row in after["changes"]}
+            require(by_id["43"]["kind"] == "replace" and by_id[LARGE_ID]["eligible"] is False,
+                    "Roster lost an administrative creation or disable")
 
 
 def conditional_edits(stream, reader, control, control_reader, session_token, previous):
@@ -379,7 +463,10 @@ def create_accounts(stream, reader, control, control_reader, session_token):
         query(stream, reader, "invalid-create-" + str(index), "create-user", invalid,
               creator=True, error="invalid_request")
     unchanged = query(stream, reader, "create-refusals", "status")
-    require(unchanged == before, "Creation refusal changed state or save telemetry")
+    check_status(unchanged, 1, dirty=True)
+    require(dict(unchanged, primary_save=before["primary_save"]) == before
+            and int(unchanged["primary_save"]["last_attempt_age_ms"]) >= int(before["primary_save"]["last_attempt_age_ms"]),
+            "Creation refusal changed state or restarted the save clock")
 
     ack = query(stream, reader, "create-default", "create-user", candidate, creator=True)
     check_ack(ack, "43", before["edit_token"])
@@ -522,7 +609,7 @@ def password_changes(stream, reader, control, control_reader, session_token, pro
 
     # Statistics-only input and exact replay preserve the edit precondition.
     batch = json.dumps({"epoch": producer_epoch,
-                        "sequence": "2", "users": [{"id": MAX_ID, "up": "5", "down": "7",
+                        "sequence": "2", "users": [{"id": MAX_ID, "membership": "1", "up": "5", "down": "7",
                                                       "first-usage-at-ms": saved["time"]["first_usage_at_ms"]}]},
                        separators=(",", ":")).encode("utf-8")
     usage_ack, config_revision, stats_revision = protocol_request(control, control_reader, 11, 40, batch, session_token)
@@ -577,7 +664,9 @@ def password_changes(stream, reader, control, control_reader, session_token, pro
     refused, _, _ = protocol_request(control, control_reader, 5, 45, desired.encode("utf-8"), session_token, expected=255)
     require(refused == b"user-not-found", "Previous different password survived explicit resubmission")
     replay, replay_config, replay_stats = protocol_request(control, control_reader, 11, 46, batch, session_token)
-    require(replay == usage_ack and str(replay_config) == explicit["config_revision"]
+    accepted, repeated = json.loads(usage_ack), json.loads(replay)
+    require(int(repeated.pop("balance-revision")) > int(accepted.pop("balance-revision"))
+            and repeated == accepted and str(replay_config) == explicit["config_revision"]
             and replay_stats == stats_revision, "Credential changes invalidated the producer epoch/digest or replayed usage")
     final = query(stream, reader, "password-status", "status")
     check_status(final, 1, 7, dirty=True)

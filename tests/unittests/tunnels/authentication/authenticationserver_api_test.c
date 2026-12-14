@@ -5,17 +5,19 @@
  * Contention/lifecycle and real transport transactions have separate fixtures. */
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/edit_token.h"
+#include "AuthenticationServer/feed.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "loggers/network_logger.h"
 
 static bool        count_clock, advance_clock;
 static unsigned    clock_reads;
+static uint64_t    feed_clock_offset_ms;
 unsigned long long __real_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
 {
     if (! count_clock)
-        return __real_getHRTimeUs();
+        return __real_getHRTimeUs() + 1000ULL * feed_clock_offset_ms;
     ++clock_reads;
     return 1000000ULL + (advance_clock ? clock_reads * 1000ULL : 0);
 }
@@ -176,6 +178,7 @@ static void parsing(void)
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
         expectError("get-user", invalid[i], "invalid_request");
     expectError("status", "{\"include_accounting\":true}", "invalid_request");
+    expectError("status", "{\"include_sync\":1}", "invalid_request");
     expectError("list-users", "{\"limit\":0}", "invalid_request");
     expectError("list-users", "{\"limit\":101}", "invalid_request");
     expectError("list-users", "{\"limit\":1.5}", "invalid_request");
@@ -537,6 +540,193 @@ static void readOnly(void)
                "query changed accounting/configuration");
 }
 
+static void feedRequest(char request[160], const char *name, const cJSON *body)
+{
+    const cJSON *token = field(body, name);
+    twfRequire(cJSON_IsString(token) && strlen(token->valuestring) == 64, "missing opaque feed token");
+    int n = snprintf(request, 160, "{\"%s\":\"%s\"}", name, token->valuestring);
+    twfRequire(n > 0 && n < 160, "feed request overflow");
+}
+
+static void feedAdd(authenticationserver_tstate_t *ts, uint64_t membership)
+{
+    user_t user;
+    twfRequire(userCreate(&user, "CREDENTIAL_SENTINEL-Bob"), "feed user setup failed");
+    user.id         = 42;
+    user.membership = membership;
+    twfRequire(usersAddUser(&ts->store.users, &user), "feed insertion failed");
+    authenticationserverFeedChangedLocked(ts, user.id, membership, false, true);
+    userDestroy(&user);
+}
+
+static void feedTest(void)
+{
+    const char                    *op = "get-user-changes";
+    authenticationserver_tstate_t *ts = tunnelGetState(server);
+    expectError(op, "{\"cursor\":\"\"}", "invalid_cursor");
+    expectError(op, "{\"continuation\":null}", "invalid_cursor");
+    expectError(op, "{\"limit\":1.0}", "invalid_request");
+    expectError(op, "{\"limit\":257}", "invalid_request");
+    expectError(op, "{\"limit\":1,\"\\u006cimit\":2}", "invalid_request");
+    const size_t envelope          = context.max_response_body_size;
+    context.max_response_body_size = 4096;
+    expectError(op, "{}", "response_too_large");
+    context.max_response_body_size = envelope;
+
+    /* Alice is on the first part. Another account on the final part changes
+     * after the cut. Neither the edit nor Bob's creation can leak into it. */
+    rwlockWriteLock(&ts->state_lock);
+    user_config_patch_t rename = {.mask = kUserConfigName, .name = "Alice"};
+    twfRequire(usersPatchConfigByIdentifier(&ts->store.users, UINT64_MAX, &rename) == kUsersUpdateResultOk,
+               "baseline fixture rename failed");
+    rwlockWriteUnlock(&ts->state_lock);
+    cJSON *first = call(op, "{\"limit\":100}", NULL);
+    expectString(first, "mode", "baseline");
+    expectString(first, "part", "1");
+    expectString(first, "total", "127");
+    const cJSON *alice = cJSON_GetArrayItem(field(first, "changes"), 0);
+    expectString(alice, "id", "18446744073709551615");
+    expectString(alice, "kind", "replace");
+    expectString(field(alice, "summary"), "name_preview", "Alice");
+    twfRequire(cJSON_IsFalse(field(alice, "eligible")) && cJSON_IsNull(field(alice, "activity")) &&
+                   cJSON_IsNull(field(first, "cursor")) &&
+                   cJSON_GetObjectItemCaseSensitive(first, "edit_token") == NULL,
+               "baseline disclosed authority or invented activity");
+    expectString(field(first, "coverage"), "state", "disabled");
+    char next[160], cursor[160], bad[160];
+    feedRequest(next, "continuation", first);
+    snprintf(bad, sizeof(bad), "{\"cursor\":\"%s\"}", field(first, "continuation")->valuestring);
+    expectError(op, bad, "invalid_cursor");
+    snprintf(bad, sizeof(bad), "{\"continuation\":\"%s\",\"limit\":1}", field(first, "continuation")->valuestring);
+    expectError(op, bad, "invalid_request");
+    rwlockWriteLock(&ts->state_lock);
+    user_t *last     = usersLookupByIdentifier(&ts->store.users, 1124);
+    user_t *original = usersLookupByIdentifier(&ts->store.users, UINT64_MAX);
+    rename.name      = "Alice edited";
+    twfRequire(usersPatchConfigByIdentifier(&ts->store.users, UINT64_MAX, &rename) == kUsersUpdateResultOk,
+               "feed edit failed");
+    authenticationserverFeedChangedLocked(ts, UINT64_MAX, original->membership, false, true);
+    userAddTraffic(original, 1, 1);
+    authenticationserverFeedChangedLocked(ts, UINT64_MAX, original->membership, false, false);
+    userAddTraffic(last, UINT64_MAX, 1);
+    authenticationserverFeedChangedLocked(ts, 1124, last->membership, false, false);
+    feedAdd(ts, 1);
+    rwlockWriteUnlock(&ts->state_lock);
+
+    cJSON *final = call(op, next, NULL);
+    expectString(final, "part", "2");
+    expectString(final, "total", "127");
+    expectString(final, "watermark", field(first, "watermark")->valuestring);
+    twfRequire(cJSON_IsNull(field(final, "continuation")) && cJSON_GetArraySize(field(final, "changes")) == 27,
+               "baseline did not retain the last part");
+    const cJSON *frozen = cJSON_GetArrayItem(field(final, "changes"), 26);
+    expectString(frozen, "id", "1124");
+    expectString(field(frozen, "usage"), "u", "0");
+    cJSON *retry = call(op, next, NULL);
+    twfRequire(cJSON_Compare(retry, final, true), "repeated terminal page changed");
+    cJSON_Delete(retry);
+    feedRequest(cursor, "cursor", final);
+    cJSON_Delete(first);
+    cJSON_Delete(final);
+    strcpy(bad, cursor);
+    bad[strlen(bad) - 3] = bad[strlen(bad) - 3] == '0' ? '1' : '0';
+    expectError(op, bad, "invalid_cursor");
+
+    cJSON *delta = call(op, cursor, NULL);
+    expectString(delta, "mode", "delta");
+    expectString(delta, "total", "3");
+    const cJSON *changes = field(delta, "changes");
+    const cJSON *bob     = cJSON_GetArrayItem(changes, 0);
+    expectString(bob, "kind", "replace");
+    expectString(bob, "id", "42");
+    expectString(bob, "membership", "1");
+    const cJSON *metric = cJSON_GetArrayItem(changes, 1);
+    expectString(metric, "kind", "metrics");
+    expectString(field(metric, "usage"), "u", "18446744073709551615");
+    twfRequire(cJSON_GetObjectItemCaseSensitive(metric, "summary") == NULL, "metrics leaked a profile");
+    alice = cJSON_GetArrayItem(changes, 2);
+    expectString(alice, "kind", "replace");
+    expectString(field(alice, "summary"), "name_preview", "Alice edited");
+    expectString(field(alice, "usage"), "d", "25");
+    feedRequest(cursor, "cursor", delta);
+    cJSON_Delete(delta);
+    cJSON *empty = call(op, cursor, NULL);
+    expectString(empty, "total", "0");
+    twfRequire(cJSON_GetArraySize(field(empty, "changes")) == 0, "empty interval repeated updates");
+    cJSON_Delete(empty);
+
+    rwlockWriteLock(&ts->state_lock);
+    twfRequire(usersRemoveUserByIdentifier(&ts->store.users, 42), "feed removal failed");
+    authenticationserverFeedChangedLocked(ts, 42, 1, true, true);
+    feedAdd(ts, 2);
+    rwlockWriteUnlock(&ts->state_lock);
+    delta = call(op, cursor, NULL);
+    expectString(delta, "total", "2");
+    changes = field(delta, "changes");
+    expectString(cJSON_GetArrayItem(changes, 0), "kind", "remove");
+    expectString(cJSON_GetArrayItem(changes, 0), "membership", "1");
+    expectString(cJSON_GetArrayItem(changes, 1), "kind", "replace");
+    expectString(cJSON_GetArrayItem(changes, 1), "membership", "2");
+    /* No administrative delete operation exists on a running target. Expose
+     * this synthetic fixture's real removal response for standalone readers. */
+    if (getenv("WW_AUTH_FEED_EXAMPLE") != NULL)
+    {
+        char *example = cJSON_PrintUnformatted(delta);
+        puts(example);
+        cJSON_free(example);
+    }
+    feedRequest(cursor, "cursor", delta);
+    cJSON_Delete(delta);
+
+    /* A finite inventory must refuse an extra unfinished lease, then recover
+     * after expiry. Only the reader affected by a history gap must restart. */
+    for (size_t i = 0; i < kAuthenticationServerFeedReaders; ++i)
+    {
+        first = call(op, "{\"limit\":1}", NULL);
+        feedRequest(next, "continuation", first);
+        cJSON_Delete(first);
+    }
+    expectError(op, "{\"limit\":1}", "busy");
+    feed_clock_offset_ms = kAuthenticationServerFeedLeaseMs;
+    expectError(op, next, "expired_read");
+    empty = call(op, cursor, NULL);
+    expectString(field(empty, "readers"), "active", "0");
+    expectString(field(empty, "readers"), "bytes", "0");
+    expectString(field(empty, "readers"), "refused", "1");
+    cJSON_Delete(empty);
+    feed_clock_offset_ms = 0;
+    rwlockWriteLock(&ts->state_lock);
+    for (size_t i = 0; i <= kAuthenticationServerFeedHistory; ++i)
+        authenticationserverFeedChangedLocked(ts, 0, 0, false, false);
+    rwlockWriteUnlock(&ts->state_lock);
+    expectError(op, cursor, "resync_required");
+    first = call(op, "{}", NULL);
+    expectString(first, "mode", "baseline");
+    expectString(field(first, "readers"), "gaps", "1");
+    cJSON_Delete(first);
+    ts->lineage[0] = 'x';
+    expectError(op, cursor, "changed_identity");
+    /* A maximally escaped name must still make progress at the smallest
+     * supported feed envelope. The summary cap ignores unbounded notes. */
+    char name[USER_PUBLIC_NAME_PREVIEW_MAX + 1U];
+    memset(name, 1, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    rename.name            = name;
+    rwlockWriteLock(&ts->state_lock);
+    twfRequire(usersPatchConfigByIdentifier(&ts->store.users, UINT64_MAX, &rename) == kUsersUpdateResultOk,
+               "escaped feed row setup failed");
+    rwlockWriteUnlock(&ts->state_lock);
+    context.max_response_body_size = kAuthenticationServerFeedMinEnvelope;
+    first                          = call(op, "{}", NULL);
+    twfRequire(cJSON_GetArraySize(field(first, "changes")) == 1 && cJSON_IsString(field(first, "continuation")) &&
+                   last_body_size * 2 + 512 <= kAuthenticationServerFeedMinEnvelope,
+               "escaped account did not fit the encoded feed envelope");
+    expectString(field(cJSON_GetArrayItem(field(first, "changes"), 0), "summary"), "name_preview", name);
+    cJSON_Delete(first);
+    context.max_response_body_size = envelope;
+    authenticationserverFeedDestroy(ts);
+}
+
 int main(void)
 {
     twfSetCase("AuthenticationServer registered read-only views");
@@ -549,6 +739,7 @@ int main(void)
     rwlockinit(&ts->state_lock);
     twfRequire(usersCreate(&ts->store.users), "users init failed");
     ts->database_loaded       = true;
+    ts->live_interval_ms      = kAuthenticationLiveDefaultIntervalMs;
     ts->store.config_revision = 84;
     ts->store.stats_revision  = 1902;
     authenticationserverInitializeAccountingClock(ts);
@@ -576,6 +767,7 @@ int main(void)
     pagination();
     budgetsAndRecords();
     readOnly();
+    feedTest();
     nodeApiUnregister(server);
     usersDestroy(&ts->store.users);
     rwlockDestroy(&ts->state_lock);

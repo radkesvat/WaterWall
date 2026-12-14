@@ -1,5 +1,6 @@
 #include "modules/get_all_users/get_all_users.h"
 #include "AuthenticationServer/api.h"
+#include "common/policy.h"
 #include "common/snapshot.h"
 #include "wendian.h"
 
@@ -68,6 +69,9 @@ void authenticationserverInitializeExportLimit(authenticationserver_tstate_t *ts
     cJSON *page                                               = createPageMetadata(
         instance, token, token, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX);
     pageNumber(page, "count", UINT64_MAX);
+    pageNumber(page, "policy-revision", UINT64_MAX);
+    pageNumber(page, "commit", UINT64_MAX);
+    pageNumber(page, "high-water", UINT64_MAX);
     char        *text     = cJSON_PrintUnformatted(page);
     const size_t overhead = strlen(text);
     const size_t data_cap = kAuthenticationServerMaxResponsePayload - kAuthenticationServerResponseHeaderSize;
@@ -77,14 +81,15 @@ void authenticationserverInitializeExportLimit(authenticationserver_tstate_t *ts
     cJSON_Delete(page);
 }
 
+static sbuf_t *buildPage(authenticationserver_tstate_t *ts, authenticationserver_session_t *session, line_t *l,
+                         const uint8_t correlation_id[4], size_t position, bool validate);
 sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuthenticationServerCorrelationIdSize],
                                               tunnel_t *t, line_t *l, authenticationserver_session_t *session,
                                               const uint8_t *request_data, uint32_t request_data_len)
 {
     authenticationserver_tstate_t *ts      = tunnelGetState(t);
     const char                    *error   = "invalid-users-page-request";
-    cJSON                         *request = NULL, *page = NULL;
-    char                          *text = NULL;
+    cJSON                         *request = NULL;
     if (request_data_len == 0 || request_data_len > 1024)
         goto refused;
     request = configLexicalParseBoundedQuiet((const char *) request_data, request_data_len, 2, 16);
@@ -93,7 +98,8 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
     for (const cJSON *field = request->child; field != NULL; field = field->next)
         if (strcmp(field->string, "epoch") != 0 && strcmp(field->string, "sequence") != 0 &&
             strcmp(field->string, "digest") != 0 && strcmp(field->string, "cursor") != 0 &&
-            strcmp(field->string, "total") != 0 && strcmp(field->string, "validate") != 0)
+            strcmp(field->string, "total") != 0 && strcmp(field->string, "validate") != 0 &&
+            (! session->distributed || strcmp(field->string, "after") != 0))
             goto refused;
     const cJSON *epoch  = cJSON_GetObjectItemCaseSensitive(request, "epoch");
     const cJSON *digest = cJSON_GetObjectItemCaseSensitive(request, "digest");
@@ -122,6 +128,29 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
         goto refused;
     const uint64_t now_ms = getHRTimeUs() / 1000U;
     authenticationserverSnapshotsExpire(ts, now_ms);
+    const bool resume = cJSON_GetObjectItemCaseSensitive(request, "after") != NULL;
+    if (session->distributed)
+    {
+        if (cursor_json != NULL || session->streaming || GET_BE32(correlation_id) == 0)
+            goto refused;
+        uint64_t after = 0;
+        if (resume && ! pageUnsigned(request, "after", &after))
+            goto refused;
+        if (resume && authenticationserverPolicyRetained(ts, after))
+        {
+            session->sent_revision = session->installed_revision = after;
+            session->accounting_client->installed_revision       = after;
+            session->accounting_client->subscribed               = true;
+            session->subscribed                                  = true;
+            ++ts->resumes;
+            authenticationserverPolicyScheduleLocked(ts, session);
+            uint8_t high_water[8];
+            PUT_BE64(high_water, ts->policy_revision);
+            cJSON_Delete(request);
+            return authenticationserverCreateResponseFrame(
+                l, kAuthenticationResponseTypeResumed, correlation_id, high_water, sizeof(high_water));
+        }
+    }
     if (cursor_json != NULL)
     {
         uint64_t supplied_total;
@@ -145,12 +174,52 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
     else if ((error = authenticationserverSnapshotAcquire(ts, session)) != NULL)
         goto refused;
 
+    cJSON_Delete(request);
+    if (! session->distributed)
+        return buildPage(ts, session, l, correlation_id, (size_t) cursor.position, validate);
+
+    if (resume)
+        ++ts->images_gap;
+    else if (session->subscribed)
+        ++ts->images_explicit;
+    else
+        ++ts->images_cold;
+    session->image_revision   = ts->policy_revision;
+    session->image_commit     = ts->commit_revision;
+    session->sent_revision    = session->image_revision;
+    session->image_started_ms = now_ms;
+    session->image_position   = 0;
+    session->sent_policy = session->validate_next = false;
+    session->streaming = session->subscribed = true;
+    memoryCopy(session->image_correlation, correlation_id, 4);
+    sbuf_t *first = authenticationserverNextImagePage(t, l, session);
+    authenticationserverPolicyScheduleLocked(ts, session);
+    return first;
+refused:
+    cJSON_Delete(request);
+    return authenticationserverCreateErrorResponseFrame(l, correlation_id, error);
+}
+
+sbuf_t *authenticationserverNextImagePage(tunnel_t *t, line_t *l, authenticationserver_session_t *session)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    if (! session->snapshot || session->snapshot_sequence != session->accounting_client->last_sequence)
+        return NULL;
+    return buildPage(ts, session, l, session->image_correlation, session->image_position, session->validate_next);
+}
+
+static sbuf_t *buildPage(authenticationserver_tstate_t *ts, authenticationserver_session_t *session, line_t *l,
+                         const uint8_t correlation_id[4], size_t position, bool validate)
+{
+    authenticationserver_auth_client_t *checkpoint     = session->accounting_client;
+    char                                epoch_text[65] = {0};
+    memoryCopy(epoch_text, checkpoint->accounting_epoch, 64);
     session->snapshot_last_page_ms                  = getHRTimeUs() / 1000U;
     const authenticationserver_snapshot_t *snapshot = session->snapshot;
 
     authenticationserver_page_view_t view = {
         .config_revision = snapshot->config_revision,
-        .position        = (size_t) cursor.position,
+        .position        = position,
         .total           = snapshot->count,
     };
     memoryCopy(view.instance_id, session->traversal_id, sizeof(view.instance_id));
@@ -159,20 +228,27 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
     instance[32] = 0;
     asciiHexEncodeBytesLower(checkpoint->last_digest, sizeof(checkpoint->last_digest), (uint8_t *) digest_text);
     digest_text[64] = 0;
-    page            = createPageMetadata(instance,
-                              epoch->valuestring,
-                              digest_text,
-                              checkpoint->last_sequence,
-                              snapshot->config_revision,
-                              snapshot->stats_revision,
-                              getTimeOfDayMS(),
-                              authenticationserverAccountingTimeMS(ts),
-                              snapshot->count,
-                              view.position);
+    cJSON *page     = createPageMetadata(instance,
+                                     epoch_text,
+                                     digest_text,
+                                     checkpoint->last_sequence,
+                                     snapshot->config_revision,
+                                     snapshot->stats_revision,
+                                     getTimeOfDayMS(),
+                                     authenticationserverAccountingTimeMS(ts),
+                                     snapshot->count,
+                                     view.position);
+    if (session->distributed)
+    {
+        pageNumber(page, "policy-revision", session->image_revision);
+        pageNumber(page, "commit", session->image_commit);
+        if (validate)
+            pageNumber(page, "high-water", ts->policy_revision);
+    }
     /* Reserve maximum-width count/cursor metadata once, then append the stored
      * rows directly to a bounded frame. No row strings or JSON trees are copied. */
     pageNumber(page, "count", UINT64_MAX);
-    text                  = cJSON_PrintUnformatted(page);
+    char        *text     = cJSON_PrintUnformatted(page);
     const size_t overhead = strlen(text);
     cJSON_free(text);
     text                = NULL;
@@ -189,8 +265,10 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
         {
             if (count != 0)
                 break;
-            error = "user-too-large";
-            goto refused;
+            cJSON_Delete(page);
+            session->streaming = false;
+            authenticationserverSnapshotRelease(ts, session);
+            return authenticationserverCreateErrorResponseFrame(l, correlation_id, "user-too-large");
         }
         if (count != 0 && overhead + row_bytes + added > target)
             break;
@@ -224,14 +302,18 @@ sbuf_t *authenticationserverGetAllUsersHandle(const uint8_t correlation_id[kAuth
     }
     memoryCopy(output + used, text + prefix, metadata_size - prefix);
     cJSON_Delete(page);
-    cJSON_Delete(request);
     cJSON_free(text);
+    if (session->distributed)
+    {
+        session->image_position = view.position + count;
+        session->validate_next  = session->image_position == snapshot->count;
+        if (validate)
+        {
+            session->streaming     = false;
+            session->sent_revision = session->image_revision;
+        }
+    }
     if (validate)
         authenticationserverSnapshotRelease(ts, session);
     return response;
-refused:
-    cJSON_Delete(page);
-    cJSON_Delete(request);
-    cJSON_free(text);
-    return authenticationserverCreateErrorResponseFrame(l, correlation_id, error);
 }

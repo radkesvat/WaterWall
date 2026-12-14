@@ -39,6 +39,8 @@ static const char *blockingName(authenticationclient_blocking_reason_t reason)
         return "stopping";
     case kAuthenticationClientBlockNotStarted:
         return "not_started";
+    case kAuthenticationClientBlockJournal:
+        return "journal_failure";
     case kAuthenticationClientBlockContinuity:
         return "continuity_error";
     case kAuthenticationClientBlockCredentialRejected:
@@ -211,6 +213,10 @@ static api_result_t statusApi(tunnel_t *t, sbuf_t *message, const node_api_call_
     BOOL(authenticated);
     BOOL(auth_rejected);
     BOOL(continuity_error);
+    BOOL(journal_enabled);
+    BOOL(journal_failed);
+    U64(journal_failures);
+    STATUS_OPTIONAL("journal_flush_age_ms", snapshot.journal_flush_valid, snapshot.journal_flush_age_ms);
     BOOL(users_loaded);
     BOOL(clock_loaded);
     BOOL(can_authenticate);

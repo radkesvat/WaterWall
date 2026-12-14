@@ -162,9 +162,23 @@ void authTestControllerSweep(tunnel_t *controller)
     wtimerDelete(timer);
 }
 
+void authTestControllerWatchPolicy(tunnel_t *controller)
+{
+    usercontroller_tstate_t *ts = tunnelGetState(controller);
+    ts->sweep_interval_ms       = 60000;
+    usercontrollerTunnelOnStart(controller);
+}
+
 void authTestControllerDestroy(tunnel_t *controller)
 {
     usercontroller_tstate_t *ts = tunnelGetState(controller);
+    if (ts->policy_listener.owner != NULL)
+    {
+        usercontrollerTunnelOnQuiesceRequest(controller, wwLifecycleProcessShutdown());
+        usercontrollerTunnelOnWorkerQuiesce(controller, 0, wwLifecycleProcessShutdown());
+        for (wid_t wid = 0; wid < ts->worker_count; ++wid)
+            require(atomicLoadU64(&ts->worker_states[wid].recheck_id) == 0, "worker cancellation retained a recheck");
+    }
     for (wid_t wid = 0; wid < ts->worker_count; ++wid)
         require(ts->worker_states[wid].line_count == 0, "controller retained line references");
     tunnelDestroy(controller->prev);

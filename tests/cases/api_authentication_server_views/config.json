@@ -101,6 +101,19 @@
                 ]
               }
             ]
+          },
+          {
+            "name": "reader",
+            "token": "4242424242424242424242424242424242424242424242424242424242424242",
+            "allow": [
+              {
+                "config": "api-server",
+                "node": "auth-db",
+                "operations": [
+                  "get-user-changes"
+                ]
+              }
+            ]
           }
         ]
       }

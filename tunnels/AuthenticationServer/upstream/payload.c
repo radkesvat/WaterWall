@@ -27,7 +27,7 @@ void authenticationserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b
     if (ls->processing_requests)
     {
         bool valid_token;
-        if (! authenticationserverInputAllowance(t, &ls->read_stream, buf, &valid_token))
+        if (! authenticationserverInputAllowance(t, l, &ls->read_stream, buf, &valid_token))
         {
             lineReuseBuffer(l, buf);
             authenticationserverCloseLine(t, l, ls, "nested request storage limit");
@@ -62,7 +62,7 @@ void authenticationserverTunnelUpStreamPayload(tunnel_t *t, line_t *l, sbuf_t *b
     if (authenticationserverProcessRequests(t, l, ls))
     {
         bool valid_token;
-        if (! authenticationserverInputAllowance(t, &ls->read_stream, NULL, &valid_token))
+        if (! authenticationserverInputAllowance(t, l, &ls->read_stream, NULL, &valid_token))
         {
             authenticationserverCloseLine(t, l, ls, "incomplete request storage limit");
             lineUnref(l);

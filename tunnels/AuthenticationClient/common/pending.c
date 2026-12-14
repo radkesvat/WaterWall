@@ -112,6 +112,9 @@ void authenticationclientMarkRequestInFlightLocked(authenticationclient_tstate_t
     case kAuthenticationClientRequestTypeGetUsersPage:
         ts->pull_in_flight = in_flight;
         break;
+    case kAuthenticationRequestTypeInstalled:
+        ts->installed_in_flight = in_flight;
+        break;
     case kAuthenticationClientRequestTypePushUserStats:
         ts->push_in_flight = in_flight;
         break;

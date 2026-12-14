@@ -8,6 +8,7 @@ void authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 
     nodeApiUnregister(t);
+    authenticationclientLedgerDestroy(ts, wwLifecycleIsProcessShutdown(context));
 
     memoryFree(ts->pending_requests);
     cJSON_free(ts->pending_batch);
@@ -24,7 +25,10 @@ void authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
 
     authenticationclientDestroyUsers(users);
     authenticationclientDestroyUsers(sync_baseline_users);
+    memoryFree(ts->rows.clocks);
     authenticationclientDiscardStaging(ts);
+    assert(ts->live.timer == NULL && ts->live.rows == NULL && ! wloopDeferPending(&ts->live.continuation));
+    userActivityTrackerDestroy(ts->activity);
     rwlockDestroy(&ts->users_lock);
 
     assert(ts->bandwidth_ticket_count == 0);

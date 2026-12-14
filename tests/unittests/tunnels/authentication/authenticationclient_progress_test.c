@@ -61,6 +61,7 @@ static unsigned         sends, capacity_warnings;
 static bool             fail_init, establish, pause_init, finish_payload;
 static uint32_t         last_id;
 static uint8_t          last_type, reply_type;
+static cJSON           *last_live;
 static bool             inspect_authentication, refuse_serialization;
 static const cJSON     *authentication_json;
 static const char      *authentication_secret;
@@ -72,6 +73,7 @@ static unsigned         wiped_json_secrets, wiped_texts, forwarded_authenticatio
 bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const uint8_t *request_data,
                                      uint32_t request_data_len);
 void authenticationclientRemovePendingById(tunnel_t *t, uint32_t correlation_id);
+bool authenticationclientLiveSession(tunnel_t *t, uint64_t server_ms, uint32_t interval_ms, uint64_t received_at_ms);
 
 char *__real_cJSON_PrintUnformatted(const cJSON *json);
 char *__wrap_cJSON_PrintUnformatted(const cJSON *json);
@@ -143,6 +145,12 @@ static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
     last_type = ((const uint8_t *) sbufGetRawPtr(b))[68];
     memoryCopy(&last_id, (const uint8_t *) sbufGetRawPtr(b) + 69, 4);
     last_id = ntohl(last_id);
+    if (last_type == kAuthenticationRequestTypeLive)
+    {
+        cJSON_Delete(last_live);
+        last_live = cJSON_ParseWithLength((const char *) sbufGetRawPtr(b) + 77, sbufGetLength(b) - 77);
+        twfRequire(cJSON_IsObject(last_live), "invalid live JSON");
+    }
     if (inspect_authentication)
     {
         const size_t length = sbufGetLength(b);
@@ -196,6 +204,7 @@ static authenticationclient_tstate_t *setup(void)
     client->fnFinD        = authenticationclientTunnelDownStreamFinish;
     client->fnEstD        = authenticationclientTunnelDownStreamEst;
     client->fnPauseD      = authenticationclientTunnelDownStreamPause;
+    client->fnResumeD     = authenticationclientTunnelDownStreamResume;
     client->fnPayloadD    = authenticationclientTunnelDownStreamPayload;
     transport->fnInitU    = init;
     transport->fnFinU     = finish;
@@ -242,7 +251,8 @@ static void teardown(void)
     authenticationclientTunnelOnWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
     authenticationclientTunnelOnWorkerStop(client, 0, wwLifecycleProcessShutdown());
     twfRequire(ts->control_line == NULL && ts->request_timer == NULL && ts->reconnect_timer == NULL &&
-                   ts->progress_timer == NULL,
+                   ts->progress_timer == NULL && ts->live.timer == NULL && ts->live.rows == NULL &&
+                   ! wloopDeferPending(&ts->live.continuation),
                "stop left control resources alive");
     memoryFree(ts->pending_requests);
     cJSON_free(ts->pending_batch);
@@ -257,6 +267,9 @@ static void teardown(void)
         usersDestroy(ts->sync_baseline_users);
         memoryFreeAligned(ts->sync_baseline_users);
     }
+    userActivityTrackerDestroy(ts->activity);
+    cJSON_Delete(last_live);
+    last_live = NULL;
     memoryFree(ts->name);
     memoryFree(ts->secret);
     mutexDestroy(&ts->control_mutex);
@@ -758,6 +771,144 @@ static void testFirstUseWaitsForPendingCapacity(void)
     teardown();
 }
 
+static void testLiveWindows(void)
+{
+    authenticationclient_tstate_t *ts = setup();
+    openAuthenticated(ts);
+    ts->pull_requested = ts->pull_required = false;
+    ts->users_loaded = ts->clock_loaded = true;
+    ts->request_timeout_ms              = 0;
+    ts->users                           = memoryAllocateAligned(sizeof(*ts->users), 32);
+    ts->activity                        = userActivityTrackerCreate();
+    twfRequire(ts->activity != NULL && usersCreate(ts->users), "live tables");
+    cJSON *json = cJSON_Parse("[{\"id\":42,\"membership\":3,\"password\":\"sample\"}]");
+    twfRequire(usersFeedJsonRequiredIds(ts->users, json), "live account");
+    cJSON_Delete(json);
+    user_t *user = usersLookupByIdentifier(ts->users, 42);
+    userActivityAttach(ts->activity, user);
+    ts->live_interval_ms = 0;
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ts->live.timer == NULL,
+               "explicitly disabled measurements armed a timer");
+    ts->live_interval_ms = 300;
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ts->live.timer == NULL,
+               "unusable grid prevented billing or sent incompatible windows");
+    ts->live_interval_ms = UINT32_MAX;
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000), "server measurement grid refused");
+    discard userAccountTrafficScaled(user, 0, 999, 2000, 0, NULL);
+    pump(330);
+    twfRequire(sends == 0, "offline traffic or partial startup window emitted as live");
+    discard userAccountTrafficScaled(user, 7, 11, 2000, 0, NULL);
+    ts->push_in_flight = true;
+    pump(499);
+    twfRequire(sends == 0, "measurement ended before grid boundary");
+    pump(1);
+    twfRequire(sends == 1 && last_type == kAuthenticationRequestTypeLive && ts->push_in_flight,
+               "billing acknowledgement gated live measurement");
+    cJSON *rows = cJSON_GetObjectItemCaseSensitive(last_live, "rows");
+    cJSON *row  = cJSON_GetArrayItem(rows, 0);
+    twfRequire(cJSON_GetArraySize(rows) == 1 && cJSON_GetArraySize(row) == 7 &&
+                   strcmp(cJSON_GetArrayItem(row, 2)->valuestring, "7") == 0 &&
+                   strcmp(cJSON_GetArrayItem(row, 3)->valuestring, "11") == 0 &&
+                   strcmp(cJSON_GetObjectItemCaseSensitive(last_live, "end")->valuestring, "6000") == 0 &&
+                   cJSON_GetObjectItemCaseSensitive(last_live, "elapsed")->valueint == 500,
+               "measurement included pre-session bytes, reversed directions, or used charged totals");
+    reply_type = kAuthenticationClientResponseTypeOk;
+    reply(25, last_id, true);
+    twfRequire(ts->pending_count == 0 && ts->push_in_flight, "sample reply settled billing or leaked pending work");
+    ts->push_in_flight = false;
+    tunnelDownStreamPause(client, ts->control_line);
+    discard userAccountTrafficScaled(user, 5, 6, 2000, 0, NULL);
+    pump(500);
+    twfRequire(sends == 1 && ts->live.pending && ts->live.count == 1, "paused sample escaped");
+    pump(500);
+    twfRequire(sends == 1 && ts->live.pending && ts->live.count == 0, "stale sample not replaced");
+    tunnelDownStreamResume(client, ts->control_line);
+    pump(0);
+    twfRequire(sends == 2 && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 0 &&
+                   strcmp(cJSON_GetObjectItemCaseSensitive(last_live, "seq")->valuestring, "3") == 0,
+               "resume emitted a stale spike or failed to signal an empty window");
+    ts->max_pending_requests = 1;
+    const uint32_t stale     = last_id;
+    discard        userAccountTrafficScaled(user, 40, 50, 2000, 0, NULL);
+    pump(1000);
+    twfRequire(sends == 2 && ts->pending_count == 0 && authenticationclientSendPing(client),
+               "missed boundary replayed traffic or retained a stale sample in the last pending slot");
+    reply(25, stale, true);
+    twfRequire(ts->pending_count == 1, "late measurement reply retired a reliable request");
+    reply_type = kAuthenticationClientResponseTypePong;
+    reply(25, last_id, true);
+    finish_payload = true;
+    pump(500);
+    twfRequire(sends == 4 && ts->control_line == NULL && ts->live.timer == NULL &&
+                   ! wloopDeferPending(&ts->live.continuation) && ts->live.rows == NULL,
+               "synchronous Finish left a measurement job attached");
+    teardown();
+}
+
+static void queueLargeWindow(authenticationclient_live_t *live)
+{
+    /* A synthetic cut keeps the boundary check independent of credential cost. */
+    live->count = kAuthenticationMaxBatchEntries + 1U;
+    live->rows  = memoryCalloc(live->count, sizeof(*live->rows));
+    for (size_t i = 0; i < live->count; ++i)
+        live->rows[i] = (user_live_sample_t) {.id          = UINT64_MAX - i,
+                                              .membership  = UINT64_MAX,
+                                              .raw         = {UINT64_MAX, UINT64_MAX},
+                                              .ips         = UINT32_MAX,
+                                              .connections = UINT32_MAX};
+    ++live->sequence;
+    live->elapsed_ms = 250;
+    live->pending    = true;
+    authenticationclientResumeSync(client);
+    discard wloopProcessEvents(env.loop, 0);
+}
+
+static void testMultipartLiveWindow(void)
+{
+    authenticationclient_tstate_t *ts = setup();
+    openAuthenticated(ts);
+    ts->pull_requested = ts->pull_required = false;
+    ts->max_pending_requests               = 2;
+    ts->live_interval_ms                   = 250;
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ts->live.interval_ms == 250,
+               "compatible faster grid refused");
+    authenticationclient_live_t *live = &ts->live;
+    queueLargeWindow(live);
+    twfRequire(sends == 1 && live->position == kAuthenticationMaxBatchEntries &&
+                   cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) ==
+                       kAuthenticationMaxBatchEntries &&
+                   cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(last_live, "last")),
+               "first sample part did not yield at the row limit");
+    tunnelDownStreamPause(client, ts->control_line);
+    reply_type = kAuthenticationClientResponseTypeOk;
+    reply(25, last_id, true);
+    pump(1);
+    twfRequire(sends == 1 && live->pending && ! wloopDeferPending(&live->continuation),
+               "paused continuation wrote or kept polling");
+    tunnelDownStreamResume(client, ts->control_line);
+    pump(0);
+    twfRequire(sends == 2 && ! live->pending && live->rows == NULL &&
+                   cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 1 &&
+                   cJSON_GetObjectItemCaseSensitive(last_live, "part")->valueint == 1 &&
+                   cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(last_live, "last")),
+               "resume lost or repeated the final sample part");
+    reply(25, last_id, true);
+    static const char *const errors[] = {"live-resource-limit", "invalid-live-window", "invalid-live-part"};
+    for (size_t i = 0; i < ARRAY_SIZE(errors); ++i)
+    {
+        queueLargeWindow(live);
+        twfRequire(live->pending && wloopDeferPending(&live->continuation), "refusal fixture missing second part");
+        errorReply((const uint8_t *) errors[i], (uint32_t) strlen(errors[i]));
+        twfRequire(ts->authenticated && ts->pending_count == 0 && live->timer != NULL && ! live->pending &&
+                       live->rows == NULL && ! wloopDeferPending(&live->continuation),
+                   "rejected measurement retained a partial sample or interrupted reliable traffic");
+    }
+    live->pending = true;
+    authenticationclientResumeSync(client);
+    twfRequire(wloopDeferPending(&live->continuation), "shutdown fixture did not queue a sample");
+    teardown();
+}
+
 static void testAdmissionClosesBeforeNodeQuiesce(void)
 {
     for (unsigned mode = 0; mode < 5; ++mode)
@@ -811,6 +962,8 @@ int main(void)
     testRepeatedSyncBackoff();
     testCredentialRejectionBackoff();
     testFirstUseWaitsForPendingCapacity();
+    testLiveWindows();
+    testMultipartLiveWindow();
     testAdmissionClosesBeforeNodeQuiesce();
     testForeignReconnectRefusal();
     testRetryProgress();

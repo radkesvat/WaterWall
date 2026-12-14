@@ -1,18 +1,21 @@
 /* CTest: waterwall.authentication_ingress_unit
  * Real paired authentication handlers: maximum frames, fragmentation, coalescing,
  * callback reentry and terminal cleanup, with both supported medium pool tiers. */
+#include "../../../../tunnels/Internals/AuthenticationCommon/codec.h"
 #include "AuthenticationClient/structure.h"
 #include "authentication_sync_peer.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
 #include "test_assert.h"
+#include "wendian.h"
 #include "wevent.h"
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
 
+static uint64_t    now_us;
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
 {
-    return 100000000;
+    return now_us;
 }
 
 uint32_t __wrap_fastRand32(void);
@@ -33,6 +36,8 @@ static bool                       capture, fragment, raw, inject, finish_output,
 static bool                       client_nested, client_flood;
 static bool                       suppress_est, pause_on_init, dispatching_init;
 static unsigned                   authenticate_requests;
+static bool                       compressed_image, compressed_usage;
+static sbuf_t                    *raw_retry;
 static bool                       pad_next_users_response;
 static uint8_t                   *captured;
 static size_t                     captured_length;
@@ -123,6 +128,9 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         require(sbufGetLength(b) >= 4, "short response prefix");
         memoryCopy(&size, sbufGetRawPtr(b), 4);
         response_remaining = ntohl(size) + 4;
+        if (sbufGetLength(b) >= 29 &&
+            sbufGetRawPtr(b)[20] == (kAuthenticationResponseTypeUsers | kAuthenticationBrotliFlag))
+            compressed_image = true;
         if (pad_next_users_response)
         {
             const uint32_t maximum =
@@ -251,17 +259,26 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     const uint32_t length = sbufGetLength(b);
     while (offset < length && lineIsAlive(l))
     {
-        const uint32_t n    = min(length - offset, offset < 5 ? 1U : 8191U);
+        const uint32_t n    = min(length - offset, offset < (state()->distributed ? 96U : 5U) ? 1U : 8191U);
         sbuf_t        *part = bytesBuffer((const uint8_t *) sbufGetRawPtr(b) + offset, n);
         offset += n;
         tunnelDownStreamPayload(client, l, part);
     }
-    lineReuseBuffer(l, b);
+    bufferpoolReuseBuffer(pools[0], b);
 }
 
 static void input(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     require(! dispatching_init, "control request escaped before the next Init returned");
+    if (! raw && sbufGetLength(b) >= 77 &&
+        sbufGetRawPtr(b)[68] == (kAuthenticationRequestTypePushUserStats | kAuthenticationBrotliFlag))
+    {
+        compressed_usage = true;
+        require(raw_retry == NULL && state()->pending_batch != NULL, "missing immutable retry");
+        raw_retry                        = request(99, 9 + state()->pending_batch_length);
+        sbufGetMutablePtr(raw_retry)[68] = kAuthenticationRequestTypePushUserStats;
+        memoryCopy(sbufGetMutablePtr(raw_retry) + 77, state()->pending_batch, state()->pending_batch_length);
+    }
     if (sbufGetLength(b) >= 77 &&
         ((const uint8_t *) sbufGetRawPtr(b))[68] == kAuthenticationClientRequestTypeAuthenticate)
         ++authenticate_requests;
@@ -282,16 +299,18 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
     uint32_t       offset = 0;
     while (offset < length && lineIsAlive(l))
     {
-        const uint32_t n    = min(length - offset, offset < 5 ? 1U : 8191U);
+        const uint32_t n    = min(length - offset, offset < (state()->distributed ? 96U : 5U) ? 1U : 8191U);
         sbuf_t        *part = bytesBuffer((const uint8_t *) sbufGetRawPtr(b) + offset, n);
         offset += n;
         tunnelNextUpStreamPayload(t, l, part);
     }
-    lineReuseBuffer(l, b);
+    bufferpoolReuseBuffer(pools[0], b);
 }
 
 static void setup(uint32_t medium)
 {
+    now_us           = 100000000;
+    compressed_image = compressed_usage = false;
     capture = fragment = raw = inject = finish_output = finish_input = flood = false;
     client_nested = client_flood = false;
     suppress_est = pause_on_init = dispatching_init = false;
@@ -420,6 +439,167 @@ static void teardown(void)
     GSTATE.flag_initialized    = false;
     GSTATE.workers             = NULL;
     GSTATE.masterpool_messages = NULL;
+}
+
+/* Single frames carry a big-endian encoded size, then the original size
+ * inside the body. Validate the byte order without using the encoder to
+ * produce the expected uncompressed bytes. */
+static void testCodecLimits(void)
+{
+    setup(64 * 1024);
+    start();
+    const uint32_t envelope = kAuthenticationRequestEnvelopeHeaderSize;
+    const uint32_t body     = kAuthenticationBrotliMaxBytes;
+    sbuf_t        *message  = request(0x01020304, 9 + body);
+    uint8_t       *frame    = sbufGetMutablePtr(message) + envelope;
+    frame[0]                = kAuthenticationRequestTypePushUserStats;
+    memset(frame + 9, 'a', body);
+    authenticationCodecEncode(message, envelope, body);
+    const uint32_t encoded = sbufGetLength(message) - envelope;
+    require(encoded < body + 9 && frame[0] == (kAuthenticationRequestTypePushUserStats | kAuthenticationBrotliFlag) &&
+                GET_BE32(sbufGetRawPtr(message)) == envelope + encoded - 4 && GET_BE32(frame + 1) == 0x01020304 &&
+                GET_BE32(frame + 5) == encoded - 9 && GET_BE32(frame + 9) == body,
+            "compressed frame geometry or correlation changed");
+
+    for (unsigned fault = 0; fault < 8; ++fault)
+    {
+        sbuf_t  *bad = bytesBuffer(NULL, encoded + 1);
+        uint8_t *p   = sbufGetMutablePtr(bad);
+        memoryCopy(p, frame, encoded);
+        sbufSetLength(bad, encoded);
+        switch (fault)
+        {
+        case 0:
+            put32(p + 9, body + 1);
+            break;
+        case 1:
+            put32(p + 9, body - 1);
+            break;
+        case 2:
+            put32(p + 5, encoded - 10);
+            sbufSetLength(bad, encoded - 1);
+            break;
+        case 3:
+            put32(p + 5, encoded - 8);
+            sbufSetLength(bad, encoded + 1);
+            break;
+        case 4:
+            p[13] = 0x05; /* WBITS 19 */
+            break;
+        case 5:
+            p[13] = 0x11; /* Large-window extension */
+            break;
+        case 6:
+            p[0] = kAuthenticationRequestTypeAuthenticate | kAuthenticationBrotliFlag;
+            break;
+        case 7:
+            put32(p + 5, UINT32_MAX);
+            break;
+        }
+        require(! authenticationCodecDecode(pools[0], &bad, true), "malformed compressed frame was accepted");
+        bufferpoolReuseBuffer(pools[0], bad);
+    }
+    sbufShiftRight(message, envelope);
+    require(authenticationCodecDecode(pools[0], &message, true), "exact maximum body did not decode");
+    const uint8_t *expanded = sbufGetRawPtr(message);
+    require(sbufGetLength(message) == body + 9 && expanded[0] == kAuthenticationRequestTypePushUserStats &&
+                GET_BE32(expanded + 1) == 0x01020304 && GET_BE32(expanded + 5) == body && expanded[9] == 'a' &&
+                expanded[body + 8] == 'a',
+            "lost decoded body or correlation");
+    bufferpoolReuseBuffer(pools[0], message);
+
+    message  = request(4, 9 + 4096);
+    frame    = sbufGetMutablePtr(message) + envelope;
+    frame[0] = kAuthenticationRequestTypeAuthenticate;
+    authenticationCodecEncode(message, envelope, 0);
+    require(frame[0] == kAuthenticationRequestTypeAuthenticate, "handshake bytes were compressed");
+    frame[0] = kAuthenticationRequestTypeLive;
+    authenticationCodecEncode(message, envelope, 4097);
+    require(frame[0] == kAuthenticationRequestTypeLive, "minimum threshold ignored");
+    uint32_t seed = 0x1af69;
+    for (size_t i = 9; i < 9 + 4096; ++i)
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        frame[i] = (uint8_t) seed;
+    }
+    authenticationCodecEncode(message, envelope, 0);
+    require(frame[0] == kAuthenticationRequestTypeLive && sbufGetLength(message) == envelope + 9 + 4096,
+            "incompressible data expanded");
+    bufferpoolReuseBuffer(pools[0], message);
+    teardown();
+}
+
+static void codecPump(void)
+{
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        now_us += 1000;
+        discard wloopProcessEvents(loops[0], 0);
+    }
+}
+
+static void testCodecNegotiation(bool client_enabled, bool server_enabled)
+{
+    setup(64 * 1024);
+    fragment = true;
+    authTestPeerEnableSync(server);
+    if (server_enabled)
+        authTestPeerEnableCompression(server);
+    state()->distributed        = true;
+    state()->brotli_enabled     = client_enabled;
+    state()->traffic_multiplier = kUserTrafficMultiplierScale;
+    start();
+    codecPump();
+    const bool negotiated = client_enabled && server_enabled;
+    require(authenticate_requests == 1 && state()->brotli_negotiated == negotiated && compressed_image == negotiated &&
+                authenticationclientIsReady(client),
+            "fragmented image did not follow codec negotiation");
+    line_t *other_line = lineCreateForTunnel(client, 0);
+    sbuf_t *bulk       = request(42, 16385);
+    require(authTestPeerBulkAllowed(server, observed_line, bulk) && ! authTestPeerBulkAllowed(server, other_line, bulk),
+            "bulk allowance escaped its negotiated line");
+    lineDestroy(other_line);
+    bufferpoolReuseBuffer(pools[0], bulk);
+    user_handle_t handle;
+    require(authenticationclientGetUserByPassword(client, "account-0", &handle) &&
+                authenticationclientUserAddTraffic(client, &handle, 137, 229),
+            "could not use installed compressed account");
+    authenticationclientRequestPush(client);
+    codecPump();
+    const user_stat_t stats = authTestPeerStats(server, 42);
+    require(stats.traffic.u == 137 && stats.traffic.d == 229 && authTestPeerSequence(server, 0) == 1 &&
+                state()->last_ack_sequence == 1 && state()->pending_batch == NULL && compressed_usage == negotiated,
+            "codec changed accounting identity or ACK delivery");
+    if (negotiated)
+    {
+        /* Re-submit the sender's original body with a different wire encoding. */
+        capture = true;
+        input(transport, observed_line, raw_retry);
+        raw_retry               = NULL;
+        capture                 = false;
+        const user_stat_t after = authTestPeerStats(server, 42);
+        require(captured_length >= 29 && (captured[20] & ~kAuthenticationBrotliFlag) == kAuthenticationResponseTypeOk &&
+                    GET_BE32(captured + 21) == 99 && authTestPeerSequence(server, 0) == 1 && after.traffic.u == 137 &&
+                    after.traffic.d == 229,
+                "re-encoding a committed usage attempt changed its digest or billed it twice");
+    }
+
+    /* An otherwise valid compressed frame on an unnegotiated connection and
+     * malformed metadata on a negotiated connection must close before dispatch. */
+    sbuf_t *bad                = request(100, 9 + 2048);
+    sbufGetMutablePtr(bad)[68] = kAuthenticationRequestTypePushUserStats;
+    authenticationCodecEncode(bad, kAuthenticationRequestEnvelopeHeaderSize, 0);
+    require(authenticationCodecFlagged(sbufGetRawPtr(bad)[68]), "negative fixture remained raw");
+    if (negotiated)
+        put32(sbufGetMutablePtr(bad) + 77, UINT32_MAX);
+    raw = true;
+    input(transport, observed_line, bad);
+    require(! lineIsAlive(observed_line) && response_count == 0 && ! state()->brotli_negotiated &&
+                authTestPeerSequence(server, 0) == 1,
+            "bad codec input reached request dispatch");
+    teardown();
 }
 
 static void testEarlyAuthentication(bool paused)
@@ -598,6 +778,15 @@ static void testEmptyDeliveries(void)
 
 static void testTerminalPaths(void)
 {
+    /* Reject the whole response before dispatching any sibling. */
+    setup(64 * 1024);
+    start();
+    sbuf_t *many = bytesBuffer(NULL, 20 + 65 * 9);
+    put32(sbufGetMutablePtr(many), 16 + 65 * 9);
+    tunnelDownStreamPayload(client, observed_line, many);
+    require(! lineIsAlive(observed_line), "client accepted more than 64 response frames");
+    teardown();
+
     /* Finish while the client is parsing Session and sending its initial pull. */
     setup(64 * 1024);
     finish_input = true;
@@ -716,6 +905,10 @@ int main(void)
     testCaseSet("authentication ingress framing and retention");
     require(createNetworkLogger(NULL, false) != NULL, "logger initialization failed");
     require(userTestRuntimeInitialize(), "random/crypto initialization failed");
+    testCodecLimits();
+    testCodecNegotiation(true, true);
+    testCodecNegotiation(true, false);
+    testCodecNegotiation(false, true);
     testEarlyAuthentication(false);
     testEarlyAuthentication(true);
     testMaximumResponse(32 * 1024, false);

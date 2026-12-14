@@ -1,3 +1,4 @@
+#include "AuthenticationServer/store.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -18,10 +19,14 @@ void authenticationserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
     {
         LOGW("AuthenticationServer: final users database save failed during destroy");
     }
+    authenticationserverStoreClose(ts);
     usersDestroy(&ts->store.users);
     ts->database_loaded = false;
 
     authenticationserverSessionsDestroy(ts);
+    authenticationserverPolicyDestroy(ts);
+    assert(atomicLoadU64Relaxed(&ts->response_charge) == 0);
+    authenticationserverFeedDestroy(ts);
     authenticationserverAuthClientsDestroy(ts);
 
     memoryFree(ts->db_path);

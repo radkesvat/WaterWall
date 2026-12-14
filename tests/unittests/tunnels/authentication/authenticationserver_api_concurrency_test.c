@@ -44,10 +44,12 @@ bool __wrap_nodeApiRegister(tunnel_t *t, const node_api_operation_t *operations,
     } expected[]                                    = {{"status", true},
                                                        {"get-user", true},
                                                        {"list-users", true},
+                                                       {"get-user-changes", true},
                                                        {"get-user-with-password", true},
                                                        {"update-user", false},
                                                        {"create-user", false},
                                                        {"change-user-password", false},
+                                                       {"delete-user", false},
                                                        {"reset-user-traffic", false}};
     bool seen[sizeof(expected) / sizeof(*expected)] = {false};
     twfRequire(count == sizeof(expected) / sizeof(*expected), "AuthenticationServer operation count mismatch");
@@ -157,6 +159,7 @@ static void testBusy(tunnel_t *t)
         requireQuery(t, "status", i < 2 ? "busy" : NULL);
         requireQuery(t, "get-user", "busy");
         requireQuery(t, "list-users", "busy");
+        requireQuery(t, "get-user-changes", "busy");
         twfRequire(atomic_load(&holder.held), "query waited for lock holder release");
         semaphorePost(&holder.release);
         twfRequire(threadJoin(thread) == 0, "lock holder join failed");
@@ -165,6 +168,7 @@ static void testBusy(tunnel_t *t)
         requireQuery(t, "status", NULL);
         requireQuery(t, "get-user", NULL);
         requireQuery(t, "list-users", NULL);
+        requireQuery(t, "get-user-changes", NULL);
     }
 }
 
@@ -257,6 +261,7 @@ static void testConcurrentTransactions(tunnel_t *server)
         authenticationserverSessionCreate(server, "edge", "producer-secret", NULL, &error);
     rwlockWriteUnlock(&ts->state_lock);
     twfRequire(session != NULL, "real authentication session setup failed");
+    session->distributed = true;
     char epoch[65] = {0};
     memoryCopy(epoch, session->accounting_epoch, 64);
     reader_t reader = {.server = server};
@@ -284,12 +289,13 @@ static void testConcurrentTransactions(tunnel_t *server)
             correlation, server, line, session, (const uint8_t *) patch, (uint32_t) patch_length);
         rwlockWriteUnlock(&ts->state_lock);
         requireProtocolOk(line, response);
-        int batch_length = snprintf(batch,
-                                    sizeof(batch),
-                                    "{\"epoch\":\"%s\",\"sequence\":\"%u\",\"users\":[{\"id\":\"42\",\"up\":\"1\","
-                                    "\"down\":\"2\",\"first-usage-at-ms\":\"1\"}]}",
-                                    epoch,
-                                    i);
+        int batch_length = snprintf(
+            batch,
+            sizeof(batch),
+            "{\"epoch\":\"%s\",\"sequence\":\"%u\",\"users\":[{\"id\":\"42\",\"membership\":\"1\",\"up\":\"1\","
+            "\"down\":\"2\",\"first-usage-at-ms\":\"1\"}]}",
+            epoch,
+            i);
         rwlockWriteLock(&ts->state_lock);
         response = authenticationserverPushUserStatsHandle(
             correlation, server, line, session, (const uint8_t *) batch, (uint32_t) batch_length);
@@ -658,7 +664,7 @@ int main(void)
                "closed admission accepted a provider job");
     nodeApiDomainDestroy(domain);
     authenticationserver_tstate_t *final_state = tunnelGetState(server);
-    cJSON                         *final_user  = cJSON_Parse("{\"id\":999,\"password\":\"normal-shutdown-persisted\"}");
+    cJSON *final_user = cJSON_Parse("{\"id\":999,\"membership\":1,\"password\":\"normal-shutdown-persisted\"}");
     twfRequire(final_user != NULL &&
                    usersAddUserFromJsonChecked(&final_state->store.users, final_user) == kUsersAddResultOk,
                "normal shutdown mutation setup failed");
@@ -679,6 +685,11 @@ int main(void)
     cJSON_Delete(settings);
     twfWorkerEnvTeardown(&env);
     userTestRuntimeCleanup();
+    char wal[1024];
+    snprintf(wal, sizeof(wal), "%s.wal", primary);
+    twfRequire(remove(wal) == 0, "journal cleanup failed");
+    snprintf(wal, sizeof(wal), "%s.wal.lock", primary);
+    twfRequire(remove(wal) == 0, "journal lock cleanup failed");
     twfRequire(remove(primary) == 0 && remove(backup) == 0 && rmdir(directory) == 0,
                "temporary database cleanup failed");
     puts("authenticationserver_api_concurrency_test: all checks passed");

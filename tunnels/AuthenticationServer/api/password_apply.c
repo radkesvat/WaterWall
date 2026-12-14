@@ -1,5 +1,6 @@
 #include "AuthenticationServer/audit.h"
 #include "AuthenticationServer/password_change.h"
+#include "common/store_internal.h"
 #include "loggers/network_logger.h"
 
 const char *authenticationserverPasswordChangeError(users_password_result_t result)
@@ -57,14 +58,17 @@ const char *authenticationserverApplyConditionalPasswordChange(tunnel_t         
                                                                sbuf_t *ack_buffer, size_t working_allowance)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
-    if (! rwlockTryWriteLock(&ts->state_lock))
+    if (! authenticationserverStoreTryWriteLock(ts))
         return "busy";
+    authenticationserver_edit_t edit  = {0};
     const char *error = NULL;
     if (memcmp(ts->api_instance_id, request->instance_id, sizeof(request->instance_id)) != 0 ||
         ts->store.config_revision != request->revision)
         error = "conflict";
     else if (ts->store.config_revision == UINT64_MAX)
         error = "revision_exhausted";
+    else if (! authenticationserverStoreBeginEdit(ts, request->id, &edit))
+        error = "storage_unavailable";
     else
     {
         password_change_acknowledgement_t ack = {.request = request, .call = context, .buffer = ack_buffer};
@@ -77,11 +81,14 @@ const char *authenticationserverApplyConditionalPasswordChange(tunnel_t         
                                                                       context->deadline_ms,
                                                                       preparePasswordChangeAcknowledgement,
                                                                       &ack);
-        if (result == kUsersPasswordOk)
+        if (result == kUsersPasswordOk && ! authenticationserverStoreCommitEdit(ts, request->id, &edit, false))
+            error = "storage_unavailable";
+        else if (result == kUsersPasswordOk)
         {
             /* This exact transaction already owns its complete ACK. Delivery
              * loss never rolls back the committed credentials or revision. */
             authenticationserverBumpConfigRevision(t);
+            authenticationserverPolicyChangedLocked(ts, request->id, true);
             authenticationserverAuditRecordApi(ts->audit,
                                                context,
                                                "change-user-password",
@@ -93,6 +100,7 @@ const char *authenticationserverApplyConditionalPasswordChange(tunnel_t         
         else
             error = ack.error != NULL ? ack.error : authenticationserverPasswordChangeError(result);
     }
-    rwlockWriteUnlock(&ts->state_lock);
+    authenticationserverStoreEndEdit(&edit);
+    authenticationserverStoreWriteUnlock(ts);
     return error;
 }

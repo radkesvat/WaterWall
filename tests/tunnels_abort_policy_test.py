@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 197
+EXPECTED_TOTAL_ABORTS = 206
 
 
 # ---------------------------------------------------------------------------
@@ -70,8 +70,28 @@ MANIFEST = [
      "non-reusable authorization epoch invariant"),
     ("tunnels/WireGuardServer/downstream/fin.c", "wireguardserverTunnelDownStreamFinish", 1, "LOGF",
      "persistent packet line invariant"),
-    ("tunnels/AuthenticationClient/common/table.c", "installStaging", 2, "LOGF",
-     "installed authorization generation and runtime migration invariants"),
+    ("tunnels/AuthenticationClient/common/table.c", "nextUsersGeneration", 1, "LOGF",
+     "installed authorization generation exhaustion"),
+    ("tunnels/AuthenticationClient/common/table.c", "installStaging", 1, "LOGF",
+     "installed authorization runtime migration invariant"),
+    ("ww/objects/users_index.c", "usersPrepareSyncChange", 1, "LOGF",
+     "a predecessor must have a valid active position"),
+    ("ww/objects/users_index.c", "usersCommitSyncChange", 1, "LOGF",
+     "a prepared replacement must still own its predecessor"),
+    ("tunnels/AuthenticationClient/common/ledger.c", "authenticationclientLedgerSlot", 1, "LOGF",
+     "reserved accounting slot insertion"),
+    ("tunnels/AuthenticationClient/common/ledger.c", "ledgerReady", 1, "LOGF",
+     "accounting queue ordinal exhaustion"),
+    ("tunnels/AuthenticationClient/common/ledger.c", "authenticationclientLedgerRebaseLocked", 1, "LOGF",
+     "published membership must have a reserved ledger slot"),
+    ("tunnels/AuthenticationServer/common/policy.c", "appendRecord", 1, "LOGF",
+     "policy revision exhaustion"),
+    ("tunnels/AuthenticationServer/common/store.c", "storeAppend", 1, "LOGF",
+     "uncertain authoritative journal commit precludes a shutdown save"),
+    ("tunnels/AuthenticationServer/common/store.c", "authenticationserverStoreCommitEdit", 1, "LOGF",
+     "failed restoration of a provisional account edit"),
+    ("tunnels/AuthenticationServer/common/store.c", "authenticationserverStoreRetire", 1, "LOGF",
+     "committed retirement lost its indexed membership"),
     ("ww/net/adapter.c", "disabledPayloadRoutine", 1, "LOGF",
      "shared adapter edge guard: impossible payload callback"),
     ("ww/net/adapter.c", "disabledRoutine", 1, "LOGF",

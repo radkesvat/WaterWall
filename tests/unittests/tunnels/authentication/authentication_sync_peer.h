@@ -2,10 +2,16 @@
 #include "wwapi.h"
 
 tunnel_t   *authTestPeerCreate(uint32_t offset);
+void        authTestPeerEnableSync(tunnel_t *t);
+void        authTestPeerLimitPolicy(tunnel_t *t, size_t records);
+void        authTestPeerExpectPolicy(tunnel_t *t, uint64_t gaps, uint64_t resumes, bool staging);
+void        authTestPeerEnableCompression(tunnel_t *server);
+bool        authTestPeerBulkAllowed(tunnel_t *server, line_t *line, const sbuf_t *message);
 void        authTestPeerDestroy(tunnel_t *server);
 uint32_t    authTestPeerLineSize(void);
 user_stat_t authTestPeerStats(tunnel_t *server, uint64_t id);
 uint64_t    authTestPeerFirstUse(tunnel_t *server);
+void        authTestPeerTickPolicy(tunnel_t *server);
 void        authTestPeerExpireSessions(tunnel_t *server);
 void        authTestPeerInputRetention(tunnel_t *server, line_t *line, size_t *bytes, size_t *charge, size_t *entries);
 void        authTestPeerLoseEpoch(tunnel_t *server, unsigned client);
@@ -26,6 +32,7 @@ tunnel_t   *authTestControllerCreate(tunnel_t *auth);
 line_t     *authTestControllerOpen(tunnel_t *controller, tunnel_chain_t *chain);
 void        authTestControllerPayload(tunnel_t *controller, line_t *line);
 void        authTestControllerSweep(tunnel_t *controller);
+void        authTestControllerWatchPolicy(tunnel_t *controller);
 void        authTestControllerDestroy(tunnel_t *controller);
 
 void authTestControllerBandwidthCases(tunnel_t *auth, tunnel_chain_t *chain, void (*advance)(unsigned));

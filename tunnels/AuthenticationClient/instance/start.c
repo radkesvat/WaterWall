@@ -63,7 +63,7 @@ static void authenticationclientStartOnWorker0(void *worker_ptr, void *arg1, voi
         return;
     }
 
-    if (! authenticationclientStartSyncTimer(t))
+    if (! authenticationclientStartSyncTimer(t) || ! authenticationclientLedgerStart(t))
     {
         return;
     }

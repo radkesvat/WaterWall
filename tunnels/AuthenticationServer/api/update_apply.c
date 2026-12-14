@@ -1,5 +1,6 @@
 #include "AuthenticationServer/audit.h"
 #include "AuthenticationServer/config_update.h"
+#include "common/store_internal.h"
 #include "loggers/network_logger.h"
 
 const char *authenticationserverConfigUpdateError(users_update_result_t result)
@@ -66,14 +67,17 @@ const char *authenticationserverApplyConditionalUpdate(tunnel_t *t, authenticati
                                                        size_t growth_allowance)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
-    if (! rwlockTryWriteLock(&ts->state_lock))
+    if (! authenticationserverStoreTryWriteLock(ts))
         return "busy";
+    authenticationserver_edit_t edit  = {0};
     const char *error = NULL;
     if (memcmp(ts->api_instance_id, request->instance_id, sizeof(request->instance_id)) != 0 ||
         ts->store.config_revision != request->revision)
         error = "conflict";
     else if (ts->store.config_revision == UINT64_MAX)
         error = "revision_exhausted";
+    else if (! authenticationserverStoreBeginEdit(ts, request->id, &edit))
+        error = "storage_unavailable";
     else
     {
         acknowledgement_t     ack    = {.request = request, .call = context, .buffer = ack_buffer};
@@ -86,17 +90,21 @@ const char *authenticationserverApplyConditionalUpdate(tunnel_t *t, authenticati
             context->deadline_ms,
             prepareUpdateAcknowledgement,
             &ack);
-        if (result == kUsersUpdateResultOk)
+        if (result == kUsersUpdateResultOk && ! authenticationserverStoreCommitEdit(ts, request->id, &edit, false))
+            error = "storage_unavailable";
+        else if (result == kUsersUpdateResultOk)
         {
             /* No fallible work, snapshots or deadline checks beyond commitment.
              * The prebuilt ACK names this transaction even if delivery is late. */
             authenticationserverBumpConfigRevision(t);
+            authenticationserverPolicyChangedLocked(ts, request->id, true);
             authenticationserverAuditRecordApi(
                 ts->audit, context, "update-user", request->id, ts->store.config_revision, request->audit_fields, NULL);
         }
         else
             error = ack.error != NULL ? ack.error : authenticationserverConfigUpdateError(result);
     }
-    rwlockWriteUnlock(&ts->state_lock);
+    authenticationserverStoreEndEdit(&edit);
+    authenticationserverStoreWriteUnlock(ts);
     return error;
 }

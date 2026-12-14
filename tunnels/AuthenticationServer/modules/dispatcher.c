@@ -1,4 +1,6 @@
 #include "AuthenticationServer/audit.h"
+#include "AuthenticationServer/live.h"
+#include "common/policy.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -102,6 +104,20 @@ static const authenticationserver_module_t kAuthenticationServerModules[] = {
         .name               = "PushUserStats",
         .handler            = authenticationserverPushUserStatsHandle,
         .mutates_store      = true,
+        .write_lock         = true,
+        .require_stats_push = true,
+    },
+    {
+        .request_type      = kAuthenticationRequestTypeInstalled,
+        .name              = "Installed",
+        .handler           = authenticationserverInstalledHandle,
+        .write_lock        = true,
+        .require_user_pull = true,
+    },
+    {
+        .request_type       = kAuthenticationRequestTypeLive,
+        .name               = "Live",
+        .handler            = authenticationserverLiveHandle,
         .write_lock         = true,
         .require_stats_push = true,
     },

@@ -19,8 +19,11 @@ typedef struct authenticationserver_auth_client_s
     bool     allow_stats_push;
     bool     allow_user_pull;
     bool     allow_user_write;
+    bool     live_disabled;
     uint32_t session_idle_timeout_ms;
     uint8_t  accounting_epoch[64];
+    uint64_t installed_revision;
+    bool     subscribed;
     uint64_t last_sequence;
     uint8_t  last_digest[SHA256_DIGEST_SIZE];
 } authenticationserver_auth_client_t;
@@ -37,6 +40,14 @@ typedef struct authenticationserver_snapshot_s authenticationserver_snapshot_t;
 
 typedef struct authenticationserver_session_s
 {
+    /* Protected by state_lock. A subscriber detaches before its owner can destroy the line. */
+    bool     distributed, subscribed, pump_pending, streaming, validate_next, sent_policy;
+    line_t  *subscriber;
+    uint64_t sent_revision, installed_revision, image_revision, image_commit, image_started_ms, stall_deadline;
+    size_t   image_position;
+    uint8_t  image_correlation[4];
+    bool     brotli_negotiated;
+    struct authenticationserver_live_session_s *live;
     authenticationserver_snapshot_t    *snapshot;
     uint64_t                            snapshot_last_page_ms;
     uint64_t                            snapshot_sequence;
@@ -55,21 +66,37 @@ typedef struct authenticationserver_session_s
 
 typedef struct authenticationserver_tstate_s
 {
+    size_t                                     policy_record_limit;
+    struct authenticationserver_policy_s      *policy;
+    uint64_t                                   policy_revision, images_cold, images_gap, images_explicit, resumes;
+    atomic_ullong                              response_charge;
+    bool                                       brotli_enabled;
+    uint32_t                                   compression_min_bytes;
     authenticationserver_audit_t              *audit;
     char                                      *db_path;
     char                                      *backup_path;
     char                                      *normal_backups_path;
     authenticationserver_users_store_t         store;
+    struct authenticationserver_feed_s        *feed;
+    struct authenticationserver_storage_s     *storage;
+    uint64_t                                   commit_revision;
+    char                                       lineage[33];
     authenticationserver_auth_client_t        *auth_clients;
     authenticationserver_session_t           **sessions;
     wtimer_t                                  *save_timer;
     wtimer_t                                  *session_expiry_timer;
+    wtimer_t                                  *live_timer;
     wrwlock_t                                  state_lock;
     uint8_t                                    api_instance_id[16];
     uint32_t                                   auth_clients_count;
     uint32_t                                   sessions_count;
     uint32_t                                   sessions_capacity;
     uint32_t                                   file_save_rate_ms;
+    uint32_t                                   live_interval_ms;
+    uint32_t                                   live_expected;
+    size_t                                     live_bytes;
+    uint64_t                                   live_end_ms;
+    bool                                       live_missing, live_stale;
     uint32_t                                   session_idle_timeout_ms;
     uint32_t                                   normal_backups_count_limit;
     uint64_t                                   normal_backups_last_slot;
@@ -98,6 +125,10 @@ typedef struct authenticationserver_tstate_s
 
 typedef struct authenticationserver_lstate_s
 {
+    tunnel_t                      *subscription;
+    uint8_t                        session_token[64];
+    size_t                         reserved_charge;
+    authenticationserver_tstate_t *response_owner;
     buffer_stream_t read_stream;
     buffer_queue_t  response_queue;
     buffer_budget_t             response_budget;
@@ -115,6 +146,7 @@ enum
     kTunnelStateSize = sizeof(authenticationserver_tstate_t),
     kLineStateSize   = sizeof(authenticationserver_lstate_t),
 
+    kAuthenticationServerMaxPolicyRecords           = 100000,
     kAuthenticationServerMessageHeaderSize          = kAuthenticationMessageHeaderSize,
     kAuthenticationServerSessionTokenSize           = kAuthenticationSessionTokenSize,
     kAuthenticationServerRevisionHeaderSize         = kAuthenticationRevisionHeaderSize,
@@ -128,10 +160,11 @@ enum
     kAuthenticationServerMaxResponsePayload         = kAuthenticationMaxResponsePayload,
     kAuthenticationServerMaxResponseQueue   = 16U * 1024U * 1024U + kAuthenticationServerResponseEnvelopeHeaderSize,
     kAuthenticationServerMaxResponseCharge  = 32U * 1024U * 1024U,
+    kAuthenticationServerMaxTotalResponseCharge     = 256U * 1024U * 1024U,
 
     kAuthenticationServerOutputChunkSize    = 16U * 1024U,
     kAuthenticationServerMaxBatchEntries            = kAuthenticationMaxBatchEntries,
-    kAuthenticationServerMaxFramesPerEnvelope = 64,
+    kAuthenticationServerMaxFramesPerEnvelope           = kAuthenticationMaxFramesPerEnvelope,
     kAuthenticationServerResponseQueueCap               = 4,
     kAuthenticationServerDefaultNormalBackupsCountLimit = 10U,
     kAuthenticationServerDefaultSessionIdleTimeoutMs    = 10U * 60U * 1000U,
@@ -204,10 +237,16 @@ bool     authenticationserverSaveDatabaseLockedForReason(authenticationserver_ts
                                                          authenticationserver_save_reason_t reason);
 void     authenticationserverSaveTimerCallback(wtimer_t *timer);
 void     authenticationserverSessionExpiryTimerCallback(wtimer_t *timer);
+/* state_lock is held exclusively. ID zero publishes target coverage alone. */
+void authenticationserverFeedChangedLocked(authenticationserver_tstate_t *ts, uint64_t id, uint64_t membership,
+                                           bool removed, bool profile);
+void authenticationserverFeedDestroy(authenticationserver_tstate_t *ts);
 /* state_lock is held exclusively, or all producers have quiesced. */
 void authenticationserverSnapshotRelease(authenticationserver_tstate_t *ts, authenticationserver_session_t *session);
 void authenticationserverSnapshotsExpire(authenticationserver_tstate_t *ts, uint64_t now_ms);
 void     authenticationserverGetRevisions(tunnel_t *t, uint64_t *config_revision, uint64_t *stats_revision);
+void     authenticationserverPolicyChangedLocked(authenticationserver_tstate_t *ts, uint64_t id, bool profile);
+void     authenticationserverPolicyDestroy(authenticationserver_tstate_t *ts);
 void     authenticationserverBumpConfigRevision(tunnel_t *t);
 void     authenticationserverBumpStatsRevision(tunnel_t *t);
 void     authenticationserverInitializeAccountingClock(authenticationserver_tstate_t *ts);
@@ -227,9 +266,8 @@ void authenticationserverSessionsDestroy(authenticationserver_tstate_t *ts);
 void authenticationserverAuthClientsDestroy(authenticationserver_tstate_t *ts);
 
 bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
-/* Validate the token in the unread prefix without retaining a session pointer. */
-bool authenticationserverInputTokenValid(tunnel_t *t, buffer_stream_t *stream, const sbuf_t *input);
-bool authenticationserverInputAllowance(tunnel_t *t, buffer_stream_t *stream, const sbuf_t *input, bool *ordinary_out);
+bool authenticationserverInputAllowance(tunnel_t *t, const line_t *l, buffer_stream_t *stream, const sbuf_t *input,
+                                        bool *ordinary_out);
 bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
 void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason);
 

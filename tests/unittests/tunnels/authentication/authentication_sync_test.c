@@ -41,12 +41,13 @@ int                      __wrap_gettimeofday(struct timeval *tv, void *tz)
     tv->tv_usec       = (suseconds_t) ((ms % 1000) * 1000);
     return 0;
 }
+static bool        stream_fixture;
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
 {
     const uint64_t now = atomicLoadU64(&now_us);
     /* Deliberately different origins AND rates: server runs at 2x client. */
-    return in_server ? 900000000ULL + (now >= 100000000ULL ? 2 * (now - 100000000ULL) : 0) : now;
+    return in_server && ! stream_fixture ? 900000000ULL + (now >= 100000000ULL ? 2 * (now - 100000000ULL) : 0) : now;
 }
 static worker_t                   workers[2];
 static buffer_pool_t             *pools[2];
@@ -110,6 +111,13 @@ static void disconnect(unsigned i)
     tunnelDownStreamFin(clients[i], l);
     require(! lineIsAlive(l), "disconnect left the client's owned line alive");
     lineUnref(l);
+}
+static void serverFinished(tunnel_t *t, line_t *l)
+{
+    discard t;
+    int     i = owner(l);
+    require(i >= 0, "server returned Finish to an unknown control line");
+    tunnelDownStreamFin(clients[i], l);
 }
 static void established(tunnel_t *t, line_t *l)
 {
@@ -489,6 +497,7 @@ static void setup(unsigned users)
     transport->fnPayloadU      = input;
     transport->fnPayloadD      = output;
     transport->fnEstD          = established;
+    transport->fnFinD          = serverFinished;
     const uint32_t client_size = tunnelGetCorrectAlignedLineStateSize(sizeof(authenticationclient_lstate_t));
     in_server                  = true;
     server                     = authTestPeerCreate(client_size);
@@ -516,6 +525,7 @@ static void startWithMultiplier(unsigned i, uint32_t multiplier)
     rwlockinit(&ts->users_lock);
     ts->users = memoryAllocateAligned(sizeof(users_t), 32);
     require(usersCreate(ts->users), "client users failed");
+    ts->distributed           = stream_fixture;
     ts->traffic_multiplier    = multiplier;
     ts->name                  = stringDuplicate(i == 0 ? "edge-a" : "edge-b");
     ts->secret                = stringDuplicate("secret");
@@ -3097,6 +3107,8 @@ static void testCredentialSettingsLimit(void)
         discard cJSON_AddStringToObject(handshake, "secret", "");
         discard cJSON_AddStringToObject(
             handshake, "epoch", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        discard      cJSON_AddNumberToObject(handshake, "sync", kAuthenticationSyncVersion);
+        discard      cJSON_AddBoolToObject(handshake, "brotli", false);
         char        *text      = cJSON_PrintUnformatted(handshake);
         const size_t available = 16375U - strlen(text); /* 16 KiB payload minus frame header. */
         cJSON_free(text);
@@ -4240,12 +4252,92 @@ static void testFailedPullDoesNotStopReporting(void)
 }
 
 #include "authentication_sync_pages.h"
+#include "authentication_sync_policy.h"
+
+/* Drive real peers through worker messages, including edits that arrive after
+ * the first row but before the validated terminal frame. No test-side page
+ * requests or automatic post-ACK refresh may hide a missed notification. */
+static void testDistributedStream(void)
+{
+    setup(130);
+    authTestPeerEnableSync(server);
+    stream_fixture = true;
+    start(0);
+    authenticationclient_tstate_t *first = state(0);
+    require(! authenticationclientIsReady(clients[0]) && first->staging.position != 0 &&
+                first->staging.position < 130 && page_requests == 1,
+            "cold stream published an incomplete image");
+    cJSON_Delete(apiPatch("{\"enabled\":false}", NULL));
+    for (unsigned i = 0; i < 10; ++i)
+        pump(1);
+    user_handle_t handle;
+    require(authenticationclientIsReady(clients[0]) && first->policy_revision == 1 &&
+                ! authenticationclientGetUserByPassword(clients[0], "account-0", &handle) && page_requests == 1,
+            "terminal image missed a concurrent disable or pulled extra pages");
+
+    start(1);
+    for (unsigned i = 0; i < 8; ++i)
+        pump(1);
+    cJSON_Delete(apiPatch("{\"enabled\":true}", NULL));
+    for (unsigned i = 0; i < 4; ++i)
+        pump(1);
+    require(authenticationclientGetUserByPassword(clients[0], "account-0", &handle) &&
+                authenticationclientGetUserByPassword(clients[1], "account-0", &handle) && pulls == 2,
+            "restoration did not reach both subscribers");
+    traffic(0, 10);
+    authenticationclientRequestPush(clients[0]);
+    for (unsigned i = 0; i < 4; ++i)
+        pump(1);
+    require(authTestPeerStats(server, 42).traffic.u == 10 && first->last_ack_sequence == 1 &&
+                first->policy_revision == 3 && state(1)->policy_revision == 3 && pulls == 2,
+            "first-use ACK reloaded the image or omitted the first-use change");
+    traffic(0, 7);
+    authenticationclientRequestPush(clients[0]);
+    pump(2);
+    require(local(0, true) == 17 && local(1, true) == 10 && first->policy_revision == 3 && pulls == 2,
+            "ordinary usage was broadcast or requested an image");
+    disconnect(1);
+    const uint64_t generation = atomicLoadU64(&state(1)->users_generation);
+    for (unsigned i = 0; i < 3; ++i)
+        cJSON_Delete(apiPatch(i == 1 ? "{\"enabled\":true}" : "{\"enabled\":false}", NULL));
+    for (unsigned i = 0; i < 20; ++i)
+        pump(1);
+    require(state(1)->policy_revision == 6 && ! state(1)->pull_required &&
+                atomicLoadU64(&state(1)->users_generation) == generation + 3 &&
+                ! authenticationclientGetUserByPassword(clients[1], "account-0", &handle) && page_requests == 3,
+            "reconnecting idle subscriber missed the contiguous three-event suffix");
+    cJSON       *diagnostic = serverApi("status", "{\"include_sync\":true}", kApiResultOk);
+    const cJSON *sync       = cJSON_GetObjectItemCaseSensitive(diagnostic, "sync");
+    const cJSON *lag        = cJSON_GetObjectItemCaseSensitive(sync, "policy_lag");
+    require(jsonUnsigned(sync, "cold_images") == 2 && jsonUnsigned(sync, "resumes") == 1 &&
+                jsonUnsigned(sync, "history_gap_images") == 0 && jsonUnsigned(sync, "explicit_images") == 0 &&
+                jsonUnsigned(sync, "policy_revision") == 6 && cJSON_GetArraySize(lag) == 2 &&
+                cJSON_IsString(cJSON_GetArrayItem(lag, 1)) && strcmp(cJSON_GetArrayItem(lag, 1)->valuestring, "0") == 0,
+            "server did not observe the installed policy acknowledgement");
+    cJSON_Delete(diagnostic);
+    for (unsigned id = 43; id <= 44; ++id)
+    {
+        userHandleSet(&handle, atomicLoadU64(&first->users_generation), id);
+        require(authenticationclientUserAddTraffic(clients[0], &handle, 7, 0), "first use failed");
+        for (unsigned i = 0; i < 4; ++i)
+            pump(1);
+        require(authTestPeerStats(server, id).traffic.u == 7 && page_requests == 3,
+                "previous first-use notification suppressed another account with periodic reporting off");
+    }
+    teardown();
+    stream_fixture = false;
+}
 
 int main(void)
 {
     testCaseSet("authentication sync loss and continuity");
     require(createNetworkLogger(NULL, false) != NULL, "logger failed");
     require(userTestRuntimeInitialize(), "crypto failed");
+    testDistributedStream();
+    testRetiredMembership();
+    testPolicyExpiryClocks();
+    testIncrementalPolicy();
+    testPolicyBalanceOrdering();
     testFreshEpochFailurePreservesSession();
     testResumeTokenFailurePreservesAccounting();
     testMalformedUsageAcksPreserveAccounting();

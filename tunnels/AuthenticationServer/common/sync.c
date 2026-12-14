@@ -1,3 +1,4 @@
+#include "common/store_internal.h"
 #include "loggers/network_logger.h"
 #include "structure.h"
 
@@ -63,12 +64,19 @@ users_update_result_t authenticationserverPatchConfigAndBumpRevision(tunnel_t *t
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     if (ts->store.config_revision == UINT64_MAX)
         return kUsersUpdateResultRevisionExhausted;
+    authenticationserver_edit_t edit = {0};
+    if (! authenticationserverStoreBeginEdit(ts, id, &edit))
+        return kUsersUpdateResultPrecommitRejected;
     users_update_result_t result =
         usersPatchConfigByIdentifierWithExportLimit(&ts->store.users, id, patch, ts->max_user_export_bytes);
 
+    if (result == kUsersUpdateResultOk && ! authenticationserverStoreCommitEdit(ts, id, &edit, false))
+        result = kUsersUpdateResultPrecommitRejected;
+    authenticationserverStoreEndEdit(&edit);
     if (LIKELY(result == kUsersUpdateResultOk))
     {
         authenticationserverBumpConfigRevision(t);
+        authenticationserverPolicyChangedLocked(ts, id, true);
     }
 
     return result;

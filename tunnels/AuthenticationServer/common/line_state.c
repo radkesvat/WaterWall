@@ -1,3 +1,4 @@
+#include "policy.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -15,6 +16,9 @@ void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, 
 
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls)
 {
+    authenticationserverSessionDetach(ls);
+    if (ls->reserved_charge)
+        discard atomicSubU64(&ls->response_owner->response_charge, ls->reserved_charge);
     bufferstreamDestroy(&ls->read_stream);
     bufferqueueDestroy(&ls->response_queue);
     if (ls->active_response != NULL)

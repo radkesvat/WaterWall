@@ -12,7 +12,7 @@ typedef struct authenticationclient_pending_request_s
 
 typedef struct authenticationclient_accounting_entry_s
 {
-    uint64_t  id;
+    uint64_t  id, membership;
     user_ud_t totals;
     user_ud_t delta;
     uint64_t  first_usage_at_ms;
@@ -21,22 +21,29 @@ typedef struct authenticationclient_accounting_entry_s
     bool      detached; /* Authoritatively absent; retain debt without sending it. */
 } authenticationclient_accounting_entry_t;
 
-/* Owned traversal metadata. No page is published before final validation. */
+/* One record per row, moved along with it when policy catch-up permutes
+ * the private table. Receipt samples survive a slow initial traversal. */
 typedef struct authenticationclient_page_clock_s
 {
-    size_t   position, count;
+    uint64_t bytes, commit;
     uint64_t server_time_ms, accounting_time_ms, received_at_ms;
 } authenticationclient_page_clock_t;
 
+typedef struct authenticationclient_rows_s
+{
+    authenticationclient_page_clock_t *clocks;
+    size_t                             count, capacity;
+} authenticationclient_rows_t;
+
 typedef struct authenticationclient_staging_s
 {
-    users_t                           *users;
-    authenticationclient_page_clock_t *clocks;
-    size_t                             clock_count, clock_capacity;
-    uint64_t                           total, position, encoded_bytes, config_revision, stats_revision;
-    uint64_t                           revision_generation;
-    char                               instance[33], cursor[65];
-    bool                               active, complete;
+    users_t                    *users;
+    authenticationclient_rows_t rows;
+    uint64_t                    total, position, encoded_bytes, config_revision, stats_revision;
+    uint64_t                    revision_generation;
+    uint64_t                    policy_revision, high_water, commit, observed_revision;
+    char                        instance[33], cursor[65];
+    bool                        active, complete, validated;
 } authenticationclient_staging_t;
 
 typedef enum authenticationclient_failure_e
@@ -59,6 +66,7 @@ typedef enum authenticationclient_blocking_reason_e
     kAuthenticationClientBlockStopping,
     kAuthenticationClientBlockNotStarted,
     kAuthenticationClientBlockContinuity,
+    kAuthenticationClientBlockJournal,
     kAuthenticationClientBlockCredentialRejected,
     kAuthenticationClientBlockCacheClock
 } authenticationclient_blocking_reason_t;
@@ -80,6 +88,8 @@ typedef struct authenticationclient_status_s
     bool     users_loaded, clock_loaded, can_authenticate, write_paused;
     bool     auth_in_flight, pull_in_flight, push_in_flight, pull_requested, pull_required, push_requested;
     bool     catchup_capture_needed, reconnect_queued, unresolved_batch;
+    bool     journal_enabled, journal_failed, journal_flush_valid;
+    uint64_t journal_flush_age_ms, journal_failures;
     bool     traversal_active;
     uint64_t sync_staged_users, sync_staged_bytes, sync_total_users;
     bool     first_usage_push_requested, first_usage_push_deferred;
@@ -115,15 +125,45 @@ typedef struct authenticationclient_bandwidth_ticket_s
     buffer_budget_cost_t       cost;
 } authenticationclient_bandwidth_ticket_t;
 
+/* Worker 0 owns the measurement clock and at most one outgoing window. */
+typedef struct authenticationclient_live_s
+{
+    wtimer_t           *timer;
+    wloop_deferred_t    continuation;
+    user_live_sample_t *rows;
+    size_t              count, position;
+    uint64_t            sequence, end_ms, next_ms, previous_ms;
+    uint32_t            interval_ms, elapsed_ms, part;
+    bool                started, pending;
+} authenticationclient_live_t;
+
 typedef struct authenticationclient_tstate_s
 {
-    char *name;
-    char *secret;
+    char                       *name;
+    char                       *secret;
+    user_activity_tracker_t    *activity;
+    uint32_t                    live_interval_ms; /* UINT32_MAX follows the negotiated server grid. */
+    authenticationclient_live_t live;
+    bool                        distributed;
+    bool                        resume_policy, installed_pending, installed_in_flight;
+    uint8_t                     installed_run[16], server_run[16];
+    uint64_t                    resume_through;
+    uint32_t                    stream_correlation;
+    char                        lineage[33];
+    bool                        brotli_enabled;
+    bool                        brotli_negotiated;
+    uint32_t                    compression_min_bytes;
 
-    users_t                       *users;
-    users_t                       *sync_baseline_users;
-    authenticationclient_staging_t staging; /* Worker 0, released after callbacks settle. */
-    uint64_t                       sync_max_users, sync_max_bytes;
+    users_t                                *users;
+    users_t                                *sync_baseline_users;
+    struct authenticationclient_ledger_s   *ledger; /* Worker 0 owns the journal and reporting queues. */
+    wtimer_t                               *journal_timer;
+    bool                                    journal_failed; /* control_mutex protects admission. */
+    authenticationclient_staging_t          staging;        /* Worker 0, released after callbacks settle. */
+    authenticationclient_policy_listener_t *policy_listeners;
+    authenticationclient_rows_t             rows;
+    uint64_t                                policy_revision, policy_commit, encoded_bytes;
+    uint64_t                                sync_max_users, sync_max_bytes;
     /* Worker-0 owned value snapshots; no pointers into a replaceable table. */
     authenticationclient_accounting_entry_t *pending_entries;
     size_t                                   pending_entries_count;
@@ -162,7 +202,7 @@ typedef struct authenticationclient_tstate_s
     bool                                     continuity_error;
     bool                                     stats_push_refused;
     bool                                     pull_requested;
-    bool     pull_required; /* Refresh after authentication or ACK, before a new usage batch. */
+    bool                                     pull_required; /* Install or resume before submitting new usage. */
     bool     pull_deferred; /* A failed refresh permits reporting from the unchanged baseline. */
     bool     push_requested;
     uint64_t pull_retry_not_before_ms;
@@ -268,8 +308,8 @@ enum
     kAuthenticationClientResponseTypeSession = kAuthenticationResponseTypeSession,
 
     kAuthenticationClientDefaultPingIntervalMs      = 60U * 1000U,
-    kAuthenticationClientDefaultPullIntervalMs      = 5U * 60U * 1000U,
-    kAuthenticationClientDefaultPushIntervalMs      = 5U * 60U * 1000U,
+    kAuthenticationClientDefaultPullIntervalMs      = 0,
+    kAuthenticationClientDefaultPushIntervalMs      = 500U,
     kAuthenticationClientDefaultReconnectIntervalMs = 5U * 1000U,
     kAuthenticationClientDefaultRequestTimeoutMs    = 120U * 1000U,
     kAuthenticationClientDefaultMaxPendingRequests  = 64U

@@ -66,7 +66,37 @@ static void status(authenticationserver_json_writer_t *w, const void *value)
         authenticationserverJsonString(w, s->audit.last_error);
     else
         AUTH_JSON_TEXT("null");
-    AUTH_JSON_TEXT("}}");
+    AUTH_JSON_TEXT("}");
+    if (s->sync.included)
+    {
+        const authenticationserver_sync_status_t *sync = &s->sync;
+        AUTH_JSON_TEXT(",\"sync\":{");
+        NUMBER("commit_revision", sync->commit);
+        AUTH_JSON_TEXT(",");
+        NUMBER("policy_revision", sync->revision);
+        AUTH_JSON_TEXT(",");
+        NUMBER("resume_floor", sync->floor);
+        AUTH_JSON_TEXT(",");
+        NUMBER("cold_images", sync->images_cold);
+        AUTH_JSON_TEXT(",");
+        NUMBER("history_gap_images", sync->images_gap);
+        AUTH_JSON_TEXT(",");
+        NUMBER("explicit_images", sync->images_explicit);
+        AUTH_JSON_TEXT(",");
+        NUMBER("resumes", sync->resumes);
+        AUTH_JSON_TEXT(",\"policy_lag\":[");
+        for (uint32_t i = 0; i < sync->count; ++i)
+        {
+            if (i)
+                AUTH_JSON_TEXT(",");
+            if (sync->locations[i].subscribed)
+                authenticationserverJsonU64(w, sync->locations[i].lag);
+            else
+                AUTH_JSON_TEXT("null");
+        }
+        AUTH_JSON_TEXT("]}");
+    }
+    AUTH_JSON_TEXT("}");
 #undef NUMBER
 #undef AUTH_JSON_TEXT
 }
@@ -82,6 +112,7 @@ api_result_t authenticationserverApiStatus(tunnel_t *t, sbuf_t *message, const n
         authenticationserverStatusSnapshot(t, context->deadline_ms, &snapshot);
     if (copied != kAuthenticationServerStatusOk)
         return authenticationserverApiError(context, copied == kAuthenticationServerStatusBusy ? "busy" : "timeout");
+    snapshot.sync.included = request.include_sync;
     api_result_t result =
         authenticationserverApiRender(context, 4096, kAuthenticationServerApiScratchCharge, status, &snapshot);
     if (result.buffer == NULL)

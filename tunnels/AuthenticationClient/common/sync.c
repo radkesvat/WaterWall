@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "wendian.h"
 
 #include "loggers/network_logger.h"
 
@@ -27,7 +28,7 @@ bool authenticationclientRequestMayBeSentLocked(authenticationclient_tstate_t *t
     }
     if (request_type == kAuthenticationClientRequestTypePushUserStats)
     {
-        return ! ts->push_in_flight && ! ts->pull_in_flight && ! ts->staging.active &&
+        return ! ts->journal_failed && ! ts->push_in_flight && ! ts->pull_in_flight && ! ts->staging.active &&
                ts->accounting_epoch[0] != '\0' && (ts->pending_batch != NULL || ! ts->pull_required);
     }
     return true;
@@ -77,7 +78,17 @@ static bool tryReport(tunnel_t *t)
     const bool allowed = (! fresh || ts->push_requested) &&
                          authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypePushUserStats);
     if (allowed && fresh)
+    {
         ts->push_requested = false;
+        /* Starting a pass consumes only the wakeup. A first observation after
+         * this point must be able to request another pass even with periodic
+         * billing disabled. The dirty queue owns the observations themselves. */
+        if (ts->distributed)
+        {
+            ts->first_usage_push_requested = false;
+            ts->first_usage_push_deferred  = false;
+        }
+    }
     mutexUnlock(&ts->control_mutex);
     return allowed && authenticationclientSendUsageBatch(t, catchup);
 }
@@ -89,6 +100,10 @@ static bool driveSync(tunnel_t *t)
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     const bool authenticated = ts->authenticated;
+    const bool notify        = ts->installed_pending && ! ts->installed_in_flight &&
+                        authenticationclientRequestMayBeSentLocked(ts, kAuthenticationRequestTypeInstalled);
+    if (notify)
+        ts->installed_pending = false;
     const bool pull          = ts->pull_requested;
     const bool required      = ts->pull_required || (ts->pull_deferred && pull &&
                                                 wloopNowMonotonicMS(getWorkerLoop(0)) >= ts->pull_retry_not_before_ms);
@@ -101,6 +116,17 @@ static bool driveSync(tunnel_t *t)
     bool reported = false;
     if (! authenticated)
         discard authenticationclientSendAuthenticate(t);
+    else if (notify)
+    {
+        uint8_t revision[8];
+        PUT_BE64(revision, ts->policy_revision);
+        if (! authenticationclientSendRequest(t, kAuthenticationRequestTypeInstalled, revision, sizeof(revision)))
+        {
+            mutexLock(&ts->control_mutex);
+            ts->installed_pending = ts->authenticated;
+            mutexUnlock(&ts->control_mutex);
+        }
+    }
     else if (ts->pending_batch != NULL)
         reported = tryReport(t);
     else if (ts->staging.active)
@@ -114,8 +140,8 @@ static bool driveSync(tunnel_t *t)
     {
         if (! ts->catchup_capture_needed || authenticationclientCaptureCatchup(t))
             reported = tryReport(t);
-        /* An ACK requests its own refresh. Empty scans and a backed-off
-         * debt capture must still let the periodic pull run. */
+        /* An empty pass or deferred catch-up cannot consume a separate
+         * explicit pull request. */
         if (! reported && pull)
             discard startRequestedPull(t);
     }
@@ -126,6 +152,7 @@ static bool driveSync(tunnel_t *t)
 void authenticationclientResumeSync(tunnel_t *t)
 {
     discard driveSync(t);
+    authenticationclientLiveResume(t);
 }
 
 bool authenticationclientSendPushUserStats(tunnel_t *t)
@@ -236,7 +263,8 @@ void authenticationclientSyncTimerCallback(wtimer_t *timer)
     const bool changed =
         ts->pull_interval_ms != 0 && ts->remote_revision_generation != 0 &&
         (ts->local_revision_generation == 0 || ts->remote_config_revision != ts->local_config_revision);
-    const bool pull = ! ts->staging.active && (pull_due || ! ts->users_loaded || changed);
+    const bool pull = ! ts->staging.active && ! ts->pull_in_flight &&
+                      (ts->distributed ? ! ts->users_loaded : (pull_due || ! ts->users_loaded || changed));
     rwlockReadUnlock(&ts->users_lock);
     ts->push_requested |= push_due;
     ts->pull_requested |= pull;

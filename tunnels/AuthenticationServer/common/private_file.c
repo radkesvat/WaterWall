@@ -266,7 +266,7 @@ bool authenticationserverPrivateStage(authenticationserver_private_file_t *file,
     return privateCreate(file, destination, "tmp", data, length);
 }
 
-static void privateSyncDirectory(const char *destination)
+bool authenticationserverPrivateSyncDirectory(const char *destination)
 {
 #ifndef OS_WIN
     char *parent = stringDuplicate(destination);
@@ -278,13 +278,16 @@ static void privateSyncDirectory(const char *destination)
     else
         *slash = '\0';
     int fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0 || fsync(fd) != 0)
+    bool synced = fd >= 0 && fsync(fd) == 0;
+    if (! synced)
         LOGW("AuthenticationServer: private file committed but directory sync failed for %s", destination);
     if (fd >= 0 && close(fd) != 0)
         LOGW("AuthenticationServer: directory close failed after private write of %s", destination);
     memoryFree(parent);
+    return synced;
 #else
     discard destination;
+    return true; /* MoveFileExA used MOVEFILE_WRITE_THROUGH. */
 #endif
 }
 
@@ -295,7 +298,7 @@ bool authenticationserverPrivateArchive(const char *destination, const void *dat
     authenticationserver_private_file_t archive = {0};
     if (! privateCreate(&archive, destination, "corrupt", data, length))
         return false;
-    privateSyncDirectory(archive.path);
+    authenticationserverPrivateSyncDirectory(archive.path);
     *archive_path = archive.path;
     return true;
 }
@@ -315,7 +318,7 @@ bool authenticationserverPrivatePublish(authenticationserver_private_file_t *fil
         *published_ms = getHRTimeUs() / 1000U;
     memoryFree(file->path);
     file->path = NULL;
-    privateSyncDirectory(destination);
+    file->directory_synced = authenticationserverPrivateSyncDirectory(destination);
     return true;
 }
 
@@ -417,4 +420,81 @@ authenticationserver_private_read_result_t authenticationserverPrivateReadForLoa
                                                                                   size_t *length)
 {
     return privateRead(path, data, length, true);
+}
+
+bool authenticationserverPrivatePublishNew(authenticationserver_private_file_t *file, const char *destination)
+{
+    assert(file->path != NULL);
+#ifdef OS_WIN
+    if (! MoveFileExA(file->path, destination, MOVEFILE_WRITE_THROUGH))
+        return false;
+    memoryFree(file->path);
+    file->path = NULL;
+#else
+    if (link(file->path, destination) != 0)
+        return false;
+    authenticationserverPrivateDiscard(file);
+    authenticationserverPrivateSyncDirectory(destination);
+#endif
+    return true;
+}
+
+#ifndef OS_WIN
+#include <sys/file.h>
+#endif
+
+int authenticationserverPrivateLock(const char *path, bool create, bool require_new, uint64_t *size)
+{
+#ifdef OS_WIN
+    PSECURITY_DESCRIPTOR security = privateSecurity();
+    if (security == NULL)
+        return -1;
+    SECURITY_ATTRIBUTES        attributes = {sizeof(attributes), security, FALSE};
+    HANDLE                     handle     = CreateFileA(path,
+                                GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+                                0,
+                                &attributes,
+                                require_new ? CREATE_NEW : (create ? OPEN_ALWAYS : OPEN_EXISTING),
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                                NULL);
+    PACL                       acl        = NULL;
+    BOOL                       present = FALSE, defaulted = FALSE;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool                       ok = handle != INVALID_HANDLE_VALUE && GetFileType(handle) == FILE_TYPE_DISK &&
+              privateRegularFileInfo(handle, path, &info) && info.nNumberOfLinks == 1 &&
+              GetSecurityDescriptorDacl(security, &present, &acl, &defaulted) && present &&
+              SetSecurityInfo(handle,
+                              SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              NULL,
+                              NULL,
+                              acl,
+                              NULL) == ERROR_SUCCESS;
+    LocalFree(security);
+    int fd = ok ? _open_osfhandle((intptr_t) handle, _O_RDWR | _O_BINARY | _O_APPEND) : -1;
+    if (fd < 0 && handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+    if (fd >= 0)
+        *size = ((uint64_t) info.nFileSizeHigh << 32U) | info.nFileSizeLow;
+    return fd;
+#else
+    const int  flags   = O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int        fd      = create ? open(path, flags | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR) : open(path, flags);
+    const bool created = create && fd >= 0;
+    if (create && fd < 0 && errno == EEXIST && ! require_new)
+        fd = open(path, flags);
+    if (fd < 0)
+        return -1;
+    struct stat info;
+    if (fstat(fd, &info) != 0 || ! S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size < 0 ||
+        flock(fd, LOCK_EX | LOCK_NB) != 0 || fchmod(fd, S_IRUSR | S_IWUSR) != 0)
+    {
+        close(fd);
+        return -1;
+    }
+    if (created)
+        authenticationserverPrivateSyncDirectory(path);
+    *size = (uint64_t) info.st_size;
+    return fd;
+#endif
 }

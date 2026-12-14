@@ -1,18 +1,22 @@
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/edit_token.h"
 
-void authenticationserverApiCursor(const authenticationserver_page_view_t *view, size_t emitted, char cursor[65])
+void authenticationserverApiFormatCursor(const uint8_t scope[16], uint64_t revision, uint64_t position, char cursor[65])
 {
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < 16; ++i)
     {
-        cursor[2 * i]     = hex[view->instance_id[i] >> 4];
-        cursor[2 * i + 1] = hex[view->instance_id[i] & 15];
+        cursor[2 * i]     = hex[scope[i] >> 4];
+        cursor[2 * i + 1] = hex[scope[i] & 15];
     }
-    int length = snprintf(
-        cursor + 32, 33, "%016" PRIx64 "%016" PRIx64, view->config_revision, (uint64_t) (view->position + emitted));
+    int length = snprintf(cursor + 32, 33, "%016" PRIx64 "%016" PRIx64, revision, position);
     assert(length == 32);
     discard length;
+}
+
+void authenticationserverApiCursor(const authenticationserver_page_view_t *view, size_t emitted, char cursor[65])
+{
+    authenticationserverApiFormatCursor(view->instance_id, view->config_revision, view->position + emitted, cursor);
 }
 
 static void beginPage(authenticationserver_json_writer_t *w, const authenticationserver_page_view_t *view)
@@ -46,7 +50,7 @@ static void endPage(authenticationserver_json_writer_t *w, const authentications
     authenticationserverJsonText(w, "}");
 }
 
-static void summary(authenticationserver_json_writer_t *w, const user_public_summary_t *u)
+void authenticationserverJsonSummary(authenticationserver_json_writer_t *w, const user_public_summary_t *u)
 {
 #define AUTH_JSON_TEXT(s) authenticationserverJsonText(w, s)
 #define NUMBER(key, value)                                                                                             \
@@ -100,7 +104,7 @@ static void page(authenticationserver_json_writer_t *w, const void *value)
     {
         if (i != 0)
             authenticationserverJsonText(w, ",");
-        summary(w, &view->users[i]);
+        authenticationserverJsonSummary(w, &view->users[i]);
     }
     endPage(w, view, view->count);
 }
@@ -133,7 +137,7 @@ api_result_t authenticationserverApiListUsers(tunnel_t *t, sbuf_t *message, cons
     {
         if (i != 0)
             authenticationserverJsonText(&measured, ",");
-        summary(&measured, &view.users[i]);
+        authenticationserverJsonSummary(&measured, &view.users[i]);
         authenticationserver_json_writer_t complete = measured;
         endPage(&complete, &view, i + 1);
         buffer_pool_fit_t fit;

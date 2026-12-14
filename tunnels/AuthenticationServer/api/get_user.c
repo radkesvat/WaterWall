@@ -1,10 +1,9 @@
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/edit_token.h"
 
-static void detail(authenticationserver_json_writer_t *w, const void *value)
+void authenticationserverJsonDetail(authenticationserver_json_writer_t *w, const user_public_detail_t *u,
+                                    const char *password)
 {
-    const authenticationserver_user_view_t *view = value;
-    const user_public_detail_t             *u    = &view->user;
 #define AUTH_JSON_TEXT(s) authenticationserverJsonText(w, s)
 #define NUMBER(key, value)                                                                                             \
     do                                                                                                                 \
@@ -19,16 +18,6 @@ static void detail(authenticationserver_json_writer_t *w, const void *value)
         authenticationserverJsonString(w, value);                                                                      \
     } while (0)
     AUTH_JSON_TEXT("{");
-    NUMBER("config_revision", view->config_revision);
-    char token[kAuthenticationServerEditTokenChars + 1];
-    authenticationserverEditTokenFormat(view->instance_id, view->config_revision, token);
-    AUTH_JSON_TEXT(",\"edit_token\":");
-    authenticationserverJsonString(w, token);
-    AUTH_JSON_TEXT(",");
-    NUMBER("stats_revision", view->stats_revision);
-    AUTH_JSON_TEXT(",");
-    NUMBER("accounting_time_ms", view->accounting_time_ms);
-    AUTH_JSON_TEXT(",\"user\":{");
     NUMBER("id", u->id);
     AUTH_JSON_TEXT(",");
     NUMBER("gid", u->gid);
@@ -36,10 +25,10 @@ static void detail(authenticationserver_json_writer_t *w, const void *value)
     AUTH_JSON_TEXT(u->enabled ? "true" : "false");
     AUTH_JSON_TEXT(",");
     STRING("name", u->name);
-    if (view->password != NULL)
+    if (password != NULL)
     {
         AUTH_JSON_TEXT(",");
-        STRING("password", view->password);
+        STRING("password", password);
     }
     AUTH_JSON_TEXT(",");
     STRING("email", u->email);
@@ -79,10 +68,28 @@ static void detail(authenticationserver_json_writer_t *w, const void *value)
     NUMBER("u", u->usage.u);
     AUTH_JSON_TEXT(",");
     NUMBER("d", u->usage.d);
-    AUTH_JSON_TEXT("}}}");
+    AUTH_JSON_TEXT("}}");
 #undef STRING
 #undef NUMBER
 #undef AUTH_JSON_TEXT
+}
+
+static void detail(authenticationserver_json_writer_t *w, const void *value)
+{
+    const authenticationserver_user_view_t *view = value;
+    char                                    token[kAuthenticationServerEditTokenChars + 1];
+    authenticationserverEditTokenFormat(view->instance_id, view->config_revision, token);
+    authenticationserverJsonText(w, "{\"config_revision\":");
+    authenticationserverJsonU64(w, view->config_revision);
+    authenticationserverJsonText(w, ",\"edit_token\":");
+    authenticationserverJsonString(w, token);
+    authenticationserverJsonText(w, ",\"stats_revision\":");
+    authenticationserverJsonU64(w, view->stats_revision);
+    authenticationserverJsonText(w, ",\"accounting_time_ms\":");
+    authenticationserverJsonU64(w, view->accounting_time_ms);
+    authenticationserverJsonText(w, ",\"user\":");
+    authenticationserverJsonDetail(w, &view->user, view->password);
+    authenticationserverJsonText(w, "}");
 }
 
 static api_result_t getUser(tunnel_t *t, sbuf_t *message, const node_api_call_context_t *context, bool include_password)

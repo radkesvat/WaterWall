@@ -105,8 +105,11 @@ def main():
     diagnostic = command(["users", "create", MAX_ID, "--password-stdin"], stdin=b"unused", expected=1)
     api.require("id_exists" in diagnostic, "Duplicate creation was not refused")
     changed_status = command(["status"])
-    api.require(changed_status["database_dirty"] is True and changed_status["primary_checkpoint_valid"] is False,
-                "Account writes lost dirty state or claimed a primary save")
+    # The first edit anchors the imported JSON in a managed checkpoint.
+    # Later committed records still need compaction into that primary.
+    api.require(changed_status["database_dirty"] is True and changed_status["primary_checkpoint_valid"] is True
+                and changed_status["primary_save"]["last_result"] == "success",
+                "Account writes did not preserve the import checkpoint and pending journal suffix")
 
 
 if __name__ == "__main__":

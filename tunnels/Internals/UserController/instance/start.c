@@ -29,6 +29,12 @@ static void usercontrollerStartWorkerTimer(void *worker_ptr, void *arg1, void *a
 
 void usercontrollerTunnelOnStart(tunnel_t *t)
 {
+    usercontroller_tstate_t *ts = tunnelGetState(t);
+    if (ts->auth_client_tunnel != NULL)
+    {
+        ts->policy_listener = (authenticationclient_policy_listener_t) {.owner = t, .post = usercontrollerPostRecheck};
+        authenticationclientRegisterPolicyListener(ts->auth_client_tunnel, &ts->policy_listener);
+    }
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         if (UNLIKELY(sendWorkerMessageForceQueueWithCleanup(wid, usercontrollerStartWorkerTimer, NULL, t, NULL, NULL) !=

@@ -74,8 +74,8 @@ def main():
 
         with api.connect(29382) as producer, producer.makefile("rb") as producer_reader:
             session = protocol(producer, producer_reader, 10, 1,
-                               {"name": "fixture-producer", "secret": SECRETS[1]}, expected=4)
-            api.require(len(session) == 128, "Producer session failed")
+                               {"name": "fixture-producer", "secret": SECRETS[1], "sync": 2, "brotli": False}, expected=4)
+            api.require(len(session) == 190, "Producer session failed")
             token = session[:64]
             protocol(producer, producer_reader, 6, 2, {"id": "43", "password": SECRETS[5]}, token)
             protocol(producer, producer_reader, 7, 3, {"id": "43", "name": "Producer account"}, token)
@@ -97,12 +97,13 @@ def main():
                 api.require(time.monotonic() < deadline, "Discarded-reply operation did not commit")
                 time.sleep(0.01)
 
+        query(stream, reader, "retire", "delete-user", {"id": "43", "if_match": observed["edit_token"]})
         deadline = time.monotonic() + 5
         while True:
             health = query(stream, reader, "health", "status")["audit"]
             api.require(health["healthy"] and health["dropped_records"] == "0" and health["write_failures"] == "0",
                         "Healthy audit lost an event")
-            if int(health["written_records"]) + int(health["suppressed_rejections"]) == 11 and health["queued_records"] == "0":
+            if int(health["written_records"]) + int(health["suppressed_rejections"]) == 12 and health["queued_records"] == "0":
                 break
             api.require(time.monotonic() < deadline, "Background audit writer did not flush all outcomes")
             time.sleep(0.01)
@@ -111,7 +112,7 @@ def main():
     api.require(raw.endswith("\n") and all(secret not in raw for secret in SECRETS), "Audit leaked input or partial record")
     rows = [json.loads(line) for line in raw.splitlines()]
     rejections = [row for row in rows if row["outcome"] == "rejected"]
-    api.require(len(rows) + int(health["suppressed_rejections"]) == 11 and 1 <= len(rejections) <= 4,
+    api.require(len(rows) + int(health["suppressed_rejections"]) == 12 and 1 <= len(rejections) <= 4,
                 "Sampled rejections and intentional suppression do not account for all outcomes")
     fields = {"timestamp_ms", "server_instance", "sequence", "config", "node", "source", "actor",
               "gateway_config", "gateway_node", "operation", "user_id", "outcome", "error",
@@ -135,18 +136,20 @@ def main():
     committed = [row for row in rows if row["outcome"] == "committed"]
     api.require([row["operation"] for row in committed] ==
                 ["create-user", "update-user", "change-user-password", "reset-user-traffic",
-                 "AddNewUser", "UpdateUser", "update-user"],
+                 "AddNewUser", "UpdateUser", "update-user", "delete-user"],
                 "Audit omitted, duplicated or reordered a committed operation")
     api.require(committed[1]["fields"] == ["enabled", "notes"] or
                 set(committed[1]["fields"]) == {"enabled", "notes"}, "Update audit omitted field names")
     api.require(committed[2]["fields"] == ["credentials"] and rejections[0]["error"] == "conflict",
                 "Password/conflict event classification changed")
     api.require(committed[3]["fields"] == ["stats.traffic"], "Reset audit omitted traffic field")
+    api.require(committed[-1]["fields"] == ["account"] and committed[-1]["user_id"] == "43",
+                "Retirement audit omitted the target account")
     api.require(all(row["error"] in {"conflict", "invalid_request", "user-id-exists", "invalid-user-json"}
                     for row in rejections), "Sampled rejection classification changed")
     revisions = [int(row["config_revision"]) for row in rows if row["outcome"] == "committed"]
     api.require(revisions == list(range(int(initial["config_revision"]) + 1,
-                                        int(initial["config_revision"]) + 8)), "Audit lost committed revision order")
+                                        int(initial["config_revision"]) + 9)), "Audit lost committed revision order")
     api.require(all(row["config_revision"] is None for row in rows if row["outcome"] == "rejected"),
                 "Rejected event claimed a committed revision")
 

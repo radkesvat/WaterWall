@@ -67,7 +67,7 @@ sbuf_t *authenticationserverAddNewUserHandle(const uint8_t correlation_id[kAuthe
     user_t                         user;
     uint64_t                       audit_id = 0;
 
-    if (ts->store.config_revision == UINT64_MAX)
+    if (ts->store.config_revision == UINT64_MAX || ts->commit_revision == UINT64_MAX)
         return authenticationserverAddUserRejected(t, l, session, correlation_id, audit_id, "revision-exhausted");
 
     if (UNLIKELY(request_data_len == 0))
@@ -129,6 +129,8 @@ sbuf_t *authenticationserverAddNewUserHandle(const uint8_t correlation_id[kAuthe
     }
 
     audit_id = userGetId(&user);
+    /* Imported membership hints never assign an authoritative generation. */
+    user.membership = ts->storage == NULL ? ts->store.config_revision + 1U : ts->commit_revision + 1U;
     size_t export_bytes;
     if (userMeasureExportUpperBound(&user, &export_bytes) != kUserPublicOk || export_bytes > ts->max_user_export_bytes)
     {
@@ -153,14 +155,20 @@ sbuf_t *authenticationserverAddNewUserHandle(const uint8_t correlation_id[kAuthe
     }
 
     const bool was_dirty = ts->database_dirty;
+    /* The synchronous checkpoint must include both resulting revisions.
+     * Exclusive state ownership prevents observing the provisional addition. */
+    authenticationserverBumpConfigRevision(t);
+    ++ts->commit_revision;
     if (UNLIKELY(! authenticationserverSaveDatabaseLockedForReason(ts, kAuthenticationServerSaveProducerCreate)))
     {
         LOGW("AuthenticationServer: AddNewUser failed to save database after adding user; rolling back in-memory add");
         usersRollbackUnpublishedLastUserByIdentifier(&ts->store.users, audit_id);
+        --ts->commit_revision;
+        --ts->store.config_revision;
         ts->database_dirty = was_dirty;
         return authenticationserverAddUserRejected(t, l, session, correlation_id, audit_id, "database-save-failed");
     }
-    authenticationserverBumpConfigRevision(t);
+    authenticationserverPolicyChangedLocked(ts, audit_id, true);
     ts->database_dirty = false; /* The forced save included this account and prior unsaved changes. */
     authenticationserverAuditRecordProducer(ts->audit,
                                             session != NULL ? session->client_name : NULL,

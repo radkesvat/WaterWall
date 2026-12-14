@@ -84,7 +84,8 @@ const char *authenticationserverApiParse(sbuf_t *message, const node_api_call_co
                                          authenticationserver_api_request_t *request)
 {
     assert(message != NULL && context != NULL && request != NULL && ! sbufIsSplice(message));
-    *request           = (authenticationserver_api_request_t) {.limit = 50};
+    const bool feed    = kind == kAuthenticationServerApiGetUserChanges;
+    *request           = (authenticationserver_api_request_t) {.limit = feed ? kAuthenticationServerFeedPageLimit : 50};
     size_t      length = sbufGetLength(message);
     const char *error  = NULL;
     cJSON      *body   = NULL;
@@ -101,41 +102,55 @@ const char *authenticationserverApiParse(sbuf_t *message, const node_api_call_co
         if (! cJSON_IsObject(body) || ! integerLexemes(text, length))
             error = "invalid_request";
     }
-    const bool needs_id = kind == kAuthenticationServerApiGetUser || kind == kAuthenticationServerApiResetUserTraffic;
-    bool       has_id = false, has_match = false;
+    const bool needs_id = kind == kAuthenticationServerApiGetUser || kind == kAuthenticationServerApiConditionalId;
+    bool       has_id = false, has_match = false, has_limit = false;
     for (const cJSON *field = body != NULL ? body->child : NULL; error == NULL && field != NULL; field = field->next)
     {
-        if (needs_id && strcmp(field->string, "id") == 0)
+        if (kind == kAuthenticationServerApiStatus && strcmp(field->string, "include_sync") == 0)
+        {
+            if (! cJSON_IsBool(field))
+                error = "invalid_request";
+            request->include_sync = cJSON_IsTrue(field);
+        }
+        else if (needs_id && strcmp(field->string, "id") == 0)
         {
             if (! cJSON_IsString(field) ||
                 (! authenticationserverApiUnsignedDecimal(field->valuestring, &request->id) || request->id == 0))
                 error = "invalid_request";
             has_id = true;
         }
-        else if (kind == kAuthenticationServerApiResetUserTraffic && strcmp(field->string, "if_match") == 0)
+        else if (kind == kAuthenticationServerApiConditionalId && strcmp(field->string, "if_match") == 0)
         {
             if (! cJSON_IsString(field) ||
                 ! authenticationserverEditTokenParse(field->valuestring, request->instance_id, &request->revision))
                 error = "invalid_request";
             has_match = true;
         }
-        else if (kind == kAuthenticationServerApiListUsers && strcmp(field->string, "limit") == 0)
+        else if ((feed || kind == kAuthenticationServerApiListUsers) && strcmp(field->string, "limit") == 0)
         {
-            if (! cJSON_IsNumber(field) || field->valuedouble < 1 || field->valuedouble > 100 ||
+            has_limit = true;
+            if (! cJSON_IsNumber(field) || field->valuedouble < 1 ||
+                field->valuedouble > (feed ? kAuthenticationServerFeedPageLimit : USER_PUBLIC_PAGE_MAX) ||
                 field->valuedouble != (double) field->valueint)
                 error = "invalid_request";
             else
                 request->limit = (size_t) field->valueint;
         }
-        else if (kind == kAuthenticationServerApiListUsers && strcmp(field->string, "cursor") == 0)
+        else if (((feed || kind == kAuthenticationServerApiListUsers) && strcmp(field->string, "cursor") == 0) ||
+                 (feed && strcmp(field->string, "continuation") == 0))
         {
-            if (! cJSON_IsString(field) || ! authenticationserverApiCursorDecode(field->valuestring, request))
+            request->continuation = strcmp(field->string, "continuation") == 0;
+            if (request->has_cursor)
+                error = "invalid_request";
+            else if (! cJSON_IsString(field) || ! authenticationserverApiCursorDecode(field->valuestring, request))
                 error = "invalid_cursor";
         }
         else
             error = "invalid_request";
     }
-    if (error == NULL && ((needs_id && ! has_id) || (kind == kAuthenticationServerApiResetUserTraffic && ! has_match)))
+    if (error == NULL && ((needs_id && ! has_id) || (kind == kAuthenticationServerApiConditionalId && ! has_match)))
+        error = "invalid_request";
+    if (error == NULL && request->continuation && has_limit)
         error = "invalid_request";
     cJSON_Delete(body);
     bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), message);

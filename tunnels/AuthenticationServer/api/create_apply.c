@@ -1,5 +1,6 @@
 #include "AuthenticationServer/audit.h"
 #include "AuthenticationServer/config_create.h"
+#include "common/store_internal.h"
 #include "loggers/network_logger.h"
 
 const char *authenticationserverConfigCreateError(users_add_result_t result)
@@ -69,11 +70,13 @@ const char *authenticationserverApplyCreate(tunnel_t *t, authenticationserver_cr
                                             size_t growth_allowance)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
-    if (! rwlockTryWriteLock(&ts->state_lock))
+    if (! authenticationserverStoreTryWriteLock(ts))
         return "busy";
     const char *error = NULL;
     if (ts->store.config_revision == UINT64_MAX)
         error = "revision_exhausted";
+    else if (! authenticationserverStorePrepare(ts))
+        error = "storage_unavailable";
     else
     {
         creation_acknowledgement_t ack    = {.state = ts, .request = request, .call = context, .buffer = ack_buffer};
@@ -84,11 +87,13 @@ const char *authenticationserverApplyCreate(tunnel_t *t, authenticationserver_cr
                                                                            context->deadline_ms,
                                                                            prepareCreateAcknowledgement,
                                                                            &ack);
-        if (result == kUsersAddResultOk)
+        if (result == kUsersAddResultOk && ! authenticationserverStoreCommitCreate(ts, request->id))
+            error = "storage_unavailable";
+        else if (result == kUsersAddResultOk)
         {
-            /* All expected failures precede publication. The ACK names this
-             * exact commit even if dispatch completion or delivery is late. */
+            /* The ACK names the durable transaction even if delivery is late. */
             authenticationserverBumpConfigRevision(t);
+            authenticationserverPolicyChangedLocked(ts, request->id, true);
             authenticationserverAuditRecordApi(ts->audit,
                                                context,
                                                "create-user",
@@ -101,6 +106,6 @@ const char *authenticationserverApplyCreate(tunnel_t *t, authenticationserver_cr
         else
             error = ack.error != NULL ? ack.error : authenticationserverConfigCreateError(result);
     }
-    rwlockWriteUnlock(&ts->state_lock);
+    authenticationserverStoreWriteUnlock(ts);
     return error;
 }

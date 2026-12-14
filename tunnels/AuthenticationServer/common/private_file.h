@@ -6,6 +6,7 @@
 typedef struct authenticationserver_private_file_s
 {
     char *path;
+    bool  directory_synced; /* After publication, safe to compact a covered journal. */
 } authenticationserver_private_file_t;
 
 bool authenticationserverPrivateStage(authenticationserver_private_file_t *file, const char *destination,
@@ -19,6 +20,7 @@ bool authenticationserverPrivatePublish(authenticationserver_private_file_t *fil
 void authenticationserverPrivateDiscard(authenticationserver_private_file_t *file);
 bool authenticationserverPrivateWrite(const char *destination, const void *data, size_t length);
 bool authenticationserverPrivateRestrict(const char *path);
+bool authenticationserverPrivateSyncDirectory(const char *destination);
 
 /* Absence is captured only from the actual open, never a cleanup errno. */
 typedef enum authenticationserver_private_read_result_e
@@ -42,3 +44,8 @@ authenticationserver_private_read_result_t authenticationserverPrivateReadForLoa
 /* Exclusive, private sibling; exact bytes are flushed and closed before success.
  * Caller owns the returned path, and the archive is never automatically removed. */
 bool authenticationserverPrivateArchive(const char *destination, const void *data, size_t length, char **archive_path);
+
+/* A fresh destination only. Never replaces an existing link or file. */
+bool authenticationserverPrivatePublishNew(authenticationserver_private_file_t *file, const char *destination);
+/* Open a single-link regular file under a nonblocking exclusive lock. */
+int authenticationserverPrivateLock(const char *path, bool create, bool require_new, uint64_t *size);

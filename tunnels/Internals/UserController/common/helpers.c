@@ -274,16 +274,10 @@ user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l
     return kUserAdmissionOk;
 }
 
-void usercontrollerSweepTimerCallback(wtimer_t *timer)
+static void usercontrollerRecheck(tunnel_t *t, wid_t wid, uint64_t id)
 {
-    tunnel_t *t = weventGetUserdata(timer);
-    if (t == NULL)
-    {
-        return;
-    }
-
     usercontroller_tstate_t       *ts = tunnelGetState(t);
-    usercontroller_worker_state_t *ws = usercontrollerGetWorkerState(t, getCurrentWorkerWID());
+    usercontroller_worker_state_t *ws = usercontrollerGetWorkerState(t, wid);
     if (ws == NULL)
     {
         return;
@@ -305,7 +299,8 @@ void usercontrollerSweepTimerCallback(wtimer_t *timer)
         usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
         assert(ls->registered && ls->managed);
 
-        if (authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
+        if ((id == UINT64_MAX || ls->handle.user_id == id) &&
+            authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
         {
             usercontrollerLogActiveClose(t, line, ls, "disabled, expired, traffic quota reached, or user removed");
             usercontrollerCloseLine(t, line, kUserControllerCloseInternal);
@@ -313,6 +308,66 @@ void usercontrollerSweepTimerCallback(wtimer_t *timer)
         }
 
         i += 1U;
+    }
+}
+
+void usercontrollerSweepTimerCallback(wtimer_t *timer)
+{
+    tunnel_t *t = weventGetUserdata(timer);
+    if (t != NULL)
+        usercontrollerRecheck(t, getLoopWorkerWID(weventGetLoop(timer)), UINT64_MAX);
+}
+
+static void usercontrollerRecheckCanceled(void *owner, void *slot, void *unused, worker_message_cancel_reason_e reason)
+{
+    discard owner;
+    discard unused;
+    discard reason;
+    atomicStoreU64((atomic_ullong *) slot, 0);
+}
+
+static void usercontrollerRecheckOnWorker(void *worker_ptr, void *owner, void *slot, void *unused)
+{
+    discard        unused;
+    worker_t      *worker = worker_ptr;
+    const uint64_t id     = atomicExchangeU64((atomic_ullong *) slot, 0);
+    usercontrollerRecheck(owner, worker->wid, id);
+}
+
+/* One outstanding wake per controller and worker. Overlapping different IDs,
+ * the maximum ID and full installations conservatively request one sweep.
+ * The owner resolves the current line registry and rechecks eligibility. A
+ * queued block that has already been reversed cannot close restored users. */
+static bool usercontrollerMarkRecheck(atomic_ullong *slot, uint64_t id)
+{
+    uint64_t pending = atomicLoadU64(slot);
+    while (pending != UINT64_MAX && (pending == 0 || pending != id))
+    {
+        const uint64_t requested = pending == 0 && id != 0 ? id : UINT64_MAX;
+        if (atomicCompareExchangeU64(slot, &pending, requested))
+            return pending == 0;
+    }
+    return false;
+}
+
+void usercontrollerPostRecheck(tunnel_t *t, uint64_t id)
+{
+    usercontroller_tstate_t *ts = tunnelGetState(t);
+    if (atomicLoadExplicit(&ts->shaping_stopping, memory_order_acquire))
+        return;
+    for (wid_t wid = 0; wid < ts->worker_count; ++wid)
+    {
+        atomic_ullong *slot = &ts->worker_states[wid].recheck_id;
+        if (! usercontrollerMarkRecheck(slot, id))
+            continue;
+        if (sendWorkerMessageForceQueueWithCleanup(
+                wid, usercontrollerRecheckOnWorker, usercontrollerRecheckCanceled, t, slot, NULL) !=
+            kWorkerMessageSubmitAccepted)
+        {
+            /* Synchronous cleanup cleared the slot. Delivery remains gated
+             * and the periodic sweep covers idle lines on queue refusal. */
+            assert(atomicLoadU64(slot) == 0);
+        }
     }
 }
 

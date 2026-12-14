@@ -161,6 +161,9 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     ++depth;
     maximum_depth = max(maximum_depth, depth);
     ++callbacks;
+    authenticationserver_lstate_t *ls = lineGetState(l, server);
+    twfRequire(ls->active_response_cost.budget == &ls->response_budget && ls->active_response_cost.cost.charge != 0,
+               "active response reservation released before delivery returned");
     twfRequire(sbufGetLength(b) <= kAuthenticationServerOutputChunkSize, "oversized transport handoff");
     twfRequire(sbufGetAllocationCharge(b) < 128U * 1024U, "oversized transport allocation charge");
     twfRequire(sbufGetHeadroom(b) >= 64, "chunk lost chain padding");
@@ -235,6 +238,7 @@ static void teardown(void)
     lineUnref(line);
     twfLinePoolTeardown(&lines);
     authenticationserver_tstate_t *ts = tunnelGetState(server);
+    twfRequire(atomicLoadU64Relaxed(&ts->response_charge) == 0, "aggregate response charge survived Finish");
     authenticationserverSessionsDestroy(ts);
     twfRequire(ts->snapshot_bytes == 0, "session destruction leaked snapshot storage");
     authenticationserverAuthClientsDestroy(ts);
@@ -495,6 +499,26 @@ static void testTinyRequestsAndBounds(void)
     twfRequire(lineIsAlive(line) && bufferqueueGetEntryCount(&ls->response_queue) == 1025 &&
                    bufferbudgetGetUsage(&ls->response_budget).charge <= kAuthenticationServerMaxResponseCharge,
                "small responses within charge allowance hit a buffer-count cap");
+    teardown();
+
+    ls = setup();
+    tunnelUpStreamPause(server, line);
+    request(1);
+    authenticationserver_tstate_t *ts   = tunnelGetState(server);
+    const uint64_t                 cost = bufferbudgetGetUsage(&ls->response_budget).charge;
+    twfRequire(cost > 0 && atomicLoadU64Relaxed(&ts->response_charge) == cost, "paused response not charged to server");
+    /* Simulate other producers consuming all but the next response's cost. */
+    const uint64_t other = kAuthenticationServerMaxTotalResponseCharge - 2 * cost;
+    discard        atomicAddU64(&ts->response_charge, other);
+    request(2);
+    twfRequire(lineIsAlive(line) &&
+                   atomicLoadU64Relaxed(&ts->response_charge) == kAuthenticationServerMaxTotalResponseCharge,
+               "exact server response capacity was refused");
+    request(3);
+    twfRequire(! lineIsAlive(line) && closes == 1 && callbacks == 0 &&
+                   atomicLoadU64Relaxed(&ts->response_charge) == other,
+               "server response refusal did not settle just the stalled line");
+    discard atomicSubU64(&ts->response_charge, other);
     teardown();
 }
 
@@ -843,7 +867,7 @@ static void testProducerPages(void)
     user_t source;
     twfRequire(userCreate(&source, "exceptional"), "exceptional row creation failed");
     userSetId(&source, 1);
-    source.notes = memoryAllocate(300001);
+    source.notes = memoryReAllocate(source.notes, 300001);
     memset(source.notes, 'x', 300000);
     source.notes[300000]        = 0;
     source.export_strings.notes = userMeasureExportString(source.notes);
@@ -1088,7 +1112,7 @@ static void testCombinedResponseOverflow(void)
     user_t source;
     twfRequire(userCreate(&source, "aggregate-overflow"), "aggregate user failed");
     userSetId(&source, 1);
-    source.notes = memoryAllocate(9U * 1024U * 1024U + 1U);
+    source.notes = memoryReAllocate(source.notes, 9U * 1024U * 1024U + 1U);
     memset(source.notes, 'x', 9U * 1024U * 1024U);
     source.notes[9U * 1024U * 1024U] = 0;
     source.export_strings.notes      = userMeasureExportString(source.notes);

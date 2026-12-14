@@ -1,4 +1,4 @@
-#include "AuthenticationServer/structure.h"
+#include "AuthenticationServer/store.h"
 #include "loggers/network_logger.h"
 
 typedef enum authenticationserver_audit_path_result_e
@@ -105,6 +105,11 @@ static authenticationserver_audit_path_result_t authenticationserverAuditPathCon
                ? kAuditPathOverlap
                : kAuditPathValid;
 #endif
+}
+
+bool authenticationserverStorePathsDistinct(const char *left, const char *right)
+{
+    return authenticationserverAuditPathConflicts(left, right) == kAuditPathValid;
 }
 
 /* The history saver replaces and prunes this filename namespace independently
@@ -223,6 +228,22 @@ bool authenticationserverAuditConfigure(tunnel_t *t, node_t *node)
     for (uint32_t i = 0; i < ts->auth_clients_count; ++i)
         if (! authenticationserverAuditLabelValid(ts->auth_clients[i].name))
             goto invalid;
+    /* Protect the entire store, including the stable lock used while replacing
+     * the journal. Either file may be empty when the writer starts. */
+    char journal[MAX_PATH], journal_lock[MAX_PATH];
+    if (ts->db_path != NULL)
+    {
+        int length      = snprintf(journal, sizeof(journal), "%s.wal", ts->db_path);
+        int lock_length = snprintf(journal_lock, sizeof(journal_lock), "%s.wal.lock", ts->db_path);
+        if (length <= 0 || (size_t) length >= sizeof(journal) || lock_length <= 0 ||
+            (size_t) lock_length >= sizeof(journal_lock))
+        {
+            path_result = kAuditPathUnsupported;
+            goto invalid_path;
+        }
+    }
+    const char *const protected_paths[] = {
+        ts->db_path, ts->backup_path, ts->db_path == NULL ? NULL : journal, ts->db_path == NULL ? NULL : journal_lock};
     for (unsigned i = 0; i <= max_files; ++i)
     {
         char candidate[MAX_PATH];
@@ -241,10 +262,9 @@ bool authenticationserverAuditConfigure(tunnel_t *t, node_t *node)
         /* Validate each archive and lock candidate even without DB paths. */
         char canonical[MAX_PATH];
         path_result = authenticationserverAuditCanonicalPath(candidate, canonical);
-        if (path_result == kAuditPathValid)
-            path_result = authenticationserverAuditPathConflicts(candidate, ts->db_path);
-        if (path_result == kAuditPathValid)
-            path_result = authenticationserverAuditPathConflicts(candidate, ts->backup_path);
+        for (size_t j = 0; path_result == kAuditPathValid && j < sizeof(protected_paths) / sizeof(protected_paths[0]);
+             ++j)
+            path_result = authenticationserverAuditPathConflicts(candidate, protected_paths[j]);
         if (path_result != kAuditPathValid)
             goto invalid_path;
     }
@@ -269,7 +289,7 @@ invalid_path:
              "inside normal-backups-path");
         break;
     default:
-        LOGE("AuthenticationServer: audit paths must not overlap database or recovery files");
+        LOGE("AuthenticationServer: audit paths must not overlap database, recovery or journal files");
         break;
     }
     return false;

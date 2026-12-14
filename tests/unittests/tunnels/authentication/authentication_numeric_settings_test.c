@@ -252,9 +252,68 @@ static void serverSettings(const char *database, const char *history)
     }
 }
 
+static void compressionSettings(const char *database)
+{
+    static const struct
+    {
+        const char *fields;
+        bool        accepted, enabled;
+        uint32_t    minimum;
+    } cases[] = {{"", true, true, 1024},
+                 {",\"compression-min-bytes\":0", true, true, 0},
+                 {",\"compression\":\"none\"", true, false, 1024},
+                 {",\"compression\":\"none\",\"compression-min-bytes\":0", true, false, 0},
+                 {",\"compression\":\"brotli\",\"compression-min-bytes\":1048576", true, true, 1048576},
+                 {",\"compression\":false", false, false, 0},
+                 {",\"compression\":\"brotli\\u0000x\"", false, false, 0},
+                 {",\"compression\":\"other\"", false, false, 0},
+                 {",\"compression\":\"none\",\"compression\":\"brotli\"", false, false, 0},
+                 {",\"compression-min-bytes\":1048577", false, false, 0},
+                 {",\"compression-min-bytes\":-1", false, false, 0},
+                 {",\"compression-min-bytes\":1.0", false, false, 0},
+                 {",\"compression-min-bytes\":1,\"compression-min-bytes\":1", false, false, 0}};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet("authentication codec settings");
+        for (unsigned server = 0; server < 2; ++server)
+        {
+            char input[512];
+            snprintf(
+                input,
+                sizeof(input),
+                server ? "{\"file-save-rate-ms\":10000,\"auth-clients\":[{\"name\":\"edge\",\"secret\":\"secret\"}]%s}"
+                       : "{\"name\":\"edge\",\"secret\":\"secret\"%s}",
+                cases[i].fields);
+            cJSON *settings = cJSON_Parse(input);
+            require(settings != NULL, "codec fixture JSON");
+            if (server)
+                discard cJSON_AddStringToObject(settings, "db-path", database);
+            char      name[] = "codec-settings", next[] = "transport";
+            node_t    node = {.name = name, .next = server ? NULL : next, .node_settings_json = settings};
+            tunnel_t *t    = server ? authenticationserverTunnelCreate(&node) : authenticationclientTunnelCreate(&node);
+            require((t != NULL) == cases[i].accepted, "invalid mode or threshold acceptance");
+            if (t != NULL && server)
+            {
+                const authenticationserver_tstate_t *ts = tunnelGetState(t);
+                require(ts->brotli_enabled == cases[i].enabled && ts->compression_min_bytes == cases[i].minimum,
+                        "server compression setting changed");
+                authenticationserverTunnelDestroy(t, wwLifecycleStartupRollback());
+            }
+            else if (t != NULL)
+            {
+                const authenticationclient_tstate_t *ts = tunnelGetState(t);
+                require(ts->brotli_enabled == cases[i].enabled && ts->compression_min_bytes == cases[i].minimum,
+                        "client compression setting changed");
+                authenticationclientTunnelDestroy(t, wwLifecycleStartupRollback());
+            }
+            cJSON_Delete(settings);
+        }
+    }
+}
+
 static void serverSnapshotSettings(const char *database)
 {
-    static const char *const keys[]   = {"snapshot-max-bytes", "snapshot-idle-timeout-ms"};
+    static const char *const keys[]   = {"snapshot-max-bytes", "snapshot-idle-timeout-ms", "policy-history-entries"};
     static const char *const values[] = {"0", "null", "1.5", "\"1\"", "true", "1", "4096"};
     for (size_t key = 0; key < ARRAY_SIZE(keys); ++key)
         for (size_t sample = 0; sample < ARRAY_SIZE(values) + 1; ++sample)
@@ -282,9 +341,71 @@ static void serverSnapshotSettings(const char *database)
         }
 }
 
+static void liveSettings(const char *database)
+{
+    static const struct
+    {
+        const char *fields;
+        uint32_t    interval;
+        bool        client_valid;
+    } cases[] = {{"", 500, true},
+                 {",\"live-interval-ms\":50", 50, true},
+                 {",\"live-interval-ms\":60000", 60000, true},
+                 {",\"live-interval-ms\":0", 0, true},
+                 {",\"live-interval-ms\":49", 0, false},
+                 {",\"live-interval-ms\":60001", 0, false},
+                 {",\"live-interval-ms\":500.0", 0, false},
+                 {",\"live-interval-ms\":null", 0, false},
+                 {",\"live-interval-ms\":500,\"live-interval-ms\":500", 0, false}};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        testCaseSet("server measurement grid");
+        char input[512];
+        snprintf(input,
+                 sizeof(input),
+                 "{\"file-save-rate-ms\":10000,\"auth-clients\":["
+                 "{\"name\":\"a\",\"secret\":\"secret\",\"allow-stats-push\":true},"
+                 "{\"name\":\"b\",\"secret\":\"secret\",\"allow-stats-push\":true,\"live-disabled\":true}]%s}",
+                 cases[i].fields);
+        cJSON *settings = cJSON_Parse(input);
+        require(settings != NULL, "measurement settings fixture");
+        discard   cJSON_AddStringToObject(settings, "db-path", database);
+        char      name[] = "server-live-settings";
+        node_t    node   = {.name = name, .node_settings_json = settings};
+        tunnel_t *t      = authenticationserverTunnelCreate(&node);
+        require((t != NULL) == (cases[i].interval != 0), "invalid server measurement grid acceptance");
+        if (t != NULL)
+        {
+            const authenticationserver_tstate_t *ts = tunnelGetState(t);
+            require(ts->live_interval_ms == cases[i].interval && ts->live_expected == 1 && ts->live_timer == NULL,
+                    "server measurement grid or coverage default changed");
+            authenticationserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        }
+        cJSON_Delete(settings);
+
+        testCaseSet("client measurement grid");
+        snprintf(input, sizeof(input), "{\"name\":\"edge\",\"secret\":\"secret\"%s}", cases[i].fields);
+        settings = cJSON_Parse(input);
+        require(settings != NULL, "client measurement settings fixture");
+        char   client_name[] = "client-live-settings", next[] = "transport";
+        node_t client_node = {.name = client_name, .next = next, .node_settings_json = settings};
+        t                  = authenticationclientTunnelCreate(&client_node);
+        require((t != NULL) == cases[i].client_valid, "invalid client measurement grid acceptance");
+        if (t != NULL)
+        {
+            const authenticationclient_tstate_t *ts       = tunnelGetState(t);
+            const uint32_t                       expected = cases[i].fields[0] == 0 ? UINT32_MAX : cases[i].interval;
+            require(ts->live_interval_ms == expected && ts->live.timer == NULL, "client grid default or override");
+            authenticationclientTunnelDestroy(t, wwLifecycleStartupRollback());
+        }
+        cJSON_Delete(settings);
+    }
+}
+
 static void serverBooleanSettings(const char *database)
 {
-    static const char *const fields[] = {"verbose", "allow-stats-push", "allow-user-pull", "allow-user-write"};
+    static const char *const fields[] = {
+        "verbose", "allow-stats-push", "allow-user-pull", "allow-user-write", "live-disabled"};
     static const struct
     {
         const char *json;
@@ -348,7 +469,8 @@ static void serverBooleanSettings(const char *database)
                     const bool pull  = producer == 1 && field == 2 ? cases[sample].value : producer == 1;
                     const bool write = producer == 1 && field == 3 ? cases[sample].value : producer == 0;
                     require(client->allow_stats_push == stats && client->allow_user_pull == pull &&
-                                client->allow_user_write == write,
+                                client->allow_user_write == write &&
+                                client->live_disabled == (producer == 1 && field == 4 && cases[sample].value),
                             "server Boolean setting changed sibling permissions");
                 }
                 require(ts->save_timer == NULL && ts->session_expiry_timer == NULL && ts->sessions_count == 0,
@@ -383,9 +505,16 @@ int main(void)
     clientSettings();
     clientBooleanAndDuplicateSettings();
     serverSettings(database, history);
+    compressionSettings(database);
     serverSnapshotSettings(database);
+    liveSettings(database);
     serverBooleanSettings(database);
     testCaseSet("authentication numeric settings cleanup");
+    char wal[280];
+    snprintf(wal, sizeof(wal), "%s.wal", database);
+    require(unlink(wal) == 0, "journal cleanup failed");
+    snprintf(wal, sizeof(wal), "%s.wal.lock", database);
+    require(unlink(wal) == 0, "journal lock cleanup failed");
     require(unlink(database) == 0 && rmdir(directory) == 0, "numeric fixture directory cleanup failed");
     nodeApiRegistryDestroy();
     GSTATE.flag_initialized = false;

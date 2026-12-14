@@ -1,7 +1,10 @@
+#include "../../Internals/AuthenticationCommon/codec.h"
 #include "../../Internals/AuthenticationCommon/credentials.h"
 #include "../../Internals/AuthenticationCommon/stream.h"
 #include "AuthenticationServer/api.h"
 #include "modules/dispatcher.h"
+#include "policy.h"
+#include "store_internal.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -157,7 +160,6 @@ bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationse
         {
             chunk               = backing;
             ls->active_response = NULL;
-            bufferbudgetReservationRelease(&ls->active_response_cost);
         }
         else
         {
@@ -186,15 +188,45 @@ bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationse
         {
             return false;
         }
+        /* The callback can admit another response or retire this line. Keep
+         * both reservations through the handoff. Finish settles them instead
+         * if the borrowed endpoint has gone away. */
+        if (length == remaining)
+        {
+            bufferbudgetReservationRelease(&ls->active_response_cost);
+            if (ls->reserved_charge)
+            {
+                const size_t remaining_charge = bufferbudgetGetUsage(&ls->response_budget).charge;
+                assert(ls->reserved_charge >= remaining_charge);
+                discard atomicSubU64(&ls->response_owner->response_charge, ls->reserved_charge - remaining_charge);
+                ls->reserved_charge = remaining_charge;
+            }
+        }
     }
     ls->response_draining = false;
+    return true;
+}
+
+static bool authenticationserverReserveResponseCharge(authenticationserver_tstate_t *ts,
+                                                      authenticationserver_lstate_t *ls, size_t charge)
+{
+    uint64_t used = atomicLoadU64Relaxed(&ts->response_charge);
+    do
+    {
+        if (charge > kAuthenticationServerMaxTotalResponseCharge - used)
+            return false;
+    } while (! atomicCompareExchangeWeakU64Explicit(
+        &ts->response_charge, &used, used + charge, memory_order_relaxed, memory_order_relaxed));
+    ls->response_owner = ts;
+    ls->reserved_charge += charge;
     return true;
 }
 
 static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls,
                                                     sbuf_t *response)
 {
-    if (! bufferqueueTryPushBack(&ls->response_queue, &response))
+    if (! authenticationserverReserveResponseCharge(tunnelGetState(t), ls, sbufGetQueueCharge(response)) ||
+        ! bufferqueueTryPushBack(&ls->response_queue, &response))
     {
         lineReuseBuffer(l, response);
         authenticationserverCloseLine(t, l, ls, "response storage limit");
@@ -217,23 +249,24 @@ static bool authenticationserverReadMessageHeader(authenticationserver_lstate_t 
     return true;
 }
 
-bool authenticationserverInputTokenValid(tunnel_t *t, buffer_stream_t *stream, const sbuf_t *input)
+/* A distributed session grants bulk admission and codec capabilities only
+ * to its own line. Never retain the subscription or session across unlock. */
+static authenticationserver_session_t *authenticationserverInputSessionLocked(
+    tunnel_t *t, const line_t *l, const uint8_t token[kAuthenticationServerSessionTokenSize])
 {
-    const size_t buffered = bufferstreamGetLength(stream);
-    const size_t incoming = input == NULL ? 0 : sbufGetLength(input);
-    if (buffered < kAuthenticationServerRequestEnvelopeHeaderSize &&
-        incoming < kAuthenticationServerRequestEnvelopeHeaderSize - buffered)
-        return false;
-    uint8_t      header[kAuthenticationServerRequestEnvelopeHeaderSize];
-    const size_t prefix = min(buffered, sizeof(header));
-    if (prefix != 0)
-        bufferstreamCopyBytesAt(stream, 0, header, prefix);
-    if (prefix < sizeof(header))
-        memoryCopy(header + prefix, sbufGetRawPtr(input), sizeof(header) - prefix);
+    authenticationserver_session_t *session = authenticationserverSessionFindByTokenLocked(t, token);
+    if (session != NULL && session->distributed && session->subscriber != l)
+        return NULL;
+    return session;
+}
+
+static bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l, buffer_stream_t *stream)
+{
+    uint8_t token[kAuthenticationServerSessionTokenSize];
+    bufferstreamCopyBytesAt(stream, kAuthenticationServerMessageHeaderSize, token, sizeof(token));
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     rwlockReadLock(&ts->state_lock);
-    const bool valid =
-        authenticationserverSessionFindByTokenLocked(t, header + kAuthenticationServerMessageHeaderSize) != NULL;
+    const bool valid = authenticationserverInputSessionLocked(t, l, token) != NULL;
     rwlockReadUnlock(&ts->state_lock);
     return valid;
 }
@@ -241,7 +274,8 @@ bool authenticationserverInputTokenValid(tunnel_t *t, buffer_stream_t *stream, c
 /* Nested input cannot drain now. Inspect every retained envelope boundary so
  * one valid token cannot lend its larger allowance to an unknown successor.
  * Incomplete headers and all unvalidated envelopes share the small allowance. */
-bool authenticationserverInputAllowance(tunnel_t *t, buffer_stream_t *stream, const sbuf_t *input, bool *ordinary_out)
+bool authenticationserverInputAllowance(tunnel_t *t, const line_t *l, buffer_stream_t *stream, const sbuf_t *input,
+                                        bool *ordinary_out)
 {
     const size_t buffered = bufferstreamGetLength(stream);
     const size_t incoming = input == NULL ? 0 : sbufGetLength(input);
@@ -274,7 +308,7 @@ bool authenticationserverInputAllowance(tunnel_t *t, buffer_stream_t *stream, co
             return false;
         rwlockReadLock(&ts->state_lock);
         const bool valid =
-            authenticationserverSessionFindByTokenLocked(t, header + kAuthenticationServerMessageHeaderSize) != NULL;
+            authenticationserverInputSessionLocked(t, l, header + kAuthenticationServerMessageHeaderSize) != NULL;
         rwlockReadUnlock(&ts->state_lock);
         const size_t retained = min(available, (size_t) body + kAuthenticationServerMessageHeaderSize);
         if (valid)
@@ -367,7 +401,8 @@ static bool authenticationserverValidateRequestPayload(
         if (*count == kAuthenticationServerMaxFramesPerEnvelope || remaining < kAuthenticationServerRequestHeaderSize)
             return false;
         const uint32_t length = GET_BE32(ptr + 1 + kAuthenticationServerCorrelationIdSize);
-        if (length > kAuthenticationServerMaxRequestData || length > remaining - kAuthenticationServerRequestHeaderSize)
+        if (authenticationCodecFlagged(ptr[0]) || length > kAuthenticationServerMaxRequestData ||
+            length > remaining - kAuthenticationServerRequestHeaderSize)
             return false;
         const authenticationserver_module_t *module = authenticationserverFindModule(ptr[0]);
         frames[(*count)++]                          = (authenticationserver_frame_t) {.module         = module,
@@ -384,15 +419,14 @@ static bool authenticationserverValidateRequestPayload(
 }
 
 static bool authenticationserverBuildResponseMessageLocked(tunnel_t *t, line_t *l,
-                                                           const uint8_t token[kAuthenticationServerSessionTokenSize],
-                                                           sbuf_t *payload, const authenticationserver_frame_t *frames,
+                                                           authenticationserver_session_t *session, sbuf_t *payload,
+                                                           const authenticationserver_frame_t *frames,
                                                            size_t frame_count, sbuf_t **response_out)
 {
-    authenticationserver_tstate_t  *ts                = tunnelGetState(t);
-    authenticationserver_session_t *session           = authenticationserverSessionFindByTokenLocked(t, token);
-    uint32_t                        count             = 0;
-    sbuf_t                         *response          = authenticationserverCreateResponseMessage(l);
-    bool                            authenticate_seen = false;
+    authenticationserver_tstate_t *ts                = tunnelGetState(t);
+    uint32_t                       count             = 0;
+    sbuf_t                        *response          = authenticationserverCreateResponseMessage(l);
+    bool                           authenticate_seen = false;
 
     /* The token may have been replaced while the large envelope was arriving. */
     if (session == NULL && sbufGetLength(payload) > kAuthenticationPreAuthPayloadLimit)
@@ -490,7 +524,7 @@ static bool authenticationserverBuildResponseMessageLocked(tunnel_t *t, line_t *
 
 static bool authenticationserverBuildResponseMessage(tunnel_t *t, line_t *l,
                                                      const uint8_t token[kAuthenticationServerSessionTokenSize],
-                                                     sbuf_t *payload, sbuf_t **response_out)
+                                                     sbuf_t *payload, bool compressed, sbuf_t **response_out)
 {
     authenticationserver_tstate_t *ts     = tunnelGetState(t);
     bool                           result = false;
@@ -510,22 +544,29 @@ static bool authenticationserverBuildResponseMessage(tunnel_t *t, line_t *l,
             for (size_t i = 0; i < count; ++i)
                 public_write |=
                     frames[i].module != NULL && frames[i].module->write_lock && frames[i].module->public_access;
-            write_lock = public_write || authenticationserverSessionFindByTokenLocked(t, token) != NULL;
+            write_lock = public_write || authenticationserverInputSessionLocked(t, l, token) != NULL;
             if (write_lock)
             {
                 rwlockReadUnlock(&ts->state_lock);
-                rwlockWriteLock(&ts->state_lock);
+                authenticationserverStoreWriteLock(ts);
             }
         }
-        result = authenticationserverBuildResponseMessageLocked(t, l, token, payload, frames, count, response_out);
+        authenticationserver_session_t *session = authenticationserverInputSessionLocked(t, l, token);
+        const bool                      brotli  = session != NULL && session->brotli_negotiated;
+        if (! compressed || brotli)
+            result =
+                authenticationserverBuildResponseMessageLocked(t, l, session, payload, frames, count, response_out);
         if (write_lock)
         {
-            rwlockWriteUnlock(&ts->state_lock);
+            authenticationserverStoreWriteUnlock(ts);
         }
         else
         {
             rwlockReadUnlock(&ts->state_lock);
         }
+        if (result && brotli)
+            authenticationCodecEncode(
+                *response_out, kAuthenticationServerResponseEnvelopeHeaderSize, ts->compression_min_bytes);
     }
     return result;
 }
@@ -586,7 +627,7 @@ bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
             return true;
         }
         if (message_body_len > kAuthenticationServerSessionTokenSize + kAuthenticationPreAuthPayloadLimit &&
-            ! authenticationserverInputTokenValid(t, &ls->read_stream, NULL))
+            ! authenticationserverInputTokenValid(t, l, &ls->read_stream))
         {
             char reason[160];
             snprintf(reason,
@@ -617,8 +658,24 @@ bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
                  sbufGetLength(payload));
         }
 
+        const bool compressed = sbufGetLength(payload) != 0 && authenticationCodecFlagged(sbufReadUI8(payload));
+        if (compressed)
+        {
+            /* Check admission before decoder work. Dispatch checks the session
+             * again after decoding, under its own store lock. */
+            rwlockReadLock(&ts->state_lock);
+            const authenticationserver_session_t *session  = authenticationserverInputSessionLocked(t, l, token);
+            const bool                            admitted = session != NULL && session->brotli_negotiated;
+            rwlockReadUnlock(&ts->state_lock);
+            if (! admitted || ! authenticationCodecDecode(ls->pool, &payload, true))
+            {
+                lineReuseBuffer(l, payload);
+                authenticationserverCloseLine(t, l, ls, "invalid compressed request");
+                return false;
+            }
+        }
         sbuf_t *response = NULL;
-        if (UNLIKELY(! authenticationserverBuildResponseMessage(t, l, token, payload, &response)))
+        if (UNLIKELY(! authenticationserverBuildResponseMessage(t, l, token, payload, compressed, &response)))
         {
             lineReuseBuffer(l, payload);
             authenticationserverCloseLine(t, l, ls, "malformed request message");
@@ -632,4 +689,23 @@ bool authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
             return false;
         }
     }
+}
+
+bool authenticationserverDeliverFrame(tunnel_t *t, line_t *l, sbuf_t *frame, uint64_t config, uint64_t stats,
+                                      bool brotli)
+{
+    authenticationserver_lstate_t *ls      = lineGetState(l, t);
+    sbuf_t                        *message = authenticationserverCreateResponseMessage(l);
+    if (! authenticationserverAppendResponseFrame(l, &message, frame))
+    {
+        lineReuseBuffer(l, message);
+        authenticationserverCloseLine(t, l, ls, "oversized subscription frame");
+        return false;
+    }
+    authenticationserverFinalizeResponseMessage(message, config, stats);
+    if (brotli)
+        authenticationCodecEncode(message,
+                                  kAuthenticationServerResponseEnvelopeHeaderSize,
+                                  ((authenticationserver_tstate_t *) tunnelGetState(t))->compression_min_bytes);
+    return authenticationserverSendOrQueueResponse(t, l, ls, message);
 }

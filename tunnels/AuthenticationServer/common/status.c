@@ -1,3 +1,4 @@
+#include "policy.h"
 #include "structure.h"
 
 static bool authenticationserverStatusDeadlineExpired(uint64_t deadline_ms)
@@ -43,6 +44,21 @@ authenticationserver_status_result_t authenticationserverStatusSnapshot(tunnel_t
         .primary_save_last_success_age_ms =
             now >= ts->primary_save_last_success_ms ? now - ts->primary_save_last_success_ms : 0,
     };
+    sampled.sync = (authenticationserver_sync_status_t) {
+        .commit          = ts->commit_revision,
+        .revision        = ts->policy_revision,
+        .floor           = authenticationserverPolicyFloor(ts),
+        .images_cold     = ts->images_cold,
+        .images_gap      = ts->images_gap,
+        .images_explicit = ts->images_explicit,
+        .resumes         = ts->resumes,
+        .count           = min(ts->auth_clients_count, (uint32_t) kAuthenticationServerStatusLocations)};
+    for (uint32_t i = 0; i < sampled.sync.count; ++i)
+    {
+        const authenticationserver_auth_client_t *client = &ts->auth_clients[i];
+        sampled.sync.locations[i].subscribed             = client->subscribed;
+        sampled.sync.locations[i].lag                    = ts->policy_revision - client->installed_revision;
+    }
     memoryCopy(sampled.instance_id, ts->api_instance_id, sizeof(sampled.instance_id));
     authenticationserverAuditSnapshot(ts->audit, &sampled.audit);
     rwlockReadUnlock(&ts->state_lock);

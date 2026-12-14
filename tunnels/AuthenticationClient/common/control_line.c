@@ -9,6 +9,10 @@ void authenticationclientResetFirstUsagePushRuntime(tunnel_t *t);
 static void authenticationclientClearSessionLocked(authenticationclient_tstate_t *ts)
 {
     memoryZero(ts->token, sizeof(ts->token));
+    ts->brotli_negotiated = false;
+    ts->installed_pending = ts->installed_in_flight = ts->resume_policy = false;
+    ts->resume_through                                                  = 0;
+    ts->stream_correlation                                              = 0;
     ts->authenticated  = false;
     ts->auth_in_flight = false;
     ts->pull_in_flight = false;
@@ -120,6 +124,7 @@ void authenticationclientCloseControlLine(tunnel_t *t, line_t *l, bool propagate
     /* Retain unacknowledged relative debt; a saturated A - B cannot rebuild it. */
     ts->catchup_capture_needed = true;
     authenticationclientDiscardStaging(ts);
+    authenticationclientLiveClose(ts);
     authenticationclientUpdateRequestTimer(t);
     authenticationclientResetFirstUsagePushRuntime(t);
 

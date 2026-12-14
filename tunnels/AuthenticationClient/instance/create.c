@@ -1,5 +1,6 @@
+#include "../../Internals/AuthenticationCommon/codec.h"
 #include "../../Internals/AuthenticationCommon/credentials.h"
-#include "structure.h"
+#include "../common/internal.h"
 
 #include "loggers/network_logger.h"
 
@@ -98,7 +99,11 @@ static bool authenticationclientParseSettings(authenticationclient_tstate_t *ts,
     static const char *const known[] = {"name",
                                         "secret",
                                         "verbose",
+                                        "compression",
+                                        "compression-min-bytes",
                                         "traffic-multiplier",
+                                        "live-interval-ms",
+                                        "journal-path",
                                         "sync-max-users",
                                         "sync-max-bytes",
                                         "ping-interval-ms",
@@ -152,8 +157,28 @@ static bool authenticationclientParseSettings(authenticationclient_tstate_t *ts,
             settings, "sync-max-bytes", kAuthenticationDefaultSyncMaxBytes, &ts->sync_max_bytes))
         return false;
 
+    if (! authenticationCodecReadSettings(settings, &ts->brotli_enabled, &ts->compression_min_bytes))
+    {
+        LOGE("AuthenticationClient: compression must be brotli or none and compression-min-bytes an integer "
+             "from 0 through %u",
+             (unsigned) kAuthenticationBrotliMaxBytes);
+        return false;
+    }
+
     if (! authenticationclientReadTrafficMultiplier(settings, &ts->traffic_multiplier))
         return false;
+
+    int64_t live_interval = UINT32_MAX;
+    if (jsonGetObjectIntegerInRange(
+            settings, "live-interval-ms", 0, kAuthenticationLiveMaxIntervalMs, &live_interval) == kJsonValueInvalid ||
+        (live_interval != 0 && live_interval < kAuthenticationLiveMinIntervalMs))
+    {
+        LOGE("AuthenticationClient: live-interval-ms must be zero or an integer from %u through %u",
+             (unsigned) kAuthenticationLiveMinIntervalMs,
+             (unsigned) kAuthenticationLiveMaxIntervalMs);
+        return false;
+    }
+    ts->live_interval_ms = (uint32_t) live_interval;
 
     if (UNLIKELY(
             ! authenticationclientReadInteger(
@@ -213,6 +238,7 @@ tunnel_t *authenticationclientTunnelCreate(node_t *node)
 
     authenticationclientInitializeCallbacks(t);
 
+    ts->distributed         = true;
     ts->next_correlation_id = 1U;
     atomic_init(&ts->users_generation, 1U);
 
@@ -239,7 +265,7 @@ tunnel_t *authenticationclientTunnelCreate(node_t *node)
     }
     ts->users = users;
 
-    if (! authenticationclientRegisterApi(t))
+    if (! authenticationclientLedgerOpen(ts, node->node_settings_json) || ! authenticationclientRegisterApi(t))
     {
         authenticationclientTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;

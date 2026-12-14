@@ -49,6 +49,19 @@ WW_EXPORT bool                         authenticationclientIsReady(tunnel_t *t);
 WW_EXPORT bool     authenticationclientCanAuthenticate(tunnel_t *t);
 WW_EXPORT uint64_t authenticationclientUsersGeneration(tunnel_t *t);
 
+/* Register once during startup. The listener and its owner are part of the
+ * static topology and outlive all worker callbacks. Post receives a durable
+ * ID (zero for a whole-table recheck), never a user or line pointer. */
+typedef struct authenticationclient_policy_listener_s
+{
+    struct authenticationclient_policy_listener_s *next;
+    tunnel_t                                      *owner;
+    void (*post)(tunnel_t *owner, uint64_t id);
+} authenticationclient_policy_listener_t;
+
+WW_EXPORT void authenticationclientRegisterPolicyListener(tunnel_t                               *t,
+                                                          authenticationclient_policy_listener_t *listener);
+
 typedef user_uuid_candidate_t authenticationclient_uuid_candidate_t;
 
 typedef struct authenticationclient_uuid_source_s

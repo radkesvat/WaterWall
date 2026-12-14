@@ -145,9 +145,17 @@ static void resetTraffic(void)
     userAddTraffic(other, 11, 12);
     userAddSpeed(user, 8, 9);
     const user_traffic_limit_t limit = user->limit.traffic;
-    context.operation                = "reset-user-traffic";
     ts->database_dirty               = false;
     char body[128];
+    context.operation = "delete-user";
+    resetRequest(body, 999);
+    call(body, "not_found");
+    call("{\"id\":\"42\"}", "invalid_request");
+    resetRequest(body, 42);
+    context.max_response_body_size = kAuthenticationServerUpdateAckCap - 1;
+    call(body, "response_too_large");
+    context.max_response_body_size = kAuthenticationServerApiBodyCap;
+    context.operation              = "reset-user-traffic";
     resetRequest(body, 999);
     call(body, "not_found");
     resetRequest(body, 42);
@@ -598,14 +606,16 @@ static void lockRefusal(void)
         twfRequire(threadCreate(&thread, holdLock, &holder) == kWThreadErrorNone, "lock holder start failed");
         twfRequire(semaphoreWait(&holder.acquired), "lock acquisition barrier failed");
         edit(42, "{\"enabled\":false}", i == 3 ? NULL : "busy");
+        char body[128];
+        resetRequest(body, 42);
+        context.operation = "delete-user";
+        call(body, "busy");
         if (locks[i] != &u->lock)
         {
-            char body[128];
-            resetRequest(body, 42);
             context.operation = "reset-user-traffic";
             call(body, "busy");
-            context.operation = "update-user";
         }
+        context.operation = "update-user";
         twfRequire(atomic_load(&holder.held), "update waited for held lock");
         semaphorePost(&holder.release);
         twfRequire(threadJoin(thread) == 0, "lock holder join failed");

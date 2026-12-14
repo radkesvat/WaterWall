@@ -233,6 +233,7 @@ authenticationclient_blocking_reason_t authenticationclientBlockingReasonLocked(
     return ts->stopping           ? kAuthenticationClientBlockStopping
            : ! ts->started        ? kAuthenticationClientBlockNotStarted
            : ts->continuity_error ? kAuthenticationClientBlockContinuity
+           : ts->journal_failed   ? kAuthenticationClientBlockJournal
            : ts->auth_rejected    ? kAuthenticationClientBlockCredentialRejected
            : ! ts->users_loaded || ! ts->clock_loaded || ts->users == NULL ? kAuthenticationClientBlockCacheClock
                                                                            : kAuthenticationClientBlockNone;
@@ -294,14 +295,15 @@ void authenticationclientStatusSnapshot(tunnel_t *t, bool include_accounting, si
     out->catchup_capture_needed     = ts->catchup_capture_needed;
     out->retained_catchup_slots     = ts->catchup_entries_count;
     out->orphan_debt_count          = ts->orphan_debt_count;
-    out->reconnect_queued           = ts->reconnect_work_pending;
-    out->pending_request_count      = ts->pending_count;
-    out->unresolved_batch           = ts->pending_batch != NULL;
-    out->batch_sequence             = ts->next_batch_sequence;
-    out->batch_entry_count          = ts->pending_entries_count;
-    out->batch_size                 = ts->pending_batch_length;
-    out->sync_retry_streak          = ts->sync_retry_streak;
-    out->sync_retry_failure         = ts->sync_retry_failure;
+    authenticationclientLedgerStatus(ts, out);
+    out->reconnect_queued      = ts->reconnect_work_pending;
+    out->pending_request_count = ts->pending_count;
+    out->unresolved_batch      = ts->pending_batch != NULL;
+    out->batch_sequence        = ts->next_batch_sequence;
+    out->batch_entry_count     = ts->pending_entries_count;
+    out->batch_size            = ts->pending_batch_length;
+    out->sync_retry_streak     = ts->sync_retry_streak;
+    out->sync_retry_failure    = ts->sync_retry_failure;
     out->sync_retry_remaining_ms =
         elapsed(max(max(authenticationclientRetryNotBeforeLocked(ts), ts->pull_retry_not_before_ms),
                     ts->catchup_retry_not_before_ms),
@@ -329,10 +331,12 @@ void authenticationclientStatusSnapshot(tunnel_t *t, bool include_accounting, si
         include_accounting ? kAuthenticationClientAccountingUnavailable : kAuthenticationClientAccountingNotRequested;
     mutexUnlock(&ts->control_mutex);
     out->sampling_started_ms = authenticationclientLocalTimeMS();
-    const bool sampled = include_accounting && accountingCopy(ts, working_allowance, deadline_ms, &entries, &count);
+    const bool sampled =
+        include_accounting && (ts->distributed ? authenticationclientLedgerSampleLocked(ts, deadline_ms, out)
+                                               : accountingCopy(ts, working_allowance, deadline_ms, &entries, &count));
     out->sampling_finished_ms = authenticationclientLocalTimeMS();
     rwlockReadUnlock(&ts->users_lock);
-    if (sampled && accountingAggregate(entries, count, deadline_ms, out))
+    if (sampled && (ts->distributed || accountingAggregate(entries, count, deadline_ms, out)))
         out->accounting_state = kAuthenticationClientAccountingAvailable;
     memoryFree(entries);
 }

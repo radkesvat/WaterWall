@@ -101,6 +101,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationServer)
     "-Wl,--wrap=cJSON_ParseWithLengthOpts" "-Wl,--wrap=pthread_rwlock_wrlock")
   add_waterwall_unit_test(waterwall.authenticationserver_responses_unit authenticationserver_responses_test
     "unit;authentication;buffer;line")
+  waterwall_add_native_executable(authenticationserver_live_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authenticationserver_live_test.c
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES}
+    LIBRARIES AuthenticationServer ww)
+  target_link_options(authenticationserver_live_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
+  add_waterwall_unit_test(waterwall.authenticationserver_live_unit authenticationserver_live_test
+    "unit;authentication;accounting;api;lifecycle")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationClient)
@@ -131,6 +138,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET AuthenticationClient)
     add_waterwall_unit_test(waterwall.authentication_ingress_unit authentication_ingress_test
       "unit;authentication;buffer;line" 180)
   endif()
+  waterwall_add_native_executable(authenticationclient_ledger_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authenticationclient_ledger_test.c
+    LIBRARIES AuthenticationClient ww
+    INCLUDES ${CMAKE_SOURCE_DIR}/tunnels/AuthenticationClient
+      ${CMAKE_SOURCE_DIR}/tunnels/AuthenticationClient/include/AuthenticationClient)
+  target_link_options(authenticationclient_ledger_test PRIVATE "-Wl,--wrap=authenticationJournalAppend" "-Wl,--wrap=fsync")
+  add_waterwall_unit_test(waterwall.authenticationclient_ledger_unit authenticationclient_ledger_test
+    "unit;authentication;accounting;storage" 300)
   waterwall_add_native_executable(authenticationclient_progress_test SUPPORT SOURCES
     ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/authentication/authenticationclient_progress_test.c
     ${WATERWALL_LINE_FAILURE_WW_SOURCES})

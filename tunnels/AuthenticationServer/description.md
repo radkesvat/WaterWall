@@ -9,17 +9,17 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `AuthenticationServer` is a logical chain-end node for user database management.
 
-It does not open sockets or perform direct network I/O. Instead, it keeps a `users_t` database in memory, loads that
-database from JSON on startup, periodically writes the current state back to disk, and answers framed logical requests
-from `AuthenticationClient`.
+It owns the local account store, accepts framed requests and pushes policy
+changes on authenticated connections. Transport nodes own the sockets.
+Administrative changes and accepted producer usage survive ordinary restarts.
 
 ### What It Does
 
 - acts as the upstream end of a logical request/response chain
-- loads users from `db-path` into an in-memory `users_t`
+- loads the `db-path` checkpoint and replays its journal under an exclusive lock
 - restores a missing or malformed primary only from a fully valid recovery backup
 - privately preserves malformed primary bytes before atomic restoration, retaining the recovery backup
-- periodically saves the in-memory users database
+- periodically checkpoints all accounts, store revisions and producer identities
 - publishes the previous committed primary as recovery backup before atomically replacing the primary
 - can write hourly, daily, or weekly normal backup snapshots for operator use
 - buffers upstream bytes until a full outer request message is available
@@ -29,7 +29,7 @@ from `AuthenticationClient`.
 
 Available modules are `Authenticate`, `ping`, `GetUserBySHA256Hex`, `GetUserBySHA256Base64`, `GetUserBySHA256`,
 `GetUserBySHA224Hex`, `GetUserBySHA224Base64`, `GetUserBySHA224`, `GetUserByPassword`, `AddNewUser`, `UpdateUser`,
-`GetUsersPage`, and `PushUserStats`.
+`GetUsersPage`, `PushUserStats`, `Live` and `Installed`.
 
 The node selects TCP from the destination transport offer during `Init`.
 It closes lines whose offers do not include TCP.
@@ -95,16 +95,35 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   Path to an existing users JSON database file. For first start, create it with `{"users":[]}`; an absent or empty file does not create a new database automatically. The primary and `.backup` must be regular files, not symbolic links (or Windows reparse points).
 
 - `file-save-rate-ms` `(positive integer)`
-  Periodic save interval in milliseconds.
+  Periodic checkpoint interval in milliseconds. Journal commits have their own flush boundary.
+
+- `compression` (optional string, default `"brotli"`)
+  Set `"none"` on either peer to disable producer compression in both directions.
+  Each connection negotiates the [frame format](#producer-compression) independently.
+
+- `compression-min-bytes` (optional integer, default `1024`)
+  The smallest uncompressed frame body in bytes this server will try to compress.
+  Use a plain JSON integer from `0` through `1048576`. Zero removes the sender's
+  size threshold. Bodies over 1 MiB always travel raw. Both settings must be unique.
 
 - `session-idle-timeout-ms` `(optional positive integer, default: 600000)`
   Default session inactivity timeout in milliseconds. `600000` is 10 minutes.
+
+- `live-interval-ms` (optional integer, default `500`)
+  Shared [measurement interval](#live-module) in milliseconds. Use one plain JSON
+  integer from `50` through `60000`. Zero and duplicate keys fail startup.
+  To disable live measurements, set `live-disabled` on each reporting producer.
+
+- `policy-history-entries` (optional integer, default `100000`)
+  Keep 1 to 100,000 ordered account changes per server, subject to a shared
+  64 MiB record budget. When a producer falls behind either limit it must
+  receive a new image. This history lives only for the current server run.
 
 - `snapshot-max-bytes` `(optional positive integer, default: 268435456)`
   Aggregate producer snapshot allowance in bytes, including encoded records, row offsets, snapshot metadata and temporary row-construction storage. Sessions acquiring identical configuration/statistics revisions share storage. A new capture that does not fit returns `snapshot-resource-limit`; existing captures remain intact.
 
 - `snapshot-idle-timeout-ms` `(optional positive integer, default: 60000)`
-  Idle lease for a producer traversal. Every successful page renews it. Terminal validation, a replacement traversal, session replacement/expiry and shutdown release references; idle leases are also reclaimed before page acquisition and by the session sweep. Progressing traversals have no fixed total-duration limit.
+  Idle lease for a producer traversal. Every successful page renews it. Terminal validation, a replacement traversal, session replacement/expiry and shutdown release references; idle leases are also reclaimed before page acquisition and by the session sweep. Every image also has a 120-second transfer deadline.
 
 - `verbose` `(optional boolean, default: false)`
   Enables focused debug logs for line lifecycle, module dispatch, permission refusals and response queue/send flow.
@@ -126,6 +145,10 @@ See [Configuration](#configuration) for defaults and conditional requirements an
   AuthenticationClient credentials and permissions. Each entry must contain non-empty `name` and `secret` strings.
   `allow-stats-push`, `allow-user-pull`, and `allow-user-write` are optional booleans and default to `false`.
   `session-idle-timeout-ms` is optional per client and defaults to the top-level session timeout.
+  `live-disabled` is an optional unique Boolean, default `false`. A producer
+  with `allow-stats-push` contributes to expected coverage unless explicitly
+  disabled here. Turning off samples at the client alone leaves a missing
+  location. Disabling samples preserves permission to submit usage.
   Both peers reject credentials at startup unless the exact escaped JSON handshake, including a 64-byte resume epoch,
   fits 16,375 bytes. Credentials are never truncated.
 
@@ -146,10 +169,12 @@ Omitting `audit-log` disables this feature. To enable it, add this object inside
 `settings`:
 
 ```json
-"audit-log": {
-  "path": "logs/auth-admin.jsonl",
-  "max-file-size": 16777216,
-  "max-files": 7
+{
+  "audit-log": {
+    "path": "logs/auth-admin.jsonl",
+    "max-file-size": 16777216,
+    "max-files": 7
+  }
 }
 ```
 
@@ -166,8 +191,9 @@ limit. Archives are `path.1` (newest) through `path.N-1`; the oldest is removed
 when necessary. Existing complete files are appended, not truncated on startup.
 A nonempty active file without a final newline is refused; inspect and repair it
 before restarting. The active file, archives and persistent `path.lock` sidecar
-belong to this one writer. Use a dedicated path, separate from databases, backups
-and ordinary logs, in an operator-controlled directory. When normal backups are
+belong to this one writer. Use a dedicated path in an operator-controlled directory.
+The active file, archives and lock must all stay separate from the primary,
+recovery copy, journal (`db-path.wal`), its lock (`db-path.wal.lock`) and ordinary logs. When normal backups are
 enabled, an active audit filename matching `authenticationserver-*.json` is
 reserved inside `normal-backups-path`; canonical directory aliases are also
 rejected. A distinct filename such as `auth-admin.jsonl` may share that directory.
@@ -181,8 +207,9 @@ current `MAX_PATH` bound, including archive/lock suffixes and resolved parent
 names; it reports unsupported lengths/basenames, failed parent resolution and
 actual protected-file overlaps separately. A resolution failure refuses startup.
 
-The node records successful and samples rejected `create-user`, `update-user`,
-`change-user-password` and `reset-user-traffic` attempts that reach their registered handlers. It also
+The node records commits and samples rejections for `create-user`, `update-user`,
+`change-user-password`, `reset-user-traffic` and `delete-user` requests that
+reach their registered handlers. It also
 records the producer protocol's committed `AddNewUser` and `UpdateUser` outcomes and samples
 rejections, including permission refusals from an authenticated producer. Reads, authentication,
 traffic batches and gateway rejections before target dispatch do not create
@@ -202,7 +229,7 @@ Each UTF-8 JSON line contains these bounded, permitted fields:
 | `operation`, `user_id` | Fixed operation name and canonical decimal account ID, or `null` when parsing did not establish an ID. |
 | `outcome`, `error` | `committed` with `null` error, or `rejected` with a fixed error code. |
 | `config_revision` | Exact committed configuration revision as a decimal string; `null` for rejection. |
-| `fields` | Public configuration leaf names selected by an edit, without values; creation/password operations use `account` and/or `credentials` markers. Traffic resets record `stats.traffic`. Same-value edits can still name their selected fields. |
+| `fields` | Public configuration leaf names selected by an edit, without values. Creation and password operations use `account` or `credentials` markers or both. Deletion records `account`. Traffic resets record `stats.traffic`. Same-value edits can still name their selected fields. |
 | `node_suppressed_rejections` | Optional exact decimal-string count of intentionally omitted rejections across this server, not the sampled actor/error. |
 | `identity_truncated` | Whether an actor/gateway label exceeded the bounded copied identity. Configured target/producer labels are validated when auditing is enabled. |
 
@@ -253,8 +280,8 @@ startup/runtime audit errors.
 Queued is not written, and flushed is not crash-durable. The audit file is not
 atomically committed with the users database, has no per-record disk-sync
 promise, no replay/recovery protocol and no tamper-evidence guarantee. Account
-API success retains its existing in-memory meaning; audit events are operational
-observations, not proof that a database save or client refresh completed.
+API success confirms a [store commit](#save-behavior). Audit events alone
+cannot establish that an edit committed or reached all connected locations.
 
 ### Database Format
 
@@ -263,7 +290,8 @@ The database is parsed and exported through the existing Waterwall user helpers:
 - `ww/objects/users.h`
 - `ww/objects/user.h`
 
-The recommended on-disk shape is an object with a `users` array:
+The recommended initial import has a `users` array. The managed store adds
+[checkpoint metadata](#save-behavior) when saving it.
 
 ```json
 {
@@ -351,6 +379,12 @@ A user object must contain a unique non-zero `id` and a password string. All oth
   Durable logical user identity. Keep it unique across the users database and stable for the lifetime of that logical
   user. The password is still the authentication lookup key; `id` exists so Waterwall can resolve users safely and
   quickly across table refreshes, usage accounting, and runtime limit checks.
+
+- `membership` (server-assigned unsigned integer)
+  The server includes this generation in stored records and producer images.
+  The pair of `id` and `membership` identifies one continuous account in a store.
+  Creating a replacement account with the same ID assigns a fresh generation.
+  Omit this field when preparing initial account data.
 
 - `password` or `pass` `(required string)`
   Plaintext password used to create the user's password hash lookup keys.
@@ -451,7 +485,7 @@ and synchronization with clients.
 #### User Database Concerns
 
 - Passwords are stored in the JSON database as plaintext because `userToJson()` exports the `password` field. Protect
-  `db-path` and `db-path.backup` with filesystem permissions appropriate for secret material.
+  `db-path`, `db-path.wal` and all backup files with permissions appropriate for secret material.
 - For `Socks5Server`, the stored password is the final authentication lookup key in `username:password` form, not just the
   password part submitted by the SOCKS client.
 - Password-derived lookup keys are not stored directly in JSON. They are rebuilt from `password` while loading users.
@@ -460,23 +494,23 @@ and synchronization with clients.
   share the same password/SHA-224, SHA-256, UUID credential, or derived WireGuard public key.
 - `wireguard-allowed-ips` is durable user configuration, not a password-derived key. It is stored in JSON, synchronized
   by `GetUsersPage`, and validated so configured ranges do not overlap between users.
-- `id` is the durable logical user identity. Keep each non-zero id unique and stable for that logical user's lifetime;
-  reusing an existing id for a different user can intentionally transfer client-side runtime state on the next
-  `GetUsersPage` traversal.
-- AuthenticationClient credentials are not stored in the user database. They live only in `settings.auth-clients`.
+- `id` is stable for the lifetime of the account. Recreation assigns a fresh
+  `membership`. Traffic and reservations from a previous owner stay separate.
+- Keep producer names stable. The store records names, epochs, sequence
+  numbers and digests. Secrets stay in `settings.auth-clients`.
 - The authoritative in-memory table tracks separate configuration and statistics revisions. These revisions are server
   metadata, not fields inside individual user objects.
 - `AddNewUser` rejects duplicate usernames, duplicate durable user ids, duplicate password-derived lookup keys, and
-  overlapping `wireguard-allowed-ips`, then saves the file immediately and bumps the configuration revision.
+  overlapping `wireguard-allowed-ips`, then checkpoints the account and its new configuration revision together.
 - `UpdateUser` selects an existing account by durable `id` and patches only explicitly supplied configuration leaves.
   It preserves usage, creation/first-use timestamps, credentials and live reservations. Each accepted nonempty patch
-  advances the configuration revision once, including a same-value assignment, without an immediate file save.
+  advances the configuration revision once, including a same-value assignment, and journals the new record.
 - `PushUserStats` is the only remote usage-reporting operation. It accepts deduplicated traffic-byte deltas and advances
   the statistics revision when a new batch is accepted. Configuration-write and statistics-push permissions are separate.
 - Startup loading validates lookup-table consistency. A corrupted primary file can be recovered from `db-path.backup`,
   but an invalid backup cannot be repaired automatically.
-- Avoid editing both primary and backup files by hand while Waterwall is running. The periodic saver may overwrite
-  manual edits with the current in-memory database state.
+- Use the [maintenance tool](#offline-maintenance) for stopped edits. Manual changes can invalidate
+  the checkpoint or discard accepted traffic.
 
 #### Synchronizable account admission
 
@@ -493,7 +527,8 @@ move together through copies, imports, setters and prepared commits. Generic obj
 server imposes this policy. Exact bounded read serialization remains a defensive check.
 
 Refusals use producer `user-too-large` and administrative `user_too_large`, before insertion, precommit ACK, revision,
-index, dirty-state or file changes. The same rule rejects valid oversized imports at startup without backup fallback.
+index or revision changes. The store may checkpoint prior committed work before
+a mutation attempt. The same rule rejects valid oversized imports at startup without backup fallback.
 This admission bound is separate from administrative request/working-memory and index-growth limits. At current default
 create allowance, index growth can refuse around 26,214 users. On the current 64-byte Allowed-IP tree-node layout,
 growing a full 8,192-capacity tree to 16,384 charges 1,048,640 bytes, exceeding a bounded configuration patch's 1 MiB
@@ -533,8 +568,35 @@ limit or a new memory budget. Increase APIServer `handler_working_memory` when t
 
 ### Save Behavior
 
-Under the server state write lock, saving stages the proposed database in the primary directory, stages the
-previous committed primary as `db-path.backup`, publishes that backup, then atomically replaces `db-path`.
+The store owns `db-path`, its private write-ahead journal `db-path.wal`, the
+exclusive lock `db-path.wal.lock` and the previous checkpoint `db-path.backup`.
+Use a dedicated local directory. Keep the primary and journal together.
+The lock file can remain after the process exits.
+
+On first use an imported table receives a store lineage. The first write
+checkpoints it before accepting a journal suffix. A managed checkpoint has
+`users`, `waterwall-store` metadata and an integrity checksum `sha256`. Metadata
+includes store, configuration and statistics revisions plus producer
+checkpoints. The server validates a complete usage batch, flushes it with the
+producer checkpoint and only then acknowledges it. Replaying a confirmed
+batch preserves a later reset. A new enrollment, account edit or usage
+commit advances the store revision. Ordinary usage leaves edit tokens valid.
+Live measurements, active sessions and local reservations stay out of the store.
+
+A failed journal commit refuses the operation. If the server cannot establish
+a definite rollback it stops immediately and requires recovery. File operations
+are synchronous. A slow disk can delay reporting or cause a caller timeout.
+The server also checkpoints before a write once the journal reaches 128 MiB.
+A journal record is limited to 64 MiB and the file to 256 MiB.
+A management mutation returning `storage_unavailable` left the proposed
+change uncommitted. A late timeout or dropped reply is still uncertain.
+
+The server captures the proposed database under the state write lock.
+While the writer owns the immutable bytes it releases the state lock for
+ordinary checkpoint I/O. It stages the proposed database in the primary
+directory, publishes the previous primary as `db-path.backup`, then atomically
+replaces `db-path`. A pending producer addition keeps the state lock through
+the write so readers cannot observe an account that later rolls back.
 If opening the previous primary confirms that it is absent, saving publishes the
 current valid in-memory table directly and leaves any existing recovery backup
 untouched; no recovery backup is required. The next ordinary save resumes rotation.
@@ -560,16 +622,17 @@ This is not a guarantee of recovery from arbitrary filesystem or power-loss fail
 Clean periodic ticks skip serialization and staging only after one successful process-local primary checkpoint,
 when no in-memory mutation is dirty, the primary opens as a nonempty regular file without following links, and no
 history slot is due. The first periodic save, explicit forced saves, producer `AddNewUser` and normal final shutdown
-still save. A successful producer creation saves the candidate and earlier dirty changes before its revision bump;
-failure rolls it back while preserving earlier dirty state. Configuration/statistics commits mark dirty; exact usage
-replay and session enrollment do not. A primary commit clears dirty even if optional history output fails; its history
+still save. A successful producer creation checkpoints the candidate and
+earlier dirty changes with the resulting revisions. Failure restores prior
+dirty state. Fresh enrollments and configuration or statistics commits mark
+the checkpoint dirty. Exact usage replay leaves it unchanged. Primary success
+clears dirty even when optional history output fails. The history
 slot remains due, with failed optional writes retried no more than once per minute. During that backoff, otherwise clean periodic ticks skip full saves. A successfully written history snapshot records its slot even if pruning fails; pruning retries with the next period snapshot. Missing-primary repair and backup protection remain unchanged.
 
 Skipped ticks leave `.backup` and primary-save result/age telemetry unchanged. `database_dirty` and
 `primary_checkpoint_valid` are process-local status facts. File open/type/empty/access/close failures are failures,
 not successful skips. The health probe does not hash or validate externally edited JSON; editing a live database file
-is not an account-update API. Saving remains synchronous under the state write lock, with the existing durability and
-rollback rules.
+is not an account-update API. Saving runs synchronously on the calling thread.
 
 For a damaged audit tail, stop every writer, preserve/quarantine the evidence privately, and deliberately repair or
 select a valid audit file before restarting. For abandoned stage files, first stop all writers and remove only positively
@@ -584,7 +647,13 @@ nor all process copies are erased.
 
 ### Startup Recovery
 
-A valid primary is authoritative. A missing primary restores only from a fully valid, policy-compliant
+The server replays complete journal records after the primary checkpoint.
+An interrupted final append can leave a short tail. A corrupt complete record,
+mismatched lineage, missing journal for a managed checkpoint or invalid
+checksum stops startup. Preserve the files for diagnosis. A nonempty journal
+prevents automatic recovery against a missing or malformed primary.
+
+With no journal suffix, a missing primary can recover from a fully valid
 `db-path.backup`. Malformed JSON, truncated/empty files and structurally invalid account data first require complete
 backup validation, then exact original bytes are written to a unique private sibling `<db-path>.corrupt-<id>` with
 exclusive no-clobber creation. The archive must flush and close successfully before atomic restoration; its path and
@@ -595,7 +664,9 @@ Read/open/close, permission, native-resource and candidate-construction failures
 file. A structurally valid but unsynchronizable record also stops startup, even with a usable backup: repair the account
 identified by durable ID and the fixed size limit, without logging its text or credentials. Both database paths and
 contents remain intact. An oversized backup cannot restore a missing or malformed primary. Historical snapshots are
-never recovery candidates. A pre-existing backup has no provenance metadata proving when its contents committed.
+never recovery candidates. Recovery from an older image starts a new lineage
+and clears producer checkpoints. Preserve uncertain reports for reconciliation.
+An older backup cannot identify which reports committed after it was written.
 
 Retention considers only files with the exact database and mode prefix followed by a valid `YYYYMMDDHH.json`
 for hourly snapshots or `YYYYMMDD.json` for daily and weekly snapshots. Weekly dates must be Mondays. Copies with
@@ -610,13 +681,76 @@ Native full JSON exports (`userToJson()`, `usersToJson()` and `usersUserToJson*(
 credential-bearing APIs. Callers own and must delete returned trees. Whole-table exports allocate and copy every
 account under a collection read lock; public status callers should use the existing redacted projections.
 
+### Offline maintenance
+
+Use `WaterwallAccounts` from the **same build** as the server. Desktop builds
+with AuthenticationServer include it beside `Waterwall`. Stop the server and
+wait for it to exit. Each command takes the same exclusive store lock and
+loads the complete store before serving a bounded read or edit.
+Keep the primary and all sibling files together. Never edit a primary
+or its recovery file by hand.
+
+Send one UTF-8 JSON object on standard input, then close the input stream.
+The executable accepts no arguments. Use a private pipe or restricted file for
+passwords. The request limit is 64 KiB with four nested containers and 80
+lexical values including keys. Paths are limited to 4,096 bytes and must also
+fit the host's limits. Export checks the destination and recovery path under
+the [audit path bounds](#administrative-audit-log) to prevent aliases. Each
+request includes `db_path` and `operation`.
+For example, on Linux a validation read for a stopped store looks like this.
+
+```bash
+printf '%s\n' '{"db_path":"users.json","operation":"validate"}' | build/linux/Release/WaterwallAccounts
+```
+
+| Operation | Additional request fields and result |
+| --- | --- |
+| `initialize` | Create an empty database at a fresh destination. |
+| `import` | Read a [users JSON file](#database-format) named by `path` into a fresh destination. Keep the original until the new database and its export have been verified. |
+| `validate` | Recover the committed state, verify account structure, credentials and indexes, and return metadata. Opening a store can perform [startup recovery](#startup-recovery). |
+| `list-users` | Optional integer `limit` from 1 to 100, default 50, and optional `cursor`. Returns the same public `users` summaries as [list-users](#list-users) and a `next_cursor` string or terminal null. |
+| `get-user` | Supply `id`. Returns the [public detail](#get-user) in `user` and the current `membership` generation. |
+| `create-user` | Supply `id`, `if_match`, `password` and optional [config](#create-user). |
+| `update-user` | Supply `id`, `if_match` and a nonempty [patch](#update-user). |
+| `change-user-password` | Supply `id`, `if_match` and a new `password`. The two password operations accept nonempty strings of up to 32 KiB. |
+| `reset-user-traffic` | Supply `id` and `if_match`. Clear accepted upload and download together, preserving first use and producer checkpoints. |
+| `delete-user` | Supply `id` and `if_match`. Recreating that ID creates a different membership. |
+| `export` | Write a complete backup to a new file named by `path`. Protect it like the database. It contains credentials and compatible producer checkpoints. |
+| `restore` | Read a verified export named by `path` into a fresh destination. Reject incomplete or damaged bundles. |
+
+A successful command exits zero and writes one JSON object of at most 256 KiB
+plus a newline. All successes include `lineage`, `commit_revision`,
+`config_revision`, `stats_revision`, `total_users` and an opaque `edit_token`.
+Use canonical decimal strings for IDs and returned numbers. No password is
+included in the reply. A large detail can return `record_too_large` while its
+summary remains available.
+
+Supply the last stopped-store `edit_token` as `if_match` on **every** edit,
+including creation. The token binds the store lineage and commit revision.
+An intervening commit invalidates the token and list cursor, including a
+commit recorded only in the journal. Keep these values separate from the
+running server's management API tokens. A refusal exits nonzero and returns
+an error such as `{"error":{"code":"conflict"}}`. On `conflict`, reread and
+reconsider the edit. On `stale_cursor`, restart the list. On `store_unavailable`,
+check ownership, permissions and store health. On `import_required`, the file
+has no persistent store identity. Use `import` to create a managed copy at a
+fresh destination. A missing or truncated reply
+leaves the outcome uncertain. Check the store before attempting another edit.
+
+Restore into a different `db_path` and validate it before selecting it in the
+server configuration. Restore creates a new lineage. Preserve the previous
+store and pending location reports for reconciliation. A backup cannot prove
+which reports were accepted after its creation, so the restored server cannot
+acknowledge uncertain reports from the old lineage.
+
 ### Notes And Caveats
 
 - The current authenticated outer message payload limit is 16 MiB; unauthenticated payload is limited to 16 KiB.
 - The current request data limit is 16 MiB.
 - The current response payload limit is 16 MiB.
-- Queued and active responses share 1024 entries, 16 MiB plus the 20-byte envelope in logical storage, and 32 MiB
-  allocation charge. Refusal closes only that line and releases all retained storage.
+- Queued and active responses share 16 MiB plus the 20-byte envelope in logical storage, and 32 MiB
+  allocation charge per line. The aggregate response allocation limit across a server's lines
+  is 256 MiB. Refusal closes only that line and releases its retained storage.
 - Responses drain in FIFO order through at most 16 KiB stream chunks, preserving chain padding and nested callback
   order. Pause gates endpoint output; active backing allocations remain charged until release.
 - Temporary construction retains at most one bounded response frame, one growing message (each at most 16 MiB plus
@@ -624,8 +758,8 @@ account under a collection read lock; public status callers should use the exist
   replacement may briefly overlap old/new storage. Message construction grows capacity geometrically within the cap. JSON trees, account tables, pools and transport queues are separate;
   this budget is not a total-RSS bound.
 - Complete request messages drain before checking incomplete-input limits; combined messages are not oversized frames.
-  Incomplete input with a validated token stays below 16 MiB plus the 68-byte envelope, with at most 1024 fragments and
-  32 MiB allocation charge after compaction. Unvalidated input retains at most 16 KiB plus 68 bytes, 64 fragments and
+  Incomplete input with a validated token stays below 16 MiB plus the 68-byte envelope, with at most
+  32 MiB allocation charge after compaction. Unvalidated input retains at most 16 KiB plus 68 bytes and
   the greater of 128 KiB or one pool best-fit allocation for that maximum envelope. Nested delivery and older unread
   bytes share their applicable allowance; a valid predecessor never authorizes an oversized unvalidated successor.
   Ordinary nested input retains the existing one-maximum-message plus 2 MiB ceiling. Empty deliveries are recycled.
@@ -636,30 +770,31 @@ account under a collection read lock; public status callers should use the exist
   active/baseline/staged tables, indexes, parsing and runtime queues consume additional RAM. Account count is not a
   fixed users-per-16-MiB estimate.
 
-- Per-line input/output limits do not bound the number of connections using one producer token. Apply listener connection limits when exposing the producer endpoint; `snapshot-max-bytes` bounds snapshots only.
+- Each subscription token belongs to one line. Apply listener limits to bound connection count. All lines share a 256 MiB budget for response allocations.
 - This node does not require left padding and does not prepend in-place.
 - This node is not a packet tunnel and does not use packet-line semantics.
 
 ### Management API
 
-The server explicitly registers read-only `status`, `get-user`, `get-user-with-password` and `list-users`,
-and writable `update-user`, `create-user`, `change-user-password` and `reset-user-traffic`, for
+The read-only operations are `status`, `get-user`, `get-user-with-password`,
+`list-users` and `get-user-changes`. The server also registers `update-user`,
+`create-user`, `change-user-password`, `reset-user-traffic` and
+[`delete-user`](#delete-user) as writes for
 [APIServer](../APIServer/description.md). Each operation takes an `application/json` body and
 returns UTF-8 JSON. Configure an independent operator token and exact permissions
-on the gateway, for example:
+on the gateway. This entry permits redacted account reads and status.
 
 ```json
 {"config":"central","node":"auth-db","operations":["status","get-user","list-users"]}
 ```
 
 A `status` permission grants no account-read permission. `get-user` and
-`list-users` apply to all accounts on the selected server; cursors carry no
+`list-users` apply to all accounts on the selected server. Cursors carry no
 permission. Every continuation must authenticate and pass the gateway allowlist.
 Read operations do not authenticate traffic users, change accounts, synchronize
-clients or trigger a database save. `update-user` conditionally edits configuration
-in memory; `create-user` creates a fresh account with a caller-supplied ID and
-password; `change-user-password` conditionally replaces an existing account's
-credentials while preserving its identity and accounting. Only `get-user-with-password` includes the stored password in its response. Each privileged read or write requires its own exact gateway permission.
+clients or trigger a database save. Only `get-user-with-password` includes
+the stored password in its response. Each privileged read or write requires
+its own exact gateway permission.
 
 All bodies are strict JSON objects: unknown/duplicate keys, malformed UTF-8, decoded
 NUL, trailing input and incorrect types are rejected. Read bodies are limited to
@@ -670,7 +805,7 @@ IDs, revisions, counts, limits, bytes and times, are canonical unsigned decimal
 canonical decimal strings, from `"1"` through `"18446744073709551615"`, with no
 sign or leading zero. This preserves IDs above JavaScript's exact integer range.
 
-Every successful read includes one top-level `edit_token`, sampled with its
+Successful status, detail and list reads include one top-level `edit_token`, sampled with the
 configuration revision. It is an opaque 48-character lowercase hexadecimal value
 binding the server instance to that revision, and is an optimistic edit
 precondition rather than an authentication credential. A list page has one token
@@ -678,7 +813,16 @@ for the page. The existing 64-character pagination cursor remains separate.
 
 #### `status`
 
-The body is exactly `{}`. A successful body has this shape:
+Send `{}` for ordinary status. To include replication progress, send
+`{"include_sync":true}`. The additional `sync` object gives `commit_revision`,
+`policy_revision`, the earliest usable `resume_floor`, and counts of
+`cold_images`, `history_gap_images`, `explicit_images` and `resumes`.
+Cold starts include a new server run. Counts refer to successful stream starts.
+The first 64 configured locations appear in order in `policy_lag`.
+Each entry is the number of unconfirmed policy revisions as a decimal
+string, or null until that location has subscribed and confirmed a position.
+
+An ordinary status response looks like this.
 
 ```json
 {
@@ -800,6 +944,83 @@ page. No successful page skips unreturned records. If one summary cannot fit,
 return `response_too_large`. Timeout/contention discards partial work rather than
 returning a partial-success cursor.
 
+#### `get-user-changes`
+
+Grant this read-only operation independently on the exact target. Neither
+`list-users` nor an administrative write permission grants it. Every part
+requires a fresh gateway permission check. The feed exposes all public
+summaries, accepted traffic, eligibility and aggregate activity on that target.
+It omits edit tokens, raw addresses, producer identities and credentials.
+
+| Request | Result |
+| --- | --- |
+| `{}` or `{"limit":64}` | Start a complete baseline at a fixed watermark. |
+| `{"cursor":"<committed cursor>"}` | Read changes since that completed baseline or delta through a new fixed watermark. Also accepts `limit`. |
+| `{"continuation":"<part token>"}` | Read the next part of the same frozen result. Supply no other fields. |
+
+Both tokens are opaque 64-character lowercase hexadecimal strings. Keep them
+separate from list cursors. The integer `limit` defaults to 256 and accepts 1
+through 256. A smaller part can still have a continuation. Configure a gateway
+response envelope of at least 8,192 bytes. Each result body is at most 256 KiB,
+subject to the gateway envelope and working allowance.
+
+**Applying a read.** Stage the parts privately. Check `mode` (`baseline` or
+`delta`), contiguous `part` numbers starting at one, constant `watermark` and
+`total`, and the final number of changes. Follow `continuation` while `cursor`
+is null. Only the last part has a non-null `cursor` and null `continuation`.
+Install the staged changes and that cursor together. A lost final part can be
+requested again with its original continuation. A short read, failed request
+or empty partial result cannot advance the committed position.
+
+The `changes` array uses these forms. Match by **both** `id` and `membership`.
+Every numeric result is a canonical unsigned decimal string.
+
+- `kind: "replace"` includes a complete [list summary](#list-users) in `summary`
+  and the metric fields below. A baseline contains one replacement per account.
+- `kind: "metrics"` contains `id`, `membership`, boolean `eligible`, `usage` and
+  `activity`. Replace the previous absolute charged counters `usage.u` and
+  `usage.d` in bytes. Resets can lower them. Eligibility combines enabled state,
+  expiry and traffic quota. Local capacity remains independent.
+- `kind: "remove"` carries only `id` and `membership` besides the kind. Retire
+  that exact membership. If a [deleted ID](#delete-user) is recreated before
+  the next poll, process both the removal and the new replacement.
+
+**Reading activity.** `server_time_ms` is wall time. `accounting_time_ms` is the
+paired server accounting clock. One `coverage` object describes all activity at
+the watermark. Its `duration_ms` is the common grid interval. `end_ms` identifies
+the last completed interval on the accounting clock and `age_ms` gives its age
+at capture. Both are null before the first window. Add local monotonic elapsed
+time since requesting the first part to this age when evaluating freshness.
+After three intervals, treat the sample as stale even if the transfer has only
+just finished.
+
+`expected`, `contributing`, `missing`, `late`, `incompatible` and `disabled` count
+locations. The `state` is `healthy` with full coverage or `partial` with some
+contributors. With no contributors it is `missing`, `stale` or `disabled`.
+Display unavailable activity for the whole target in those states. Otherwise,
+`activity` reports `upload_bytes_per_second` and `download_bytes_per_second` in
+raw bytes per second, rounded down after aggregation. `connected_ips` adds
+distinct IP counts at each location. `active_connections` counts connections,
+including `unknown_source_connections` whose source cannot be counted as an IP.
+
+A complete empty delta may still change coverage. A newly completed window
+renews unchanged activity, including measured zero. When contributors return,
+an omitted inactive membership has zero activity at those sites. Polling alone
+does not extend the measurement lifetime. Coverage changes never alter usage.
+
+**Recovery and bounds.** Multipart reads have a fixed 30-second lease. A
+repeated continuation returns the same part or `expired_read`. On expiry,
+discard staging and retry from the committed cursor. On `changed_identity`
+(target, process or lineage change) or `resync_required` (history gap), start
+a new public baseline. `invalid_cursor` indicates a malformed, mixed or altered
+token. The operation retains 131,072 changes and admits baselines of up to
+131,072 records. A larger table returns `resource_limit`. At most 128 leases
+share a 128 MiB projection and selection budget. Completed reads can expire
+early under pressure. `readers` reports `active` leases, retained `bytes`,
+`expired` leases, `refused` captures and history `gaps` at capture. Retry
+`busy` or `timeout` from the last complete position. A gateway `forbidden`
+requires a new permission decision. No reader error requests producer data.
+
 #### `update-user`
 
 An editor needs explicit `get-user` and `update-user` permissions. Monitoring
@@ -860,12 +1081,10 @@ nonempty patch, including a same-value patch, increments the revision once and
 returns that transaction's token. Statistics pushes and exact replay leave edit
 tokens valid. Reusing an old token after success cannot apply the edit twice.
 
-The response confirms an **in-memory commit**. It does not acknowledge a disk
-save, client refresh or immediate disconnection of existing traffic. API edits
-do not initiate saves or change primary-save history. Existing periodic/final
-saving continues, and a crash can lose unsaved changes. Connected clients receive
-policy through ordinary synchronization; disconnected clients retain cached
-policy until refresh. Usage, first-use evidence, credentials, runtime state,
+The response confirms a [store commit](#save-behavior). Delivery to
+connected locations and enforcement follow independently. A disconnected
+client continues using its cached policy until it reconnects.
+Usage, first-use evidence, credentials, runtime state,
 accounting checkpoints and `stats_revision` are preserved. The authorized producer
 protocol continues sharing the same configuration revision; its preceding edits
 can make tokens stale, and its later edits remain later writes.
@@ -873,7 +1092,7 @@ can make tokens stale, and its later edits remain later writes.
 Update bodies are limited to 32 KiB, four object levels and 64 lexical values.
 Preparation, index work, deadlines and allocator charge are bounded before commit.
 Renaming a record whose existing name exceeds the 32 KiB inspection allowance
-returns `resource_limit`; other edits do not inspect that name. New Allowed-IP
+returns `resource_limit`; other edits skip this index check. The journal includes the complete changed row. New Allowed-IP
 index growth is capped at 1 MiB and the remaining working allowance. These are
 operation bounds, not new database import limits. Expected refusals leave account
 values, index membership and revisions unchanged; private reserved capacity may
@@ -883,7 +1102,7 @@ maximally escaped request ID.
 
 Node-result failure codes are `invalid_request`, `conflict`, `busy`, `not_found`,
 `invalid_allowed_ips`, `name_exists`, `allowed_ips_overlap`, `resource_limit`,
-`user_too_large`, `response_too_large`, `timeout` and `revision_exhausted`. A returned operation-level
+`user_too_large`, `response_too_large`, `storage_unavailable`, `timeout` and `revision_exhausted`. A returned operation-level
 failure means this edit did not commit. `conflict` does not include a fresh token:
 reread and reconsider the intended changes. Configuration revision UINT64_MAX
 refuses further API and producer configuration mutations before changing accounts.
@@ -983,7 +1202,7 @@ a later attempt with that ID returns `id_exists`.
 
 Node failures are `invalid_request`, `id_exists`, `name_exists`,
 `credentials_exist`, `invalid_allowed_ips`, `allowed_ips_overlap`, `busy`,
-`resource_limit`, `user_too_large`, `creation_failed`, `response_too_large`, `timeout` and
+`resource_limit`, `user_too_large`, `creation_failed`, `storage_unavailable`, `response_too_large`, `timeout` and
 `revision_exhausted`, in the usual fixed `{"error":{"code":"id_exists"}}`
 shape. Backend/crypto or native-lock initialization refusal is `creation_failed`.
 Earlier malformed-input, budget, backend or contention failures can precede
@@ -1003,13 +1222,11 @@ counts, stable pointers and revisions remain unchanged. The 256-byte ACK and its
 actual pool charge are reserved and rendered before publication; it fits the
 minimum 1024-byte gateway envelope, including a maximally escaped correlation ID.
 
-Success acknowledges an **in-memory commit**. The API initiates no save and
-changes no primary-save telemetry. Ordinary periodic/final saving persists it
-later; a crash can lose an unsaved account. Producer `AddNewUser` keeps its
-existing synchronous save-and-rollback behavior. Connected AuthenticationClients
-obtain the account and credentials through normal synchronization; an offline
-client cannot admit this previously unknown account until refresh. Existing
-pending usage remains intact. Success does not prove every client has refreshed.
+Success confirms a [journal commit](#save-behavior). Producer `AddNewUser`
+retains synchronous checkpoint and rollback. Connected AuthenticationClients
+receive the new account through a policy event. An offline client first
+needs the retained change or a replacement image. Existing pending usage
+remains intact. Success does not confirm delivery to every client.
 
 A lost reply, disconnect, abandoned completion or post-dispatch gateway timeout
 means **outcome unknown**. Retain the original ID and intended inputs, then read
@@ -1019,10 +1236,10 @@ password after a competing creation. If absent, explicitly decide whether to
 retry the same ID and original inputs; the first request may still be running.
 Never automatically select another ID, replace an existing account, reset its
 credentials or interpret `id_exists` as proof of earlier success. Outer request
-IDs provide correlation, not idempotency. The caller allocates IDs and should not
-reassign an ID to another person/account; uniqueness covers the current
-collection, without a persistent history of all previously used IDs or a
-cross-crash exactly-once guarantee. The example client never retries writes.
+IDs correlate replies. The caller allocates account IDs. Uniqueness covers
+the current collection. Creating a previously [deleted ID](#delete-user)
+starts a new membership. The server keeps no all-time registry of used IDs
+or retry records for management requests.
 
 #### `reset-user-traffic`
 
@@ -1033,13 +1250,54 @@ It returns the standard write acknowledgement with `id`, `config_revision` and `
 
 The cutoff is the order in which the server accepts reports. An accepted batch stays acknowledged
 across a reset. Previously unreported bytes count when a producer submits them, even if measured
-earlier. AuthenticationClient sees the new baseline when it installs a snapshot captured after
-the reset. A pull already using an older snapshot can finish with the earlier totals.
+earlier. AuthenticationClient learns the new baseline through an ordered reset
+event or a replacement image that includes the reset.
 
 Each accepted reset advances both revisions once, even when both totals are already zero.
 Submitting the same token again returns `conflict`. Success marks the database dirty for
 normal saving. If the reply is lost, reread the account before deciding whether to reset again.
 A second reset with a fresh token would also clear any newly accepted traffic.
+
+#### `delete-user`
+
+Grant `delete-user` independently on the selected server. To suspend access
+while keeping the account and its usage history, use
+[`update-user`](#update-user) with `{"enabled":false}` in `patch`.
+Deletion removes the account, its credentials and its accepted balances
+from the current roster. Earlier checkpoints, journals and backups may
+still contain the record.
+
+Review the account with [`get-user`](#get-user). Supply exactly its
+decimal ID and the 48-character `edit_token` from that read as `if_match`.
+The request accepts up to 4,096 bytes, depth two and 16 lexical values.
+
+```json
+{"id":"42","if_match":"000102030405060708090a0b0c0d0e0f0000000000000056"}
+```
+
+The server checks the instance and configuration revision before looking
+up the ID. A stale precondition returns `conflict`. With a current token,
+an absent ID returns `not_found`. A successful [commit](#save-behavior)
+advances `config_revision` once and preserves `stats_revision` and producer
+checkpoints. The reply contains the ID, new revision and new edit token.
+
+```json
+{"id":"42","config_revision":"87","edit_token":"000102030405060708090a0b0c0d0e0f0000000000000057"}
+```
+
+Locations reject new logins for the retired membership and recheck its
+active connections when they install the removal. A disconnected location
+can continue using its cached table until it reconnects. A subsequent
+[`create-user`](#create-user) for the same ID starts with a new membership
+and zero usage. The [public reader](#get-user-changes) preserves the old
+removal and the new replacement separately. [Usage replay](#usage-accounting)
+can confirm an earlier charge without applying it to the new account.
+
+Other node errors include `invalid_request`, `busy`, `timeout`,
+`response_too_large`, `storage_unavailable` and `revision_exhausted`.
+After a lost reply or gateway timeout, reread the ID. Absence establishes
+only the current state. An existing account may already belong to a new
+owner. Never automatically repeat a deletion with a fresh token.
 
 #### `change-user-password`
 
@@ -1083,7 +1341,7 @@ Success uses the existing compact mutation schema:
 }
 ```
 
-The result names this transaction's in-memory commit, without exposing plaintext
+The result names this transaction's durable commit, without exposing plaintext
 or derived values. It invalidates previous edit tokens and pagination cursors.
 Configuration revision UINT64_MAX refuses before mutation; the preceding final
 representable transition remains valid. The existing 256-byte acknowledgement
@@ -1109,9 +1367,9 @@ not a blanket promise that every textual password change revokes every protocol
 identity. It adds no WireGuard integration.
 
 Preparation and credential derivation happen once before shared locking. The
-transaction tries state, collection and target configuration write locks, without
-waiting or taking the statistics lock. It uses reserved credential-index capacity
-rather than growing/rehashing maps or scanning users. The existing password must
+credential operation tries state, collection and target configuration write
+locks and uses reserved index capacity. The journal also takes a bounded
+copy of the affected account, including its statistics. The existing password must
 have a cached owned length of at most 32 KiB, admitted under the existing locks without rescanning the old
 plaintext; a larger imported value returns
 `resource_limit` without change. This is an operation bound, not a database import
@@ -1121,25 +1379,24 @@ owned cleanup paths. Raw transport and configuration buffers are not comprehensi
 
 Expected node errors are `invalid_request`, `conflict`, `not_found`,
 `credentials_exist`, `busy`, `resource_limit`, `user_too_large`, `password_change_failed`,
-`response_too_large`, `timeout` and `revision_exhausted`. They use the fixed error
+`response_too_large`, `storage_unavailable`, `timeout` and `revision_exhausted`. They use the fixed error
 body, and a returned node-operation failure guarantees this invocation did not
 commit. Budget, parsing, crypto and contention refusals can precede duplicate
 checking. The reserved ACK is rendered before commit; subsequent reply loss
 cannot roll the credentials back.
 
-Connected AuthenticationClients obtain the new table through ordinary refresh.
-Offline clients continue accepting the old credentials under cached policy until
-a valid refresh, and new credentials become available there only afterward.
-Refresh migrates pending traffic, exact batch retry bytes, first-use evidence/age,
-ACK state, expiry projections and reservations by durable ID. Existing admitted
+Connected clients switch credentials on installation of the policy event.
+Offline clients continue to enforce their cached credentials until resumption or
+image installation. Continuous memberships retain pending traffic, immutable
+attempts, first-use evidence and age, expiry projections and reservations. Existing admitted
 connections continue accounting and policy enforcement; a password change does
 not force their termination. Their original handles can still release migrated
 reservations. Success does not prove immediate global revocation or that every
 client refreshed.
 
-No immediate save occurs and primary-save history stays unchanged. Existing
-periodic/final saving later persists the change; a crash can lose unsaved work.
-There is no journal, durable request record or crash-recovery protocol.
+Treat the [journal](#save-behavior) and backups as sensitive even after a
+password change. They can retain earlier passwords. The server does not
+keep a retry-result cache for management commands.
 
 A lost/invalid reply, disconnect or post-dispatch gateway timeout leaves the
 outcome unknown. Keep the intended ID/password securely and reread the account
@@ -1155,7 +1412,8 @@ correlation only, with no retry-result cache or replay shortcut.
 #### Bounded snapshots and errors
 
 Reads run on the calling event worker, acquiring the server, collection, user
-configuration and statistics read locks without waiting. Contention returns
+configuration and statistics locks without waiting. The changes reader takes
+exclusive server ownership to freeze and expire reads. Contention returns
 `busy`, including while an existing save holds the state write lock. A busy
 query does not indicate database failure. Values are copied coherently under the
 locks, then locks are released before rendering; no user pointer escapes.
@@ -1171,11 +1429,8 @@ applicable. Gateway authentication, permission, timeout and encoded-envelope
 errors retain the [APIServer](../APIServer/description.md) contract. Retries and restarting a
 stale traversal are caller-controlled.
 
-A failed mandatory refresh may yield to usage reporting against the unchanged installed baseline between traversals.
-Active producer snapshots survive concurrent configuration edits. Missing-account usage obligations remain in a separate
-ledger, allow installation of the authoritative table, and reattach if that durable ID returns; they are never silently
-dropped or reported against an absent account. An unresolved immutable batch still blocks publication unless its exact
-no-commit refusal is validated. There is no client crash recovery or durable usage journal.
+A producer keeps unreported traffic for a retired membership separate from
+any new account with the same ID. See [usage accounting](#usage-accounting).
 
 ## Advanced behavior
 
@@ -1184,7 +1439,9 @@ no-commit refusal is validated. There is no client crash recovery or durable usa
 The server owns one authoritative table and store-level `config_revision` / `stats_revision` counters, initially 1.
 Configuration mutations bump the former. Every newly accepted usage batch bumps the latter once, including a
 zero-byte first-use observation; an exact replay creates no additional commit. Independent point
-reads share the state read lock. Authentication, saves, mutations and producer snapshot/page operations hold its write lock.
+reads share the state read lock. Enrollment, saves, mutations and producer
+snapshot operations serialize through the store writer. Reads can proceed against
+the preceding committed state while usage or enrollment flushes to disk.
 
 #### Control Identity And Sessions
 
@@ -1193,9 +1450,9 @@ bearer tokens, permissions, idle time and an association with their authenticate
 (default 600000 ms, swept on worker 0 every 60000 ms) and replacement remove sessions but preserve the identity's
 accounting checkpoint. A valid-token request refreshes activity, including permission-denied requests.
 
-Initial `Authenticate` accepts `name` and `secret` in a zero-token envelope and creates an opaque accounting epoch.
-Its Session response contains 128 bytes: a 64-byte token followed by a 64-byte epoch. Each is 32 OS-secure random
-bytes encoded as lowercase hexadecimal. A reconnecting running client includes `epoch` in Authenticate to resume it.
+The [handshake](#authenticate-module) binds one authenticated connection
+to its producer. Use an all-zero envelope token to enroll. The server
+issues a token for the current connection and a separate accounting epoch. A reconnecting running client includes `epoch` in Authenticate to resume it.
 A missing or superseded checkpoint returns `accounting-continuity-lost`; it is never silently initialized for a retry.
 Fresh enrollment without an epoch replaces the checkpoint and invalidates previous sessions for that identity.
 Only a failed name/secret match returns `authentication-failed`. After a valid match, capacity or token/epoch
@@ -1205,46 +1462,44 @@ checkpoint, and the client's already usable cache and pending accounting while i
 
 #### Usage Accounting
 
-A client retains one immutable delta batch across connection loss. Pushes identify users by durable nonzero `id`,
-independent of passwords. The payload has exactly this supported shape:
+`PushUserStats` carries a single producer's immutable batch of already
+charged traffic deltas. For example, a producer can send this body.
 
 ```json
-{"epoch":"<64 hexadecimal bytes>","sequence":1,"users":[{"id":42,"up":10,"down":0,"first-usage-at-ms":1792252800000}]}
+{"epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sequence":1,"users":[{"id":42,"membership":7,"up":10,"down":0,"first-usage-at-ms":1792252800000}]}
 ```
 
-`sequence` starts at 1 and advances without wrapping. Each batch has 1..4096 unique user IDs and both nonnegative
-`up` and `down` deltas and a nonzero `first-usage-at-ms` per entry. Both deltas may be zero for metadata-only reports;
-a valid next-sequence report is accepted even if its first-use minimum is unchanged. Integers are plain signed-64-bit-range
-integer tokens or decimal strings through UINT64_MAX. Decimal/exponent number tokens are rejected by integer readers.
-The root permits only `epoch`, `sequence` and `users`; each entry permits only `id`, `up`, `down` and `first-usage-at-ms`, all required.
-Unknown or duplicate decoded keys reject the entire request, including nontraffic statistics, other timestamps and absolute
-traffic totals. The complete byte span must be valid JSON/UTF-8 with no trailing data, raw/escaped NUL or more than three
-nested containers and 36,871 lexical values. These checks do not impose host-configuration file-size limits; authentication payload budgets apply.
-The authenticated configured identity supplies the checkpoint key; payload fields cannot choose another identity.
+All displayed fields are required. The producer's epoch is 64 hexadecimal
+characters. Sequence starts at 1 and never wraps. Each batch contains 1 to
+4,096 unique user IDs. IDs, membership generations and first-use times
+are positive. Both deltas may be zero for first use. Integers accept
+plain tokens through INT64_MAX and decimal strings through UINT64_MAX.
+Parsing rejects unknown or duplicate decoded keys, invalid UTF-8, NUL,
+trailing data and more than three nested containers or 45,063 lexical
+values, including keys.
 
-Under one state write lock, the server validates epoch and sequence and hashes the exact payload bytes with SHA-256.
-An exact replay of the last sequence/digest is acknowledged before current-account validation. Exactly the next
-sequence validates every entry before any mutation, samples the accounting clock once, clamps each producer observation to that time, merges the smallest nonzero
-first-use instant and applies saturating traffic, then
-publishes its checkpoint. Older sequences, gaps, conflicting replay content, unknown IDs and duplicate IDs fail without
-partial application. Only the current epoch's session may report. Checkpoint storage is constant per configured identity;
-it contains no users-table snapshot or unbounded batch history.
+The server checks the configured producer, epoch, sequence and SHA-256 of
+the exact uncompressed JSON. An identical replay of its last accepted
+attempt succeeds even if a member has since been retired. A new report
+must be the next sequence. All entries must identify current memberships
+before any deltas apply. Clamp first-use observations to the server
+accounting clock and keep the earliest positive observation. A reset
+clears accepted balances and preserves the producer checkpoint. Later
+accepted traffic counts even when it accrued before the reset.
 
-The Ok ACK JSON contains `epoch`, `sequence`, a 64-character hexadecimal `digest`, and `needs-pull: true`.
-The client validates all three batch identity fields, advances only the acknowledged subset's baseline, and pulls fresh
-authoritative totals and first-use time. Pull installation preserves local post-snapshot traffic as `G + (A - B)`.
-No full table is installed while a batch remains unresolved. Reconnect order is authenticate/resume, replay pending
-batch, validate ACK, then pull. Blocked pull/push requests coalesce until this ordering permits them.
-The client attempts a required pull after authentication or each ACK before ordinary reporting. A failed refresh may yield to new usage reporting against the unchanged installed baseline between traversals; no push overlaps active staging. A waiting push takes priority over ordinary periodic or explicit pulls.
+An Ok response identifies the `epoch`, `sequence` and 64-character hexadecimal
+`digest` of the accepted attempt. It also reports `balance-revision` and
+`users` in original request order. Each row has `id`, `membership`, and the
+absolute accepted totals `up` and `down` for that membership. These row
+values and the balance revision use decimal strings. A retired row omits
+both counters. A replay returns the current balances, which can reflect
+a later reset. The client keeps newer local increments and ignores older
+balances. A successful ACK alone requires no replacement image.
 
-Epoch/checkpoint state is runtime-only. Accounting continuity across process crashes or restarts is not provided.
-An unresolved batch whose continuity is lost stays identifiable and stops automatic synchronization for operator
-reconciliation. With no uncertain batch, a client may enroll afresh and pull.
-
-An ACK confirms acceptance in server memory, not a disk save. Periodic/final database saving retains its normal
-semantics and does not save the producer checkpoint. A client restart can lose unreported usage; a server restart can
-lose acknowledged usage since its last successful save and loses its retry checkpoints. Shutdown does not guarantee
-final usage delivery. An administrative traffic reset preserves the producer’s replay checkpoint.
+The [local usage journal](../AuthenticationClient/description.md#usage-journal) retains exact retry
+evidence across producer restarts when configured. Independent locations
+must use distinct producer identities. Preserve the journal and resolve
+conflicting lineage or checkpoint evidence before resuming billing.
 
 Traffic-serving nodes use AuthenticationClient handles and copy-out APIs; they never receive borrowed user pointers.
 Credential eligibility checks enabled state, expiry and cumulative traffic. Live connection/IP admission remains local
@@ -1279,13 +1534,17 @@ The entire envelope is validated before any request executes, including a maximu
 all siblings without applying earlier mutations. A malformed envelope closes the borrowed logical connection;
 verbose mode provides bounded diagnostics without unconditional per-frame warnings.
 
-After the four-byte length and 64-byte token arrive, a currently valid token permits the ordinary message limit.
+After the four-byte length and 64-byte token arrive, a currently valid token
+permits the ordinary message limit. A subscription token belongs to the line
+that negotiated it.
 Without one, frame payload is limited to 16 KiB, excluding the outer 68 bytes; an oversized declaration closes
 immediately without waiting for its body. Tokens are revalidated at dispatch. Large messages whose token was replaced
-or expired close without executing; small stale-token requests retain correlated `authentication-required` replies.
-The session at envelope entry governs all siblings: a successful Authenticate does not authorize sibling requests.
+or expired close without executing. Small raw stale-token requests receive a
+correlated `authentication-required` reply. A compressed request always requires
+a live negotiated session before decoding.
+The session at envelope entry governs all siblings. A successful Authenticate does not authorize sibling requests.
 
-Each module returns a response frame:
+Each module returns a response frame. A subscription also delivers streamed replies and independent events.
 
 - 1-byte response type
 - 4-byte (32-bit) correlation ID copied from the request
@@ -1300,11 +1559,31 @@ payload and sends it with the response envelope:
 - 8-byte unsigned big-endian statistics revision
 - response frame bytes
 
-Both revisions start at `1` when the tunnel is created. Configuration-changing requests such as `AddNewUser` and
+Both revisions start at `1` in a new store and survive restarts. Configuration-changing requests such as `AddNewUser` and
 `UpdateUser` increment the configuration revision. Traffic-stat updates increment the statistics revision when they
 accept a new batch, including a first-use-only or zero-traffic batch. Exact replay does not change either revision.
 
-This keeps the request/response transport extensible for additional request types.
+#### Producer compression
+
+A producer advertises `"brotli":true` in its uncompressed `Authenticate`.
+The corresponding `Session` confirms negotiation in bit 0 of its flags byte.
+If either peer disables compression, the connection uses raw frames throughout.
+Each sender can still choose raw delivery on any negotiated connection.
+
+Only a single frame in its own envelope can be compressed. Eligible request
+types are `PushUserStats` and `Live`. Eligible responses are `Users`, `Policy`
+and `Ok`. The top bit of the type byte selects Brotli, except that `0xff`
+always means an uncompressed error. The envelope, correlation and revisions
+stay outside compression. The frame data length counts the following bytes.
+
+1. Four bytes containing the original data length as an unsigned big-endian integer.
+2. One complete independent Brotli stream with `WBITS` at most 18 (a 256 KiB window).
+
+The data length including this prefix must be strictly smaller than the original
+length. Both are bounded by 1 MiB. A sender uses the raw representation if
+compression would expand the message. An invalid stream, trailing data, a
+length mismatch or use without negotiation closes the connection before
+dispatch. Digest verification and parsing operate on the original data.
 
 ### Modules
 
@@ -1325,6 +1604,8 @@ Request types:
 - `12`: `GetUserBySHA224Hex`
 - `13`: `GetUserBySHA224Base64`
 - `14`: `GetUserBySHA224`
+- `15`: `Live`
+- `16`: `Installed`
 
 Response types:
 
@@ -1332,25 +1613,48 @@ Response types:
 - `1`: `pong`
 - `2`: user
 - `3`: users database
-- `4`: session token
+- `4`: session and negotiated capabilities
+- `5`: policy event
+- `6`: resumed subscription
 - `255`: error
 
 `Authenticate` is public. Every other module requires a valid session token. User lookup and full-table pull modules
-also require `allow-user-pull`; user create/update modules require `allow-user-write`; `PushUserStats` requires
+also require `allow-user-pull`; user create/update modules require `allow-user-write`; `PushUserStats` and `Live` require
 `allow-stats-push`. Neither write permission implies the other. Opcode `8` is unsupported and receives the ordinary
 `unknown-request-type` error.
 
 #### Authenticate Module
 
-Request data is `{"name":"edge-1","secret":"long-random-secret"}` for fresh enrollment, or the same object
-with `"epoch":"<64 hexadecimal bytes>"` for resumption. The outer token is zero. Success returns type `4` and
-128 bytes: token then epoch, 64 hexadecimal bytes each. Later requests carry the token in their envelope.
-Authenticate data is at most 16,375 bytes, with strict quiet JSON parsing, depth two and eight lexical values.
-Only nonempty string `name`/`secret` and optional valid `epoch` are accepted; duplicate/unknown keys, trailing bytes,
-invalid encoding and decoded NUL are refused. After a failed Authenticate, admission closes before handing off its
-correlated response. Pause/Resume can finish that queued response; further input closes the line.
-Malformed credentials fail, authenticated-envelope enrollment returns `already-authenticated`, and failed resumption
-returns `accounting-continuity-lost`.
+Send a raw type 10 frame with a zero envelope token. Use the same producer
+name across reconnects and include the previous 64-character hexadecimal
+`epoch` to resume. A fresh enrollment looks like this.
+
+```json
+{"name":"edge-1","secret":"long-random-secret","sync":2,"brotli":true}
+```
+
+All four fields are required. The server rejects incompatible peers with
+`unsupported-sync-protocol`. Authenticate data allows 16,375 bytes, depth two
+and eleven lexical values including keys. After a refusal, only delivery
+of the error may continue. A second enrollment on a live session fails.
+
+The 190-byte, uncompressed `Session` response (type 4) has these fields.
+Offsets start at the first response data byte.
+
+| Offset | Bytes | Value |
+|---|---:|---|
+| 0 | 64 | Connection token, lowercase hexadecimal |
+| 64 | 64 | Accounting epoch, lowercase hexadecimal |
+| 128 | 32 | Store lineage, lowercase hexadecimal |
+| 160 | 16 | Opaque server run ID |
+| 176 | 1 | Protocol value 2 |
+| 177 | 1 | Flags, bit 0 confirms the bounded Brotli profile |
+| 178 | 8 | Accounting clock in milliseconds, unsigned big-endian |
+| 186 | 4 | Measurement interval in milliseconds, unsigned big-endian. Zero disables live reporting |
+
+Send the token only on this connection. The producer preserves the epoch
+and unacknowledged billing evidence independently of the connection.
+A conflicting lineage or checkpoint requires reconciliation.
 
 #### Ping Module
 
@@ -1456,7 +1760,7 @@ configuration revisions and database files unchanged. Valid Unicode password byt
 and the `password`/`pass` aliases retain their normal meaning. It then checks that
 the user can be created and that the new user's id, name, and password hashes do not
 conflict with existing users. If validation passes, the user
-is added to the in-memory database and the users file is saved immediately through the private atomic commit sequence. Bulk administrative imports should use the bounded `create-user` management operation when periodic persistence is sufficient; producer `AddNewUser` intentionally retains its per-account save-before-ack durability.
+is added to the in-memory database and the users file is saved immediately through the private atomic commit sequence. Bulk administrative imports should use the bounded `create-user` management operation for journaled creation. Producer `AddNewUser` intentionally retains its per-account save-before-ack durability.
 If that immediate save fails, the module attempts to roll back the in-memory add and returns a save error.
 
 On success it returns response type `0` and response data equal to `user-added`.
@@ -1491,7 +1795,7 @@ creation/first-use time and all counters stay intact.
 | `name`, `email`, `notes`, `wireguard-allowed-ips` | String; empty string clears it under existing index/CIDR rules |
 | `gid` | Exact unsigned 64-bit integer |
 | `enabled` | JSON boolean |
-| `record-stat-interval-ms` | Exact nonnegative integer through INT_MAX; no reporting scheduler is introduced |
+| `record-stat-interval-ms` | Exact nonnegative integer through INT_MAX. Independent of `live-interval-ms`. |
 | `limit.traffic.up`, `.down`, `.total` | Exact unsigned 64-bit integers |
 | `limit.bandwidth.up`, `.down` | Exact unsigned 64-bit integers |
 | `limit.ips`, `.devices`, `.connections-in`, `.connections-out` | Exact unsigned 64-bit integers |
@@ -1507,7 +1811,7 @@ are forbidden, including their top-level aliases. A valid field alongside a forb
 Name and Allowed-IP indexes are prepared before commit. Unknown ID, duplicate name, invalid/overlapping CIDR and
 expected capacity refusal change no account fields, logical indexes, revisions or accounting checkpoint. Successful
 patches return type `0`, `user-updated`, and increment only `config_revision` exactly once under server write
-serialization. They edit memory without immediately saving it. Independent patches preserve one another's omitted
+serialization. They journal the updated record. Independent patches preserve one another's omitted
 fields; for the same field, the latest accepted value wins. No expected-revision precondition is required.
 
 #### Statistics Ownership
@@ -1524,94 +1828,148 @@ and other nontraffic statistics keep their own units.
 | First-use timestamp | Earliest nonzero accounting observation from authorized producers, clamped to accounting receipt time. Config patches preserve it. |
 | Creation timestamp | Creation/import metadata, preserved by ordinary edits. |
 | Limits, enabled flag, expiry policy | Account configuration changed through explicit patch leaves. |
-| Active outbound connections and IP reservations | Local runtime admission state, retained/released locally; no global count is supplied. |
-| Stored/imported IP, device, connection and speed statistics | No reliable live global occupancy view and no admission source. This protocol adds no reporting of these gauges. |
+| Active connections and IP reservations | Each location enforces and releases its own reservations. |
+| Stored or imported IP, device, connection and speed statistics | Historical fields. Neither admission nor the live feed consults them. |
+| Raw delivered bytes, current IP and connection counts | Each [Live](#live-module) report supplies a replaceable sample for the reporting location. |
 
-Future connection telemetry needs producer scope, sample order and expiry: a later snapshot replaces an earlier one,
-so repeated samples must not be added like traffic. Speed needs a measurement window/time and freshness; stale/missing
-samples are not measured zero and compatible producer windows are required before aggregation. Distinct-IP telemetry
-needs an identity set, observation window and cross-producer deduplication; adding client counts cannot produce a
-global distinct count. Device reporting needs defined device identity and collection. The management
-operation `reset-user-traffic` applies only to accepted upload and download totals.
+The server aggregates active measurements for [get-user-changes](#get-user-changes).
+Only a complete interval can renew gauges and rates. A missing location
+contributes no evidence of zero. The same IP present at two locations counts
+twice. The server receives counts only and cannot deduplicate addresses across
+locations. Device identity is outside the measurement protocol.
+The management operation `reset-user-traffic` clears accepted upload and
+download totals and leaves the measurement interval intact.
 
 #### GetUsersPage Module
 
-Request `9` (`GetUsersPage`, also named `GetAllUsers` in the C interface) returns one bounded credential-bearing page.
-There is no whole-table fallback. Every request needs the current producer token, `allow-user-pull`, and its exact
-acknowledged accounting checkpoint. Sequence and digest are zero at enrollment:
+Request 9 starts a subscription on the authenticated line. Require
+`allow-user-pull`, a nonzero correlation ID and the last confirmed accounting
+checkpoint. The initial request contains at most 1,024 bytes.
 
 ```json
-{"epoch":"<64 hex characters>","sequence":"0","digest":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","sequence":"0","digest":"0000000000000000000000000000000000000000000000000000000000000000"}
 ```
 
-A continuation adds `"cursor":"<64 lowercase hex characters>"` and `"total":"130"`. The first 16 decoded cursor bytes
-hold the traversal ID returned as `instance`. The captured 64-bit configuration revision and 64-bit next collection
-position follow. Each traversal gets a fresh ID even when sessions share encoded rows. The management API uses a
-separate server instance ID. A cursor from a replaced traversal returns `stale_cursor` and leaves the new snapshot
-intact. The cursor grants no permission. The request is at most 1024 bytes, uses strict quiet JSON with depth two and
-16 values, rejects unknown/duplicate fields, and uses canonical unsigned decimal strings for sequence and total.
+On reconnect to the same run, add the decimal-string `after` with the last
+installed policy revision. If history covers that position the server sends
+`Resumed` (type 6) with an unsigned big-endian 64-bit high-water mark, then
+the events after that position. If history has expired, the server streams a
+fresh image. A conflicting checkpoint returns `accounting-continuity-lost`.
+An unresolved usage attempt must settle before the request.
 
-Each response has type `3` and this schema (all unsigned 64-bit metadata are decimal strings):
+A cold or replacement stream uses this one correlation for every `Users`
+response (type 3). The following example describes an empty data page.
 
 ```json
 {
-  "instance":"<32 lowercase hex characters>",
-  "epoch":"<64 hex characters>",
+  "instance":"000102030405060708090a0b0c0d0e0f",
+  "epoch":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "sequence":"0",
-  "digest":"<64 hex characters>",
+  "digest":"0000000000000000000000000000000000000000000000000000000000000000",
   "config-revision":"1",
   "stats-revision":"1",
+  "policy-revision":"0",
+  "commit":"2",
   "server-time-ms":"1767225600000",
   "accounting-time-ms":"1767225600000",
   "total":"0",
   "position":"0",
   "count":"0",
-  "cursor":"<64 lowercase hex characters>",
+  "cursor":"000102030405060708090a0b0c0d0e0f00000000000000010000000000000000",
   "complete":true,
   "validated":false,
   "users":[]
 }
 ```
 
-The `users` array contains exactly `count` complete user records, including credentials. Ordinary pages target 256 KiB
-of complete encoded response and at most 128 users. A first record larger than that target occupies a page by itself,
-up to the existing 16 MiB hard response framing limit after all metadata/frame overhead. `user-too-large` rejects a
-record that cannot fit; fields are never truncated. Size admission precedes copying arbitrary-length row strings, and
-the first request captures an immutable encoded table under the server write lock. Capture is O(N) and blocks other server state work until complete. Sessions acquiring the same configuration and statistics revision share it; active traversals keep their records across later edits. Aggregate storage, including capture scratch, is bounded by `snapshot-max-bytes`. The management API's `list-users` continues using live revision-bound cursors.
+Every traversal receives a fresh 16-byte `instance`, rendered in lowercase
+hexadecimal. The `cursor` concatenates that value, the snapshot's configuration
+revision and the next position in fixed-width hexadecimal. Check each cursor
+as it arrives. The server sends subsequent parts without a round trip.
+No client continuation requests are needed. Each page carries fresh server
+wall and accounting clock samples. The revision pair in its envelope can
+be newer than the captured pair in the page.
 
-A last data page has `complete:true`, `validated:false` and a terminal cursor. The client must then send that cursor,
-the same total/checkpoint and `"validate":true`. The server returns a small `complete:true,validated:true` response,
-with `position == total`, `count:"0"` and an empty `users` array. An empty table has one empty complete data page and
-uses the same final validation. Validation acknowledges no usage.
+`users` contains exactly `count` complete account records, including credentials
+and `membership`. Pages target 256 KiB with framing and at most 128 rows.
+One exceptional row can fill the 16 MiB response payload after accounting
+for the frame and metadata. No accepted record may depend on truncation.
+Capturing the table takes O(N) under the state lock. Sessions can share
+encoded rows with identical configuration and statistics revisions.
+`snapshot-max-bytes` bounds all captures including scratch.
+A refused capture returns `snapshot-resource-limit`.
 
-Configuration and statistics edits do not invalidate an acquired snapshot. Wrong totals or positions return
-`invalid_cursor`; absent, expired or replaced snapshots and a changed session checkpoint return `stale_cursor`.
-Epoch/sequence/digest contradictions return `accounting-continuity-lost`. Snapshot acquisition can return
-`snapshot-resource-limit` without disturbing other sessions. The client serves its old cache until final validation
-and atomic install. Final validation releases that session's snapshot reference.
+After the last complete data page comes a validation page. It uses
+`position` equal to `total`, count zero, an empty users array, both flags
+true and one additional decimal string, `high-water`. This is the last
+policy change to apply before publication. Keep the prior cache usable
+while receiving a replacement. A stalled stream closes after 60 seconds
+of output pressure. Image transfer has a 120-second limit in addition
+to the snapshot idle lease.
 
-Every page carries the snapshot's fixed configuration and statistics revisions. The outer response envelope still
-reports live store revisions, which may be newer; snapshot metadata is the traversal basis. Wall/accounting samples
-are fresh for each response, so a slow traversal does not extend account expiry. Per-page deadlines and a renewable
-idle lease allow a progressing traversal to continue across concurrent administrative edits.
+#### Policy events and Installed
 
-Page operations acquire the envelope's exclusive state lock for snapshot/reference work and release it before
-transport callbacks. The 64-frame cap, entry-session authorization, token revalidation and bounded response queue
-remain in force. Anonymous envelopes without Authenticate use only a shared lock to produce refusals. If responses
-would exhaust the combined 16 MiB payload, oversized frames become correlated `response-too-large` errors while
-space is reserved for every sibling response; earlier mutation acknowledgements remain deliverable.
+A `Policy` event (type 5) uses correlation zero. Each event carries
+`revision`, `cut`, `commit`, `server-time-ms` and `accounting-time-ms` as
+decimal strings. The `user` object replaces one membership. A retirement
+uses `id` and `membership` in place of that object. The cut names the last
+usage sequence from this location already incorporated in the event.
+Install only a contiguous suffix. A warm client can apply revocations during
+a transfer. The server repeats the suffix after terminal validation so
+the privately built table also includes the changes.
 
-`server-time-ms` and positive `accounting-time-ms` are response-only values. Absolute dates use the wall sample; the
-accounting clock advances from its construction wall/monotonic anchor without rebasing on later wall corrections.
-The client preserves each page's clock pair and receipt time when installing that page's users.
+Send `Installed` (request 16) with the latest installed revision as eight
+unsigned big-endian bytes. The server replies with an empty `Ok`.
+This updates lag diagnostics. Only a usage acknowledgement can retire
+an accounting attempt.
 
 #### PushUserStats Module
 
-The payload is the immutable `epoch` / `sequence` / `users` delta batch described above. The complete batch is
-validated before mutation. Before tree allocation it permits depth three and at most 36,871 lexical values: seven root values plus nine per entry for the 4,096-entry maximum, counting keys. Success returns type `0` and JSON identifying the accepted epoch, sequence and exact
-payload digest, with `needs-pull: true`. Replaying the last identical batch returns the same accounting confirmation
-without applying it again, even if an account has since changed or disappeared. Permission, epoch, sequence and
-input failures return a correlated Error response. A next batch containing absent account IDs receives an Error whose JSON body has `error:"usage-accounts-missing"`, the exact attempted `epoch`, decimal-string `sequence`, request SHA-256 `digest`, current `checkpoint-sequence`/`checkpoint-digest`, and a nonempty `missing-ids` array of decimal strings. This proves that no entry in that exact attempt was applied. The client validates the proof before releasing its immutable attempt, retains every usage obligation, refreshes membership and may rebuild at the same next sequence. An exact replay of an already accepted batch is still acknowledged before checking account existence.
+Request 11 requires `allow-stats-push`. See [usage accounting](#usage-accounting)
+for the body and ACK. Permission, epoch, sequence and input failures return a
+correlated Error. A batch that would charge a missing or superseded membership
+receives a JSON refusal with `error` set to `usage-accounts-missing`. The body
+contains the attempted `epoch`, `sequence` and `digest`, current
+`checkpoint-sequence` and `checkpoint-digest`, and a nonempty `missing-ids`
+array. Numeric values are decimal strings. Only a verified proof permits the
+producer to release this attempt and rebuild at the same sequence for surviving
+memberships. Retired members' charges remain isolated.
+
+#### Live Module
+
+Every authorized producer gets a grid interval and server accounting-clock
+reference in its Session reply. Zero interval in that reply disables live
+reporting. For each complete interval, send request `15` with the current
+session token. A single-part report looks like this.
+
+```json
+{"seq":"1","end":"1700000000500","duration":500,"elapsed":500,"part":0,"last":true,"rows":[["7","3","0","5000000",2,15,0]]}
+```
+
+- `seq` is positive and increasing within the session. `end` is the aligned
+  end in server accounting milliseconds. Both are canonical unsigned decimal strings.
+- `duration` is the nominal interval in milliseconds, at least 50 and a whole
+  divisor of the server grid. Optional `elapsed` gives the measured monotonic
+  duration in milliseconds, defaulting to `duration`.
+- Number `part` from zero. Keep sequence and timing identical across parts.
+  Set Boolean `last` only on the final part. Use one final empty `rows` array
+  for a healthy idle location. Incomplete windows cannot clear previous gauges.
+- Rows contain ID, membership, raw upload bytes and raw download bytes as
+  canonical unsigned decimal strings, then distinct IP count, connection
+  count and optional count of connections without a usable source IP
+  (default zero). Gauges, duration, elapsed and part are plain unsigned 32-bit
+  JSON integers. Do not send IP addresses.
+- Each part permits up to 4,096 rows and 1 MiB of JSON. A report permits
+  100,000 distinct IDs. The server acknowledges each valid part with an empty
+  `Ok` frame. Superseded or stale observations can be discarded. A malformed
+  body, part gap or capacity refusal returns `invalid-live-window`,
+  `invalid-live-part` or `live-resource-limit`, respectively.
+
+For example, the row above and a second producer reporting 2,000,000
+download bytes, one IP and eight connections in the same half-second
+yield 14,000,000 download bytes per second, three IP presences and 23
+connections. With traffic multipliers 2 and 1, the separate charge is
+12,000,000 download bytes.
 
 ## Implementation details
 
@@ -1624,7 +1982,7 @@ Producer envelopes execute store mutations before reads under their selected sta
 response order need not match input order. On upstream payload, it buffers bytes, extracts every complete outer message, processes each contained request frame,
 and sends one combined response message downstream with `tunnelPrevDownStreamPayload()`.
 
-On upstream `Finish`, it destroys only its own per-line state. It does not call `lineDestroy()` because it did not
+On upstream `Finish`, it detaches the subscription, invalidates the session and destroys its own per-line state. It does not call `lineDestroy()` because it did not
 create the line.
 
 If the server itself has to terminate a logical connection, such as for a malformed oversized frame, it destroys its
@@ -1641,8 +1999,11 @@ own line state first and then sends `tunnelPrevDownStreamFinish()`.
   non-empty name) are average O(1); WireGuard Allowed-IP address lookup and
   range-overlap detection are O(log M) through an ordered interval index.
 - Accounting retains only the last sequence/digest per configured client; synchronization retains shared, globally bounded encoded snapshots and emits one bounded page at a time.
-- `Ping` and credential lookups share the server state read lock and may execute concurrently. Producer snapshot/page operations, authentication, user mutations and statistics mutations take the state write lock for
-  the whole envelope. Mixed envelopes use the strongest lock required by their module descriptors.
+- `Ping` and credential lookups share the server state read lock and may execute
+  concurrently. A mixed producer envelope uses the strongest lock required
+  by its modules. The store writer serializes mutations and session retirement.
+  [Journal flushes](#save-behavior) can release the state lock while the
+  previous committed view remains visible.
 
 ### Node Metadata
 

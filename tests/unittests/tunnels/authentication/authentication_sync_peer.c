@@ -1,5 +1,6 @@
 /* Server half shared by the paired authentication sync and ingress fixtures. */
 #include "authentication_sync_peer.h"
+#include "../../../../tunnels/AuthenticationServer/common/policy.h"
 #include "../../../../tunnels/AuthenticationServer/modules/get_all_users/get_all_users.h"
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/structure.h"
@@ -34,6 +35,20 @@ tunnel_t *authTestPeerCreate(uint32_t offset)
     authTestPeerPopulate(t, 1);
     return t;
 }
+void authTestPeerEnableCompression(tunnel_t *server)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(server);
+    ts->brotli_enabled                = true;
+    ts->compression_min_bytes         = 0;
+}
+bool authTestPeerBulkAllowed(tunnel_t *server, line_t *line, const sbuf_t *message)
+{
+    buffer_stream_t empty    = bufferstreamCreate(lineGetBufferPool(line), 0);
+    bool            ordinary = false;
+    const bool      allowed  = authenticationserverInputAllowance(server, line, &empty, message, &ordinary);
+    bufferstreamDestroy(&empty);
+    return allowed && ordinary;
+}
 uint32_t authTestPeerLineSize(void)
 {
     return tunnelGetCorrectAlignedLineStateSize(sizeof(authenticationserver_lstate_t));
@@ -45,11 +60,38 @@ void authTestPeerInputRetention(tunnel_t *server, line_t *line, size_t *bytes, s
     *charge                           = bufferstreamGetCharge(&ls->read_stream);
     *entries                          = bufferstreamGetEntryCount(&ls->read_stream);
 }
+void authTestPeerEnableSync(tunnel_t *t)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    memoryCopy(ts->lineage, "0123456789abcdef0123456789abcdef", 33);
+    ts->commit_revision = 1;
+    for (size_t i = 0; i < usersCount(&ts->store.users); ++i)
+        usersGetAt(&ts->store.users, i)->membership = 1;
+}
+
+void authTestPeerLimitPolicy(tunnel_t *t, size_t records)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    require(ts->policy == NULL && records > 0 && records <= kAuthenticationServerMaxPolicyRecords,
+            "history bound must be set before the first session");
+    ts->policy_record_limit = records;
+}
+
+void authTestPeerExpectPolicy(tunnel_t *t, uint64_t gaps, uint64_t resumes, bool staging)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    rwlockReadLock(&ts->state_lock);
+    require(ts->images_gap == gaps && ts->resumes == resumes, "wrong gap image or retained resume count");
+    require((ts->snapshot_bytes != 0) == staging, "policy transfer retained or lost snapshot storage");
+    rwlockReadUnlock(&ts->state_lock);
+}
+
 void authTestPeerDestroy(tunnel_t *t)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     nodeApiUnregister(t);
     authenticationserverSessionsDestroy(ts);
+    authenticationserverPolicyDestroy(ts);
     authenticationserverAuthClientsDestroy(ts);
     usersDestroy(&ts->store.users);
     rwlockDestroy(&ts->state_lock);
@@ -73,6 +115,14 @@ uint64_t authTestPeerFirstUse(tunnel_t *t)
     userGetTimeInfo(usersLookupByIdentifier(&ts->store.users, 42), &info);
     return info.first_usage_at_ms;
 }
+void authTestPeerTickPolicy(tunnel_t *t)
+{
+    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    rwlockWriteLock(&ts->state_lock);
+    authenticationserverPolicyTickLocked(ts);
+    rwlockWriteUnlock(&ts->state_lock);
+}
+
 void authTestPeerExpireSessions(tunnel_t *t)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
@@ -267,7 +317,8 @@ cJSON *authTestPeerApi(tunnel_t *t, const char *operation, const char *body, enu
     require(descriptor != NULL && descriptor->execution == kNodeApiCallingWorker &&
                 descriptor->read_only ==
                     (strcmp(operation, "update-user") != 0 && strcmp(operation, "create-user") != 0 &&
-                     strcmp(operation, "change-user-password") != 0 && strcmp(operation, "reset-user-traffic") != 0),
+                     strcmp(operation, "change-user-password") != 0 && strcmp(operation, "reset-user-traffic") != 0 &&
+                     strcmp(operation, "delete-user") != 0),
             "peer API descriptor contract");
     const size_t length  = strlen(body);
     sbuf_t      *request = bufferpoolGetBestFit(getCurrentWorkerBufferPool(), (uint32_t) length, 0);

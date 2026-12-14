@@ -10,7 +10,10 @@ add_library(AuthenticationClient STATIC
                     common/pending.c
                     common/control_line.c
                     common/sync.c
+                    common/live.c
                     common/accounting.c
+                    common/ledger.c
+                    common/ledger_store.c
                     common/table.c
                     common/responses.c
                     common/progress.c
@@ -35,7 +38,7 @@ target_include_directories(AuthenticationClient PRIVATE
 target_include_directories(AuthenticationClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(AuthenticationClient PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/AuthenticationClient)
 
-target_link_libraries(AuthenticationClient ww)
+target_link_libraries(AuthenticationClient AuthenticationJournal ww AuthenticationCodec)
 if(NOT APPLE)
     target_precompile_headers(AuthenticationClient REUSE_FROM ww)
 endif()

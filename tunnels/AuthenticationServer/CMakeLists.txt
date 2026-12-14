@@ -6,17 +6,21 @@ add_library(AuthenticationServer STATIC
                     instance/start.c
                     instance/stop.c
                     common/database.c
-                    common/private_file.c
+                    common/store.c
                     common/line_state.c
                     common/protocol.c
+                    common/policy.c
                     common/session.c
                     common/snapshot.c
+                    common/live.c
+                    modules/live/live.c
                     common/sync.c
                     common/status.c
                     common/audit_config.c
                     common/audit.c
                     common/audit_writer.c
                     common/user_views.c
+                    common/feed.c
                     api/update_apply.c
                     api/create_apply.c
                     api/password_apply.c
@@ -25,13 +29,14 @@ add_library(AuthenticationServer STATIC
                     api/status.c
                     api/get_user.c
                     api/list_users.c
+                    api/get_user_changes.c
                     api/edit_token.c
                     api/config_fields.c
                     api/create_request.c
                     api/create_user.c
                     api/password_request.c
                     api/change_user_password.c
-                    api/reset_user_traffic.c
+                    api/conditional_account.c
                     api/update_request.c
                     api/update_user.c
                     modules/dispatcher.c
@@ -68,7 +73,7 @@ target_include_directories(AuthenticationServer PRIVATE
 target_include_directories(AuthenticationServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(AuthenticationServer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/AuthenticationServer)
 
-target_link_libraries(AuthenticationServer ww)
+target_link_libraries(AuthenticationServer AuthenticationJournal ww AuthenticationCodec)
 if(NOT APPLE)
     target_precompile_headers(AuthenticationServer REUSE_FROM ww)
 endif()

@@ -1,5 +1,6 @@
 #include "AuthenticationServer/api.h"
 #include "private_file.h"
+#include "store_internal.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -26,7 +27,8 @@ static char *authenticationserverCreateBackupPath(const char *db_path)
     return backup_path;
 }
 
-static bool authenticationserverBuildUsersJson(authenticationserver_tstate_t *ts, char **out, size_t *out_len)
+static bool authenticationserverBuildUsersJson(authenticationserver_tstate_t *ts, bool portable, char **out,
+                                               size_t *out_len)
 {
     cJSON *json = usersToJson(&ts->store.users);
     if (UNLIKELY(json == NULL))
@@ -35,7 +37,8 @@ static bool authenticationserverBuildUsersJson(authenticationserver_tstate_t *ts
         return false;
     }
 
-    char *json_text = cJSON_PrintBuffered(json, 4096, true);
+    bool  complete  = ts->storage == NULL || authenticationserverStoreWriteImage(ts, json, portable);
+    char *json_text = complete ? cJSON_PrintBuffered(json, 4096, true) : NULL;
     authenticationserverWipeJsonStrings(json);
     cJSON_Delete(json);
 
@@ -563,6 +566,12 @@ static authenticationserver_load_result_t authenticationserverLoadUsersFromPath(
         else if (imported == kUsersJsonInvalid)
             result = kAuthenticationServerLoadMalformed;
     }
+    if (result == kAuthenticationServerLoadValid && ts->storage != NULL &&
+        ! authenticationserverStoreReadImage(ts, &candidate->users, json))
+    {
+        LOGE("AuthenticationServer: invalid account checkpoint or missing lineage, preserving files");
+        result = kAuthenticationServerLoadPolicyFailure;
+    }
     authenticationserverWipeJsonStrings(json);
     cJSON_Delete(json);
     if (result == kAuthenticationServerLoadResourceFailure)
@@ -629,12 +638,18 @@ bool authenticationserverSaveDatabaseLockedForReason(authenticationserver_tstate
             return true;
     }
 
-    if (UNLIKELY(! authenticationserverBuildUsersJson(ts, &json_text, &json_len)))
+    if (UNLIKELY(! authenticationserverBuildUsersJson(ts, false, &json_text, &json_len)))
     {
         authenticationserverRecordPrimarySave(ts, false, getHRTimeUs() / 1000U);
         return false;
     }
 
+    /* The writer owns this complete immutable image. Allow readers while
+     * staging, except when the image contains an unpublished addition. */
+    bool allow_readers =
+        ts->storage != NULL && ts->storage->writer_owned && reason != kAuthenticationServerSaveProducerCreate;
+    if (allow_readers)
+        rwlockWriteUnlock(&ts->state_lock);
     authenticationserver_private_file_t primary = {0}, backup = {0};
     /* The recovery candidate is the previous committed primary, never the
      * proposed transaction. Only primary replacement commits the mutation. */
@@ -652,6 +667,12 @@ bool authenticationserverSaveDatabaseLockedForReason(authenticationserver_tstate
                  (authenticationserverPrivateStage(&backup, ts->backup_path, previous, previous_len) &&
                   authenticationserverPrivatePublish(&backup, ts->backup_path, NULL))) &&
                 authenticationserverPrivatePublish(&primary, ts->db_path, &committed_ms);
+    /* Keep a covered prefix if the rename's directory was not flushed.
+     * Its commit numbers are harmless against the new checkpoint. */
+    if (committed && primary.directory_synced)
+        authenticationserverStoreCompactionComplete(ts);
+    if (allow_readers)
+        rwlockWriteLock(&ts->state_lock);
     authenticationserverRecordPrimarySave(ts, committed, committed ? committed_ms : getHRTimeUs() / 1000U);
     memorySecureZero(previous, previous_len);
     memoryFree(previous);
@@ -693,9 +714,9 @@ bool authenticationserverSaveDatabaseForReason(authenticationserver_tstate_t    
      * failure. The state write lock keeps periodic/final saves from persisting
      * those in-flight states or interleaving writes to db-path and backup.
      */
-    rwlockWriteLock(&ts->state_lock);
+    authenticationserverStoreWriteLock(ts);
     bool ok = authenticationserverSaveDatabaseLockedForReason(ts, reason);
-    rwlockWriteUnlock(&ts->state_lock);
+    authenticationserverStoreWriteUnlock(ts);
     return ok;
 }
 
@@ -729,7 +750,9 @@ bool authenticationserverLoadDatabase(authenticationserver_tstate_t *ts)
         usersPublishCandidate(&ts->store.users, &primary.users);
         LOGI("AuthenticationServer: loaded %zu users from database \"%s\"", usersCount(&ts->store.users), ts->db_path);
     }
-    else if (primary_result == kAuthenticationServerLoadMissing || primary_result == kAuthenticationServerLoadMalformed)
+    else if ((primary_result == kAuthenticationServerLoadMissing ||
+              primary_result == kAuthenticationServerLoadMalformed) &&
+             (ts->storage == NULL || authenticationJournalSize(ts->storage->journal) == 0))
     {
         const authenticationserver_load_result_t backup_result =
             authenticationserverLoadUsersFromPath(ts, ts->backup_path, &backup);
@@ -742,11 +765,28 @@ bool authenticationserverLoadDatabase(authenticationserver_tstate_t *ts)
                 LOGW("AuthenticationServer: preserved malformed primary database as \"%s\" before recovery", archive);
             if (! ok)
                 LOGE("AuthenticationServer: corruption archive failed; primary database preserved");
-            if (ok)
+            if (ok && ts->storage != NULL && ts->storage->managed)
+            {
+                /* A previous checkpoint cannot prove what was accepted since
+                 * its creation. Rebase before publishing recovery bytes. */
+                usersPublishCandidate(&ts->store.users, &backup.users);
+                char  *bytes  = NULL;
+                size_t length = 0;
+                ok            = authenticationserverStoreNewLineage(ts) &&
+                     authenticationserverBuildUsersJson(ts, false, &bytes, &length) &&
+                     authenticationserverPrivateWrite(ts->db_path, bytes, length);
+                ts->storage->managed = ok;
+                memorySecureZero(bytes, length);
+                cJSON_free(bytes);
+            }
+            else if (ok)
+            {
                 ok = authenticationserverPrivateWrite(ts->db_path, backup.bytes, backup.length);
+                if (ok)
+                    usersPublishCandidate(&ts->store.users, &backup.users);
+            }
             if (ok)
             {
-                usersPublishCandidate(&ts->store.users, &backup.users);
                 LOGW("AuthenticationServer: restored %zu users to database \"%s\" from validated backup \"%s\"; newer "
                      "primary changes may be absent",
                      usersCount(&ts->store.users),
@@ -783,4 +823,57 @@ void authenticationserverSaveTimerCallback(wtimer_t *timer)
     {
         LOGW("AuthenticationServer: periodic users database save failed");
     }
+}
+
+/* The stopped tool uses the same validation, identity and exclusion as a
+ * running node. Never overwrite an export target or a stopped store. */
+static bool authenticationserverWriteNewImage(authenticationserver_tstate_t *ts, const char *path, bool portable)
+{
+    char                               *bytes  = NULL;
+    size_t                              length = 0;
+    authenticationserver_private_file_t staged = {0};
+    bool                                ok     = authenticationserverBuildUsersJson(ts, portable, &bytes, &length) &&
+              authenticationserverPrivateStage(&staged, path, bytes, length) &&
+              authenticationserverPrivatePublishNew(&staged, path);
+    authenticationserverPrivateDiscard(&staged);
+    memorySecureZero(bytes, length);
+    cJSON_free(bytes);
+    return ok;
+}
+
+bool authenticationserverStoreExport(authenticationserver_tstate_t *ts, const char *path)
+{
+    return ts->database_loaded && authenticationserverStoreIsManaged(ts) &&
+           authenticationserverStorePathsDistinct(path, ts->backup_path) &&
+           authenticationserverWriteNewImage(ts, path, true);
+}
+
+bool authenticationserverStoreInitialize(authenticationserver_tstate_t *ts, const char *input, bool restore)
+{
+    /* A failed initialization may leave the empty lock and journal. Reuse
+     * only an empty journal with neither a primary nor a recovery candidate. */
+    ts->backup_path = authenticationserverCreateBackupPath(ts->db_path);
+    if (ts->backup_path == NULL || (restore && input == NULL) || ! authenticationserverStoreAcquire(ts) ||
+        authenticationJournalSize(ts->storage->journal) != 0 ||
+        authenticationserverPrivateProbe(ts->db_path) != kAuthenticationServerPrivateReadAbsent ||
+        authenticationserverPrivateProbe(ts->backup_path) != kAuthenticationServerPrivateReadAbsent ||
+        ! authenticationJournalRecover(ts->storage->journal, NULL, NULL))
+        return false;
+    ts->storage->initializing = true;
+    ts->storage->restoring    = restore;
+    if (input != NULL)
+    {
+        authenticationserver_database_candidate_t candidate = {0};
+        bool valid = authenticationserverLoadUsersFromPath(ts, input, &candidate) == kAuthenticationServerLoadValid;
+        if (valid)
+            usersPublishCandidate(&ts->store.users, &candidate.users);
+        authenticationserverCandidateDestroy(&candidate);
+        if (! valid)
+            return false;
+    }
+    if (! authenticationserverStoreNewLineage(ts) || ! authenticationserverWriteNewImage(ts, ts->db_path, false))
+        return false;
+    ts->storage->managed = true;
+    ts->database_loaded  = true;
+    return true;
 }

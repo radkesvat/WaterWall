@@ -10,6 +10,22 @@ typedef enum authenticationserver_save_result_e
     kAuthenticationServerSaveFailure
 } authenticationserver_save_result_t;
 
+enum
+{
+    kAuthenticationServerStatusLocations = 64
+};
+typedef struct authenticationserver_sync_status_s
+{
+    bool     included;
+    uint64_t commit, revision, floor, images_cold, images_gap, images_explicit, resumes;
+    uint32_t count;
+    struct
+    {
+        bool     subscribed;
+        uint64_t lag;
+    } locations[kAuthenticationServerStatusLocations];
+} authenticationserver_sync_status_t;
+
 typedef struct authenticationserver_status_s
 {
     bool                                  database_loaded;
@@ -25,6 +41,7 @@ typedef struct authenticationserver_status_s
     bool                                  primary_save_last_success_valid;
     uint64_t                              primary_save_last_attempt_age_ms;
     uint64_t                              primary_save_last_success_age_ms;
+    authenticationserver_sync_status_t    sync;
     authenticationserver_audit_snapshot_t audit;
 } authenticationserver_status_t;
 

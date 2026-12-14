@@ -1,9 +1,11 @@
 #include "modules/push_user_stats/push_user_stats.h"
+#include "AuthenticationServer/store.h"
 #include "loggers/network_logger.h"
 
 typedef struct stats_entry_s
 {
-    uint64_t id, upload, download, first_usage;
+    uint64_t id, membership, upload, download, first_usage;
+    int      position;
     user_t  *user;
 } stats_entry_t;
 
@@ -13,29 +15,25 @@ static int compareEntries(const void *left, const void *right)
     return (a->id > b->id) - (a->id < b->id);
 }
 
-static bool hasBatchFields(const cJSON *object, bool root)
+static bool hasBatchFields(const cJSON *object, unsigned required)
 {
-    static const char *const root_fields[]  = {"epoch", "sequence", "users"};
-    static const char *const entry_fields[] = {"id", "up", "down", "first-usage-at-ms"};
-    const char *const       *fields         = root ? root_fields : entry_fields;
-    if (! cJSON_IsObject(object))
-        return false;
-    unsigned     count = 0;
-    const unsigned required = root ? 3U : 4U;
-    const cJSON *field;
-    cJSON_ArrayForEach(field, object)
-    {
-        if (++count > required ||
-            (stringCompare(field->string, fields[0]) != 0 && stringCompare(field->string, fields[1]) != 0 &&
-             stringCompare(field->string, fields[2]) != 0 && (root || stringCompare(field->string, fields[3]) != 0)))
-            return false;
-    }
-    /* The lexical parser rejects duplicate decoded names. */
-    return count == required;
+    /* The lexical parser rejects duplicate decoded names. All required
+     * fields are checked by name and type below. */
+    return cJSON_IsObject(object) && (unsigned) cJSON_GetArraySize(object) == required;
 }
 
-static sbuf_t *acknowledge(line_t *l, const uint8_t correlation_id[4], const authenticationserver_auth_client_t *client)
+static int originalOrder(const void *left, const void *right)
 {
+    const stats_entry_t *a = left, *b = right;
+    return a->position - b->position;
+}
+
+static void statsExactNumber(cJSON *object, const char *key, uint64_t value);
+
+static sbuf_t *acknowledge(line_t *l, const uint8_t correlation_id[4], authenticationserver_tstate_t *ts,
+                           const authenticationserver_session_t *session, const stats_entry_t *entries, int count)
+{
+    const authenticationserver_auth_client_t *client    = session->accounting_client;
     char epoch[65] = {0}, digest[65] = {0};
     memoryCopy(epoch, client->accounting_epoch, 64);
     asciiHexEncodeBytesLower(client->last_digest, sizeof(client->last_digest), (uint8_t *) digest);
@@ -43,8 +41,28 @@ static sbuf_t *acknowledge(line_t *l, const uint8_t correlation_id[4], const aut
     discard cJSON_AddStringToObject(json, "epoch", epoch);
     discard jsonAddUint64ToObject(json, "sequence", client->last_sequence);
     discard cJSON_AddStringToObject(json, "digest", digest);
-    /* Exact replay preserves the authoritative totals/first-use refresh. */
-    discard cJSON_AddBoolToObject(json, "needs-pull", true);
+    if (! session->distributed)
+        discard cJSON_AddBoolToObject(json, "needs-pull", true);
+    else
+    {
+        statsExactNumber(json, "balance-revision", ts->commit_revision);
+        cJSON *balances = cJSON_AddArrayToObject(json, "users");
+        for (int i = 0; i < count; ++i)
+        {
+            cJSON  *row = cJSON_CreateObject();
+            discard cJSON_AddItemToArray(balances, row);
+            statsExactNumber(row, "id", entries[i].id);
+            statsExactNumber(row, "membership", entries[i].membership);
+            user_t *user = usersLookupByIdentifier(&ts->store.users, entries[i].id);
+            if (user && user->membership == entries[i].membership)
+            {
+                user_stat_t stats;
+                userGetStats(user, &stats);
+                statsExactNumber(row, "up", stats.traffic.u);
+                statsExactNumber(row, "down", stats.traffic.d);
+            }
+        }
+    }
     char   *text = cJSON_PrintUnformatted(json);
     cJSON_Delete(json);
     sbuf_t *response = authenticationserverCreateResponseFrame(
@@ -100,16 +118,21 @@ sbuf_t *authenticationserverPushUserStatsHandle(const uint8_t correlation_id[kAu
 {
     authenticationserver_tstate_t      *ts       = tunnelGetState(t);
     authenticationserver_auth_client_t *client   = session->accounting_client;
-    /* Root plus three key/value pairs, then each row's object and four pairs.
+    if (ts->storage && ! session->distributed)
+        return authenticationserverCreateErrorResponseFrame(l, correlation_id, "unsupported-sync-protocol");
+    /* Root plus three key/value pairs, then each row's object and up to five pairs.
      * Bound the tree before allocation, including malformed wide arrays. */
-    cJSON *json = configLexicalParseBoundedQuiet(
-        (const char *) request_data, request_data_len, 3, 7U + 9U * kAuthenticationServerMaxBatchEntries);
+    cJSON *json =
+        configLexicalParseBoundedQuiet((const char *) request_data,
+                                       request_data_len,
+                                       3,
+                                       7U + (session->distributed ? 11U : 9U) * kAuthenticationServerMaxBatchEntries);
     const cJSON                        *epoch    = cJSON_GetObjectItemCaseSensitive(json, "epoch");
     uint64_t                            sequence = 0;
     const char                         *error    = "invalid-usage-batch";
     stats_entry_t                      *entries  = NULL;
     sha256_hash_t                       digest;
-    if (! hasBatchFields(json, true) || ! cJSON_IsString(epoch) || epoch->valuestring == NULL ||
+    if (! hasBatchFields(json, 3U) || ! cJSON_IsString(epoch) || epoch->valuestring == NULL ||
         stringLength(epoch->valuestring) != 64 ||
         ! getUint64FromJson(&sequence, cJSON_GetObjectItemCaseSensitive(json, "sequence")) || sequence == 0)
         goto rejected;
@@ -126,7 +149,11 @@ sbuf_t *authenticationserverPushUserStatsHandle(const uint8_t correlation_id[kAu
     cJSON_ArrayForEach(entry, array)
     {
         stats_entry_t *current = &entries[index++];
-        if (! hasBatchFields(entry, false) ||
+        current->position      = (int) index - 1;
+        if (! hasBatchFields(entry, session->distributed ? 5U : 4U) ||
+            (session->distributed &&
+             (! getUint64FromJson(&current->membership, cJSON_GetObjectItemCaseSensitive(entry, "membership")) ||
+              current->membership == 0)) ||
             ! getUint64FromJson(&current->id, cJSON_GetObjectItemCaseSensitive(entry, "id")) || current->id == 0 ||
             ! getUint64FromJson(&current->upload, cJSON_GetObjectItemCaseSensitive(entry, "up")) ||
             ! getUint64FromJson(&current->download, cJSON_GetObjectItemCaseSensitive(entry, "down")) ||
@@ -152,9 +179,10 @@ sbuf_t *authenticationserverPushUserStatsHandle(const uint8_t correlation_id[kAu
             error = "usage-replay-conflict";
             goto rejected;
         }
+        sbuf_t *ack = acknowledge(l, correlation_id, ts, session, entries, count);
         memoryFree(entries);
         cJSON_Delete(json);
-        return acknowledge(l, correlation_id, client);
+        return ack;
     }
     if (client->last_sequence == UINT64_MAX || sequence != client->last_sequence + 1)
     {
@@ -172,6 +200,8 @@ sbuf_t *authenticationserverPushUserStatsHandle(const uint8_t correlation_id[kAu
     {
         stats_entry_t *current = &entries[i];
         current->user = usersLookupByIdentifier(&ts->store.users, current->id);
+        if (session->distributed && current->user && current->membership != current->user->membership)
+            current->user = NULL;
         missing |= current->user == NULL;
     }
     if (missing)
@@ -185,17 +215,36 @@ sbuf_t *authenticationserverPushUserStatsHandle(const uint8_t correlation_id[kAu
     /* state_lock serializes validation, mutation and checkpoint publication.
      * All fallible preconditions precede these infallible per-user operations. */
     const uint64_t accounting_now = authenticationserverAccountingTimeMS(ts);
-    for (int i = 0; i < count; ++i)
+    if (session->streaming || ! authenticationserverStoreUsage(
+                                  ts, client, sequence, digest.bytes, request_data, request_data_len, accounting_now))
     {
-        userAddTraffic(entries[i].user, entries[i].upload, entries[i].download);
-        userMergeFirstUsage(entries[i].user, min(entries[i].first_usage, accounting_now));
+        error = "storage-unavailable";
+        goto rejected;
     }
-    authenticationserverBumpStatsRevision(t);
     client->last_sequence = sequence;
     memoryCopy(client->last_digest, digest.bytes, sizeof(client->last_digest));
+    for (int i = 0; i < count; ++i)
+    {
+        user_t          *user = entries[i].user;
+        user_time_info_t times;
+        userGetTimeInfo(user, &times);
+        const uint64_t observed  = min(entries[i].first_usage, accounting_now);
+        const bool     first     = ! times.first_usage_at_ms || observed < times.first_usage_at_ms;
+        const bool     exhausted = userHasReachedTrafficLimit(user);
+        userAddTraffic(user, entries[i].upload, entries[i].download);
+        userMergeFirstUsage(user, observed);
+        if (first || (! exhausted && userHasReachedTrafficLimit(user)))
+            authenticationserverPolicyChangedLocked(ts, entries[i].id, true);
+        else
+            authenticationserverFeedChangedLocked(ts, entries[i].id, user->membership, false, false);
+    }
+    authenticationserverBumpStatsRevision(t);
+    if (session->distributed)
+        qsort(entries, (size_t) count, sizeof(*entries), originalOrder);
+    sbuf_t *response = acknowledge(l, correlation_id, ts, session, entries, count);
     memoryFree(entries);
     cJSON_Delete(json);
-    return acknowledge(l, correlation_id, client);
+    return response;
 
 rejected:
     memoryFree(entries);

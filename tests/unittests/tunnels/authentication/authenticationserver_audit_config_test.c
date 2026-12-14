@@ -159,6 +159,15 @@ int main(void)
     snprintf(other, sizeof(other), "%s/alias/users.json", directory);
     auditConfigExpect(valid, other, false, false);
 
+    /* A journal can be empty, so a valid JSONL prefix alone cannot protect
+     * it. Refuse aliases before the audit writer opens or rotates any file. */
+    snprintf(other, sizeof(other), "%s/alias/users.json.wal", directory);
+    auditConfigExpectDiagnostic(valid, other, "overlap database");
+    twfRequire(access(other, F_OK) != 0 && errno == ENOENT, "audit created a store journal");
+    snprintf(other, sizeof(other), "%s/alias/users.json.wal.lock", directory);
+    auditConfigExpectDiagnostic(valid, other, "overlap database");
+    twfRequire(access(other, F_OK) != 0 && errno == ENOENT, "audit created a store lock");
+
     /* History snapshots replace/prune authenticationserver-*.json. Audit paths
      * cannot take that namespace, including through a directory alias, while a
      * regular JSONL audit file in the same directory remains supported. */

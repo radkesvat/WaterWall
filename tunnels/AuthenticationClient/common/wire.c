@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include "../../Internals/AuthenticationCommon/codec.h"
 #include "../../Internals/AuthenticationCommon/stream.h"
 #include "loggers/network_logger.h"
 #include "wendian.h"
@@ -34,6 +35,10 @@ static const char *authenticationclientRequestTypeName(uint8_t request_type)
         return "Authenticate";
     case kAuthenticationClientRequestTypePushUserStats:
         return "PushUserStats";
+    case kAuthenticationRequestTypeInstalled:
+        return "Installed";
+    case kAuthenticationRequestTypeLive:
+        return "Live";
     default:
         return "Unknown";
     }
@@ -132,7 +137,8 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
         memoryCopy(token, ts->token, sizeof(token));
     }
 
-    line_t *line = ts->control_line;
+    const bool brotli = ts->brotli_negotiated;
+    line_t    *line   = ts->control_line;
     assert(line != NULL && lineIsAlive(line));
     lineRef(line);
     mutexUnlock(&ts->control_mutex);
@@ -157,6 +163,8 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
              (unsigned int) request_data_len);
     }
 
+    if (brotli)
+        authenticationCodecEncode(message, kAuthenticationClientRequestEnvelopeHeaderSize, ts->compression_min_bytes);
     tunnelNextUpStreamPayload(t, line, message);
     bool alive = lineIsAlive(line);
     if (UNLIKELY(! alive) && ts->verbose)
@@ -203,6 +211,11 @@ bool authenticationclientSendAuthenticate(tunnel_t *t)
     if (ts->accounting_epoch[0] != '\0')
         discard cJSON_AddStringToObject(json, "epoch", ts->accounting_epoch);
 
+    if (ts->distributed)
+    {
+        discard cJSON_AddNumberToObject(json, "sync", kAuthenticationSyncVersion);
+        discard cJSON_AddBoolToObject(json, "brotli", ts->brotli_enabled);
+    }
     return authenticationclientSendJsonRequest(t, kAuthenticationClientRequestTypeAuthenticate, json);
 }
 
@@ -235,9 +248,12 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
     const uint8_t *ptr       = sbufGetRawPtr(payload);
     uint32_t       remaining = sbufGetLength(payload);
     uint32_t       offset    = 0;
+    uint32_t       count     = 0;
 
     while (remaining > 0)
     {
+        if (++count > kAuthenticationMaxFramesPerEnvelope)
+            return false;
         if (UNLIKELY(remaining < kAuthenticationClientResponseHeaderSize))
         {
             LOGW("AuthenticationClient: rejecting response: truncated frame header (remaining_bytes=%u, "
@@ -247,7 +263,10 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
             return false;
         }
 
-        const uint8_t *frame             = ptr + offset;
+        const uint8_t *frame = ptr + offset;
+        /* Any standalone compressed frame was already expanded. */
+        if (authenticationCodecFlagged(frame[0]))
+            return false;
         const uint32_t response_data_len = GET_BE32(frame + 1 + kAuthenticationClientCorrelationIdSize);
         if (UNLIKELY(response_data_len > kAuthenticationClientMaxResponsePayload))
         {
@@ -271,7 +290,7 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
         remaining -= consumed;
     }
 
-    return true;
+    return count != 0;
 }
 
 bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authenticationclient_lstate_t *ls)
@@ -329,7 +348,10 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
         const uint64_t stats_revision  = GET_BE64(revision_ptr + sizeof(uint64_t));
         sbufShiftRight(payload, kAuthenticationClientRevisionHeaderSize);
 
-        if (UNLIKELY(! authenticationclientValidateResponsePayload(payload)))
+        buffer_pool_t *pool       = lineGetBufferPool(l);
+        const bool     compressed = sbufGetLength(payload) != 0 && authenticationCodecFlagged(sbufReadUI8(payload));
+        if (UNLIKELY((compressed && (! ts->brotli_negotiated || ! authenticationCodecDecode(pool, &payload, false))) ||
+                     ! authenticationclientValidateResponsePayload(payload)))
         {
             lineReuseBuffer(l, payload);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
@@ -374,11 +396,15 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
 
             if (UNLIKELY(! lineIsAlive(l)))
             {
-                lineReuseBuffer(l, payload);
+                if (compressed)
+                    memorySecureZero(sbufGetMutablePtr(payload), sbufGetLength(payload));
+                bufferpoolReuseBuffer(pool, payload);
                 return false;
             }
         }
 
-        lineReuseBuffer(l, payload);
+        if (compressed)
+            memorySecureZero(sbufGetMutablePtr(payload), sbufGetLength(payload));
+        bufferpoolReuseBuffer(pool, payload);
     }
 }

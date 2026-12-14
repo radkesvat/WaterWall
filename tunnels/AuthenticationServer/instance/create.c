@@ -1,5 +1,7 @@
+#include "../../Internals/AuthenticationCommon/codec.h"
 #include "../../Internals/AuthenticationCommon/credentials.h"
 #include "AuthenticationServer/api.h"
+#include "AuthenticationServer/store.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -191,6 +193,16 @@ static bool authenticationserverParseSettings(authenticationserver_tstate_t *ts,
         return false;
     }
 
+    if (! authenticationserverSettingUnique(settings, "compression") ||
+        ! authenticationserverSettingUnique(settings, "compression-min-bytes") ||
+        ! authenticationCodecReadSettings(settings, &ts->brotli_enabled, &ts->compression_min_bytes))
+    {
+        LOGF("AuthenticationServer: compression must be brotli or none and compression-min-bytes an integer "
+             "from 0 through %u. Both must be unique",
+             (unsigned) kAuthenticationBrotliMaxBytes);
+        return false;
+    }
+
     int64_t file_save_rate_ms = 0;
     if (UNLIKELY(jsonGetObjectIntegerInRange(settings, "file-save-rate-ms", 1, INT_MAX, &file_save_rate_ms) !=
                  kJsonValuePresent))
@@ -202,6 +214,22 @@ static bool authenticationserverParseSettings(authenticationserver_tstate_t *ts,
 
     ts->file_save_rate_ms = (uint32_t) file_save_rate_ms;
 
+    int64_t live_interval_ms = kAuthenticationLiveDefaultIntervalMs;
+    if (! authenticationserverSettingUnique(settings, "live-interval-ms") ||
+        jsonGetObjectIntegerInRange(settings,
+                                    "live-interval-ms",
+                                    kAuthenticationLiveMinIntervalMs,
+                                    kAuthenticationLiveMaxIntervalMs,
+                                    &live_interval_ms) == kJsonValueInvalid)
+    {
+        LOGF(
+            "JSON Error: AuthenticationServer->settings->live-interval-ms requires a unique integer from %u through %u",
+            (unsigned) kAuthenticationLiveMinIntervalMs,
+            (unsigned) kAuthenticationLiveMaxIntervalMs);
+        return false;
+    }
+    ts->live_interval_ms = (uint32_t) live_interval_ms;
+
     int64_t session_idle_timeout_ms = kAuthenticationServerDefaultSessionIdleTimeoutMs;
     if (UNLIKELY(jsonGetObjectIntegerInRange(
                      settings, "session-idle-timeout-ms", 1, INT_MAX, &session_idle_timeout_ms) == kJsonValueInvalid))
@@ -211,6 +239,18 @@ static bool authenticationserverParseSettings(authenticationserver_tstate_t *ts,
         return false;
     }
     ts->session_idle_timeout_ms = (uint32_t) session_idle_timeout_ms;
+
+    int64_t history = kAuthenticationServerMaxPolicyRecords;
+    if (! authenticationserverSettingUnique(settings, "policy-history-entries") ||
+        jsonGetObjectIntegerInRange(
+            settings, "policy-history-entries", 1, kAuthenticationServerMaxPolicyRecords, &history) ==
+            kJsonValueInvalid)
+    {
+        LOGE("AuthenticationServer: policy-history-entries must be a unique integer from 1 through %u",
+             (unsigned) kAuthenticationServerMaxPolicyRecords);
+        return false;
+    }
+    ts->policy_record_limit = (size_t) history;
 
     int64_t snapshot_max_bytes = kAuthenticationServerDefaultSnapshotMaxBytes;
     int64_t snapshot_idle_ms   = kAuthenticationServerDefaultSnapshotIdleTimeoutMs;
@@ -304,6 +344,15 @@ static bool authenticationserverParseSettings(authenticationserver_tstate_t *ts,
                  (unsigned int) index);
             return false;
         }
+        if (! authenticationserverSettingUnique(client_json, "live-disabled") ||
+            jsonGetObjectBoolean(client_json, "live-disabled", &client->live_disabled) == kJsonValueInvalid)
+        {
+            LOGF("JSON Error: AuthenticationServer->settings->auth-clients[%u]->live-disabled must be a unique Boolean",
+                 (unsigned int) index);
+            return false;
+        }
+        if (client->allow_stats_push && ! client->live_disabled)
+            ++ts->live_expected;
         if (! authenticationserverSettingUnique(client_json, "allow-user-pull") ||
             jsonGetObjectBoolean(client_json, "allow-user-pull", &client->allow_user_pull) == kJsonValueInvalid)
         {
@@ -355,6 +404,7 @@ tunnel_t *authenticationserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    atomic_init(&ts->response_charge, 0);
     authenticationserverInitializeCallbacks(t);
 
     ts->store.config_revision = 1U;
@@ -381,13 +431,12 @@ tunnel_t *authenticationserverTunnelCreate(node_t *node)
         LOGD("AuthenticationServer: verbose flow logging is enabled");
     }
 
-    if (UNLIKELY(! authenticationserverLoadDatabase(ts)))
+    if (UNLIKELY(! authenticationserverStoreOpen(ts)))
     {
         LOGE("AuthenticationServer: failed to load users database");
         authenticationserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
-    ts->database_loaded = true;
 
     if (! secureRandomBytes(ts->api_instance_id, sizeof(ts->api_instance_id)) || ! authenticationserverRegisterApi(t))
     {

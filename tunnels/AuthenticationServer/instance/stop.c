@@ -15,9 +15,10 @@ void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     if (ts->verbose)
     {
-        LOGD("AuthenticationServer: worker 0 stopping; deleting save and session-expiry timers");
+        LOGD("AuthenticationServer: worker 0 stopping server timers");
     }
 
     wtimerDeleteAndClear(&ts->save_timer);
     wtimerDeleteAndClear(&ts->session_expiry_timer);
+    wtimerDeleteAndClear(&ts->live_timer);
 }

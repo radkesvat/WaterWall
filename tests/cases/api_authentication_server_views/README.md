@@ -23,10 +23,10 @@ coherence, cursor invalidation, ID-first/credential/name/range failures and exac
 IDs above 2^53. Creation also uses the minimum-cap gateway and preserves a
 committed account after discarding its response; retrying the ID returns
 `id_exists`. Existing protocol password lookup resolves the account and
-`AddNewUser` cannot replace it. Reads and API mutations must leave save
-history unattempted; the existing periodic save is set to 60 seconds, beyond the
-30-second probe deadline. Authentication protocol ACKs retain their existing
-server-memory meaning.
+`AddNewUser` cannot replace it. Reads leave the imported primary alone. First
+producer enrollment checkpoints the table before appending its journal entry.
+The periodic save is set to 60 seconds, beyond the 30-second probe deadline.
+Journal commits have a separate lifetime from periodic primary saves.
 
 Run through `waterwall.api_authentication_server_views` with the normal namespace
 harness. It requires Linux network-namespace privileges and uses only loopback.
@@ -43,3 +43,19 @@ After a discarded rotation reply, the caller rereads redacted values and explici
 resubmits the retained desired password with a fresh token. The original token
 conflicts, and existing protocol lookup verifies the eventual credential without
 adding a public credential-verification operation.
+
+A dedicated reader has only the `get-user-changes` grant. The list and edit
+principals cannot continue its read. The probe pauses a three-part baseline,
+posts usage and a profile edit, then repeats the final part and applies the
+first delta. This detects a moving baseline, skipped updates, replayed charges,
+leaked edit tokens and missing coverage presented as measured zero. A later
+delta checks administrative changes. Live two-location coverage has a separate
+fixture.
+
+The live API has no delete operation. The native provider fixture retires and
+recreates a synthetic membership in one delta. To capture that reply after a
+Debug run, invoke the native binary from the repository root.
+
+```bash
+WW_AUTH_FEED_EXAMPLE=1 build/linux-unit-tests/tests/unittests/Debug/authenticationserver_api_test
+```

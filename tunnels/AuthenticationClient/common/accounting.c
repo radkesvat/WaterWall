@@ -1,4 +1,4 @@
-#include "internal.h"
+#include "ledger.h"
 
 #include "loggers/network_logger.h"
 
@@ -42,12 +42,19 @@ static bool authenticationclientEntryOwed(const authenticationclient_accounting_
 
 bool authenticationclientIdDetachedLocked(authenticationclient_tstate_t *ts, uint64_t id)
 {
+    if (ts->distributed)
+    {
+        const user_t *user = usersLookupByIdentifier(ts->users, id);
+        return user != NULL && user->runtime.accounting_detached;
+    }
     const authenticationclient_accounting_entry_t *entry = authenticationclientCatchupEntry(ts, id);
     return entry != NULL && entry->detached;
 }
 
 bool authenticationclientHasCatchup(const authenticationclient_tstate_t *ts)
 {
+    if (ts->distributed)
+        return ts->push_after_id != 0;
     for (size_t i = 0; i < ts->catchup_entries_count; ++i)
         if (! ts->catchup_entries[i].detached && authenticationclientEntryOwed(&ts->catchup_entries[i]))
             return true;
@@ -203,6 +210,14 @@ bool authenticationclientCaptureCatchup(tunnel_t *t)
     const uint64_t                 now = authenticationclientLocalTimeMS();
     if (now < ts->catchup_retry_not_before_ms)
         return false;
+    if (ts->distributed)
+    {
+        ts->catchup_capture_needed = false;
+        mutexLock(&ts->control_mutex);
+        ts->push_requested = true;
+        mutexUnlock(&ts->control_mutex);
+        return true;
+    }
     user_accounting_snapshot_t *snapshot = NULL;
     size_t                      count    = 0, bytes;
     rwlockWriteLock(&ts->users_lock);
@@ -377,7 +392,9 @@ static bool authenticationclientCreateUsageBatch(tunnel_t *t, bool catchup)
 bool authenticationclientSendUsageBatch(tunnel_t *t, bool catchup)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    if (ts->pending_batch == NULL && ! authenticationclientCreateUsageBatch(t, catchup))
+    if (ts->journal_failed ||
+        (ts->pending_batch == NULL &&
+         ! (ts->distributed ? authenticationclientLedgerBatch(ts) : authenticationclientCreateUsageBatch(t, catchup))))
         return false;
     return authenticationclientSendRequest(t,
                                            kAuthenticationClientRequestTypePushUserStats,
@@ -390,9 +407,12 @@ bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data,
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     if (ts->pending_batch == NULL)
         return false;
-    /* One flat ACK object, four keys and four scalar values. Validate the whole
-     * document before any receipt can settle the retained accounting batch. */
-    cJSON        *json     = configLexicalParseBoundedQuiet((const char *) data, length, 1, 9);
+    /* Bound the tree before validation. Only the exact ordered balances and
+     * attempt identity can retire a distributed transaction. */
+    cJSON        *json     = configLexicalParseBoundedQuiet((const char *) data,
+                                                 length,
+                                                 ts->distributed ? 3 : 1,
+                                                 ts->distributed ? 11 + 9 * kAuthenticationClientMaxBatchEntries : 9);
     const cJSON  *epoch    = cJSON_GetObjectItemCaseSensitive(json, "epoch");
     const cJSON  *digest   = cJSON_GetObjectItemCaseSensitive(json, "digest");
     const cJSON  *pull     = cJSON_GetObjectItemCaseSensitive(json, "needs-pull");
@@ -407,51 +427,55 @@ bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data,
         stringLength(digest->valuestring) == 64 &&
         asciiHexDecodeBytes((const uint8_t *) digest->valuestring, 64, decoded, sizeof(decoded)) &&
         wCryptoSHA256(&expected, (const uint8_t *) ts->pending_batch, ts->pending_batch_length) == kWCryptoOk &&
-        memoryEqual(decoded, expected.bytes, sizeof(decoded)) && cJSON_IsTrue(pull);
+        memoryEqual(decoded, expected.bytes, sizeof(decoded)) &&
+        (ts->distributed ? authenticationclientLedgerAcknowledge(ts, json, expected.bytes) : cJSON_IsTrue(pull));
     cJSON_Delete(json);
     if (! valid)
         return false;
-    rwlockWriteLock(&ts->users_lock);
-    for (size_t i = 0; i < ts->pending_entries_count; ++i)
+    if (! ts->distributed)
     {
-        const authenticationclient_accounting_entry_t *sent = &ts->pending_entries[i];
-        user_t *base = usersLookupByIdentifier(ts->sync_baseline_users, sent->id);
-        assert(base != NULL); /* Pull replacement is forbidden while unresolved. */
-        rwlockWriteLock(&base->stats_lock);
-        base->stats.traffic = sent->totals;
-        rwlockWriteUnlock(&base->stats_lock);
-        user_t *active = usersLookupByIdentifier(ts->users, sent->id);
-        if (active != NULL)
-            userAcknowledgeObservation(active, sent->first_usage_at_ms);
-        authenticationclient_accounting_entry_t *owed = authenticationclientCatchupEntry(ts, sent->id);
-        if (owed != NULL)
+        rwlockWriteLock(&ts->users_lock);
+        for (size_t i = 0; i < ts->pending_entries_count; ++i)
         {
-            owed->delta.u = authenticationclientCounterDelta(owed->delta.u, sent->delta.u);
-            owed->delta.d = authenticationclientCounterDelta(owed->delta.d, sent->delta.d);
-            if (owed->first_usage_at_ms == sent->first_usage_at_ms)
-                owed->first_usage_at_ms = 0;
+            const authenticationclient_accounting_entry_t *sent = &ts->pending_entries[i];
+            user_t *base = usersLookupByIdentifier(ts->sync_baseline_users, sent->id);
+            assert(base != NULL); /* Pull replacement is forbidden while unresolved. */
+            rwlockWriteLock(&base->stats_lock);
+            base->stats.traffic = sent->totals;
+            rwlockWriteUnlock(&base->stats_lock);
+            user_t *active = usersLookupByIdentifier(ts->users, sent->id);
+            if (active != NULL)
+                userAcknowledgeObservation(active, sent->first_usage_at_ms);
+            authenticationclient_accounting_entry_t *owed = authenticationclientCatchupEntry(ts, sent->id);
+            if (owed != NULL)
+            {
+                owed->delta.u = authenticationclientCounterDelta(owed->delta.u, sent->delta.u);
+                owed->delta.d = authenticationclientCounterDelta(owed->delta.d, sent->delta.d);
+                if (owed->first_usage_at_ms == sent->first_usage_at_ms)
+                    owed->first_usage_at_ms = 0;
+            }
         }
+        size_t retained = 0;
+        for (size_t i = 0; i < ts->catchup_entries_count; ++i)
+            if (authenticationclientEntryOwed(&ts->catchup_entries[i]))
+                ts->catchup_entries[retained++] = ts->catchup_entries[i];
+        ts->catchup_entries_count = retained;
+        ts->orphan_debt_count     = 0;
+        for (size_t i = 0; i < retained; ++i)
+            ts->orphan_debt_count += ts->catchup_entries[i].detached;
+        if (retained == 0)
+        {
+            memoryFree(ts->catchup_entries);
+            ts->catchup_entries       = NULL;
+            ts->catchup_entries_count = 0;
+        }
+        else
+            ts->catchup_entries = memoryReAllocate(ts->catchup_entries, retained * sizeof(*ts->catchup_entries));
+        rwlockWriteUnlock(&ts->users_lock);
     }
     memoryFree(ts->pending_entries);
     ts->pending_entries       = NULL;
     ts->pending_entries_count = 0;
-    size_t retained           = 0;
-    for (size_t i = 0; i < ts->catchup_entries_count; ++i)
-        if (authenticationclientEntryOwed(&ts->catchup_entries[i]))
-            ts->catchup_entries[retained++] = ts->catchup_entries[i];
-    ts->catchup_entries_count = retained;
-    ts->orphan_debt_count     = 0;
-    for (size_t i = 0; i < retained; ++i)
-        ts->orphan_debt_count += ts->catchup_entries[i].detached;
-    if (retained == 0)
-    {
-        memoryFree(ts->catchup_entries);
-        ts->catchup_entries       = NULL;
-        ts->catchup_entries_count = 0;
-    }
-    else
-        ts->catchup_entries = memoryReAllocate(ts->catchup_entries, retained * sizeof(*ts->catchup_entries));
-    rwlockWriteUnlock(&ts->users_lock);
     cJSON_free(ts->pending_batch);
     ts->pending_batch        = NULL;
     ts->pending_batch_length = 0;
@@ -462,8 +486,11 @@ bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data,
         ts->continuity_error = true;
     else
         ++ts->next_batch_sequence;
-    ts->pull_requested            = true;
-    ts->pull_required             = ! ts->pull_deferred;
+    if (! ts->distributed)
+    {
+        ts->pull_requested = true;
+        ts->pull_required  = ! ts->pull_deferred;
+    }
     ts->stats_push_refused        = false;
     ts->stats_retry_not_before_ms = 0;
     ts->last_ack_success_ms       = authenticationclientLocalTimeMS();
@@ -519,6 +546,12 @@ bool authenticationclientRejectMissingBatch(tunnel_t *t, const uint8_t *data, ui
     asciiHexEncodeBytesLower(ts->last_ack_digest, sizeof(ts->last_ack_digest), (uint8_t *) prior);
     if (strcmp(digest->valuestring, expected) != 0 || strcmp(checkpoint->valuestring, prior) != 0)
         goto invalid;
+    if (ts->distributed)
+    {
+        const bool ok = authenticationclientLedgerReject(ts, missing);
+        cJSON_Delete(json);
+        return ok;
+    }
     for (const cJSON *id = missing->child; id != NULL; id = id->next)
     {
         uint64_t value;

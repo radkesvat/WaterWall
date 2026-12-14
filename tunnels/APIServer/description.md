@@ -127,9 +127,15 @@ Startup preparation rejects missing targets or unregistered operations. Runtime
 requests without the exact permission return `forbidden`; admitted requests reuse
 the immutable descriptor resolved during preparation. An
 existing `TunnelApi` symbol does not automatically expose an external operation.
-For AuthenticationServer, grant `get-user-with-password` to read stored plaintext passwords and
-`reset-user-traffic` to clear accepted traffic. Both require their own exact entry in
-the operator’s `operations` list. Existing `get-user` and `list-users` grants return redacted views.
+
+For AuthenticationServer, `get-user` and `list-users` return redacted views.
+Grant [`get-user-changes`](../AuthenticationServer/description.md#get-user-changes)
+separately for public summaries, accepted counters and live activity.
+Reading stored passwords requires `get-user-with-password`, clearing accepted
+traffic requires `reset-user-traffic` and removing an account requires
+[`delete-user`](../AuthenticationServer/description.md#delete-user). Each needs its own
+entry in the operator’s `operations` list. A reader cursor or edit token
+grants no permission.
 
 Whenever an APIServer is configured, every loaded configuration needs a nonempty
 unique logical `name`. Selectors never name files or load another configuration.
@@ -235,15 +241,15 @@ for the complete framing, envelope, error and delivery contract.
 - [Run the API client](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/03-examples/api/client.mdx): a complete loopback setup,
   token files and the generic Python client.
 - [Manage authentication accounts](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/03-examples/api/authentication-users.mdx):
-  read/list, create, edit/disable and password workflows with explicit recovery
-  after uncertain replies.
+  read, create, edit, disable and delete accounts, change passwords or reset
+  usage. The examples cover recovery after uncertain replies.
 - [API transports](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/03-examples/api/transports.mdx): direct TCP, HTTP/1.1 body
   framing and reliable streams over UDP.
 - [Register a node operation](https://github.com/radkesvat/WaterWall-Docs/blob/main/docs/05-devguides/api/node-operations.mdx): the
   implementation contract for exposing another node through this gateway.
 
 Operation schemas remain in their owning node references. A lost write reply can
-follow a successful in-memory commit; consult that operation's recovery rules
+follow a successful commit. Consult the target operation's recovery rules
 before deciding whether to submit another request.
 
 ## Implementation details

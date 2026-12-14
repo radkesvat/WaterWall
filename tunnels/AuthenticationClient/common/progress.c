@@ -42,12 +42,15 @@ void authenticationclientScheduleSyncProgress(tunnel_t *t)
     const uint64_t now         = wloopNowMonotonicMS(getWorkerLoop(0));
     const bool     has_reports = ts->push_requested || ts->push_after_id != 0 || ts->pending_batch != NULL ||
                              ts->catchup_capture_needed || authenticationclientHasCatchup(ts);
-    const bool reporting = ! ts->pull_required && has_reports;
-    const bool needed    = ts->started && ! ts->stopping && ! ts->continuity_error && ts->authenticated &&
-                        ts->write_admitted && ! ts->write_paused && ts->pending_count < ts->max_pending_requests &&
-                        now >= authenticationclientRetryNotBeforeLocked(ts) && ! ts->auth_in_flight &&
-                        ! ts->pull_in_flight && ! ts->push_in_flight &&
-                        (ts->pull_requested || ts->pull_required || ts->staging.active || has_reports);
+    const bool reporting = ! ts->pull_required && has_reports && ! ts->journal_failed;
+    const bool notify    = ts->installed_pending && ! ts->installed_in_flight;
+    const bool blocked   = ts->journal_failed && ts->pending_batch != NULL;
+    const bool needed =
+        ts->started && ! ts->stopping && ! ts->continuity_error && ts->authenticated && ts->write_admitted &&
+        ! ts->write_paused && ts->pending_count < ts->max_pending_requests &&
+        now >= authenticationclientRetryNotBeforeLocked(ts) && ! ts->auth_in_flight && ! ts->pull_in_flight &&
+        ! ts->push_in_flight &&
+        (notify || (! blocked && (ts->pull_requested || ts->pull_required || ts->staging.active || reporting)));
     uint32_t delay = ! reporting && now < ts->pull_retry_not_before_ms
                          ? (uint32_t) min(ts->pull_retry_not_before_ms - now, (uint64_t) UINT32_MAX)
                          : 1U;

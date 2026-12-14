@@ -33,12 +33,14 @@ typedef struct usercontroller_worker_state_s
     size_t    line_capacity;
     wtimer_t *sweep_timer;
     bool      quiesced;
+    atomic_ullong recheck_id;
 } usercontroller_worker_state_t;
 
 typedef struct usercontroller_tstate_s
 {
     node_t                                *auth_client_node;   // resolved during create
     tunnel_t                              *auth_client_tunnel; // resolved during prepair
+    authenticationclient_policy_listener_t policy_listener;
     usercontroller_worker_state_t         *worker_states;
     wid_t                                  worker_count;
     uint32_t                               sweep_interval_ms;
@@ -116,6 +118,7 @@ void usercontrollerBandwidthQuiesce(usercontroller_lstate_t *ls);
 void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstream, bool paused);
 void usercontrollerSweepTimerCallback(wtimer_t *timer);
+void        usercontrollerPostRecheck(tunnel_t *t, uint64_t id);
 void usercontrollerCloseLine(tunnel_t *t, line_t *l, usercontroller_close_origin_t origin);
 uint64_t    usercontrollerLocalTimeMS(void);
 const char *usercontrollerAdmissionReason(user_admission_result_t result);

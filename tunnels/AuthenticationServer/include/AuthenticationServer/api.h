@@ -4,6 +4,7 @@
 
 enum
 {
+    kAuthenticationServerFeedPageLimit = 256,
     kAuthenticationServerApiRequestCap = 4096,
     kAuthenticationServerApiBodyCap    = 256 * 1024,
     /* Includes bounded renderer/call stack and scalar snapshots. Parser storage
@@ -16,7 +17,8 @@ typedef enum authenticationserver_api_kind_e
     kAuthenticationServerApiStatus,
     kAuthenticationServerApiGetUser,
     kAuthenticationServerApiListUsers,
-    kAuthenticationServerApiResetUserTraffic
+    kAuthenticationServerApiGetUserChanges,
+    kAuthenticationServerApiConditionalId
 } authenticationserver_api_kind_t;
 
 typedef struct authenticationserver_api_request_s
@@ -24,7 +26,9 @@ typedef struct authenticationserver_api_request_s
     uint64_t id, revision, position;
     uint8_t  instance_id[16];
     size_t   limit;
+    bool     include_sync;
     bool     has_cursor;
+    bool     continuation;
 } authenticationserver_api_request_t;
 
 typedef struct authenticationserver_commit_budget_s
@@ -77,7 +81,12 @@ const char *authenticationserverCopyPageView(tunnel_t *t, const authenticationse
 void authenticationserverJsonText(authenticationserver_json_writer_t *writer, const char *text);
 void authenticationserverJsonString(authenticationserver_json_writer_t *writer, const char *text);
 void authenticationserverJsonU64(authenticationserver_json_writer_t *writer, uint64_t value);
+void authenticationserverJsonSummary(authenticationserver_json_writer_t *writer, const user_public_summary_t *summary);
+void authenticationserverJsonDetail(authenticationserver_json_writer_t *writer, const user_public_detail_t *user,
+                                    const char *password);
 void authenticationserverApiCursor(const authenticationserver_page_view_t *view, size_t emitted, char cursor[65]);
+void authenticationserverApiFormatCursor(const uint8_t scope[16], uint64_t revision, uint64_t position,
+                                         char cursor[65]);
 api_result_t authenticationserverApiError(const node_api_call_context_t *context, const char *code);
 api_result_t authenticationserverApiRender(const node_api_call_context_t *context, size_t body_cap,
                                            size_t retained_charge, authenticationserver_api_render_fn render,
@@ -87,9 +96,11 @@ api_result_t authenticationserverApiStatus(tunnel_t *, sbuf_t *, const node_api_
 api_result_t authenticationserverApiGetUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiGetUserWithPassword(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiListUsers(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
+api_result_t authenticationserverApiGetUserChanges(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiUpdateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiCreateUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiChangeUserPassword(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
+api_result_t authenticationserverApiDeleteUser(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 api_result_t authenticationserverApiResetUserTraffic(tunnel_t *, sbuf_t *, const node_api_call_context_t *);
 
 bool         authenticationserverApiUnsignedDecimal(const char *text, uint64_t *value);

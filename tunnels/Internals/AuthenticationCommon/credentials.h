@@ -12,8 +12,9 @@ enum
  * Count incrementally so even a huge configured string cannot wrap the budget. */
 static inline bool authenticationCredentialsFit(const char *name, const char *secret)
 {
-    size_t remaining =
-        kAuthenticationAuthenticateDataLimit - (sizeof("{\"name\":\"\",\"secret\":\"\",\"epoch\":\"\"}") - 1U) - 64U;
+    size_t remaining = kAuthenticationAuthenticateDataLimit -
+                       (sizeof("{\"name\":\"\",\"secret\":\"\",\"epoch\":\"\",\"sync\":2,\"brotli\":false}") - 1U) -
+                       64U;
     const char *values[] = {name, secret};
     for (size_t i = 0; i < 2U; ++i)
     {
