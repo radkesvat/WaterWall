@@ -184,6 +184,14 @@ static IMPORTED_TUNNEL_REGISTRATION_BOUNDARY void registerImportedTunnel(node_t 
 #include "TlsServer/interface.h"
 #endif
 
+#ifdef INCLUDE_RDP_CLIENT
+#include "RdpClient/interface.h"
+#endif
+
+#ifdef INCLUDE_RDP_SERVER
+#include "RdpServer/interface.h"
+#endif
+
 #ifdef INCLUDE_TROJAN_CLIENT
 #include "TrojanClient/interface.h"
 #endif
@@ -617,6 +625,14 @@ ww_startup_result_t loadImportedTunnelsIntoCore(void)
 
 #ifdef INCLUDE_TLS_SERVER
     USING(TlsServer);
+#endif
+
+#ifdef INCLUDE_RDP_CLIENT
+    USING(RdpClient);
+#endif
+
+#ifdef INCLUDE_RDP_SERVER
+    USING(RdpServer);
 #endif
 
 #ifdef INCLUDE_TROJAN_CLIENT
