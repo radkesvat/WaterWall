@@ -1,8 +1,10 @@
 /*
  * Covers: obfuscator large stream.
- * Cases: runCase; testFixedRetention
+ * Cases: runCase, testFixedRetention, testRetainedSuffix
  * CTest: waterwall.obfuscator_large_stream_unit
  */
+#include "ObfuscatorCommon/codec.h"
+
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
 extern tunnel_t *obfuscatorclientTunnelCreate(node_t *node);
@@ -296,6 +298,97 @@ static uint32_t fillRecords(sbuf_t *input, uint32_t offset)
     return records;
 }
 
+static void receiveCompletedSuffix(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    discard t;
+    twfRequire(sbufGetLength(buf) == 65530 && sbufGetHeadroom(buf) >= 128,
+               "completed record lost its length or onward padding");
+    for (size_t i = 0; i < sbufGetLength(buf); ++i)
+        twfRequire(sbufGetRawPtr(buf)[i] == (uint8_t) ((i + 11) ^ 90), "compaction changed record bytes");
+    ++calls;
+    lineReuseBuffer(line, buf);
+}
+
+static void testRetainedSuffix(bool server, size_t step, size_t capacity)
+{
+    twfSetCase(server ? "ObfuscatorServer incomplete record storage" : "ObfuscatorClient incomplete record storage");
+    twf_worker_env_t env;
+    twfWorkerEnvSetupWithSmallBuffers(&env, 128 * 1024, 4096, 128);
+    cJSON    *settings = cJSON_Parse("{\"method\":\"xor\",\"xor_key\":90,\"tls_record_header\":true}");
+    node_t    node     = {.node_settings_json = settings};
+    tunnel_t *t        = server ? obfuscatorserverTunnelCreate(&node) : obfuscatorclientTunnelCreate(&node);
+    twfRequire(t != NULL, "Obfuscator construction failed");
+    twf_trace_t trace = {0};
+    tunnel_t   *prev = twfCreatePrevTunnel(&trace), *next = twfCreateNextTunnel(&trace);
+    tunnelBind(prev, t);
+    tunnelBind(t, next);
+    twf_line_pool_t lines;
+    twfLinePoolSetup(&lines, t->lstate_size, 8);
+    line_t *line = twfLinePoolCreateLine(&lines);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    tunnelUpStreamInit(t, line);
+
+    /* A complete one-byte record followed by all but five bytes of the next record. */
+    const obfuscator_stream_t *state    = lineGetState(line, t);
+    const buffer_stream_t     *stream   = &state->read_stream;
+    const uint8_t              prefix[] = {23, 3, 3, 0, 1, 90, 23, 3, 3, 0xff, 0xfa};
+    enum
+    {
+        kBytes = 65536
+    };
+    twfRequire(kBytes % step == 0 && step >= sizeof(prefix) && capacity >= step, "invalid retention fixture");
+    for (size_t offset = 0; offset < kBytes; offset += step)
+    {
+        sbuf_t *part = bufferpoolGetBestFit(env.pool, capacity, 128);
+        for (size_t i = 0; i < step; ++i)
+            sbufGetMutablePtr(part)[i] = (uint8_t) (offset + i);
+        if (offset == 0)
+            sbufWrite(part, prefix, sizeof(prefix));
+        sbufSetLength(part, step);
+        if (server)
+            tunnelUpStreamPayload(t, line, part);
+        else
+            tunnelDownStreamPayload(t, line, part);
+    }
+    const size_t charge  = bufferstreamGetCharge(stream);
+    const size_t entries = bufferstreamGetEntryCount(stream);
+    twfRequire(lineIsAlive(line) && bufferstreamGetLength(stream) == kBytes - 6 &&
+                   (server ? trace.next_payload_bytes : trace.prev_payload_bytes) == 1,
+               "decoder failed to drain only the complete record");
+    twfRequire(charge <= 512 * 1024 && state->retained_charge == charge, "excess or stale incomplete record charge");
+    if (step < kBytes || capacity > 512 * 1024)
+    {
+        twfRequire(entries == 1, "oversized retained storage was not compacted");
+        prev->fnPayloadD = next->fnPayloadU = receiveCompletedSuffix;
+        calls                               = 0;
+        const uint8_t tail[]                = {0, 1, 2, 3, 4};
+        sbuf_t       *last                  = bufferpoolGetSmallBuffer(env.pool);
+        sbufAppendBytesInPlace(last, tail, sizeof(tail));
+        if (server)
+            tunnelUpStreamPayload(t, line, last);
+        else
+            tunnelDownStreamPayload(t, line, last);
+        twfRequire(calls == 1 && bufferstreamGetEntryCount(stream) == 0 && state->retained_charge == 0,
+                   "completed record retained storage or delivered more than once");
+    }
+    else
+    {
+        buffer_pool_fit_t fit;
+        twfRequire(bufferpoolQueryBestFit(env.pool, capacity, 128, &fit) && entries == 1 &&
+                       charge == fit.allocation_charge,
+                   "normal input was unnecessarily compacted");
+    }
+    tunnelUpStreamFin(t, line);
+    twfRequireLineStateZeroed(line, t, "Finish kept an incomplete record");
+    lineDestroy(line);
+    twfLinePoolTeardown(&lines);
+    tunnelDestroy(prev);
+    tunnelDestroy(next);
+    tunnelDestroy(t);
+    cJSON_Delete(settings);
+    twfWorkerEnvTeardown(&env);
+}
+
 static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t splice_limit, bool owner_at_next)
 {
     twf_worker_env_t env;
@@ -494,6 +587,9 @@ int main(void)
     runCase(true, SPLICE_PAYLOAD_LIMIT, 65521, 128);
     for (unsigned server = 0; server < 2; ++server)
     {
+        testRetainedSuffix(server != 0, 65536, 128 * 1024);
+        testRetainedSuffix(server != 0, 8192, 128 * 1024);
+        testRetainedSuffix(server != 0, 65536, 1024 * 1024);
         testFixedRetention(server != 0, 8192, 4096, false);
         testFixedRetention(server != 0, 65536, 4U * 1024U * 1024U, false);
         testFixedRetention(server != 0, 131072, 1024U * 1024U, true);

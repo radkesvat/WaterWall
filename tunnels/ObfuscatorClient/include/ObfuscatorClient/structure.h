@@ -12,11 +12,7 @@ typedef struct obfuscatorclient_tstate_s
     bool    tls_record_header;
 } obfuscatorclient_tstate_t;
 
-typedef struct obfuscatorclient_lstate_s
-{
-    buffer_stream_t read_stream;
-    bool            initialized_from_downstream;
-} obfuscatorclient_lstate_t;
+typedef obfuscator_stream_t obfuscatorclient_lstate_t;
 
 enum
 {

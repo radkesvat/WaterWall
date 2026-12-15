@@ -15,6 +15,7 @@ enum obfuscator_skip_parts_e
 enum
 {
     kObfuscatorTlsRecordHeaderSize    = 5,
+    kObfuscatorIncompleteCharge       = 512U * 1024U,
     kObfuscatorMaxBufferedStreamBytes = 2U * 1024U * 1024U + UINT16_MAX + kObfuscatorTlsRecordHeaderSize
 };
 typedef enum
@@ -22,8 +23,16 @@ typedef enum
     kObfuscatorDecodeReady,
     kObfuscatorDecodeIncomplete,
     kObfuscatorDecodeInvalid,
-    kObfuscatorDecodeOverflow
+    kObfuscatorDecodeOverflow,
+    kObfuscatorDecodeStorageRefused
 } obfuscator_decode_result_t;
+
+typedef struct obfuscator_stream_s
+{
+    buffer_stream_t read_stream;
+    uint32_t        retained_charge; // Saturates at the compaction threshold.
+    bool            initialized_from_downstream;
+} obfuscator_stream_t;
 
 /* Ordinary buffers only. No line access, I/O, callbacks, or lifecycle actions. */
 void obfuscatorXorByte(uint8_t *data, size_t size, uint8_t key);
@@ -37,5 +46,5 @@ sbuf_t *obfuscatorEncodeStream(buffer_pool_t *pool, sbuf_t *buf, uint32_t skip, 
 /* Takes buf on every result; returns the sole owned decoded aggregate through out,
  * or NULL for incomplete/error input. The caller destroys stream on error.
  * Retains only incomplete wire data on successful return, before any caller dispatch. */
-obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, buffer_stream_t *stream, sbuf_t *buf,
-                                                  uint32_t skip, uint8_t key, sbuf_t **out);
+obfuscator_decode_result_t obfuscatorDecodeStream(obfuscator_stream_t *state, sbuf_t *buf, uint32_t skip, uint8_t key,
+                                                  sbuf_t **out);

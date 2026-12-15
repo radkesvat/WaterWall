@@ -189,4 +189,8 @@ Incoming bytes plus any retained partial record are bounded by
 a fixed **2,162,692 bytes** (`2 MiB + 65,540`), independent of pool sizes, RAM
 profile and splice settings. The 65,535-byte record-body limit is separate. Malformed records
 and overflow close the borrowed normal line, finishing the opposite side before the source side after local cleanup.
+After complete records drain, the decoder compacts a partial record if its
+storage exceeds both 512 KiB and the best-fit allocation with chain padding.
+This frees excess storage without rejecting the input.
+
 The nodes stay active to apply XOR and record processing to every payload. Packet behavior stays unchanged.

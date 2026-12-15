@@ -148,10 +148,43 @@ sbuf_t *obfuscatorEncodeStream(buffer_pool_t *pool, sbuf_t *buf, uint32_t skip, 
     return out;
 }
 
-obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, buffer_stream_t *stream, sbuf_t *buf,
-                                                  uint32_t skip, uint8_t key, sbuf_t **out)
+/* A push either coalesces in place or adds one allocation. After a
+ * record drains, only the last delivery can have unread bytes. Recount
+ * that suffix, never an ever-growing list of small record fragments. */
+static bool settleIncomplete(obfuscator_stream_t *state, size_t previous_entries, size_t incoming_charge, bool drained)
+{
+    buffer_stream_t *stream = &state->read_stream;
+    if (bufferstreamIsEmpty(stream))
+    {
+        state->retained_charge = 0;
+        return true;
+    }
+
+    uint64_t charge;
+    if (drained || previous_entries == 0)
+        charge = bufferstreamGetCharge(stream);
+    else if (bufferstreamGetEntryCount(stream) == previous_entries)
+        return true;
+    else
+        charge = (uint64_t) state->retained_charge + incoming_charge;
+
+    if (charge > kObfuscatorIncompleteCharge)
+    {
+        if (! bufferstreamSettleRetained(stream, kObfuscatorIncompleteCharge))
+            return false;
+        /* The best-fit floor can itself exceed the threshold. */
+        charge = bufferstreamGetCharge(stream);
+    }
+    state->retained_charge = (uint32_t) min(charge, (uint64_t) kObfuscatorIncompleteCharge);
+    return true;
+}
+
+obfuscator_decode_result_t obfuscatorDecodeStream(obfuscator_stream_t *state, sbuf_t *buf, uint32_t skip, uint8_t key,
+                                                  sbuf_t **out)
 {
     assert(! sbufIsSplice(buf));
+    buffer_stream_t *stream = &state->read_stream;
+    buffer_pool_t   *pool   = stream->pool;
     *out                 = NULL;
     const uint64_t total = (uint64_t) bufferstreamGetLength(stream) + sbufGetLength(buf);
     if (total > kObfuscatorMaxBufferedStreamBytes)
@@ -164,6 +197,9 @@ obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, buffer_st
         bufferpoolReuseBuffer(pool, buf);
         return kObfuscatorDecodeIncomplete;
     }
+    const size_t previous_entries = bufferstreamGetEntryCount(stream);
+    /* A complete delivery into an empty stream needs no charge query. */
+    const size_t incoming_charge = previous_entries == 0 ? 0 : sbufGetAllocationCharge(buf);
     bufferstreamPush(stream, buf);
     while (bufferstreamGetLength(stream) >= kObfuscatorTlsRecordHeaderSize)
     {
@@ -192,6 +228,15 @@ obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, buffer_st
         obfuscatorApplyXor(record, skip, key);
         sbufMoveTo(*out, record, length);
         bufferpoolReuseBuffer(pool, record);
+    }
+    if (! settleIncomplete(state, previous_entries, incoming_charge, *out != NULL))
+    {
+        if (*out != NULL)
+        {
+            bufferpoolReuseBuffer(pool, *out);
+            *out = NULL;
+        }
+        return kObfuscatorDecodeStorageRefused;
     }
     return *out ? kObfuscatorDecodeReady : kObfuscatorDecodeIncomplete;
 }

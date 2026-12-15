@@ -45,7 +45,7 @@ void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
     sbuf_t                    *out;
     const size_t               retained_bytes = bufferstreamGetLength(&ls->read_stream);
     const size_t               incoming_bytes = sbufGetLength(buf);
-    switch (obfuscatorDecodeStream(lineGetBufferPool(l), &ls->read_stream, buf, ts->skip, ts->xor_key, &out))
+    switch (obfuscatorDecodeStream(ls, buf, ts->skip, ts->xor_key, &out))
     {
     case kObfuscatorDecodeReady:
         tunnelPrevDownStreamPayload(t, l, out);
@@ -54,6 +54,10 @@ void obfuscatorclientDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     case kObfuscatorDecodeInvalid:
         LOGW("ObfuscatorClient: closing connection: invalid TLS-like record type or version");
+        closeStream(t, l);
+        return;
+    case kObfuscatorDecodeStorageRefused:
+        LOGW("ObfuscatorClient: closing connection: incomplete record allocation geometry refused");
         closeStream(t, l);
         return;
     case kObfuscatorDecodeOverflow:
