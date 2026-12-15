@@ -608,6 +608,31 @@ static void fixtureFeedWire(httpserver_fixture_t *fixture, const uint8_t *bytes,
     httpserverTunnelUpStreamPayload(fixture->http, fixture->line, input);
 }
 
+static void caseBadRequestClosesWire(bool capable)
+{
+    twfSetCase("HttpServer wire owner finishes while accepting the framing error response");
+    httpserver_fixture_t fixture;
+    fixtureSetup(&fixture);
+    if (capable)
+        fixtureStartCapable(&fixture, kHttpVersionModeBoth);
+    else
+        ((httpserver_lstate_t *) lineGetState(fixture.line, fixture.http))->h1_response_headers_sent = false;
+
+    static const uint8_t request[] = "POST / HTTP/1.1\r\nContent-Length:\r\n\r\n";
+    fixtureFeedWire(&fixture, request, sizeof(request) - 1);
+    twfRequire(! lineIsAlive(fixture.line) && fixture.trace.prev_payload_bytes > kForcedSendChunkSize,
+               "framing error did not hand off the complete response before wire close");
+    twfRequireLineStateZeroed(fixture.line, fixture.http, "framing error retained wire state");
+    if (capable)
+    {
+        twfRequireEqualText(fixture.trace.seq, "p", "wire close nested a sibling Finish");
+        fixtureAdvanceTo(&fixture, now_us);
+        twfRequire(! lineIsAlive(fixture.service), "detached service survived the close turn");
+    }
+    twfRequireEqualText(fixture.trace.seq, capable ? "pF" : "Fp", "framing error lost or reflected a Finish");
+    fixtureTeardown(&fixture);
+}
+
 static void caseWebSocketPongClosesWire(void)
 {
     twfSetCase("HttpServer releases the decoded Ping when Pong delivery closes the wire");
@@ -1635,6 +1660,8 @@ int main(void)
     caseServiceFinishesBeforeDetection(false, false);
     caseServiceFinishesBeforeDetection(true, false);
     caseServiceFinishesBeforeDetection(true, true);
+    caseBadRequestClosesWire(false);
+    caseBadRequestClosesWire(true);
     caseWebSocketPongClosesWire();
     caseWebSocketDataWithoutHeadroom();
     caseFragmentedHttp2Preface();

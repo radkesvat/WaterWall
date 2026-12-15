@@ -18,6 +18,7 @@
 #include "HttpServer/structure.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "httpserver_request_framing_cases.h"
 
 sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
 sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
@@ -602,6 +603,68 @@ static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
     submitSplitBytes(t, l, request, strlen(request));
 }
 
+static void checkBinaryBody(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    twfRequire(sbufGetLength(buf) == 2 && memcmp(sbufGetRawPtr(buf), "\0\xff", 2) == 0,
+               "split upload changed the binary body");
+    captureSplitBody(t, l, buf);
+}
+
+static void caseSplitFraming(const char *wire, size_t length, size_t split, request_result_t result)
+{
+    twfSetCase("HTTP split validates all framing fields before pairing");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    fixture.prev->fnFinD          = recordOwnedTransportFinish;
+    fixture.next->fnPayloadU      = checkBinaryBody;
+    fixture.next->fnFinU          = callbackCaptureFinish;
+    httpserver_tstate_t *ts       = tunnelGetState(fixture.http);
+    line_t              *download = createObservedTransport(&fixture);
+    line_t              *upload   = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, download);
+    httpserverSplitUpStreamInit(fixture.http, upload);
+    submitSplitRequest(fixture.http, download, "GET /download?id=pair HTTP/1.1\r\nHost: unit.test\r\n\r\n");
+    if (split != 0)
+    {
+        submitSplitBytes(fixture.http, upload, wire, split);
+        requireNoNextCallbacks(&fixture.next_capture, "split paired an incomplete header");
+        twfRequire(lineIsAlive(upload), "split closed an incomplete request");
+    }
+    uint8_t bytes[128]                  = {0};
+    fixture.prev_trace.capture          = bytes;
+    fixture.prev_trace.capture_capacity = sizeof(bytes);
+    submitSplitBytes(fixture.http, upload, wire + split, length - split);
+    if (result == kRejectRequest)
+    {
+        requireNoNextCallbacks(&fixture.next_capture, "invalid split framing reached the service");
+        releaseClosedTransport(upload);
+        twfRequire(stringStartsWith((const char *) bytes, "HTTP/1.1 400 "), "split omitted Bad Request");
+        twfRequire(lineIsAlive(download) && hmap_httpserver_split_t_size(&ts->split_download_map) == 1 &&
+                       hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
+                       list_empty(&ts->split_workers[0].pending_close),
+                   "rejected upload changed the waiting download or left pending work");
+        finishOwnedTransport(fixture.prev, download);
+    }
+    else
+    {
+        if (result == kMaxLengthRequest)
+        {
+            twfRequireEqualText(fixture.next_capture.events, "IB", "maximum length upload completed early");
+            const httpserver_lstate_t *ls = lineGetState(upload, fixture.http);
+            twfRequire(ls->h1_body_remaining == INT64_MAX - 2, "split upload length was narrowed");
+            finishServiceFromNext(fixture.next, fixture.next_capture.lines[0]);
+        }
+        else
+            twfRequireEqualText(fixture.next_capture.events,
+                                result == kEmptyRequest ? "IF" : "IBF",
+                                "valid split upload did not pair, deliver and finish exactly once");
+        dispatchSplitClose(&fixture);
+        releaseClosedTransport(upload);
+    }
+    releaseClosedTransport(download);
+    fixtureTeardownSplitPairing(&fixture);
+}
+
 static void caseSplitHeaderBytes(void)
 {
     twfSetCase("HttpServer validates the complete split header before pairing");
@@ -626,6 +689,13 @@ static void caseSplitHeaderBytes(void)
     requireNoNextCallbacks(&fixture.next_capture, "split published a pair before validating all fields");
     releaseClosedTransport(invalid);
     twfRequire(lineIsAlive(upload), "invalid split header closed the waiting upload");
+
+    invalid = createObservedTransport(&fixture);
+    httpserverSplitUpStreamInit(fixture.http, invalid);
+    submitSplitRequest(
+        fixture.http, invalid, "GET /download HTTP/1.1\r\nid: pair\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n");
+    requireNoNextCallbacks(&fixture.next_capture, "conflicting download lengths consumed the waiting upload");
+    releaseClosedTransport(invalid);
 
     line_t *download = createObservedTransport(&fixture);
     httpserverSplitUpStreamInit(fixture.http, download);
@@ -1325,6 +1395,7 @@ int main(void)
     caseSplitPathTemplates(false);
     caseSplitPathTemplates(true);
     caseSplitHeaderBytes();
+    checkRequestFraming(caseSplitFraming);
     caseSplitLongTarget();
     caseServiceFinishesSplit(false, false);
     caseServiceFinishesSplit(true, false);

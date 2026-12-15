@@ -14,19 +14,17 @@ typedef struct httpserver_h1_request_info_s
     char        sec_websocket_protocol[256];
     char        origin[512];
 
-    bool    transfer_chunked;
+    httpserver_h1_framing_t framing;
     bool    connection_upgrade;
     bool    connection_http2_settings;
     bool    has_upgrade_header;
     bool    upgrade_h2c;
     bool    upgrade_websocket;
     bool    has_http2_settings;
-    bool    has_content_length;
     bool    has_sec_websocket_key;
     bool    has_sec_websocket_protocol;
     bool    has_origin;
     bool    has_sec_websocket_version;
-    int64_t content_length;
     int     sec_websocket_version;
 } httpserver_h1_request_info_t;
 
@@ -224,6 +222,92 @@ bool httpserverTransportSendHttp1Chunk(tunnel_t *t, line_t *l, sbuf_t *payload)
     return httpserverSendRawDown(t, l, ls, frame);
 }
 
+/* Repeated fields and comma-combined values must agree numerically. A sign,
+ * an empty element or a value outside the body's signed counter is invalid. */
+static bool parseRequestLengths(const char *value, httpserver_h1_framing_t *framing)
+{
+    if (framing->mode == kHttpServerH1BodyChunked)
+        return false;
+
+    for (;;)
+    {
+        value += strspn(value, " \t");
+        if (*value < '0' || *value > '9')
+            return false;
+        int64_t length = 0;
+        do
+        {
+            const int digit = *value++ - '0';
+            if (length > (INT64_MAX - digit) / 10)
+                return false;
+            length = length * 10 + digit;
+        } while (*value >= '0' && *value <= '9');
+
+        if (framing->mode == kHttpServerH1BodyContentLen && length != framing->length)
+            return false;
+        framing->mode   = kHttpServerH1BodyContentLen;
+        framing->length = length;
+        value += strspn(value, " \t");
+        if (*value == '\r')
+            return true;
+        if (*value != ',')
+            return false;
+        ++value;
+    }
+}
+
+/* http1PeekHeader established CRLF boundaries and complete, NUL-free
+ * fields. Match through the colon and leave all bytes intact for routing. */
+static bool parseRequestFraming(const char *fields, httpserver_h1_framing_t *framing)
+{
+    *framing = (httpserver_h1_framing_t) {0};
+    for (const char *line = fields + 2; *line != '\r'; line = strchr(line, '\r') + 2)
+    {
+        if (stringStartsWithIgnoreCase(line, "Content-Length:"))
+        {
+            if (! parseRequestLengths(line + sizeof("Content-Length:") - 1, framing))
+                return false;
+        }
+        else if (stringStartsWithIgnoreCase(line, "Transfer-Encoding:"))
+        {
+            const char *value = line + sizeof("Transfer-Encoding:") - 1;
+            value += strspn(value, " \t");
+            if (framing->mode != kHttpServerH1BodyNone || ! stringStartsWithIgnoreCase(value, "chunked"))
+                return false;
+            value += sizeof("chunked") - 1;
+            if (value[strspn(value, " \t")] != '\r')
+                return false;
+            framing->mode = kHttpServerH1BodyChunked;
+        }
+    }
+    return true;
+}
+
+bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, httpserver_h1_framing_t *framing)
+{
+    if (parseRequestFraming(fields, framing))
+        return true;
+
+    /* A 400 handoff can reenter through pressure or Finish. Retire the
+     * initialized service first. An unpaired split half has no service. */
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->line_role == kHttpServerLineWire)
+        httpserverWireDetachService(t, ls);
+    else if (ls->split_role == kHttpServerSplitRoleNone && ! ls->next_finished)
+    {
+        ls->next_finished = true;
+        tunnelNextUpStreamFinish(t, l);
+        if (! lineIsAlive(l) || ! httpserverCanSendDownstream(ls))
+            return false;
+    }
+
+    static const char response[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    sbuf_t           *buf        = httpFrameBuffer(lineGetBufferPool(l), sizeof(response) - 1);
+    sbufAppendBytesInPlace(buf, response, sizeof(response) - 1);
+    discard httpserverSendRawDown(t, l, ls, buf);
+    return false;
+}
+
 static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_info_t *info)
 {
     char *tmp  = stringDuplicate(fields + 2);
@@ -255,11 +339,7 @@ static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_i
                 ++value;
             }
 
-            if (stringAsciiCaseEquals(key, "Transfer-Encoding") && stringAsciiCaseContainsToken(value, "chunked"))
-            {
-                info->transfer_chunked = true;
-            }
-            else if (stringAsciiCaseEquals(key, "Connection"))
+            if (stringAsciiCaseEquals(key, "Connection"))
             {
                 if (stringAsciiCaseContainsToken(value, "upgrade"))
                 {
@@ -301,26 +381,6 @@ static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_i
             else if (stringAsciiCaseEquals(key, "Host"))
             {
                 snprintf(info->host, sizeof(info->host), "%s", value);
-            }
-            else if (stringAsciiCaseEquals(key, "Content-Length"))
-            {
-                int64_t parsed = 0;
-                if (! httpParseContentLength(value, &parsed))
-                {
-                    memoryFree(tmp);
-                    return false;
-                }
-
-                if (! info->has_content_length)
-                {
-                    info->has_content_length = true;
-                    info->content_length     = parsed;
-                }
-                else if (info->content_length != parsed)
-                {
-                    memoryFree(tmp);
-                    return false;
-                }
             }
             else if (stringAsciiCaseEquals(key, "Sec-WebSocket-Key"))
             {
@@ -420,12 +480,12 @@ static bool validateWebSocketHttp1Request(const httpserver_tstate_t *ts, const h
         return false;
     }
 
-    if (info->transfer_chunked || (info->has_content_length && info->content_length > 0))
+    if (httpserverRequestHasBody(&info->framing))
     {
         LOGW("HttpServer: websocket HTTP/1.1 upgrade request must not carry a body transfer-chunked=%s "
              "content-length=%" PRId64,
-             boolToTrueFalse(info->transfer_chunked),
-             info->content_length);
+             boolToTrueFalse(info->framing.mode == kHttpServerH1BodyChunked),
+             info->framing.length);
         return false;
     }
 
@@ -524,17 +584,11 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
     httpserver_h1_request_info_t info   = {0};
     const char                  *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
 
-    if (fields == NULL || ! parseHttp1RequestHeaders(fields, &info))
+    if (fields == NULL || ! httpserverAcceptRequestFraming(t, l, fields, &info.framing) ||
+        ! parseHttp1RequestHeaders(fields, &info))
     {
         memoryFree(header_text);
         LOGE("HttpServer: invalid HTTP/1.1 request headers");
-        return false;
-    }
-
-    if (info.transfer_chunked && info.has_content_length)
-    {
-        memoryFree(header_text);
-        LOGE("HttpServer: invalid HTTP/1.1 request (both Transfer-Encoding and Content-Length)");
         return false;
     }
 
@@ -551,8 +605,8 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
                  httpserverLogTextBytes(info.host),
                  httpserverLogTextBytes(info.has_origin ? info.origin : NULL),
                  httpserverLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL),
-                 boolToTrueFalse(info.transfer_chunked),
-                 info.content_length);
+                 boolToTrueFalse(info.framing.mode == kHttpServerH1BodyChunked),
+                 info.framing.length);
         }
 
         if (! validateWebSocketHttp1Request(ts, &info))
@@ -593,11 +647,11 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
              httpserverLogTextBytes(info.method),
              httpserverLogTextBytes(info.path),
              httpserverLogTextBytes(info.host),
-             boolToTrueFalse(info.transfer_chunked),
-             boolToTrueFalse(info.has_content_length));
+             boolToTrueFalse(info.framing.mode == kHttpServerH1BodyChunked),
+             boolToTrueFalse(info.framing.mode == kHttpServerH1BodyContentLen));
     }
 
-    const bool has_body = info.transfer_chunked || (info.has_content_length && info.content_length > 0);
+    const bool has_body = httpserverRequestHasBody(&info.framing);
     if (info.connection_upgrade && info.has_upgrade_header && ! has_body)
     {
         const char *protocol = httpserverUpgradeProtocol(ts);
@@ -630,37 +684,11 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
     ls->runtime_proto     = kHttpServerRuntimeHttp1;
     ls->h1_headers_parsed = true;
 
-    if (info.transfer_chunked)
-    {
-        ls->h1_body_mode  = kHttpServerH1BodyChunked;
+    ls->h1_body_mode        = info.framing.mode;
+    ls->h1_body_remaining   = info.framing.length;
+    ls->h1_request_finished = ! has_body;
+    if (ls->h1_body_mode == kHttpServerH1BodyChunked)
         ls->chunk_decoder = (http_chunk_decoder_t) {0};
-    }
-    else if (info.has_content_length)
-    {
-        ls->h1_body_mode      = kHttpServerH1BodyContentLen;
-        ls->h1_body_remaining = info.content_length;
-        if (ls->h1_body_remaining == 0)
-        {
-            ls->h1_request_finished = true;
-            if (httpserverRequestEndReflectsFinish(ls))
-            {
-                memoryFree(header_text);
-                httpserverSplitFinishRequest(t, ls->split_main_line);
-                return true;
-            }
-        }
-    }
-    else
-    {
-        ls->h1_body_mode        = kHttpServerH1BodyNone;
-        ls->h1_request_finished = true;
-        if (httpserverRequestEndReflectsFinish(ls))
-        {
-            memoryFree(header_text);
-            httpserverSplitFinishRequest(t, ls->split_main_line);
-            return true;
-        }
-    }
 
     memoryFree(header_text);
     return httpserverTransportFlushPendingDown(t, l, ls);

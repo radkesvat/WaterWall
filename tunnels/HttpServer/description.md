@@ -317,7 +317,10 @@ It validates:
 - path
 - optional host
 
-If validation fails, the tunnel closes the line instead of generating an application-level error response.
+Method, path or host mismatches close the line without an application response.
+Both single and split mode check all framing fields before an upgrade, pairing or
+body delivery. Invalid framing fields produce an empty HTTP 400 response and close
+only the rejected connection. See the [request framing rules](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/protocols/http#http-receive-framing-and-retention).
 
 Supported request body styles are:
 

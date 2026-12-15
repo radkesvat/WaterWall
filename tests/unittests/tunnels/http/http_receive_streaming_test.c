@@ -30,6 +30,9 @@ typedef httpserver_lstate_t http_lstate_t;
 
 #include "HttpCommon/receive.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#ifndef TEST_HTTP_CLIENT
+#include "httpserver_request_framing_cases.h"
+#endif
 
 enum
 {
@@ -227,13 +230,61 @@ static void teardown(void)
 }
 
 #ifndef TEST_HTTP_CLIENT
-static void startRequest(void)
+static void setupRequest(void)
 {
-    static const char start[] = "POST / HTTP/1.1\r\nHost: unit.test\r\n";
     setup(false);
     state()->h1_headers_parsed                              = false;
     state()->h1_body_mode                                   = kHttpServerH1BodyNone;
     ((http_tstate_t *) tunnelGetState(f.http))->status_code = 200;
+}
+
+static void caseRequestFraming(const char *wire, size_t length, size_t split, request_result_t result)
+{
+    twfSetCase("HTTP single validates all framing fields before body delivery or upgrade");
+    setupRequest();
+    http_tstate_t *ts        = tunnelGetState(f.http);
+    ts->version_mode         = kHttpVersionModeBoth;
+    ts->enable_upgrade       = true;
+    ts->upgrade_protocol     = (char *) "fixture";
+    uint8_t bytes[128]       = {0};
+    f.trace.capture          = bytes;
+    f.trace.capture_capacity = sizeof(bytes);
+    f.next->fnPayloadU       = twfNextPayload;
+    f.prev->fnPayloadD       = twfPrevPayload;
+    if (split != 0)
+    {
+        receiveBytes(wire, split);
+        twfRequire(f.trace.len == 0 && ! state()->h1_headers_parsed, "HTTP acted on an incomplete header");
+    }
+    receiveBytes(wire + split, length - split);
+    if (result == kRejectRequest)
+    {
+        twfRequire(f.trace.next_payload == 0 && f.trace.prev_finish == 1 && f.trace.next_finish == 1,
+                   "invalid request framing did not close both sides before delivering body bytes");
+        twfRequire(f.trace.prev_payload == 1 && stringStartsWith((const char *) bytes, "HTTP/1.1 400 "),
+                   "invalid request framing did not return a single Bad Request response");
+        twfRequireLineStateZeroed(f.line, f.http, "HTTP retained rejected request state");
+    }
+    else
+    {
+        twfRequire(f.trace.prev_finish == 0 && f.trace.next_finish == 0, "valid request framing closed the line");
+        if (result == kMaxLengthRequest)
+            twfRequire(! state()->h1_request_finished && state()->h1_body_remaining == INT64_MAX - 2,
+                       "maximum length was narrowed or completed early");
+        else
+            twfRequire(state()->h1_request_finished, "valid request body did not finish normally");
+        twfRequire(result == kEmptyRequest
+                       ? f.trace.next_payload == 0
+                       : f.trace.next_payload == 1 && f.trace.capture_len == 2 && bytes[0] == 0 && bytes[1] == 0xff,
+                   "HTTP changed or duplicated the binary request body");
+    }
+    teardown();
+}
+
+static void startRequest(void)
+{
+    static const char start[] = "POST / HTTP/1.1\r\nHost: unit.test\r\n";
+    setupRequest();
     receiveBytes(start, sizeof(start) - 1);
 }
 
@@ -244,7 +295,6 @@ static void caseHeaderBytes(void)
     static const char nul_name[]     = "X-\0Note: a\r\n\r\n";
     static const char empty_name[]   = ": a\r\n\r\n";
     static const char invalid_name[] = "X-Note : a\r\n\r\n";
-    static const char empty_length[] = "Content-Length:\r\n\r\n";
     static const char bare_lf[]      = "X-Note: a\nb\r\n\r\n";
     static const char bare_cr[]      = "X-Note: a\rb\r\n\r\n";
     static const struct
@@ -256,7 +306,6 @@ static void caseHeaderBytes(void)
         {nul_name, sizeof(nul_name) - 1},
         {empty_name, sizeof(empty_name) - 1},
         {invalid_name, sizeof(invalid_name) - 1},
-        {empty_length, sizeof(empty_length) - 1},
         {bare_lf, sizeof(bare_lf) - 1},
         {bare_cr, sizeof(bare_cr) - 1},
     };
@@ -589,6 +638,7 @@ int main(void)
 {
 #ifndef TEST_HTTP_CLIENT
     caseHeaderBytes();
+    checkRequestFraming(caseRequestFraming);
 #endif
     for (unsigned websocket = 0; websocket < 2; ++websocket)
     {

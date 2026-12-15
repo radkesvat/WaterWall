@@ -8,9 +8,7 @@ typedef struct httpserver_split_request_s
     const char *method;
     const char *path;
     char        host[512];
-    bool        transfer_chunked;
-    bool        has_content_length;
-    int64_t     content_length;
+    httpserver_h1_framing_t framing;
 } httpserver_split_request_t;
 
 bool httpserverSplitIsEnabled(tunnel_t *t)
@@ -198,29 +196,6 @@ static bool splitQueryValue(const char *path, const char *name, char *out, size_
         q = *end == '&' ? end + 1 : end;
     }
     return false;
-}
-
-static bool splitParseHeaders(const char *headers, httpserver_split_request_t *info)
-{
-    httpFindHeaderValue(headers, "Host", info->host, sizeof(info->host));
-
-    char value[256];
-    if (httpFindHeaderValue(headers, "Transfer-Encoding", value, sizeof(value)) &&
-        stringAsciiCaseContainsToken(value, "chunked"))
-    {
-        info->transfer_chunked = true;
-    }
-
-    if (httpFindHeaderValue(headers, "Content-Length", value, sizeof(value)))
-    {
-        if (! httpParseContentLength(value, &info->content_length))
-        {
-            return false;
-        }
-        info->has_content_length = true;
-    }
-
-    return ! (info->transfer_chunked && info->has_content_length);
 }
 
 static bool splitFindField(http_split_placement_t placement, const char *name, const char *path, const char *headers,
@@ -681,21 +656,12 @@ static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t he
     {
         ls->prev_paused       = false;
         ls->split_upload_line = l;
-        if (info->transfer_chunked)
-        {
-            ls->h1_body_mode  = kHttpServerH1BodyChunked;
+        ls->h1_body_mode      = info->framing.mode;
+        ls->h1_body_remaining = info->framing.length;
+        /* An explicit zero length completes in the paired body drain. */
+        ls->h1_request_finished = ls->h1_body_mode == kHttpServerH1BodyNone;
+        if (ls->h1_body_mode == kHttpServerH1BodyChunked)
             ls->chunk_decoder = (http_chunk_decoder_t) {0};
-        }
-        else if (info->has_content_length)
-        {
-            ls->h1_body_mode      = kHttpServerH1BodyContentLen;
-            ls->h1_body_remaining = info->content_length;
-        }
-        else
-        {
-            ls->h1_body_mode        = kHttpServerH1BodyNone;
-            ls->h1_request_finished = true;
-        }
         return;
     }
 
@@ -831,13 +797,14 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 
     httpserver_split_request_t info   = {0};
     const char                *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
-    if (fields == NULL || ! splitParseHeaders(fields, &info))
+    if (fields == NULL || ! httpserverAcceptRequestFraming(t, l, fields, &info.framing))
     {
         LOGE("HttpServer: invalid split HTTP/1.1 request headers");
         memoryFree(header_text);
         return false;
     }
 
+    httpFindHeaderValue(fields, "Host", info.host, sizeof(info.host));
     httpserver_split_role_t role;
     hash_t                  hash;
     if (! splitMatchRequest(tunnelGetState(t), &info, fields, &role, &hash))
@@ -846,8 +813,7 @@ static bool splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         return false;
     }
 
-    if (role == kHttpServerSplitRoleDownload &&
-        (info.transfer_chunked || (info.has_content_length && info.content_length > 0)))
+    if (role == kHttpServerSplitRoleDownload && httpserverRequestHasBody(&info.framing))
     {
         LOGW("HttpServer: split download request must not carry a body");
         memoryFree(header_text);

@@ -18,6 +18,21 @@ static inline bool httpserverCanSendDownstream(const httpserver_lstate_t *ls)
     return httpserverLinestateIsActive(ls) && ! ls->prev_finished;
 }
 
+typedef struct httpserver_h1_framing_s
+{
+    httpserver_h1_body_mode_t mode;
+    int64_t                   length;
+} httpserver_h1_framing_t;
+
+static inline bool httpserverRequestHasBody(const httpserver_h1_framing_t *framing)
+{
+    return framing->mode == kHttpServerH1BodyChunked || framing->length > 0;
+}
+
+/* The receive drain holds the wire. On refusal a 400 handoff may close
+ * it inline. Free the header and return through the normal failure path. */
+bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, httpserver_h1_framing_t *framing);
+
 bool        httpserverShouldSkipExtraHeader(const char *name, bool websocket_mode);
 const char *httpserverParseRequestLine(char *headers, const char **method, const char **path);
 const char *httpserverLogMethod(const char *method);
