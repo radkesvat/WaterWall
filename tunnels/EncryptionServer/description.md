@@ -58,6 +58,23 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 ## Advanced behavior
 
+### Shared secret and replay protection
+
+Generate a separate high-entropy `password` for each peer pair and keep it
+private. For example, encode 24 cryptographically random bytes as Base64.
+The resulting 32 ASCII characters occupy 32 UTF-8 bytes. Configure the
+same text on both peers. This fits the 32-byte limit on normal lines with
+more than one KDF iteration. Packet mode also accepts longer passwords.
+
+| Mode | What the receiver authenticates | Replay handling |
+| --- | --- | --- |
+| TCP stream | The five-byte record header and payload of each record independently | No sequence or session check detects a repeated valid record. |
+| UDP datagram | One complete record, including its header and payload | A previously valid datagram can be accepted again. |
+| IPv4 packet | The transport protocol and encrypted payload under a direction-specific key. Addresses and ports may change. | A previously valid packet can be accepted again in the same direction. |
+
+If duplicate delivery would be harmful, use a protocol that checks freshness
+or handles duplicates at the application layer.
+
 ### Packet Mode
 
 Set `"packet-mode": true` explicitly when the node receives complete IPv4

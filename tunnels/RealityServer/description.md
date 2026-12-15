@@ -70,6 +70,19 @@ Defaults apply only when an optional key is absent. A present optional key with 
 
 ### Security Model And Limitations
 
+Generate a separate high-entropy `password` for each peer pair and keep it
+private. For example, encode 24 cryptographically random bytes as Base64.
+The resulting 32 ASCII characters occupy 32 UTF-8 bytes. Configure the
+same text on both peers.
+
+Reality accepts 1–32 bytes. With TLS 1.2, the server can authorize the
+protected branch on the first authenticated Reality data record. With
+TLS 1.3, the peers complete an authenticated request, acknowledgment and
+confirmation exchange before protected traffic starts. In both modes, each direction accepts only
+the next record in its session. This rejects duplicate records within a
+session. Protection across connections depends on fresh TLS handshake
+randoms.
+
 The reviewed camouflage threat model is a non-terminating on-path observer. It may capture and reassemble the full bidirectional stream; inspect TLS record types, versions, lengths, directions, ordering, timing, visible nonces/IVs, and close behavior; manipulate bytes; and initiate probes while knowing the implementation. It is assumed not to know the Reality password or genuine TLS traffic secrets, not to terminate TLS, and not to control or collude with the configured cover destination. It also cannot alter a completed TLS handshake without failing TLS Finished verification.
 
 Per-session Reality material depends on the fresh client and server randoms from the genuine TLS handshake. There is no independent Reality server challenge dedicated to session freshness. Cross-connection replay protection therefore assumes that the observer cannot predict or control both handshake randoms. A malicious or colluding cover destination that deliberately helps reproduce a previously observed handshake binding is outside this model; defending that stronger model would require an independently authenticated server challenge.
