@@ -86,6 +86,11 @@ static bool kdfHash(EVP_MD_CTX *ctx, const vmess_kdf_segment_t *keys, size_t dep
         }
         return EVP_DigestFinal_ex(ctx, out, &actual) == 1 && actual == 32;
     }
+    assert(count <= 5);
+    if (count > 5)
+    {
+        return false;
+    }
     uint8_t inner_pad[64];
     uint8_t outer_pad[64];
     uint8_t inner[32] = {0};
@@ -97,7 +102,6 @@ static bool kdfHash(EVP_MD_CTX *ctx, const vmess_kdf_segment_t *keys, size_t dep
         inner_pad[i] ^= key->data[i];
         outer_pad[i] ^= key->data[i];
     }
-    assert(count <= 5);
     vmess_kdf_segment_t spans[6];
     spans[0] = (vmess_kdf_segment_t) {inner_pad, sizeof(inner_pad)};
     memcpy(spans + 1, message, count * sizeof(*message));
