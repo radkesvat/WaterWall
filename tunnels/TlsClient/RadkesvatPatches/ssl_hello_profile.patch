@@ -1,0 +1,207 @@
+diff --git a/include/openssl/prefix_symbols.h b/include/openssl/prefix_symbols.h
+index 55e9ff4d2..cd08364a4 100644
+--- a/include/openssl/prefix_symbols.h
++++ b/include/openssl/prefix_symbols.h
+@@ -2411,6 +2411,8 @@ BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_ech_grease_override_payload)
+ #pragma redefine_extname SSL_set_read_ahead BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_read_ahead)
+ #pragma redefine_extname SSL_set_record_write_buffer_callbacks \
+ BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_record_write_buffer_callbacks)
++#pragma redefine_extname SSL_set_hello_profile \
++BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_hello_profile)
+ #pragma redefine_extname SSL_set_reject_unusable_ech_config BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_reject_unusable_ech_config)
+ #pragma redefine_extname SSL_set_renegotiate_mode BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_renegotiate_mode)
+ #pragma redefine_extname SSL_set_resumption_across_names_enabled BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_resumption_across_names_enabled)
+@@ -5560,6 +5562,8 @@ BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set_tls13_record_padding_callback)
+ #define SSL_set_read_ahead BORINGSSL_ADD_PREFIX(SSL_set_read_ahead)
+ #define SSL_set_record_write_buffer_callbacks \
+   BORINGSSL_ADD_PREFIX(SSL_set_record_write_buffer_callbacks)
++#define SSL_set_hello_profile \
++  BORINGSSL_ADD_PREFIX(SSL_set_hello_profile)
+ #define SSL_set_reject_unusable_ech_config BORINGSSL_ADD_PREFIX(SSL_set_reject_unusable_ech_config)
+ #define SSL_set_renegotiate_mode BORINGSSL_ADD_PREFIX(SSL_set_renegotiate_mode)
+ #define SSL_set_resumption_across_names_enabled BORINGSSL_ADD_PREFIX(SSL_set_resumption_across_names_enabled)
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index 937d1b3b0..5c92f4556 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -5246,6 +5246,32 @@ OPENSSL_EXPORT void SSL_set_record_write_buffer_callbacks(
+     SSL *ssl, ssl_record_write_reserve_func reserve,
+     ssl_record_write_finish_func finish, void *arg);
+ 
++// ssl_hello_profile_st lists optional ClientHello advertisement overrides. Every
++// array may be NULL/empty, which keeps WaterWall's default for that field.
++// |tls13_ciphers| and |tls12_ciphers| are cipher suite IDs in wire order;
++// |extension_order| lists extension type values that are sent first, in that
++// order (extensions that are not sent anyway are skipped, all others follow in
++// the library's own order); |ec_point_formats| are the point format codes.
++typedef struct ssl_hello_profile_st {
++  const uint16_t *tls13_ciphers;
++  size_t num_tls13_ciphers;
++  const uint16_t *tls12_ciphers;
++  size_t num_tls12_ciphers;
++  const uint16_t *extension_order;
++  size_t num_extension_order;
++  const uint8_t *ec_point_formats;
++  size_t num_ec_point_formats;
++} SSL_HELLO_PROFILE;
++
++// SSL_set_hello_profile copies |profile| into |ssl| (NULL clears it). It only
++// changes what a client advertises in the ClientHello: which suites a server
++// may select is still decided by the cipher and protocol configuration (a
++// suite that is advertised here but not configured is rejected if selected),
++// so this never widens what the connection accepts. Call it before the
++// handshake starts. Returns one on success and zero on allocation failure.
++OPENSSL_EXPORT int SSL_set_hello_profile(SSL *ssl,
++                                         const SSL_HELLO_PROFILE *profile);
++
+ // SSL_CTX_set_keylog_callback configures a callback to log key material. This
+ // is intended for debugging use with tools like Wireshark. The `cb` function
+ // should log `line` followed by a newline, synchronizing with any concurrent
+diff --git a/ssl/extensions.cc b/ssl/extensions.cc
+index 954af185b..3b35b3bf1 100644
+--- a/ssl/extensions.cc
++++ b/ssl/extensions.cc
+@@ -1853,9 +1853,21 @@ static bool ext_ec_point_add_extension(const SSL_HANDSHAKE *hs, CBB *out) {
+   CBB contents, formats;
+   if (!CBB_add_u16(out, TLSEXT_TYPE_ec_point_formats) ||
+       !CBB_add_u16_length_prefixed(out, &contents) ||
+-      !CBB_add_u8_length_prefixed(&contents, &formats) ||
+-      !CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed) ||
+-      !CBB_flush(out)) {
++      !CBB_add_u8_length_prefixed(&contents, &formats)) {
++    return false;
++  }
++  // SSL_set_hello_profile may replace the advertised point format list. The
++  // caller guarantees it contains the uncompressed format (RFC 8422), which is
++  // the only format this stack can use.
++  if (hs->ssl->hello_ec_point_formats.empty()) {
++    if (!CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed)) {
++      return false;
++    }
++  } else if (!CBB_add_bytes(&formats, hs->ssl->hello_ec_point_formats.data(),
++                            hs->ssl->hello_ec_point_formats.size())) {
++    return false;
++  }
++  if (!CBB_flush(out)) {
+     return false;
+   }
+ 
+@@ -4324,6 +4336,33 @@ static_assert(kNumExtensions <=
+               "too many extensions for received bitset");
+ 
+ bool ssl_setup_extension_permutation(SSL_HANDSHAKE *hs) {
++  if (!hs->ssl->hello_extension_order.empty() && !hs->config->permute_extensions) {
++    // SSL_set_hello_profile: the listed extensions come first, in the given
++    // order; everything else keeps its relative library order after them (so
++    // padding and pre_shared_key stay last).
++    Array<uint8_t> fixed;
++    if (!fixed.InitForOverwrite(kNumExtensions)) {
++      return false;
++    }
++    bool placed[kNumExtensions] = {false};
++    size_t n = 0;
++    for (uint16_t type : hs->ssl->hello_extension_order) {
++      for (size_t i = 0; i < kNumExtensions; i++) {
++        if (kExtensions[i].value == type && !placed[i]) {
++          placed[i] = true;
++          fixed[n++] = static_cast<uint8_t>(i);
++          break;
++        }
++      }
++    }
++    for (size_t i = 0; i < kNumExtensions; i++) {
++      if (!placed[i]) {
++        fixed[n++] = static_cast<uint8_t>(i);
++      }
++    }
++    hs->extension_permutation = std::move(fixed);
++    return true;
++  }
+   if (!hs->config->permute_extensions) {
+     return true;
+   }
+diff --git a/ssl/handshake_client.cc b/ssl/handshake_client.cc
+index dc0b67ca9..c630fe25b 100644
+--- a/ssl/handshake_client.cc
++++ b/ssl/handshake_client.cc
+@@ -107,7 +107,12 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
+         SSL_CIPHER_AES_256_GCM_SHA384,
+         SSL_CIPHER_CHACHA20_POLY1305_SHA256,
+     };
+-    for (uint16_t cipher : kChromeTLS13Ciphers) {
++    // SSL_set_hello_profile may replace the advertisement (not the set that
++    // is accepted from the server).
++    const Span<const uint16_t> tls13_advert =
++        ssl->hello_tls13_ciphers.empty() ? Span<const uint16_t>(kChromeTLS13Ciphers)
++                                         : Span<const uint16_t>(ssl->hello_tls13_ciphers);
++    for (uint16_t cipher : tls13_advert) {
+       if (!CBB_add_u16(&child, cipher)) {
+         return false;
+       }
+@@ -130,7 +135,10 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
+         0x002F,  // TLS_RSA_WITH_AES_128_CBC_SHA
+         0x0035,  // TLS_RSA_WITH_AES_256_CBC_SHA
+     };
+-    for (uint16_t cipher : kChromeTLS12Ciphers) {
++    const Span<const uint16_t> tls12_advert =
++        ssl->hello_tls12_ciphers.empty() ? Span<const uint16_t>(kChromeTLS12Ciphers)
++                                         : Span<const uint16_t>(ssl->hello_tls12_ciphers);
++    for (uint16_t cipher : tls12_advert) {
+       if (!CBB_add_u16(&child, cipher)) {
+         return false;
+       }
+diff --git a/ssl/internal.h b/ssl/internal.h
+index c6ccab00d..2559daa47 100644
+--- a/ssl/internal.h
++++ b/ssl/internal.h
+@@ -4353,6 +4353,13 @@ class SSLImpl : public ssl_st {
+   ssl_record_write_finish_func record_write_finish = nullptr;
+   void *record_write_arg = nullptr;
+ 
++  // WaterWall's optional ClientHello advertisement overrides, see
++  // SSL_set_hello_profile. Empty means the default advertisement.
++  Array<uint16_t> hello_tls13_ciphers;
++  Array<uint16_t> hello_tls12_ciphers;
++  Array<uint16_t> hello_extension_order;
++  Array<uint8_t> hello_ec_point_formats;
++
+   // session info
+ 
+   // initial_timeout_duration_ms is the default DTLS timeout duration in
+diff --git a/ssl/ssl_lib.cc b/ssl/ssl_lib.cc
+index 019c069b7..dd8f53008 100644
+--- a/ssl/ssl_lib.cc
++++ b/ssl/ssl_lib.cc
+@@ -2974,6 +2974,32 @@ void SSL_set_record_write_buffer_callbacks(
+   ssl_impl->record_write_arg = reserve != nullptr ? arg : nullptr;
+ }
+ 
++template <typename T>
++static bool CopyHelloList(Array<T> *out, const T *data, size_t count) {
++  if (count == 0 || data == nullptr) {
++    out->Reset();
++    return true;
++  }
++  return out->CopyFrom(Span(data, count));
++}
++
++int SSL_set_hello_profile(SSL *ssl, const SSL_HELLO_PROFILE *profile) {
++  auto *ssl_impl = FromOpaque(ssl);
++  static const SSL_HELLO_PROFILE kEmpty = {};
++  if (profile == nullptr) {
++    profile = &kEmpty;
++  }
++  return CopyHelloList(&ssl_impl->hello_tls13_ciphers, profile->tls13_ciphers,
++                       profile->num_tls13_ciphers) &&
++         CopyHelloList(&ssl_impl->hello_tls12_ciphers, profile->tls12_ciphers,
++                       profile->num_tls12_ciphers) &&
++         CopyHelloList(&ssl_impl->hello_extension_order,
++                       profile->extension_order, profile->num_extension_order) &&
++         CopyHelloList(&ssl_impl->hello_ec_point_formats,
++                       profile->ec_point_formats,
++                       profile->num_ec_point_formats);
++}
++
+ void SSL_CTX_set_keylog_callback(SSL_CTX *ctx,
+                                  void (*cb)(const SSL *ssl, const char *line)) {
+   FromOpaque(ctx)->keylog_callback = cb;

@@ -755,6 +755,11 @@ Normal builds consume those files directly and need neither Go nor Python for sy
 sets `BORINGSSL_PREFIX` before adding the dependency, and applies the same definition to `TlsClient`, `DecompressBrotli`,
 and native tests that consume BoringSSL.
 
+`RadkesvatPatches/ssl_hello_profile.patch` (used by RdpClient wire profiles) adds the opt-in `SSL_set_hello_profile` (advertised cipher
+suites, extension order and ec_point_formats of one SSL object, including its own prefix lines). Without a call the
+ClientHello is byte-for-byte what it was before, so TlsClient is unaffected; it never changes which suite the client accepts.
+Reapply it with the other local patches after a BoringSSL update.
+
 `RadkesvatPatches/prefix_symbols.patch` adds the four local SSL APIs to the public prefix header. Reapply that patch after
 the API patches. When the declarations change, the public header can be regenerated from the BoringSSL source root
 with upstream's tool:
