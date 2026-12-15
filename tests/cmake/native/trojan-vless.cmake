@@ -82,6 +82,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VlessServer)
     waterwall_line_failure_test_use_tunnel(${vless_server_test} VlessServer)
     target_link_libraries(${vless_server_test} PRIVATE ww)
     target_link_options(${vless_server_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+      "-Wl,--wrap=atomicLogRateLimiterShouldLog"
       "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=lineScheduleDelayedTask"
       "-Wl,--wrap=authenticationclientGetUserByUUIDWithProfile")
     if(mode STREQUAL "no_splice")

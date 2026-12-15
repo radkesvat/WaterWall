@@ -57,6 +57,7 @@ typedef struct vlessserver_tstate_s
     bool                     allow_connect;
     bool                     allow_udp;
     bool                     verbose;
+    atomic_log_rate_limiter_t segmented_credential_log;
 } vlessserver_tstate_t;
 
 typedef struct vlessserver_lstate_s

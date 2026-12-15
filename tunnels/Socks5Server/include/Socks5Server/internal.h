@@ -53,7 +53,7 @@ sbuf_t                *socks5serverCreateMethodReply(line_t *l, uint8_t method);
 sbuf_t                *socks5serverCreateAuthReply(line_t *l, uint8_t status);
 socks_address_result_t socks5serverParseAddressBytes(const uint8_t *buf, size_t len, address_context_t *out,
                                                      size_t *consumed);
-void                   socks5serverLogAuthRejected(line_t *l, uint8_t username_len, const char *reason);
+void                   socks5serverLogAuthRejected(tunnel_t *t, line_t *l, uint8_t username_len, const char *reason);
 bool socks5serverAuthenticateAndPublish(tunnel_t *t, line_t *l, const uint8_t *username, uint8_t username_len,
                                         const uint8_t *password, uint8_t password_len, user_handle_t *user_handle_out);
 bool socks5serverRegisterUdpAssociation(tunnel_t *t, line_t *l, const user_handle_t *user_handle,

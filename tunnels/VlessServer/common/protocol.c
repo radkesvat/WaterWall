@@ -99,7 +99,9 @@ bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_
         /* Only the first callback reaches this point. It must contain the entire credential. */
         if (bufferreaderLength(reader) < kVlessCredentialLen)
         {
-            LOGW("VlessServer: rejected segmented UUID authentication on worker %u", (unsigned int) lineGetWID(l));
+            vlessserver_tstate_t *ts = tunnelGetState(t);
+            if (atomicLogRateLimiterShouldLog(&ts->segmented_credential_log, 1000))
+                LOGW("VlessServer: rejected segmented UUID authentication on worker %u", (unsigned int) lineGetWID(l));
             return vlessserverStartFallback(t, l);
         }
         if (! bufferreaderGather(reader, 1) || ls->header[0] != kVlessVersion ||

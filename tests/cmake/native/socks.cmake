@@ -5,6 +5,7 @@ if(LINUX AND TARGET Socks5Server)
     ${CMAKE_SOURCE_DIR}/tunnels/UdpListener/include
     ${CMAKE_SOURCE_DIR}/tunnels/AuthenticationClient/include)
   target_link_options(socks5server_control_input_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+    "-Wl,--wrap=atomicLogRateLimiterShouldLog"
     "-Wl,--wrap=authenticationclientCanAuthenticate" "-Wl,--wrap=authenticationclientGetUserByPasswordWithResult"
     "-Wl,--wrap=authenticationclientUserCanStartSession")
   target_link_libraries(socks5server_control_input_test PRIVATE Socks5Server ww ww_test_support)

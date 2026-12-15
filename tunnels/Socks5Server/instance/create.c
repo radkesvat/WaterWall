@@ -183,6 +183,7 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
 
     socks5server_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
+    atomicLogRateLimiterInitialize(&ts->auth_rejection_log);
 
     t->fnInitU    = &socks5serverTunnelUpStreamInit;
     t->fnEstU     = &socks5serverTunnelUpStreamEst;

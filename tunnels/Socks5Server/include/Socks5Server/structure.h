@@ -92,6 +92,7 @@ typedef struct socks5server_tstate_s
     udplistener_dynamic_provider_t dynamic_provider;
     wid_t                          workers_count;
     socks5server_assoc_map_t      *worker_associations; // worker-local association map array
+    atomic_log_rate_limiter_t      auth_rejection_log;
 } socks5server_tstate_t;
 
 typedef struct socks5server_lstate_s

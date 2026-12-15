@@ -134,7 +134,9 @@ However:
 
 - `verbose` `(boolean)`
   Enables additional diagnostics, such as a warning for a zero CONNECT port.
-  Authentication rejection warnings are independent of this setting. Defaults to `false`.
+  The default is `false`. Each instance logs its first method or authentication
+  rejection immediately even with `verbose` disabled, then at most one such
+  warning per second across workers.
 
 - `sweep-interval-ms` `(integer)`
   Integer from `1` to `2147483647`, default `1000`. In authenticated mode, the

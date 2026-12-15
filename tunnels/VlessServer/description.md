@@ -172,8 +172,9 @@ has `username`, that username is also stored on the line for `Router` username r
 
 The complete VLESS credential, meaning the version byte plus the 16-byte raw UUID, must be present in the first upstream
 payload callback. If the first payload does not contain the full UUID, `VlessServer` sends the unauthenticated bytes to
-fallback when fallback is configured; otherwise it rejects the line. This path logs a warning even when `verbose` is
-disabled. Fields after the UUID, including addons length, command, destination, and any early payload, may still arrive
+fallback when configured. Otherwise it rejects the line. Even with `verbose` disabled, each server instance
+warns on the first short credential immediately and at most once per second across workers. The warning omits
+the UUID. Fields after the UUID, including addons length, command, destination, and any early payload, may still arrive
 buffered across later payload callbacks.
 
 At least one of `connect` or `udp` must be enabled.

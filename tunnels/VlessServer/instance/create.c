@@ -350,6 +350,7 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
 
     vlessserver_tstate_t *ts       = tunnelGetState(t);
     const cJSON          *settings = node->node_settings_json;
+    atomicLogRateLimiterInitialize(&ts->segmented_credential_log);
 
     t->fnInitU    = &vlessserverTunnelUpStreamInit;
     t->fnFinU     = &vlessserverTunnelUpStreamFinish;

@@ -51,7 +51,7 @@ static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_ls
     if (! offered)
     {
         socks5serverLogAuthRejected(
-            l, 0, ts->no_auth ? "no-auth method not offered" : "username-password method not offered");
+            t, l, 0, ts->no_auth ? "no-auth method not offered" : "username-password method not offered");
         sbuf_t *reply = socks5serverCreateMethodReply(l, kSocks5NoAcceptable);
         socks5serverCloseControlLine(t, l, kSocks5ServerCloseInternal, -1, reply);
         return kSocks5InputClosed;
@@ -73,7 +73,7 @@ static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5s
     bufferstreamCopyBytesAt(&ls->in_stream, 0, header, sizeof(header));
     if (header[0] != kSocks5AuthVersion)
     {
-        socks5serverLogAuthRejected(l, 0, "invalid username-password auth version");
+        socks5serverLogAuthRejected(t, l, 0, "invalid username-password auth version");
         socks5serverCloseControlLineBidirectional(t, l);
         return kSocks5InputClosed;
     }

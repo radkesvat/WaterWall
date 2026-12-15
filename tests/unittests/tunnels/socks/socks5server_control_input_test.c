@@ -14,6 +14,7 @@
 #include "AuthenticationClient/interface.h"
 #include "Socks5Server/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/protocols/auth_warning.h"
 #include "fixtures/protocols/splice_source.h"
 
 static tunnel_t        *server, *prev, *next;
@@ -314,6 +315,7 @@ static void setupMode(bool auth, bool udp_only)
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(control), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(control), IP_PROTO_TCP);
     socks5server_tstate_t *ts = tunnelGetState(server);
+    atomicLogRateLimiterInitialize(&ts->auth_rejection_log);
     ts->no_auth               = ! auth;
     ts->allow_connect         = ! udp_only;
     ts->allow_udp             = udp_only;
@@ -864,6 +866,20 @@ static void udpControlAdmission(udp_login_t login, bool udp_only)
     ts->worker_associations = NULL;
     teardown();
 }
+static void beginWarningInstance(void)
+{
+    setup(true);
+    reject_auth = true;
+}
+
+static void checkRejectionWarning(void)
+{
+    user_handle_t user = userHandleEmpty();
+    twfRequire(! socks5serverAuthenticateAndPublish(server, control, credentials + 2, 1, credentials + 4, 1, &user) &&
+                   ! lineIsAuthenticated(control),
+               "warning suppression changed a mocked rejection");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && stringCompare(argv[1], "body") == 0)
@@ -871,6 +887,8 @@ int main(int argc, char **argv)
         body(0);
         return 0;
     }
+    twfSetCase("SOCKS5 rejection warnings are limited per instance");
+    checkAuthWarnings("rejected SOCKS5 authentication", beginWarningInstance, checkRejectionWarning, teardown);
     mismatchedIngressOffers();
     twfSetCase("mixed no-auth control selects ordinary reads at UDP ASSOCIATE");
     udpControlAdmission(kUdpNoAuth, false);

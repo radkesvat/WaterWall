@@ -3,9 +3,12 @@
 #include "AuthenticationClient/interface.h"
 #include "loggers/network_logger.h"
 
-void socks5serverLogAuthRejected(line_t *l, uint8_t username_len, const char *reason)
+void socks5serverLogAuthRejected(tunnel_t *t, line_t *l, uint8_t username_len, const char *reason)
 {
     assert(l != NULL && reason != NULL);
+    socks5server_tstate_t *ts = tunnelGetState(t);
+    if (! atomicLogRateLimiterShouldLog(&ts->auth_rejection_log, 1000))
+        return;
     LOGW("Socks5Server: rejected SOCKS5 authentication on worker %d: %s (username_bytes=%u)",
          workerWIDForLog(lineGetWID(l)),
          reason,
@@ -19,33 +22,33 @@ bool socks5serverAuthenticateAndPublish(tunnel_t *t, line_t *l, const uint8_t *u
     assert(user_handle_out != NULL);
     if (username_len == 0)
     {
-        socks5serverLogAuthRejected(l, 0, "empty username");
+        socks5serverLogAuthRejected(t, l, 0, "empty username");
         return false;
     }
     if (password_len == 0)
     {
-        socks5serverLogAuthRejected(l, username_len, "empty password");
+        socks5serverLogAuthRejected(t, l, username_len, "empty password");
         return false;
     }
     if (ts->auth_client_tunnel == NULL)
     {
-        socks5serverLogAuthRejected(l, username_len, "authentication client unavailable");
+        socks5serverLogAuthRejected(t, l, username_len, "authentication client unavailable");
         return false;
     }
     if (memchr(username, 0, username_len) != NULL)
     {
-        socks5serverLogAuthRejected(l, username_len, "username contains NUL byte");
+        socks5serverLogAuthRejected(t, l, username_len, "username contains NUL byte");
         return false;
     }
     if (memchr(password, 0, password_len) != NULL)
     {
-        socks5serverLogAuthRejected(l, username_len, "password contains NUL byte");
+        socks5serverLogAuthRejected(t, l, username_len, "password contains NUL byte");
         return false;
     }
 
     if (! authenticationclientCanAuthenticate(ts->auth_client_tunnel))
     {
-        socks5serverLogAuthRejected(l, username_len, "cached authentication unavailable");
+        socks5serverLogAuthRejected(t, l, username_len, "cached authentication unavailable");
         return false;
     }
 
@@ -65,7 +68,7 @@ bool socks5serverAuthenticateAndPublish(tunnel_t *t, line_t *l, const uint8_t *u
     }
     memorySecureZero(key, sizeof(key));
     if (result != kAuthenticationClientUserLookupOk)
-        socks5serverLogAuthRejected(l, username_len, authenticationclientUserLookupResultString(result));
+        socks5serverLogAuthRejected(t, l, username_len, authenticationclientUserLookupResultString(result));
     return result == kAuthenticationClientUserLookupOk;
 }
 

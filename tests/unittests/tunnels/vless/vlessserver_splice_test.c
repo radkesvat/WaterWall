@@ -7,6 +7,7 @@
 #include "VlessServer/interface.h"
 #include "VlessServer/internal.h"
 
+#include "fixtures/protocols/auth_warning.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
@@ -1027,6 +1028,30 @@ static void testCredentialSnapshots(void)
     }
 }
 
+static void beginWarningInstance(void)
+{
+    begin(true, false, 128);
+    f.auto_est = false;
+}
+
+static void checkSegmentWarning(void)
+{
+    static const char data[] = "fixture-data";
+    const size_t      before = f.replay_len;
+    line_t           *line   = twfLinePoolCreateLine(&f.lines);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    lineRef(line);
+    tunnelUpStreamInit(f.t, line);
+    tunnelUpStreamPayload(f.t, line, bytes(data, sizeof(data) - 1, false, 320));
+    twfRequire(lineIsAlive(line) && f.inits == 0 && f.replay_len == before + sizeof(data) - 1 &&
+                   memoryEqual(f.replay + before, data, sizeof(data) - 1),
+               "warning suppression changed the fallback transcript");
+    tunnelUpStreamFin(f.t, line);
+    twfRequireLineStateZeroed(line, f.t, "fallback retained line state");
+    lineDestroy(line);
+    lineUnref(line);
+}
+
 static void testAuthentication(void)
 {
     twfSetCase("first callback credentials and authenticated rejection");
@@ -1601,6 +1626,8 @@ int main(void)
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto init failed");
     twfRequire(globalstateInitializeSecureRandom(), "secure random initialization failed");
     twfRequire(frandGlobalInit(), "random initialization failed");
+    twfSetCase("VLESS segmented credential warnings are limited per instance");
+    checkAuthWarnings("segmented UUID", beginWarningInstance, checkSegmentWarning, end);
     testServerSettings();
     testLocalUsers();
     testUdpSourceIdentity();
