@@ -79,7 +79,11 @@ bool socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lst
     buf                                = sbufEnsureOrdinary(client_pool, buf);
     const uint8_t                 *raw = sbufGetRawPtr(buf);
     socks5server_remote_key_t      lookup;
-    const socks5_datagram_result_t result = socks5DecodeDatagram(raw, sbufGetLength(buf), &lookup.address);
+    socks5_datagram_result_t       result = socks5DecodeDatagram(raw, sbufGetLength(buf), &lookup.address);
+    /* The byte-counted remote key must name the same destination as the routing and DNS string. */
+    if (result == kSocks5DatagramValid && lookup.address.kind == kSocksAddressDomain &&
+        memchr(lookup.address.bytes, 0, lookup.address.length) != NULL)
+        result = kSocks5DatagramDrop;
     if (result != kSocks5DatagramValid)
     {
         bufferpoolReuseBuffer(client_pool, buf);

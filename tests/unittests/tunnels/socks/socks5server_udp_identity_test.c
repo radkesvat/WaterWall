@@ -1,7 +1,7 @@
 /*
  * Covers: socks5server udp identity; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: spliceDatagrams, sendDatagram
+ * Cases: invalidDomain, spliceDatagrams, sendDatagram
  * CTest: waterwall.socks5server_udp_identity_unit
  */
 #ifndef _GNU_SOURCE
@@ -238,6 +238,33 @@ static void teardown(void)
     tunnelDestroy(next);
     twfWorkerEnvTeardown(&env);
 }
+static void invalidDomain(void)
+{
+    twfSetCase("UDP drops a non-text domain without disturbing the client or its other remotes");
+    setup();
+    const uint8_t          valid[] = {3, 3, 'A', 'b', 'C', 0, 80};
+    socks5server_lstate_t *ls      = lineGetState(client, server);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        uint8_t invalid[sizeof(valid)];
+        memoryCopy(invalid, valid, sizeof(valid));
+        invalid[2 + i]          = 0;
+        const uint32_t refs     = twfLineRefCount(client);
+        const unsigned existing = created;
+        splice_input            = i == 1;
+        sendDatagram(invalid, sizeof(invalid), NULL);
+        twfRequire(lineIsAlive(client) && created == existing && delivered == i && finished == 0 &&
+                       socks5server_remote_map_t_size(&ls->udp_remote_lines) == created,
+                   "invalid domain reached remote Init, changed the map or delivered a datagram");
+        twfRequire(twfLineRefCount(client) == refs, "invalid domain leaked a client reference");
+        twfRequireNoLeakedBuffers();
+
+        sendDatagram(valid, sizeof(valid), i == 0 ? NULL : remotes[0]);
+        twfRequire(created == 1 && delivered == i + 1, "valid datagram did not use the same association");
+    }
+    teardown();
+}
+
 static void spliceDatagrams(void)
 {
     const uint8_t ipv4[] = {1, 127, 0, 0, 1, 0, 80};
@@ -340,6 +367,7 @@ static void queuedReplySources(void)
 
 int main(void)
 {
+    invalidDomain();
     queuedReplySources();
     sourceIdentity();
     spliceDatagrams();

@@ -451,7 +451,9 @@ discarded rather than interpreted as datagrams or new CONNECT requests.
 An address with a zero-length domain is invalid as soon as its length byte is
 received. TCP requests receive the unsupported-address reply and close. Such UDP
 datagrams are discarded without closing the association or creating a backend.
-Truncated UDP addresses are also discarded within that datagram.
+The same datagram-only drop applies to a truncated address or a destination
+domain containing a NUL byte anywhere in its declared length. No remote lookup
+or DNS resolution starts. The next valid datagram can use the same association.
 
 UDP backends are matched by the complete original address kind, exact address or
 domain bytes, and port within their client association. Hash collisions and later
