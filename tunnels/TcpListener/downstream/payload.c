@@ -33,9 +33,7 @@ static void handleQueueOverflow(tunnel_t *t, line_t *l, tcplistener_tstate_t *ts
     }
     weventSetUserData(ls->io, NULL);
     wioClose(ls->io);
-    tcplistenerLinestateDestroy(ls);
-    tunnelNextUpStreamFinish(t, l);
-    lineDestroy(l);
+    tcplistenerInitiateClose(t, l);
 }
 
 void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -64,13 +62,10 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     const uint32_t bytes = sbufGetLength(buf);
-    lineRef(l);
+    /* Dispatch keeps the line alive. WIO can still detach this socket. */
     const int nwrite = wioWrite(ls->io, buf);
-    if (UNLIKELY(! lineIsAlive(l)))
-    {
-        lineUnref(l);
+    if (UNLIKELY(! lineCanStartWork(l, t)))
         return;
-    }
     const awq_write_result_t result = awqAfterWrite(&ls->write_queue, nwrite, bytes, wioGetWriteBufSize(ls->io));
     if (LIKELY(result != kAwqWriteFailed))
     {
@@ -84,5 +79,4 @@ void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 tunnelNextUpStreamPause(t, l);
         }
     }
-    lineUnref(l);
 }

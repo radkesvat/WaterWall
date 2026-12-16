@@ -62,7 +62,6 @@ void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t
 void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void tcplistenerTunnelDownStreamInit(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownStreamEst(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
@@ -70,7 +69,8 @@ void tcplistenerTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void tcplistenerLinestateInitialize(tcplistener_lstate_t *ls, wio_t *io, tunnel_t *t, line_t *l);
-void tcplistenerLinestateDestroy(tcplistener_lstate_t *ls);
+void tcplistenerLinestateDestroy(tunnel_t *t, line_t *l);
+void tcplistenerInitiateClose(tunnel_t *t, line_t *l);
 
 local_idle_table_t *tcplistenerGetLineIdleTable(tcplistener_tstate_t *ts, line_t *l);
 void                tcplistenerFlushWriteQueue(tcplistener_lstate_t *lstate);

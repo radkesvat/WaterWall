@@ -24,12 +24,14 @@ typedef void (*lifecycle_callback_t)(tunnel_t *, line_t *);
 static callback_kind_t observed_kind;
 static tunnel_t       *observed_tunnel;
 static line_t         *observed_line;
+static unsigned        observed_depth;
 
 static void recordCallback(tunnel_t *t, line_t *l, callback_kind_t kind)
 {
     observed_kind   = kind;
     observed_tunnel = t;
     observed_line   = l;
+    observed_depth  = l->dispatch_depth;
 }
 
 static void recordInit(tunnel_t *t, line_t *l)
@@ -74,17 +76,29 @@ static void installRecorders(tunnel_t *t)
 static void requireForwarded(lifecycle_callback_t callback, tunnel_t *packet_tunnel, tunnel_t *expected_tunnel,
                              callback_kind_t expected_kind, const char *message)
 {
-    line_t line = {.active_tunnels_mask = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}};
+    line_t line = {.refc                = 1,
+                   .alive               = true,
+                   .is_packet_line      = true,
+                   .active_tunnels_mask = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX}};
 
-    observed_kind   = kCallbackNone;
-    observed_tunnel = NULL;
-    observed_line   = NULL;
-
-    callback(packet_tunnel, &line);
-
-    require(observed_kind == expected_kind, message);
-    require(observed_tunnel == expected_tunnel, message);
-    require(observed_line == &line, message);
+    for (unsigned bypass = 0; bypass < 2; ++bypass)
+    {
+        if (bypass)
+            tunnelBypassLine(packet_tunnel, &line);
+        require(! tunnelIsTransparentForLine(packet_tunnel, &line) &&
+                    lineCanStartWork(&line, packet_tunnel) == ! bypass,
+                "packet bypass acquired normal forwarding duties");
+        observed_kind   = kCallbackNone;
+        observed_tunnel = NULL;
+        observed_line   = NULL;
+        callback(packet_tunnel, &line);
+        require(observed_kind == expected_kind, message);
+        require(observed_tunnel == expected_tunnel, message);
+        require(observed_line == &line, message);
+        require(observed_depth == (bypass ? 1u : 2u), "packet bypass did not skip the disabled handler");
+        require(lineIsAlive(&line) && atomicLoadU32Relaxed(&line.refc) == 1 && linePendingDispatchCount(&line) == 0,
+                "packet delivery changed the chain's lifetime");
+    }
 }
 
 static void testPacketTunnelLifecycleCallbacksPassThrough(void)
@@ -97,53 +111,49 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
 
     tunnelBind(prev, packet_tunnel);
     tunnelBind(packet_tunnel, next);
+    packet_tunnel->chain_index = 1;
+    next->chain_index          = 2;
     installRecorders(prev);
     installRecorders(next);
 
-    requireForwarded(packet_tunnel->fnInitU,
-                     packet_tunnel,
-                     next,
-                     kCallbackInit,
-                     "packet tunnel did not forward upstream Init to next");
     requireForwarded(
-        packet_tunnel->fnEstU, packet_tunnel, next, kCallbackEst, "packet tunnel did not forward upstream Est to next");
-    requireForwarded(packet_tunnel->fnPauseU,
+        tunnelUpStreamInit, packet_tunnel, next, kCallbackInit, "packet tunnel did not forward upstream Init to next");
+    requireForwarded(
+        tunnelUpStreamEst, packet_tunnel, next, kCallbackEst, "packet tunnel did not forward upstream Est to next");
+    requireForwarded(tunnelUpStreamPause,
                      packet_tunnel,
                      next,
                      kCallbackPause,
                      "packet tunnel did not forward upstream Pause to next");
-    requireForwarded(packet_tunnel->fnResumeU,
+    requireForwarded(tunnelUpStreamResume,
                      packet_tunnel,
                      next,
                      kCallbackResume,
                      "packet tunnel did not forward upstream Resume to next");
-    requireForwarded(packet_tunnel->fnFinU,
+    requireForwarded(tunnelUpStreamFin,
                      packet_tunnel,
                      next,
                      kCallbackFinish,
                      "packet tunnel did not forward upstream Finish to next");
 
-    requireForwarded(packet_tunnel->fnInitD,
+    requireForwarded(tunnelDownStreamInit,
                      packet_tunnel,
                      prev,
                      kCallbackInit,
                      "packet tunnel did not forward downstream Init to prev");
-    requireForwarded(packet_tunnel->fnEstD,
-                     packet_tunnel,
-                     prev,
-                     kCallbackEst,
-                     "packet tunnel did not forward downstream Est to prev");
-    requireForwarded(packet_tunnel->fnPauseD,
+    requireForwarded(
+        tunnelDownStreamEst, packet_tunnel, prev, kCallbackEst, "packet tunnel did not forward downstream Est to prev");
+    requireForwarded(tunnelDownStreamPause,
                      packet_tunnel,
                      prev,
                      kCallbackPause,
                      "packet tunnel did not forward downstream Pause to prev");
-    requireForwarded(packet_tunnel->fnResumeD,
+    requireForwarded(tunnelDownStreamResume,
                      packet_tunnel,
                      prev,
                      kCallbackResume,
                      "packet tunnel did not forward downstream Resume to prev");
-    requireForwarded(packet_tunnel->fnFinD,
+    requireForwarded(tunnelDownStreamFin,
                      packet_tunnel,
                      prev,
                      kCallbackFinish,
@@ -414,7 +424,14 @@ static void testOpaqueFlowModeResolution(void)
 int main(void)
 {
     testCaseSet("packet_tunnel_test");
+    worker_t worker         = {.wid = 0};
+    GSTATE.workers          = &worker;
+    GSTATE.workers_count    = 1;
+    GSTATE.flag_initialized = true;
+    workerBindCurrentThread(&worker);
     testPacketTunnelLifecycleCallbacksPassThrough();
+    workerUnbindCurrentThread();
+    GSTATE = (ww_global_state_t) {0};
     testFragmentPolicySettings();
     testOpaqueFlowModeSettings();
     testOpaqueFlowModeResolution();

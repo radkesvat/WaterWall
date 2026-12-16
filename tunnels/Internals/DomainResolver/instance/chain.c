@@ -7,34 +7,36 @@ typedef struct domainresolver_dns_head_s
     tunnel_t *owner;
 } domainresolver_dns_head_t;
 
-static tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head)
+tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head)
 {
     return ((domainresolver_dns_head_t *) tunnelGetState(head))->owner;
 }
 
+/* The head is the creator on this branch. Its private virtual socket
+ * belongs to the resolver and never enters the application callback path. */
 static void domainresolverDnsHeadEst(tunnel_t *head, line_t *line)
 {
-    tunnelDownStreamEst(domainresolverDnsHeadOwner(head), line);
+    domainresolverTransportEst(domainresolverDnsHeadOwner(head), line);
 }
 
 static void domainresolverDnsHeadFinish(tunnel_t *head, line_t *line)
 {
-    tunnelDownStreamFin(domainresolverDnsHeadOwner(head), line);
+    domainresolverTransportFinish(domainresolverDnsHeadOwner(head), line);
 }
 
 static void domainresolverDnsHeadPayload(tunnel_t *head, line_t *line, sbuf_t *buffer)
 {
-    tunnelDownStreamPayload(domainresolverDnsHeadOwner(head), line, buffer);
+    domainresolverTransportPayload(domainresolverDnsHeadOwner(head), line, buffer);
 }
 
 static void domainresolverDnsHeadPause(tunnel_t *head, line_t *line)
 {
-    tunnelDownStreamPause(domainresolverDnsHeadOwner(head), line);
+    domainresolverTransportPause(domainresolverDnsHeadOwner(head), line);
 }
 
 static void domainresolverDnsHeadResume(tunnel_t *head, line_t *line)
 {
-    tunnelDownStreamResume(domainresolverDnsHeadOwner(head), line);
+    domainresolverTransportResume(domainresolverDnsHeadOwner(head), line);
 }
 
 static bool domainresolverDnsPathReturnsToOwner(tunnel_t *t, node_t *target)

@@ -11,6 +11,7 @@ enum
     kDnsTransportMaxInputCharge  = 2 * 1024 * 1024,
     kDnsTransportWorkerBytes     = 8 * 1024 * 1024,
     kDnsTransportWorkerCharge    = 16 * 1024 * 1024,
+    kDnsTransportMaxQueryCharge  = 2 * 1024 * 1024,
     kDnsTransportReadHigh        = 64 * 1024,
     kDnsTransportReadLow         = 32 * 1024,
     kDnsTransportTcpWriteChunk   = 16 * 1024,
@@ -42,7 +43,7 @@ struct domainresolver_socket_s
     sockaddr_u                  peer;
     buffer_queue_t              input;
     int                         family;
-    bool                        owned_prepared;
+    uint8_t                     refs; /* Owner worker only. One handle and at most one DNS line. */
     bool                        tcp;
     bool                        transport_established;
     bool                        write_admitted;
@@ -58,10 +59,13 @@ struct domainresolver_socket_s
 struct domainresolver_transport_s
 {
     tunnel_t                *owner;
+    tunnel_t                *creator;
     tunnel_t                *egress;
     wid_t                    wid;
     dns_resolver_t           resolver;
     domainresolver_socket_t *sockets;
+    struct list_head         pending_queries;
+    size_t                   pending_query_charge;
     buffer_budget_t          input_budget;
     log_rate_limiter_t       limit_logs[kDnsTransportLogCount];
     size_t                   socket_count;
@@ -163,7 +167,24 @@ static domainresolver_socket_t *dnsTransportSocket(domainresolver_transport_t *t
 static bool dnsTransportCanWrite(const domainresolver_socket_t *socket)
 {
     return (socket->write_interest || socket->write_blocked) && socket->write_admitted && ! socket->send_paused &&
-           ! socket->failed;
+           ! socket->failed && socket->line != NULL && lineCanStartWork(socket->line, socket->transport->creator);
+}
+
+static void dnsTransportAdmitAfterInit(domainresolver_socket_t *socket)
+{
+    /* A queued Init or its reverse Pause can outlive the submitting turn.
+     * Reuse the channel's coalesced readiness wake until feedback settles. */
+    if (linePendingDispatchCount(socket->line) != 0)
+        asyncdnsWakeTransport(&socket->transport->resolver);
+    else
+        socket->write_admitted = lineTunnelIsAttached(socket->line, socket->transport->egress);
+}
+
+static void dnsTransportUnrefSocket(domainresolver_socket_t *socket)
+{
+    assert(socket->refs != 0);
+    if (--socket->refs == 0)
+        memoryFree(socket);
 }
 
 static domainresolver_socket_t *dnsTransportLine(tunnel_t *owner, line_t *line)
@@ -192,39 +213,55 @@ static bool dnsTransportPeerEquals(const sockaddr_u *peer, const struct sockaddr
     return false;
 }
 
-static void dnsTransportDetachLine(domainresolver_socket_t *socket, bool notify)
+/* The shared entry and preparation hook are fixed before the first lookup.
+ * A private DNS head has no application preparation storage of its own. */
+static bool dnsTransportUsesPreparation(const domainresolver_tstate_t *ts)
+{
+    return ts->shared_entry != NULL && ts->dns_egress == ts->shared_entry && ts->prepare != NULL;
+}
+
+static void dnsTransportReleaseLine(tunnel_t *owner, line_t *line)
+{
+    domainresolver_lstate_t *ls     = lineGetState(line, owner);
+    domainresolver_tstate_t *ts     = tunnelGetState(owner);
+    domainresolver_socket_t *socket = ls->dns_transport;
+    ls->dns_transport               = NULL;
+    if (dnsTransportUsesPreparation(ts) && ts->user_lstate_size > 0)
+    {
+        void *storage = domainresolverGetUserLineState(ts, ls);
+        if (ts->user_lstate_destroy != NULL)
+            ts->user_lstate_destroy(owner, ts->prepare_owner, line, storage);
+        memoryZeroAligned32(storage, ts->user_lstate_size);
+    }
+    dnsTransportUnrefSocket(socket);
+}
+
+static void dnsTransportReleaseHead(tunnel_t *head, line_t *line)
+{
+    dnsTransportReleaseLine(domainresolverDnsHeadOwner(head), line);
+}
+
+static void dnsTransportDetachLine(domainresolver_socket_t *socket, bool received_finish)
 {
     line_t *line = socket->line;
     if (line == NULL)
         return;
-    socket->line = NULL;
-    lineRef(line);
-    /* Publish detachment before notifying next. Synchronous callbacks recognize
-     * this socket but cannot revive it or deliver into an application owner. */
-    if (notify)
-        tunnelUpStreamFin(socket->transport->egress, line);
-    domainresolver_lstate_t *ls = lineGetState(line, socket->transport->owner);
-    ls->dns_transport           = NULL;
-    domainresolver_tstate_t *ts = tunnelGetState(socket->transport->owner);
-    if (socket->owned_prepared)
-    {
-        socket->owned_prepared = false;
-        if (ts->user_lstate_destroy != NULL && ts->user_lstate_size > 0)
-            ts->user_lstate_destroy(
-                socket->transport->owner, ts->prepare_owner, line, domainresolverGetUserLineState(ts, ls));
-        if (ts->user_lstate_size > 0)
-            memoryZeroAligned32(domainresolverGetUserLineState(ts, ls), ts->user_lstate_size);
-    }
-    if (lineIsAlive(line))
-        lineDestroy(line);
-    lineUnref(line);
+    domainresolver_transport_t *transport = socket->transport;
+    socket->line                          = NULL;
+    if (received_finish)
+        dnsTransportReleaseLine(transport->owner, line);
+    else
+        tunnelCloseFrom(transport->creator,
+                        line,
+                        transport->creator == transport->owner ? dnsTransportReleaseLine : dnsTransportReleaseHead);
 }
 
-static void dnsTransportFail(domainresolver_socket_t *socket, bool notify)
+static void dnsTransportFail(domainresolver_socket_t *socket, bool received_finish)
 {
-    socket->failed = true;
-    dnsTransportDetachLine(socket, notify);
-    asyncdnsWakeTransport(&socket->transport->resolver);
+    domainresolver_transport_t *transport = socket->transport;
+    socket->failed                        = true;
+    dnsTransportDetachLine(socket, received_finish);
+    asyncdnsWakeTransport(&transport->resolver);
 }
 
 static ares_socket_t dnsTransportOpen(int family, int type, int protocol, void *userdata)
@@ -256,6 +293,7 @@ static ares_socket_t dnsTransportOpen(int family, int type, int protocol, void *
     *socket                         = (domainresolver_socket_t) {
                                 .transport = transport,
                                 .next      = transport->sockets,
+                                .refs      = 1,
                                 .handle    = (ares_socket_t) ++transport->next_handle,
                                 .family    = family,
                                 .tcp       = type == SOCK_STREAM,
@@ -282,9 +320,11 @@ static int dnsTransportClose(ares_socket_t handle, void *userdata)
     *link = socket->next;
     --transport->socket_count;
     socket->failed = true;
-    dnsTransportDetachLine(socket, true);
+    dnsTransportDetachLine(socket, false);
     bufferqueueDestroy(&socket->input);
-    memoryFree(socket);
+    /* Earlier inbound events can still reach this line before local close.
+     * A detached record lets them see socket->line == NULL safely. */
+    dnsTransportUnrefSocket(socket);
     return 0;
 }
 
@@ -320,8 +360,9 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
      * demultiplex by the full peer (including port), while proxy protocols bind
      * their reply stream to this target. A local source context is not recvfrom
      * metadata and must never be used to authenticate the DNS peer. */
-    line_t *line                = lineCreateForTunnel(transport->owner, transport->wid);
-    socket->line                = line;
+    line_t *line = lineCreateForTunnel(transport->creator, transport->wid);
+    socket->line = line;
+    ++socket->refs;
     domainresolver_lstate_t *ls = lineGetState(line, transport->owner);
     ls->dns_transport           = socket;
     addresscontextFromSockAddrWithProtocol(
@@ -337,16 +378,15 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
     domainresolver_tstate_t *ts       = tunnelGetState(transport->owner);
     bool                     prepared = true;
     bool                     alive    = true;
-    if (ts->shared_entry != NULL && ts->dns_egress == ts->shared_entry && ts->prepare != NULL)
+    if (dnsTransportUsesPreparation(ts))
     {
         /* This owned line already contains the exact transport association.
          * Ordinary helper Init would overwrite it. Only initialize the owner's
          * preparation storage and run its destination selector once. */
         if (ts->user_lstate_size > 0)
             memoryZeroAligned32(domainresolverGetUserLineState(ts, ls), ts->user_lstate_size);
-        socket->owned_prepared = true;
         prepared = ts->prepare(transport->owner, ts->prepare_owner, line, domainresolverGetUserLineState(ts, ls));
-        alive    = lineIsAlive(line);
+        alive    = lineCanStartWork(line, transport->creator);
     }
     if (alive)
     {
@@ -354,7 +394,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
             tunnelUpStreamInit(transport->egress, line);
         else
             dnsTransportFail(socket, false);
-        alive = lineIsAlive(line);
+        alive = lineCanStartWork(line, transport->creator);
     }
     lineUnref(line);
     if (! alive)
@@ -362,9 +402,7 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
         dnsTransportSetError(ECONNREFUSED);
         return -1;
     }
-    /* The live egress can take payload now. For a pending TCP connect, the
-     * subsequent c-ares WRITE interest lets us report virtual writability. */
-    socket->write_admitted = true;
+    dnsTransportAdmitAfterInit(socket);
     if (socket->tcp && ! socket->transport_established)
     {
         dnsTransportSetError(EINPROGRESS);
@@ -379,7 +417,7 @@ static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, siz
     discard                     flags;
     domainresolver_transport_t *transport = userdata;
     domainresolver_socket_t    *socket    = dnsTransportSocket(transport, handle);
-    if (socket == NULL || socket->line == NULL ||
+    if (socket == NULL || socket->line == NULL || ! lineCanStartWork(socket->line, socket->transport->creator) ||
         (address != NULL && ! dnsTransportPeerEquals(&socket->peer, address, address_length)))
     {
         dnsTransportSetError(ECONNREFUSED);
@@ -409,9 +447,7 @@ static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, siz
     sbufWrite(buf, data, accepted);
     /* c-ares owns its write memory. Only this copied, pool-owned buffer crosses
      * the tunnel boundary; a TCP short write leaves its suffix with c-ares. */
-    lineRef(line);
     tunnelUpStreamPayload(transport->egress, line, buf);
-    lineUnref(line);
     return (ares_ssize_t) accepted;
 }
 
@@ -457,13 +493,11 @@ static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t
     else
         bufferpoolReuseBuffer(getWorkerBufferPool(transport->wid), buf);
 
-    if (socket->read_paused && socket->line != NULL && bufferqueueGetLength(&socket->input) <= kDnsTransportReadLow)
+    if (socket->read_paused && socket->line != NULL && lineCanStartWork(socket->line, socket->transport->creator) &&
+        bufferqueueGetLength(&socket->input) <= kDnsTransportReadLow)
     {
         socket->read_paused = false;
-        line_t *line        = socket->line;
-        lineRef(line);
-        tunnelUpStreamResume(transport->egress, line);
-        lineUnref(line);
+        tunnelUpStreamResume(transport->egress, socket->line);
     }
     return (ares_ssize_t) copied;
 }
@@ -490,6 +524,8 @@ static void dnsTransportProcess(void *userdata)
      * remain harmless. Synchronous callbacks only arrange another timer tick. */
     for (domainresolver_socket_t *socket = transport->sockets; socket != NULL; socket = socket->next)
     {
+        if (! socket->write_admitted && socket->line != NULL && lineCanStartWork(socket->line, transport->creator))
+            dnsTransportAdmitAfterInit(socket);
         unsigned int ready = ARES_FD_EVENT_NONE;
         if (socket->read_interest && (socket->failed || bufferqueueGetEntryCount(&socket->input) != 0))
             ready |= ARES_FD_EVENT_READ;
@@ -523,8 +559,15 @@ domainresolver_transport_t *domainresolverTransportCreate(tunnel_t *owner, tunne
 {
     assert(owner != NULL && egress != NULL && currentThreadOwnsWorker(wid));
     assert(options != NULL && options->servers_csv != NULL);
-    domainresolver_transport_t *transport = memoryAllocate(sizeof(*transport));
-    *transport                            = (domainresolver_transport_t) {.owner = owner, .egress = egress, .wid = wid};
+    domainresolver_transport_t    *transport = memoryAllocate(sizeof(*transport));
+    const domainresolver_tstate_t *ts        = tunnelGetState(owner);
+    *transport                               = (domainresolver_transport_t) {
+                                      .owner   = owner,
+                                      .creator = ts->dns_head != NULL ? ts->dns_head : owner,
+                                      .egress  = egress,
+                                      .wid     = wid,
+    };
+    list_init(&transport->pending_queries);
     bufferbudgetInit(&transport->input_budget,
                      (buffer_budget_cost_t) {kDnsTransportWorkerBytes, kDnsTransportWorkerCharge});
     const struct ares_socket_functions_ex functions = {
@@ -553,10 +596,110 @@ domainresolver_transport_t *domainresolverTransportCreate(tunnel_t *owner, tunne
     return transport;
 }
 
-dns_resolver_t *domainresolverTransportResolver(domainresolver_transport_t *transport)
+typedef struct dns_pending_query_s
 {
-    assert(currentThreadOwnsWorker(transport->wid));
-    return &transport->resolver;
+    struct list_head            entry;
+    wloop_deferred_t            wake;
+    domainresolver_transport_t *transport;
+    line_t                     *line;
+    domainresolver_query_t      query;
+    size_t                      charge;
+    char                        names[];
+} dns_pending_query_t;
+
+static int dnsTransportSubmitQuery(domainresolver_transport_t *transport, line_t *line,
+                                   const domainresolver_query_t *query)
+{
+    if (query->raw != NULL)
+        return asyncdnsResolveFamily(&transport->resolver,
+                                     query->domain,
+                                     query->service,
+                                     query->socktype,
+                                     query->family,
+                                     query->raw,
+                                     query->userdata);
+    return lineResolveDomainOnResolverFamilyAsync(line,
+                                                  &transport->resolver,
+                                                  query->domain,
+                                                  query->service,
+                                                  query->socktype,
+                                                  query->family,
+                                                  query->on_line,
+                                                  query->tunnel,
+                                                  query->userdata);
+}
+
+static void dnsTransportUnlinkQuery(dns_pending_query_t *pending)
+{
+    list_del(&pending->entry);
+    pending->transport->pending_query_charge -= pending->charge;
+}
+
+static void dnsTransportRunQuery(void *userdata)
+{
+    dns_pending_query_t          *pending   = userdata;
+    domainresolver_transport_t   *transport = pending->transport;
+    const domainresolver_query_t *query     = &pending->query;
+    /* A cache hit can complete synchronously. A successful submission
+     * transfers completion to c-ares, including its shutdown path. */
+    dnsTransportUnlinkQuery(pending);
+    int status = transport->quiesced ? ARES_ECANCELLED : dnsTransportSubmitQuery(transport, pending->line, query);
+    if (status != ARES_SUCCESS)
+    {
+        if (query->raw != NULL)
+            query->raw(query->userdata, status, ares_strerror(status), NULL, 0);
+        else if (! asyncdnsStatusIsShutdown(status) && lineCanStartWork(pending->line, query->tunnel))
+            query->on_line(query->tunnel, pending->line, query->userdata, status, ares_strerror(status), NULL, 0);
+    }
+    if (pending->line != NULL)
+        lineUnref(pending->line);
+    memoryFree(pending);
+}
+
+int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t *line,
+                                   const domainresolver_query_t *query)
+{
+    assert(currentThreadOwnsWorker(transport->wid) && lineGetWID(line) == transport->wid);
+    assert(query->raw == NULL || query->on_line == NULL);
+    if (query->domain == NULL || query->domain[0] == '\0' || (query->raw == NULL && query->on_line == NULL))
+        return ARES_EFORMERR;
+    if (transport->quiesced || (query->on_line != NULL && ! lineCanStartWork(line, query->tunnel)))
+        return ARES_ECANCELLED;
+    if (tunnelDispatchCanStartBatch(line))
+        return dnsTransportSubmitQuery(transport, line, query);
+
+    /* A virtual socket can open and immediately close its own DNS line.
+     * Enter c-ares outside the submitting tunnel's traversal, even if a
+     * full dispatcher would refuse the new line's first Init. */
+    const size_t available    = kDnsTransportMaxQueryCharge - transport->pending_query_charge;
+    const size_t domain_size  = stringLength(query->domain) + 1;
+    const size_t service_size = query->service == NULL ? 0 : stringLength(query->service) + 1;
+    if (available < sizeof(dns_pending_query_t) || domain_size > available - sizeof(dns_pending_query_t) ||
+        service_size > available - sizeof(dns_pending_query_t) - domain_size)
+        return ARES_EREFUSED;
+
+    const size_t         charge  = sizeof(dns_pending_query_t) + domain_size + service_size;
+    dns_pending_query_t *pending = memoryAllocate(charge);
+    *pending                     = (dns_pending_query_t) {
+                            .transport = transport, .line = query->on_line != NULL ? line : NULL, .query = *query, .charge = charge};
+    memoryCopy(pending->names, query->domain, domain_size);
+    pending->query.domain = pending->names;
+    if (service_size != 0)
+    {
+        memoryCopy(pending->names + domain_size, query->service, service_size);
+        pending->query.service = pending->names + domain_size;
+    }
+    list_add_tail(&pending->entry, &transport->pending_queries);
+    transport->pending_query_charge += charge;
+    if (! wloopDefer(transport->resolver.loop, &pending->wake, dnsTransportRunQuery, pending))
+    {
+        dnsTransportUnlinkQuery(pending);
+        memoryFree(pending);
+        return ARES_ECANCELLED;
+    }
+    if (pending->line != NULL)
+        lineRef(pending->line);
+    return ARES_SUCCESS;
 }
 
 void domainresolverTransportQuiesce(domainresolver_transport_t *transport)
@@ -565,6 +708,13 @@ void domainresolverTransportQuiesce(domainresolver_transport_t *transport)
     if (transport->quiesced)
         return;
     transport->quiesced = true;
+    while (! list_empty(&transport->pending_queries))
+    {
+        dns_pending_query_t *pending = list_first_entry(&transport->pending_queries, dns_pending_query_t, entry);
+        discard              wloopDeferCancel(transport->resolver.loop, &pending->wake);
+        dnsTransportRunQuery(pending);
+    }
+    assert(transport->pending_query_charge == 0);
     /* Suppress application completion while c-ares settles every retained query
      * reference. Socket close drains owned lines while neighbours/pools live. */
     asyncdnsCleanup(&transport->resolver);
@@ -591,11 +741,15 @@ void domainresolverTransportEst(tunnel_t *owner, line_t *line)
 void domainresolverTransportFinish(tunnel_t *owner, line_t *line)
 {
     domainresolver_socket_t *socket = dnsTransportLine(owner, line);
-    if (socket->line == line)
+    if (socket->line == NULL)
     {
-        socket->eof = socket->tcp && socket->transport_established;
-        dnsTransportFail(socket, false);
+        /* Received Finish won the race with a queued local close. */
+        dnsTransportReleaseLine(owner, line);
+        return;
     }
+    assert(socket->line == line);
+    socket->eof = socket->tcp && socket->transport_established;
+    dnsTransportFail(socket, true);
 }
 
 void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
@@ -638,7 +792,7 @@ void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
                                  1,
                                  kDnsTransportMaxInputEntries);
         lineReuseBuffer(line, buf);
-        dnsTransportFail(socket, true);
+        dnsTransportFail(socket, false);
         return;
     }
     buf           = sbufEnsureOrdinary(lineGetBufferPool(line), buf);
@@ -681,16 +835,14 @@ void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf)
                                  length,
                                  kDnsTransportWorkerBytes);
         lineReuseBuffer(line, buf);
-        dnsTransportFail(socket, true);
+        dnsTransportFail(socket, false);
         return;
     }
     asyncdnsWakeTransport(&socket->transport->resolver);
     if (! socket->read_paused && bufferqueueGetLength(&socket->input) >= kDnsTransportReadHigh)
     {
         socket->read_paused = true;
-        lineRef(line);
         tunnelUpStreamPause(socket->transport->egress, line);
-        lineUnref(line);
     }
 }
 

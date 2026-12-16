@@ -9,8 +9,8 @@ void domainresolverTunnelDownStreamResume(tunnel_t *t, line_t *l)
         return;
     }
     ls->next_paused = false;
-    // The local DNS/order hold survives until its FIFO has actually drained.
-    if (UNLIKELY(! domainresolverDrainPending(t, l)))
+    // The local hold also covers feedback from the last replayed write.
+    if (! domainresolverDrainPending(t, l))
         return;
     discard domainresolverUpdateSourcePressure(t, l);
 }

@@ -72,26 +72,42 @@ typedef void (*TunnelIndexFn)(tunnel_t *, uint16_t index, uint32_t *mem_offset);
  * reports no change.
  */
 typedef bool (*TunnelSolvedTopologyFn)(tunnel_t *, tunnel_chain_t *chain);
+/* On a normal line Init travels upstream and Est travels downstream.
+ * Only worker packet lines can use the other two lifecycle directions. */
+typedef enum tunnel_flow_kind_e
+{
+    kTunnelFlowInit,
+    kTunnelFlowEst,
+    kTunnelFlowFin,
+    kTunnelFlowPayload,
+    kTunnelFlowPause,
+    kTunnelFlowResume
+} tunnel_flow_kind_t;
+
 typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
 /*
  * Finish closes the sender's direction: never reflect any callback on that line.
- * A borrower must deliver an owed owner-facing Finish on the exact normal line
- * before returning, without waiting for credit, a timer, ACK or a later pump.
- * Its creator must make that line logically dead before its close returns.
- * If the owner originated Finish, it may destroy the line when that originating
- * frame unwinds; a borrower must not reflect Finish to force earlier death.
+ * On a normal line give tunnelCloseFrom() the callback for local cleanup.
+ * The dispatcher retires that slot and orders Finish behind accepted output.
+ * Other participants can keep working until their own retirement or Finish.
+ * On receipt forward only away from the sender and clear local state. The
+ * dispatcher retires the recipient and releases the final creator reference.
+ * A handler may retire only its own slot. Communicate with other tunnels
+ * exclusively through the directional dispatch helpers.
  * Future protocol work needs an independent line/session chosen before Init.
  *
  * Publish group retirement and detach associations before calling out. Defer a
- * distinct sibling notification if it can reenter the original active close;
- * this never defers the exact line's owner-facing obligation. Refusal, cancel
- * and shutdown must settle that notification without reviving the association.
- * Packet lines remain chain-owned. See Part 2, "Synchronous normal-line Finish"
- * and "Sibling notifications during Finish".
+ * distinct sibling notification if it can reenter the original active close.
+ * Refusal, cancellation and shutdown must settle that notification without
+ * reviving the association. Packet lines remain chain-owned. See Part 2,
+ * "Closing a normal line" and "Sibling notifications during Finish".
  */
 typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
+/* Settle resources and zero the aligned slot once. Cleanup cannot start
+ * another send on this line. Its own admission is already closed. */
+typedef void (*TunnelLineCleanup)(tunnel_t *, line_t *line);
 /*
  * Pause/Resume are repeatable advisory notifications, not counted holds or a
  * core Payload gate. Tunnels that never originate Pause use forwarding defaults.
@@ -105,8 +121,8 @@ typedef void (*TunnelFlowRoutineFin)(tunnel_t *, line_t *line);
  * if no further input arrives. Publish received and local pressure before callbacks;
  * send Resume only when both have cleared. In-flight payload may still arrive.
  * FIFO, protocol ordering, line lifetime and Finish rules apply to every send.
- * Dispatch preserves registered handlers and never infers line roles from a
- * tunnel's chain position. Transparent forwarding does not retire line state.
+ * The forwarding defaults relay each notification. A protocol can give
+ * up its slot's state only after its local holds have settled.
  */
 typedef void (*TunnelFlowRoutinePause)(tunnel_t *, line_t *line);
 typedef void (*TunnelFlowRoutineResume)(tunnel_t *, line_t *line);
@@ -115,7 +131,7 @@ typedef splice_retcode_t (*TunnelFlowRoutineSplice)(tunnel_t *, line_t *line, in
 /*
  * External nodes use this layout for callbacks and inline state access.
  * Update the external-node ABI revision for incompatible layout changes.
- * chain_index selects the bypass bit. lstate_offset locates this tunnel's
+ * chain_index selects the per-line mask bits. lstate_offset locates this tunnel's
  * byte range in each line.
  */
 struct tunnel_s
@@ -133,7 +149,7 @@ struct tunnel_s
     TunnelFlowRoutinePayload fnPayloadD;
     // Handle upstream line initialization toward next; initialize this tunnel's per-line state.
     TunnelFlowRoutineInit fnInitU;
-    // Handle downstream line initialization toward prev; initialize this tunnel's per-line state.
+    // Packet lines only. Handle downstream initialization toward prev.
     TunnelFlowRoutineInit fnInitD;
     // Handle Finish from prev: clean up local line state and never send a callback back toward prev.
     TunnelFlowRoutineFin fnFinU;
@@ -147,7 +163,7 @@ struct tunnel_s
     TunnelFlowRoutineResume fnResumeU;
     // Receive repeatable advisory Resume from next; ordinary middle tunnels forward toward prev.
     TunnelFlowRoutineResume fnResumeD;
-    // Handle an upstream establishment notification; onward notification goes toward next.
+    // Packet lines only. Handle an upstream establishment notification toward next.
     TunnelFlowRoutineEst fnEstU;
     // Handle a downstream establishment notification; onward notification goes toward prev.
     TunnelFlowRoutineEst fnEstD;
@@ -179,12 +195,27 @@ struct tunnel_s
     node_t                   *node;
     atomic_log_rate_limiter_t transport_refusal_log;
 
+    // Installed by the host. A dynamically loaded forwarder cannot link private worker symbols.
+    void (*dispatch_flow)(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream, sbuf_t *payload,
+                          tunnel_t *sender);
+    const struct tunnel_line_ops_s *line_ops;
+
     // tunnel itself will be aligned to cache line when allocating memory
     MSVC_ATTR_ALIGNED_LINE_CACHE uint8_t state[] GNU_ATTR_ALIGNED_LINE_CACHE;
 };
 
+/* Bound by the host alongside dispatch_flow, including for external nodes. */
+typedef struct tunnel_line_ops_s
+{
+    void (*close)(tunnel_t *, line_t *, TunnelLineCleanup);
+    void (*make_transparent)(tunnel_t *, line_t *, TunnelLineCleanup);
+    void (*bypass_packet)(tunnel_t *, line_t *);
+    bool (*retiring)(const line_t *, const tunnel_t *);
+} tunnel_line_ops_t;
+
 /**
- * @brief Creates a tunnel whose upstream Est and downstream Init defaults terminate; other flow defaults forward.
+ * @brief Create a tunnel with forwarding defaults for normal lines.
+ * Packet-only directions require explicit handlers or the packet constructor.
  *
  * @param node Pointer to the node.
  * @param tstate_size Size of the tunnel state.
@@ -289,7 +320,7 @@ tunnel_t *tunnelGetBranchEntry(tunnel_t *owner, tunnel_t *target);
 void tunnelDefaultUpStreamInit(tunnel_t *self, line_t *line);
 
 /**
- * @brief Reject upstream establishment by default with fatal termination.
+ * @brief Reject a packet line's upstream Est unless the tunnel handles it.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
@@ -330,7 +361,7 @@ void tunnelDefaultUpStreamPause(tunnel_t *self, line_t *line);
 void tunnelDefaultUpStreamResume(tunnel_t *self, line_t *line);
 
 /**
- * @brief Reject downstream initialization by default with fatal termination.
+ * @brief Reject a packet line's downstream Init unless the tunnel handles it.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
@@ -575,62 +606,73 @@ static uint32_t tunnelGetCorrectAlignedLineStateSize(size_t size)
 static_assert(sizeof(((line_t *) 0)->active_tunnels_mask) * CHAR_BIT >= kMaxChainLen,
               "Every tunnel must fit in the line's active mask");
 
-/** Whether this tunnel still receives flow callbacks for the given line. */
+/* Normal lines visit every hop. A new slot starts enabled and unattached.
+ * Init attaches it, transparency disables the protocol, and retirement
+ * clears both bits. Packet lines use only the enabled bit for route bypass. */
 static inline bool tunnelIsActiveForLine(const tunnel_t *t, const line_t *line)
 {
-    assert(t != NULL && line != NULL);
-    assert(t->chain_index < kMaxChainLen);
-    const uint16_t word = t->chain_index / kTunnelMaskWordBits;
-    const uint16_t bit  = t->chain_index % kTunnelMaskWordBits;
-    return (line->active_tunnels_mask[word] & (UINT64_C(1) << bit)) != 0;
+    assert(t != NULL && line != NULL && t->chain_index < kMaxChainLen);
+    return (line->active_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
+            (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
 }
 
-/**
- * Permanently bypass this tunnel for every flow callback in both directions on
- * this line. Only the line's owner worker may call this, after indexing.
- *
- * The tunnel must be transparent along its next/prev links for this exact line:
- * call its LinestateDestroy routine before bypassing. Destruction must settle
- * buffers, timers, tasks, references and other cleanup obligations, then zero
- * the entire aligned lstate_size region. Debug builds assert every byte is zero
- * before clearing the bit. Bypass does not perform cleanup or deliver Finish.
- * It retires local state without killing the line, so logical life alone cannot
- * prove local validity to an already-running caller.
- * Line owners, endpoints, and nodes still needed for routing or flow control
- * must remain active. Already-running callbacks are not canceled by this call.
- * On a worker packet line, bypass applies to all packets using that line.
- * There is no re-enable operation; only creating/reusing a line resets its mask.
- */
-static inline void tunnelBypassLine(tunnel_t *t, line_t *line)
+/* A transparent relay still owes forwarding and retirement on Finish. */
+static inline bool lineTunnelIsAttached(const line_t *line, const tunnel_t *t)
 {
-    assert(t != NULL && line != NULL && line->alive);
-    assert(currentThreadOwnsWorker(line->wid));
-    assert(t->chain_index < kMaxChainLen);
-    assert(t->prev != NULL && t->next != NULL);
-    debugAssertZeroBuf(line->tunnels_line_state + t->lstate_offset, t->lstate_size);
-    const uint16_t word = t->chain_index / kTunnelMaskWordBits;
-    const uint16_t bit  = t->chain_index % kTunnelMaskWordBits;
-    line->active_tunnels_mask[word] &= ~(UINT64_C(1) << bit);
+    assert(line != NULL && t != NULL && t->chain_index < kMaxChainLen);
+    return (line->live_tunnels_mask[t->chain_index / kTunnelMaskWordBits] &
+            (UINT64_C(1) << (t->chain_index % kTunnelMaskWordBits))) != 0;
 }
 
-/* Include the supplied target in the search. Valid paths end at an active
- * endpoint; index order is independent of next/prev traversal order. */
-static inline tunnel_t *tunnelFindActiveUpStream(tunnel_t *t, const line_t *line)
+static inline bool tunnelIsTransparentForLine(const tunnel_t *t, const line_t *line)
 {
-    while (! tunnelIsActiveForLine(t, line))
-    {
-        t = t->next;
-    }
-    return t;
+    return ! line->is_packet_line && lineTunnelIsAttached(line, t) && ! tunnelIsActiveForLine(t, line);
 }
 
-static inline tunnel_t *tunnelFindActiveDownStream(tunnel_t *t, const line_t *line)
+/* Independent backlog drains need a fresh dispatch boundary to observe
+ * reverse pressure between writes and before releasing their last hold. */
+bool tunnelDispatchCanStartBatch(const line_t *line);
+
+/* Initiate normal close for self. Pass the slot destructor, or NULL for
+ * an empty slot, then return. Independent work stops immediately. Nested
+ * handlers share the outermost slot's lifetime. On another line cleanup
+ * follows earlier submissions in the worker FIFO. A received Finish owns
+ * its cleanup and forwards only away from the sender. */
+static inline void tunnelCloseFrom(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
 {
-    while (! tunnelIsActiveForLine(t, line))
-    {
-        t = t->prev;
-    }
-    return t;
+    self->line_ops->close(self, line, cleanup);
+}
+
+/* Last protocol action of a normal relay. Submit all output first, hand
+ * off cleanup and return. Every delivery still visits this position using
+ * the ordinary forwarding defaults. A competing local close takes priority.
+ * Creators, endpoints, transforms and owners of routing or local pressure
+ * must remain active. */
+static inline void tunnelMakeTransparent(tunnel_t *self, line_t *line, TunnelLineCleanup cleanup)
+{
+    self->line_ops->make_transparent(self, line, cleanup);
+}
+
+/* Only a persistent worker packet line can skip a physical hop. Release
+ * packet state before bypass. This affects every packet on this line. */
+static inline void tunnelBypassLine(tunnel_t *self, line_t *line)
+{
+    self->line_ops->bypass_packet(self, line);
+}
+
+/* A selected target includes private predecessors. Keep one stable entry
+ * per ordered stream. Neighbor calls supply the actual sender, even from a
+ * socket or companion. A resolved target can have an independent producer.
+ * A worker executes one line at a time. Same-direction forwarding on that
+ * line runs inline unless the receiver has older work. Reversals and calls
+ * to another line always queue, including Init. Never assume a queued Init
+ * has run. The current frame protects its slot across ordinary forwards.
+ * An outermost caller can see Finish before this helper returns. */
+static inline void tunnelDispatchFlow(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, bool upstream,
+                                      sbuf_t *payload, tunnel_t *sender)
+{
+    assert(start->dispatch_flow != NULL);
+    start->dispatch_flow(start, line, kind, upstream, payload, sender);
 }
 
 /**
@@ -641,20 +683,18 @@ static inline tunnel_t *tunnelFindActiveDownStream(tunnel_t *t, const line_t *li
  */
 static inline void tunnelUpStreamInit(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnInitU(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowInit, true, NULL, NULL);
 }
 
 /**
- * @brief Establishes the upstream line.
+ * @brief Send upstream Est on a worker packet line only.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
 static inline void tunnelUpStreamEst(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnEstU(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowEst, true, NULL, NULL);
 }
 
 /**
@@ -665,8 +705,7 @@ static inline void tunnelUpStreamEst(tunnel_t *self, line_t *line)
  */
 static inline void tunnelUpStreamFin(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnFinU(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowFin, true, NULL, NULL);
 }
 
 /**
@@ -678,8 +717,7 @@ static inline void tunnelUpStreamFin(tunnel_t *self, line_t *line)
  */
 static inline void tunnelUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnPayloadU(self, line, payload);
+    tunnelDispatchFlow(self, line, kTunnelFlowPayload, true, payload, NULL);
 }
 
 /**
@@ -690,8 +728,7 @@ static inline void tunnelUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *p
  */
 static inline void tunnelUpStreamPause(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnPauseU(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowPause, true, NULL, NULL);
 }
 
 /**
@@ -702,20 +739,18 @@ static inline void tunnelUpStreamPause(tunnel_t *self, line_t *line)
  */
 static inline void tunnelUpStreamResume(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveUpStream(self, line);
-    self->fnResumeU(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowResume, true, NULL, NULL);
 }
 
 /**
- * @brief Initializes the downstream line.
+ * @brief Send downstream Init on a worker packet line only.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
 static inline void tunnelDownStreamInit(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnInitD(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowInit, false, NULL, NULL);
 }
 
 /**
@@ -726,8 +761,7 @@ static inline void tunnelDownStreamInit(tunnel_t *self, line_t *line)
  */
 static inline void tunnelDownStreamEst(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnEstD(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowEst, false, NULL, NULL);
 }
 
 /**
@@ -738,8 +772,7 @@ static inline void tunnelDownStreamEst(tunnel_t *self, line_t *line)
  */
 static inline void tunnelDownStreamFin(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnFinD(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowFin, false, NULL, NULL);
 }
 
 /**
@@ -751,8 +784,7 @@ static inline void tunnelDownStreamFin(tunnel_t *self, line_t *line)
  */
 static inline void tunnelDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnPayloadD(self, line, payload);
+    tunnelDispatchFlow(self, line, kTunnelFlowPayload, false, payload, NULL);
 }
 
 /**
@@ -763,8 +795,7 @@ static inline void tunnelDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t 
  */
 static inline void tunnelDownStreamPause(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnPauseD(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowPause, false, NULL, NULL);
 }
 
 /**
@@ -775,8 +806,7 @@ static inline void tunnelDownStreamPause(tunnel_t *self, line_t *line)
  */
 static inline void tunnelDownStreamResume(tunnel_t *self, line_t *line)
 {
-    self = tunnelFindActiveDownStream(self, line);
-    self->fnResumeD(self, line);
+    tunnelDispatchFlow(self, line, kTunnelFlowResume, false, NULL, NULL);
 }
 
 /**
@@ -787,18 +817,18 @@ static inline void tunnelDownStreamResume(tunnel_t *self, line_t *line)
  */
 static inline void tunnelNextUpStreamInit(tunnel_t *self, line_t *line)
 {
-    tunnelUpStreamInit(self->next, line);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowInit, true, NULL, self);
 }
 
 /**
- * @brief Establishes the next upstream line.
+ * @brief Send upstream Est to the next tunnel on a worker packet line only.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
 static inline void tunnelNextUpStreamEst(tunnel_t *self, line_t *line)
 {
-    tunnelUpStreamEst(self->next, line);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowEst, true, NULL, self);
 }
 
 /**
@@ -809,7 +839,7 @@ static inline void tunnelNextUpStreamEst(tunnel_t *self, line_t *line)
  */
 static inline void tunnelNextUpStreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelUpStreamFin(self->next, line);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowFin, true, NULL, self);
 }
 
 /**
@@ -821,7 +851,7 @@ static inline void tunnelNextUpStreamFinish(tunnel_t *self, line_t *line)
  */
 static inline void tunnelNextUpStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    tunnelUpStreamPayload(self->next, line, payload);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowPayload, true, payload, self);
 }
 
 /**
@@ -832,7 +862,7 @@ static inline void tunnelNextUpStreamPayload(tunnel_t *self, line_t *line, sbuf_
  */
 static inline void tunnelNextUpStreamPause(tunnel_t *self, line_t *line)
 {
-    tunnelUpStreamPause(self->next, line);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowPause, true, NULL, self);
 }
 
 /**
@@ -843,18 +873,18 @@ static inline void tunnelNextUpStreamPause(tunnel_t *self, line_t *line)
  */
 static inline void tunnelNextUpStreamResume(tunnel_t *self, line_t *line)
 {
-    tunnelUpStreamResume(self->next, line);
+    tunnelDispatchFlow(self->next, line, kTunnelFlowResume, true, NULL, self);
 }
 
 /**
- * @brief Initializes the prev downstream line.
+ * @brief Send downstream Init to the previous tunnel on a worker packet line only.
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
  */
 static inline void tunnelPrevDownStreamInit(tunnel_t *self, line_t *line)
 {
-    tunnelDownStreamInit(self->prev, line);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowInit, false, NULL, self);
 }
 
 /**
@@ -865,7 +895,7 @@ static inline void tunnelPrevDownStreamInit(tunnel_t *self, line_t *line)
  */
 static inline void tunnelPrevDownStreamEst(tunnel_t *self, line_t *line)
 {
-    tunnelDownStreamEst(self->prev, line);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowEst, false, NULL, self);
 }
 
 /**
@@ -876,7 +906,7 @@ static inline void tunnelPrevDownStreamEst(tunnel_t *self, line_t *line)
  */
 static inline void tunnelPrevDownStreamFinish(tunnel_t *self, line_t *line)
 {
-    tunnelDownStreamFin(self->prev, line);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowFin, false, NULL, self);
 }
 
 /**
@@ -888,7 +918,7 @@ static inline void tunnelPrevDownStreamFinish(tunnel_t *self, line_t *line)
  */
 static inline void tunnelPrevDownStreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 {
-    tunnelDownStreamPayload(self->prev, line, payload);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowPayload, false, payload, self);
 }
 
 /**
@@ -899,7 +929,7 @@ static inline void tunnelPrevDownStreamPayload(tunnel_t *self, line_t *line, sbu
  */
 static inline void tunnelPrevDownStreamPause(tunnel_t *self, line_t *line)
 {
-    tunnelDownStreamPause(self->prev, line);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowPause, false, NULL, self);
 }
 
 /**
@@ -910,5 +940,5 @@ static inline void tunnelPrevDownStreamPause(tunnel_t *self, line_t *line)
  */
 static inline void tunnelPrevDownStreamResume(tunnel_t *self, line_t *line)
 {
-    tunnelDownStreamResume(self->prev, line);
+    tunnelDispatchFlow(self->prev, line, kTunnelFlowResume, false, NULL, self);
 }

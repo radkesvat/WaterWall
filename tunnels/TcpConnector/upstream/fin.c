@@ -37,5 +37,5 @@ void tcpconnectorTunnelUpStreamFinish(tunnel_t *t, line_t *l)
         ! tcpAdapterBeginCloseLinger(ls->io, table, max_discard_bytes))
         wioClose(ls->io);
 
-    tcpconnectorLinestateDestroy(ls);
+    tcpconnectorLinestateDestroy(t, l);
 }

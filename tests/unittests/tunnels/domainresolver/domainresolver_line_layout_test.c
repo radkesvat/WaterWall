@@ -5,18 +5,17 @@
  */
 #include "DomainResolver/structure.h"
 
+#include "fixtures/worker_registry_fixture.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
 static bool user_destroyed;
 
-
 static void destroyUserState(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *state)
 {
-    discard resolver;
     discard owner;
-    discard line;
+    require(lineIsAlive(line) && ! lineCanStartWork(line, resolver), "cleanup left protocol admission open");
     require(*(uint8_t *) state == 0x5A, "user destroy hook received the wrong embedded state");
     user_destroyed = true;
 }
@@ -43,7 +42,13 @@ int main(void)
     require(master != NULL, "failed to create resolver master pool");
     generic_pool_t *pools[] = {genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(master, item_size, 2)};
     require(pools[0] != NULL, "failed to create resolver line pool");
-    line_t  *line   = lineCreateForWorker(0, pools, 0); // Fixture-owned normal line.
+    // The resolver owns this isolated slot, as on a shared DNS transport.
+    test_worker_registry_t registry = {0};
+    GSTATE.workers_count            = 1;
+    testWorkerRegistryInstall(&registry);
+    testWorkerBindWID(0);
+    line_t *line = lineCreate(pools, 0);
+    lineRegisterCreator(line, resolver);
     uint8_t *states = line->tunnels_line_state;
     memorySet(states, 0xA5, 32);
     memorySet(states + following, 0xA5, 32);
@@ -58,7 +63,8 @@ int main(void)
         require(((uint8_t *) user)[i] == 0, "resolver initialization did not clear embedded user state");
     }
     *(uint8_t *) user = 0x5A;
-    domainresolverLinestateDestroy(resolver, line, ls);
+    lineRef(line);
+    tunnelCloseFrom(resolver, line, domainresolverLinestateDestroy);
     require(user_destroyed, "resolver did not invoke embedded-state destruction");
     for (size_t i = 0; i < following + 32; ++i)
     {
@@ -67,8 +73,11 @@ int main(void)
     }
     memoryZeroAligned32(states, 32);
     memoryZeroAligned32(states + following, 32);
-    lineDestroy(line);
+    require(! lineIsAlive(line) && ! lineTunnelIsAttached(line, resolver), "creator survived slot cleanup");
+    lineUnref(line);
     require(masterpoolGetCheckedOut(master) == 0, "resolver line was not reclaimed");
+    testWorkerUnbindWID();
+    testWorkerRegistryRestore(&registry);
     genericpoolDestroy(pools[0]);
     masterpoolMakeEmpty(master);
     masterpoolDestroy(master);

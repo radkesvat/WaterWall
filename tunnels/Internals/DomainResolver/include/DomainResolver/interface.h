@@ -4,7 +4,7 @@
 
 /* Runs during upstream Init, before resolving the line's destination. Embedded
  * preparation state remains valid through next Init. Consumers must copy any
- * data they need afterward: settled normal lines destroy it before bypass. */
+ * data they need afterward. The resolver frees it when forwarding becomes transparent. */
 typedef bool (*domainresolver_prepare_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate);
 typedef void (*domainresolver_user_lstate_destroy_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line,
                                                       void *user_lstate);
@@ -46,9 +46,13 @@ WW_EXPORT void domainresolverTunnelChainOwner(tunnel_t *owner, tunnel_chain_t *c
 WW_EXPORT void                 domainresolverTunnelSetProvider(tunnel_t *helper, tunnel_t *provider);
 WW_EXPORT bool                 domainresolverTunnelResolutionEnabled(tunnel_t *resolver);
 WW_EXPORT enum domain_strategy domainresolverTunnelStrategy(tunnel_t *resolver);
+/* Custom channels may submit on a later owner turn. Domain and service are copied.
+ * A non-success return leaves settlement with the caller and never calls cb.
+ * Line-bound delivery is suppressed on retirement or shutdown. */
 WW_EXPORT int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *domain, const char *service,
                                           int socktype, LineDnsResolveFn cb, tunnel_t *callback_tunnel, void *userdata);
-/* Raw completion is never suppressed for a dead line or resolver cleanup.
+/* A successful raw submission always calls cb once, including cancellation
+ * before the deferred lookup starts, line death or resolver cleanup.
  * The caller retains its existing request/line reference and settlement rules. */
 WW_EXPORT int domainresolverTunnelResolveRaw(tunnel_t *provider, line_t *line, const char *domain, const char *service,
                                              int socktype, dns_resolve_cb cb, void *userdata);

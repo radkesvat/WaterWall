@@ -5,6 +5,17 @@ set_tests_properties(waterwall.dns_slow_answer PROPERTIES TIMEOUT 60)
 add_waterwall_test_labels(waterwall.dns_slow_answer "integration" "tunnels" "socks" "dns")
 add_waterwall_case_resource_lock(waterwall.dns_slow_answer dns_slow_answer)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
+   TARGET TcpListener AND TARGET TcpConnector AND TARGET DomainResolver)
+  foreach(mode IN ITEMS ordinary splice)
+    set(dispatch_case waterwall.tcp_dispatch_${mode})
+    add_waterwall_netns_test(${dispatch_case}
+      "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/domainresolver_transport_integration.py"
+      "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" "tcp-dispatch-${mode}")
+    set_tests_properties(${dispatch_case} PROPERTIES TIMEOUT 45)
+    add_waterwall_test_labels(${dispatch_case} "integration" "tunnels" "tcp" "dns" "lifetime")
+  endforeach()
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
    TARGET DomainResolver AND TARGET TcpUdpConnector AND TARGET Socks5Server AND TARGET Router)
   if(INCLUDE_TCP_LISTENER AND INCLUDE_TCPCONNECTOR AND INCLUDE_TCP_UDP_CONNECTOR AND INCLUDE_BLACKHOLE)
     set(dns_behaviour_config_consumers TcpConnector TcpUdpConnector Router)

@@ -69,6 +69,23 @@ typedef struct domainresolver_tstate_s
 #define i_key  domainresolver_datagram_route_t
 #include "stc/deque.h"
 
+typedef enum
+{
+    kDomainResolverSubmitLookup,
+    kDomainResolverOpenResolved,
+    kDomainResolverReplayWrites
+} domainresolver_replay_action_t;
+
+/* One wakeup for custom DNS submission, resolved Init, writes or feedback.
+ * The owning slot cancels this record before closing or becoming transparent. */
+typedef struct domainresolver_replay_s
+{
+    wloop_deferred_t               wake;
+    tunnel_t                      *resolver;
+    line_t                        *line;
+    domainresolver_replay_action_t action;
+} domainresolver_replay_t;
+
 typedef struct domainresolver_lstate_s
 {
     // Only resolver-created DNS normal lines carry a transport association.
@@ -79,10 +96,11 @@ typedef struct domainresolver_lstate_s
     domainresolver_route_queue_t           routes;
     const domainresolver_datagram_route_t *current_route;
     address_context_t                     *initial_datagram_destination;
-    bool                   init_dispatching;
-    bool                   draining;
+    domainresolver_replay_t               *replay;
+    bool                                   init_dispatching;
+    bool                                   draining;
     bool                   drain_on_finish; // Framing on the application side, captured after destination preparation.
-    bool                   pending_source_hold; // Local DNS/order wait; never stored as received permission.
+    bool                   pending_source_hold; // Local hold through last-write feedback, independent of next_paused.
     bool                   next_paused;
     bool                   prev_paused;
     bool                   read_pause_sent; // Receiver pressure forwarded to next after Init.
@@ -114,7 +132,7 @@ void domainresolverTunnelDownStreamPause(tunnel_t *t, line_t *l);
 void domainresolverTunnelDownStreamResume(tunnel_t *t, line_t *l);
 
 void  domainresolverLinestateInitialize(tunnel_t *t, domainresolver_lstate_t *ls);
-void  domainresolverLinestateDestroy(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls);
+void  domainresolverLinestateDestroy(tunnel_t *t, line_t *l);
 void *domainresolverGetUserLineState(domainresolver_tstate_t *ts, domainresolver_lstate_t *ls);
 
 bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, bool *started_out);
@@ -123,14 +141,16 @@ bool domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t 
 void domainresolverCloseLine(tunnel_t *t, line_t *l);
 
 void domainresolverOpenPath(tunnel_t *t, line_t *l);
+/* False ends the caller's access to resolver protocol state on this line. */
 bool domainresolverDrainPending(tunnel_t *t, line_t *l);
 
 bool domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l);
 
-bool domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
-void domainresolverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
-void domainresolverTunnelOnIndex(tunnel_t *t, uint16_t index, uint32_t *mem_offset);
-void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+bool      domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
+tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head);
+void      domainresolverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+void      domainresolverTunnelOnIndex(tunnel_t *t, uint16_t index, uint32_t *mem_offset);
+void      domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void domainresolverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void domainresolverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 domainresolver_transport_t *domainresolverGetTransportForLine(tunnel_t *t, line_t *l);

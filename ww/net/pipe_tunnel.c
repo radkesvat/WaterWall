@@ -488,9 +488,6 @@ static void pipeApplyUp(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, pip
                 tunnelUpStreamPause(next, line_to);
         }
         break;
-    case kPipeMessageEst:
-        tunnelUpStreamEst(next, line_to);
-        break;
     case kPipeMessagePayload:
         pipeReceivePayload(pair, line_to, &pair->up, payload);
         break;
@@ -502,6 +499,7 @@ static void pipeApplyUp(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, pip
         if (pipeApplyPressure(&pair->down, false))
             tunnelUpStreamResume(next, line_to);
         break;
+    case kPipeMessageEst:
     case kPipeMessageFin:
         assert(false);
         break;
@@ -579,7 +577,6 @@ static void pipeApplyDown(pipe_pair_t *pair, line_t *line_to, sbuf_t *payload, p
 
 PIPE_UP_RECEIVER(onMsgReceivedUpInit, kPipeMessageInit)
 PIPE_UP_RECEIVER(onMsgReceivedUpInitPaused, kPipeMessageInitPaused)
-PIPE_UP_RECEIVER(onMsgReceivedUpEst, kPipeMessageEst)
 PIPE_UP_RECEIVER(onMsgReceivedUpFin, kPipeMessageFin)
 PIPE_UP_RECEIVER(onMsgReceivedUpPayload, kPipeMessagePayload)
 PIPE_UP_RECEIVER(onMsgReceivedUpPause, kPipeMessagePause)
@@ -601,8 +598,6 @@ static WorkerMessageCallback pipeUpCallback(pipe_message_type_t type)
         return (WorkerMessageCallback) onMsgReceivedUpInit;
     case kPipeMessageInitPaused:
         return (WorkerMessageCallback) onMsgReceivedUpInitPaused;
-    case kPipeMessageEst:
-        return (WorkerMessageCallback) onMsgReceivedUpEst;
     case kPipeMessageFin:
         return (WorkerMessageCallback) onMsgReceivedUpFin;
     case kPipeMessagePayload:
@@ -611,6 +606,8 @@ static WorkerMessageCallback pipeUpCallback(pipe_message_type_t type)
         return (WorkerMessageCallback) onMsgReceivedUpPause;
     case kPipeMessageResume:
         return (WorkerMessageCallback) onMsgReceivedUpResume;
+    case kPipeMessageEst:
+        return NULL;
     }
     return NULL;
 }
@@ -743,25 +740,6 @@ static void pipetunnelDefaultUpStreamInit(tunnel_t *t, line_t *line)
         return;
     }
     const pipe_send_result_t result = pipeSend(pair, pair->owned_line, kPipeMessageInit, NULL, true);
-    if (result != kPipeSendAdmitted)
-    {
-        pipeReconcileLine(pair, line);
-        if (result == kPipeSendRefused)
-        {
-            pipeEscalateRefusal();
-        }
-    }
-}
-
-static void pipetunnelDefaultUpStreamEst(tunnel_t *t, line_t *line)
-{
-    pipe_pair_t *pair = pipeLinePair(t, line);
-    if (pair == NULL)
-    {
-        tunnelNextUpStreamEst(t, line);
-        return;
-    }
-    const pipe_send_result_t result = pipeSend(pair, pair->owned_line, kPipeMessageEst, NULL, true);
     if (result != kPipeSendAdmitted)
     {
         pipeReconcileLine(pair, line);
@@ -1129,7 +1107,6 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     pt->fnInitD          = &pipetunnelDefaultDownStreamInit;
     pt->fnPayloadU       = &pipetunnelDefaultUpStreamPayload;
     pt->fnPayloadD       = &pipetunnelDefaultDownStreamPayload;
-    pt->fnEstU           = &pipetunnelDefaultUpStreamEst;
     pt->fnEstD           = &pipetunnelDefaultDownStreamEst;
     pt->fnFinU           = &pipetunnelDefaultUpStreamFin;
     pt->fnFinD           = &pipetunnelDefaultDownStreamFin;

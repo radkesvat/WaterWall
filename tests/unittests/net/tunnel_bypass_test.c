@@ -1,17 +1,17 @@
 /*
- * Covers: permanent per-line tunnel bypass across all flow events and both directions.
+ * Covers: normal transparent forwarding and permanent worker packet bypass.
  * Setup: A 256-tunnel chain with shuffled link order, real line pools, and one bound
  * logical worker. The fixture owns normal lines; the chain owns its packet line.
  * Checks: default/explicit/context dispatch across all four mask words, consecutive boundary skips,
- * line isolation and reuse, reentrant disable, repeatable Est and advisory Pause/Resume, Finish destruction, packet
- * publication and the certified packet enqueue boundary. Nonempty line state must be zero, including padding, before
- * bypass; Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
+ * line isolation and reuse, normal Init/Est directions, repeatable Est and advisory Pause/Resume, Finish ownership,
+ * packet publication and the certified packet enqueue boundary. Normal relays clear state once and stay in the
+ * route until Finish. Debug rejects dirty state. No network or concurrency claim. CTest: waterwall.tunnel_bypass_unit
  */
 #include "wwapi.h"
 
 #include "test_assert.h"
 
-#if defined(OS_LINUX) && defined(DEBUG)
+#if defined(OS_LINUX)
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -36,12 +36,16 @@ static sbuf_t   *expected_payload;
 static unsigned  expected_event;
 static bool      expected_upstream;
 static unsigned  deliveries;
+static line_t   *transparent_line;
+static unsigned  relay_cleanups;
 
 static void record(tunnel_t *t, line_t *line, unsigned event, bool upstream)
 {
     require(t == expected_tunnel, "dispatch reached the wrong tunnel");
     require(line == expected_line, "dispatch changed the line");
     require(event == expected_event && upstream == expected_upstream, "dispatch changed the event or direction");
+    if (line == transparent_line && event == kPayload)
+        require(line->dispatch_depth == kMaxChainLen - 1, "payload skipped a transparent forwarding frame");
     require(++deliveries == 1, "event was delivered more than once");
 }
 
@@ -205,13 +209,22 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
     }
 }
 
+/* Repeated Init and Finish on a single mask are packet-line operations.
+ * These independent fixtures own their packet lines like chain teardown. */
+static line_t *createPacketFixture(tunnel_chain_t *chain)
+{
+    line_t *packet         = lineCreate(chain->line_pools, 0);
+    packet->is_packet_line = true;
+    return packet;
+}
+
 static void testBoundaryDispatch(tunnel_chain_t *chain, tunnel_t **tunnels, tunnel_t **path)
 {
     // Windows cover interior index pairs 255/0, 63/64, 127/128 and 191/192.
     for (unsigned window = 0; window < 8; window += 2)
     {
-        line_t *line                   = lineCreate(chain->line_pools, 0);
-        line_t *other                  = lineCreate(chain->line_pools, 0);
+        line_t *line                   = createPacketFixture(chain);
+        line_t *other                  = createPacketFixture(chain);
         bool    bypassed[kMaxChainLen] = {false};
         requireAllEnabled(line, "new line did not enable every tunnel");
         requireAllEnabled(other, "independent line did not enable every tunnel");
@@ -230,7 +243,7 @@ static void testBoundaryDispatch(tunnel_chain_t *chain, tunnel_t **tunnels, tunn
         lineDestroy(other);
         line_t *retired = line;
         lineDestroy(line);
-        line = lineCreate(chain->line_pools, 0);
+        line = createPacketFixture(chain);
 #if BYPASS_GENERIC_POOL != 1
         require(line == retired, "fixture did not exercise pooled line reuse");
 #endif
@@ -260,8 +273,6 @@ static bool visitForwardingTunnel(tunnel_t *t, line_t *line, unsigned event, boo
         if (visitForwardingTunnel(t, line, event, upstream))                                                           \
         {                                                                                                              \
             record(t, line, event, upstream);                                                                          \
-            if (event == kFin && ! upstream)                                                                           \
-                lineDestroy(line);                                                                                     \
             return;                                                                                                    \
         }                                                                                                              \
         next(t, line);                                                                                                 \
@@ -327,7 +338,7 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
     {
         for (unsigned event = 0; event <= kPayload; ++event)
         {
-            line_t *line      = lineCreate(chain->line_pools, 0);
+            line_t *line      = createPacketFixture(chain);
             expected_line     = line;
             expected_tunnel   = path[up ? kMaxChainLen - 1 : 0];
             expected_event    = event;
@@ -341,25 +352,38 @@ static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
                 events[event][up](path[up ? 0 : kMaxChainLen - 1], line);
             require(forwarding_visits == kMaxChainLen && deliveries == 1,
                     "full active path did not visit all 256 tunnels");
-            if (event == kFin && ! up)
-                require(! lineIsAlive(line), "full active downstream Finish did not destroy the owner's line");
-            else
-            {
-                require(lineIsAlive(line), "full active path unexpectedly destroyed its line");
-                requireAllEnabled(line, "full active path disabled a tunnel");
-                lineDestroy(line);
-            }
+            require(lineIsAlive(line), "full packet path unexpectedly destroyed its line");
+            requireAllEnabled(line, "full active path disabled a tunnel");
+            lineDestroy(line);
             lineUnref(line);
         }
     }
+    /* The creator is already attached. Drive all 255 receivers through
+     * Init and verify every mask word clears on the return traversal. */
+    line_t *flow = lineCreateForTunnel(path[0], 0);
+    lineRef(flow);
+    expected_line     = flow;
+    expected_tunnel   = path[kMaxChainLen - 1];
+    expected_event    = kInit;
+    expected_upstream = true;
+    forwarding_visits = 1;
+    deliveries        = 0;
+    tunnelNextUpStreamInit(path[0], flow);
+    for (unsigned i = 0; i < kMaxChainLen; ++i)
+        require(lineTunnelIsAttached(flow, path[i]), "Init omitted a normal participant");
+    expected_tunnel   = path[0];
+    expected_event    = kFin;
+    expected_upstream = false;
+    forwarding_visits = 1;
+    deliveries        = 0;
+    tunnelCloseFrom(path[kMaxChainLen - 1], flow, NULL);
+    require(! lineIsAlive(flow) && forwarding_visits == kMaxChainLen && deliveries == 1,
+            "full normal close did not retire the chain");
+    for (unsigned i = 0; i < kMaxChainLen; ++i)
+        require(! lineTunnelIsAttached(flow, path[i]), "Finish missed a mask word");
+    lineUnref(flow);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
         installRecorders(path[i]);
-}
-
-static void bypassDuringInit(tunnel_t *t, line_t *line)
-{
-    tunnelBypassLine(t, line);
-    tunnelNextUpStreamInit(t, line);
 }
 
 static void establishDuringInit(tunnel_t *t, line_t *line)
@@ -367,10 +391,9 @@ static void establishDuringInit(tunnel_t *t, line_t *line)
     tunnelPrevDownStreamEst(t, line);
 }
 
-static void destroyOnFinish(tunnel_t *t, line_t *line)
+static void acceptInit(tunnel_t *t, line_t *line)
 {
-    record(t, line, kFin, false);
-    lineDestroy(line); // This callback represents the fixture's normal-line owner.
+    require(lineTunnelIsAttached(line, t), "tail did not attach on Init");
 }
 
 static void markEstablished(tunnel_t *t, line_t *line)
@@ -381,7 +404,7 @@ static void markEstablished(tunnel_t *t, line_t *line)
 
 static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
 {
-    line_t *line = lineCreate(chain->line_pools, 0);
+    line_t *line = createPacketFixture(chain);
     require(! lineIsEstablished(line), "new line was already established");
     path[0]->fnEstD   = markEstablished; // Model a listener consuming transport notifications.
     path[1]->fnEstD   = tunnelDefaultDownStreamEst;
@@ -404,19 +427,8 @@ static void testRepeatedEst(tunnel_chain_t *chain, tunnel_t **path)
     installRecorders(path[1]);
 }
 
-static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
+static void checkAdvisoryPauseResume(line_t *line, tunnel_t *owner, tunnel_t *tail)
 {
-    line_t *line = lineCreate(chain->line_pools, 0);
-    for (unsigned i = 1; i <= 2; ++i)
-    {
-        path[i]->fnPauseU   = tunnelDefaultUpStreamPause;
-        path[i]->fnPauseD   = tunnelDefaultDownStreamPause;
-        path[i]->fnResumeU  = tunnelDefaultUpStreamResume;
-        path[i]->fnResumeD  = tunnelDefaultDownStreamResume;
-        path[i]->fnPayloadU = tunnelDefaultUpStreamPayload;
-        path[i]->fnPayloadD = tunnelDefaultDownStreamPayload;
-    }
-
     // Resume need not follow Pause, repeats reach the receiver, and Pause is no payload gate.
     const unsigned events[] = {kResume, kResume, kPause, kPause, kPayload, kResume, kResume, kPayload};
     expected_line           = line;
@@ -427,8 +439,8 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
             expected_event = events[i];
             // Pressure runs opposite to the payload it asks the source to stop producing.
             expected_upstream = events[i] == kPayload ? up == 0 : up != 0;
-            expected_tunnel   = path[expected_upstream ? 3 : 0];
-            tunnel_t *sender  = path[expected_upstream ? 0 : 3];
+            expected_tunnel   = expected_upstream ? tail : owner;
+            tunnel_t *sender  = expected_upstream ? owner : tail;
             deliveries        = 0;
             if (events[i] == kPayload)
                 (expected_upstream ? tunnelNextUpStreamPayload
@@ -440,16 +452,155 @@ static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
             require(deliveries == 1, "transparent defaults lost an advisory signal or payload");
         }
     }
+}
 
+static void testAdvisoryPauseResume(tunnel_chain_t *chain, tunnel_t **path)
+{
+    line_t *line = createPacketFixture(chain);
+    for (unsigned i = 1; i <= 2; ++i)
+    {
+        path[i]->fnPauseU   = tunnelDefaultUpStreamPause;
+        path[i]->fnPauseD   = tunnelDefaultDownStreamPause;
+        path[i]->fnResumeU  = tunnelDefaultUpStreamResume;
+        path[i]->fnResumeD  = tunnelDefaultDownStreamResume;
+        path[i]->fnPayloadU = tunnelDefaultUpStreamPayload;
+        path[i]->fnPayloadD = tunnelDefaultDownStreamPayload;
+    }
+
+    checkAdvisoryPauseResume(line, path[0], path[3]);
     requireAllEnabled(line, "transparent notification forwarding bypassed an active tunnel");
     lineDestroy(line);
     installRecorders(path[1]);
     installRecorders(path[2]);
 }
 
-static void testBypassRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t *t)
+static void releaseRelay(tunnel_t *t, line_t *line)
 {
-    line_t  *line  = lineCreate(chain->line_pools, 0);
+    require(line == transparent_line && ! lineCanStartWork(line, t), "cleanup ran with protocol admission open");
+    uint8_t *state = lineGetState(line, t);
+    if (t->lstate_size != 0)
+    {
+        require(state[0] == 0xA5 && state[t->lstate_size - 1] == 0xA5, "relay state was cleared before cleanup");
+        lineZeroState(state, t->lstate_size);
+    }
+    ++relay_cleanups;
+}
+
+static void relayInit(tunnel_t *t, line_t *line)
+{
+    require(lineCanStartWork(line, t), "relay was not active at Init entry");
+    if (line != transparent_line)
+        return; // On the companion line this same instance remains an active endpoint.
+    if (t->lstate_size != 0)
+        memorySet(lineGetState(line, t), 0xA5, t->lstate_size);
+    tunnelNextUpStreamInit(t, line);
+    tunnelMakeTransparent(t, line, releaseRelay);
+}
+
+static void requireReclaimed(line_t *line)
+{
+    require(! lineIsAlive(line) && linePendingDispatchCount(line) == 0 && atomicLoadU32Relaxed(&line->refc) == 1,
+            "terminal delivery retained the line or a queued reference");
+    generic_pool_t *pool = line->pools[0];
+    const size_t    used = genericpoolGetInUse(pool);
+    lineUnref(line);
+    require(genericpoolGetInUse(pool) + 1 == used, "last reference failed to reclaim one line");
+}
+
+static void testTransparentRoute(tunnel_t **path)
+{
+    tunnel_t *owner = path[0];
+    tunnel_t *tail  = path[kMaxChainLen - 1];
+    for (unsigned i = 1; i + 1 < kMaxChainLen; ++i)
+        path[i]->fnInitU = relayInit;
+    tail->fnInitU = establishDuringInit;
+    owner->fnEstD = markEstablished;
+
+    line_t *other = lineCreateForTunnel(owner, 0);
+    lineRef(other);
+    tunnelNextUpStreamInit(owner, other);
+
+    uintptr_t previous = 0;
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        line_t *line = lineCreateForTunnel(owner, 0);
+#if BYPASS_GENERIC_POOL != 1
+        require(up == 0 || (uintptr_t) line == previous, "normal line was not reused from the pool");
+#endif
+        previous = (uintptr_t) line;
+        lineRef(line);
+        requireAllEnabled(line, "pooled normal line retained a disabled protocol");
+        transparent_line  = line;
+        expected_line     = line;
+        expected_tunnel   = owner;
+        expected_event    = kEst;
+        expected_upstream = false;
+        relay_cleanups = deliveries = 0;
+        tunnelNextUpStreamInit(owner, line);
+        require(deliveries == 1 && lineIsEstablished(line), "Est queued before transition missed the owner");
+        require(relay_cleanups == kMaxChainLen - 2, "wrong relay cleanup count during Init");
+        for (unsigned i = 1; i + 1 < kMaxChainLen; ++i)
+        {
+            tunnel_t *relay = path[i];
+            require(tunnelIsTransparentForLine(relay, line) && lineTunnelIsAttached(line, relay) &&
+                        ! lineCanStartWork(line, relay),
+                    "transparent slot lost its forwarding duty or admitted protocol work");
+            const uint8_t *state = lineGetState(line, relay);
+            for (unsigned j = 0; j < relay->lstate_size; ++j)
+                require(state[j] == 0, "transition retained protocol state or padding");
+        }
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            deliveries = 0;
+            tunnelPrevDownStreamEst(tail, line);
+            require(deliveries == 1, "transparent relay lost a repeated Est");
+        }
+        checkAdvisoryPauseResume(line, owner, tail);
+        require(linePendingDispatchCount(line) == 0 && line->dispatch_depth == 0, "line failed to go idle");
+
+        expected_line     = other;
+        expected_tunnel   = path[1];
+        expected_event    = kPayload;
+        expected_upstream = true;
+        deliveries        = 0;
+        tunnelNextUpStreamPayload(owner, other, makePayload());
+        require(deliveries == 1 && lineCanStartWork(other, path[1]), "transparency changed another line");
+        checkAdvisoryPauseResume(line, owner, tail);
+
+        expected_tunnel   = up ? tail : owner;
+        expected_event    = kFin;
+        expected_upstream = up != 0;
+        deliveries        = 0;
+        tunnelCloseFrom(up ? owner : tail, line, NULL);
+        require(deliveries == 1 && relay_cleanups == kMaxChainLen - 2, "Finish lost a hop or repeated cleanup");
+        for (unsigned i = 0; i < kMaxChainLen; ++i)
+            require(! lineTunnelIsAttached(line, path[i]) && ! tunnelIsTransparentForLine(path[i], line),
+                    "Finish left a live or transparent slot");
+        transparent_line = NULL;
+        requireReclaimed(line);
+    }
+    discard previous;
+
+    expected_line     = other;
+    expected_tunnel   = path[1];
+    expected_event    = kFin;
+    expected_upstream = true;
+    deliveries        = 0;
+    tunnelCloseFrom(owner, other, NULL);
+    require(deliveries == 1, "active companion lost its protocol Finish");
+    requireReclaimed(other);
+    for (unsigned i = 0; i < kMaxChainLen; ++i)
+        installRecorders(path[i]);
+}
+
+static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t *t, bool packet)
+{
+    line_t *line = packet ? createPacketFixture(chain) : lineCreateForTunnel(t->prev, 0);
+    if (! packet)
+    {
+        t->fnInitU = acceptInit;
+        tunnelNextUpStreamInit(t->prev, line);
+    }
     uint8_t *state = lineGetState(line, t);
     require(t->lstate_offset != 0 && t->lstate_size == 64, "fixture must exercise an offset and aligned padding");
 
@@ -464,12 +615,15 @@ static void testBypassRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t *t)
         {
             const struct rlimit no_core = {0, 0};
             require(setrlimit(RLIMIT_CORE, &no_core) == 0, "failed to disable core dumps for expected assertion");
-            tunnelBypassLine(t, line);
+            if (packet)
+                tunnelBypassLine(t, line);
+            else
+                tunnelMakeTransparent(t, line, NULL);
             _Exit(0);
         }
         int status;
         require(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
-                "bypass accepted nonzero line state or padding");
+                "transition accepted nonzero line state or padding");
         state[dirty_bytes[i]] = 0;
     }
 #endif
@@ -477,9 +631,21 @@ static void testBypassRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t *t)
     // This fixture's line state contains only inline bytes, so its destruction is zeroing the full slot.
     memorySet(state, 0xA5, t->lstate_size);
     memoryZeroAligned32(state, t->lstate_size);
-    tunnelBypassLine(t, line);
-    require(! tunnelIsActiveForLine(t, line), "destroyed line state could not be bypassed");
-    lineDestroy(line);
+    if (packet)
+    {
+        tunnelBypassLine(t, line);
+        require(! tunnelIsActiveForLine(t, line), "destroyed packet state could not be bypassed");
+        lineDestroy(line);
+    }
+    else
+    {
+        lineRef(line);
+        tunnelMakeTransparent(t, line, NULL);
+        require(tunnelIsTransparentForLine(t, line), "clean slot could not become transparent");
+        tunnelCloseFrom(t->prev, line, NULL);
+        requireReclaimed(line);
+        installRecorders(t);
+    }
 }
 
 static void testPacketDispatch(tunnel_chain_t *chain, tunnel_t **path)
@@ -515,6 +681,192 @@ static void testPacketDispatch(tunnel_chain_t *chain, tunnel_t **path)
         installRecorders(anchor);
     }
 }
+
+static line_t *finishing_line;
+static line_t *companion_line;
+
+static void unexpectedCleanup(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+    require(false, "coalesced request repeated a received Finish cleanup");
+}
+
+static void pauseCompanion(tunnel_t *t, line_t *line)
+{
+    if (line == finishing_line)
+    {
+        tunnelPrevDownStreamPause(t, companion_line);
+        require(deliveries == 0 && linePendingDispatchCount(companion_line) == 1,
+                "a companion interrupted received Finish");
+    }
+}
+
+static void closeAfterCompanionFinish(tunnel_t *t, line_t *line)
+{
+    record(t, line, kPause, false);
+    /* The observer holds the allocation. Its former slot already retired. */
+    require(! lineIsAlive(finishing_line), "a companion ran before the original Finish settled");
+    tunnelCloseFrom(t, finishing_line, unexpectedCleanup);
+    tunnelCloseFrom(t, finishing_line, unexpectedCleanup);
+    require(! lineTunnelIsAttached(finishing_line, t), "a late close reopened the retired slot");
+}
+
+/* A -> B -> C on line 1. As B forwards Finish to C, C sends Pause to B
+ * on line 2. B on line 1 remains responsible for its own retirement. */
+static void testFinishQueuesCompanion(tunnel_t **path, line_t *line)
+{
+    finishing_line = line;
+    companion_line = lineCreateForTunnel(path[1], 0);
+    lineRef(line);
+    lineRef(companion_line);
+    path[1]->fnInitU  = tunnelNextUpStreamInit;
+    path[1]->fnFinU   = tunnelNextUpStreamFinish;
+    path[1]->fnPauseD = closeAfterCompanionFinish;
+    path[2]->fnInitU  = acceptInit;
+    path[2]->fnFinU   = pauseCompanion;
+    tunnelNextUpStreamInit(path[1], companion_line);
+    tunnelNextUpStreamInit(path[0], line);
+    expected_tunnel   = path[1];
+    expected_line     = companion_line;
+    expected_event    = kPause;
+    expected_upstream = false;
+    deliveries        = 0;
+    tunnelCloseFrom(path[0], line, NULL);
+    require(deliveries == 1 && lineCanStartWork(companion_line, path[1]), "queued Pause disturbed its own line");
+    finishing_line = NULL;
+    requireReclaimed(line);
+    tunnelCloseFrom(path[1], companion_line, NULL);
+    requireReclaimed(companion_line);
+    companion_line = NULL;
+    installRecorders(path[1]);
+    installRecorders(path[2]);
+}
+
+#if defined(OS_LINUX)
+static void unexpectedDelivery(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+    _Exit(23);
+}
+
+static void attemptDownstreamInit(tunnel_t *t, line_t *line)
+{
+    tunnelPrevDownStreamInit(t, line);
+    _Exit(24); // Even a deferred attempt must fail before returning to the sender.
+}
+
+static void attemptUpstreamEst(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpStreamEst(t, line);
+    _Exit(24);
+}
+
+static void attemptForeignClose(tunnel_t *t, line_t *line)
+{
+    tunnelCloseFrom(t->prev, line, unexpectedDelivery);
+    _Exit(24);
+}
+
+static void attemptForeignTransparency(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpStreamInit(t, line);
+    tunnelMakeTransparent(t->next, line, unexpectedDelivery);
+    _Exit(24);
+}
+
+static void attemptNormalBypass(tunnel_t *t, line_t *line)
+{
+    tunnelBypassLine(t, line);
+    _Exit(24);
+}
+
+static void attemptCloseDuringFinish(tunnel_t *t, line_t *line)
+{
+    tunnelCloseFrom(t, line, unexpectedDelivery);
+    _Exit(24);
+}
+
+static void testRetirementOwnership(tunnel_t **path, line_t *line)
+{
+    const struct
+    {
+        TunnelFlowRoutineInit init;
+        TunnelFlowRoutineFin  finish;
+        const char           *failure;
+    } cases[] = {
+        {attemptForeignClose, unexpectedDelivery, "a callback closed its caller's slot"},
+        {attemptForeignTransparency, unexpectedDelivery, "a callback made another tunnel transparent"},
+        {attemptNormalBypass, unexpectedDelivery, "a callback physically bypassed a normal relay"},
+        {acceptInit, attemptCloseDuringFinish, "a receiver originated a second Finish"},
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork participant ownership test");
+        if (child == 0)
+        {
+            path[1]->fnInitU = cases[i].init;
+            path[1]->fnFinU  = cases[i].finish;
+            path[2]->fnInitU = acceptInit;
+            tunnelNextUpStreamInit(path[0], line);
+            tunnelCloseFrom(path[0], line, NULL);
+            _Exit(25);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, cases[i].failure);
+    }
+}
+
+static void testNormalDirections(tunnel_t **path, line_t *line)
+{
+    // Both endpoints have packet handlers. The exact normal line must still reject these directions.
+    for (unsigned est = 0; est < 2; ++est)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork normal direction test");
+        if (child == 0)
+        {
+            path[0]->fnInitD = unexpectedDelivery;
+            path[0]->fnEstD  = attemptUpstreamEst;
+            path[1]->fnInitU = est ? establishDuringInit : attemptDownstreamInit;
+            path[1]->fnEstU  = unexpectedDelivery;
+            tunnelNextUpStreamInit(path[0], line);
+            _Exit(25);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                est ? "normal line admitted upstream Est" : "normal line admitted downstream Init");
+    }
+}
+
+static void testDispatchRequiresOwner(tunnel_t *t, line_t *packet)
+{
+    for (unsigned registered = 0; registered < 2; ++registered)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork worker ownership test");
+        if (child == 0)
+        {
+            const struct rlimit no_core = {0, 0};
+            discard             setrlimit(RLIMIT_CORE, &no_core);
+            workerUnbindCurrentThread();
+            worker_t workers[2]  = {{.wid = 0}, {.wid = 1}};
+            GSTATE.workers       = workers;
+            GSTATE.workers_count = 2;
+            if (registered)
+                workerBindCurrentThread(&workers[1]);
+            t->fnPauseU = unexpectedDelivery;
+            tunnelUpStreamPause(t, packet);
+            _Exit(24);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                "foreign dispatch accessed the wrong worker or failed to reject the sender");
+    }
+}
+#endif
 
 int main(void)
 {
@@ -563,11 +915,12 @@ int main(void)
         genericpoolCreateWithDefaultCacheAlignedAllocatorAndCapacity(chain->masterpool_line_pool, line_item_size, 4);
     require(chain->line_pools[0] != NULL, "failed to create line pool");
     chain->packet_lines    = memoryAllocate(sizeof(*chain->packet_lines));
-    chain->packet_lines[0] = lineCreate(chain->line_pools, 0);
+    chain->packet_lines[0] = createPacketFixture(chain);
 
     testBoundaryDispatch(chain, tunnels, path);
     testFullActivePath(chain, path);
-    testBypassRequiresDestroyedState(chain, path[1]);
+    testTransitionRequiresDestroyedState(chain, path[1], true);
+    testTransitionRequiresDestroyedState(chain, path[1], false);
     testRepeatedEst(chain, path);
     testAdvisoryPauseResume(chain, path);
 
@@ -575,40 +928,17 @@ int main(void)
     require(line->pools == chain->line_pools && lineGetWID(line) == 0 && ! line->is_packet_line,
             "tunnel created a line with the wrong pool, worker or role");
     requireAllEnabled(line, "new line did not enable every tunnel");
+#if defined(OS_LINUX)
+    testNormalDirections(path, line);
+    testRetirementOwnership(path, line);
+#endif
 
-    path[1]->fnInitU  = bypassDuringInit;
-    path[2]->fnInitU  = establishDuringInit;
-    expected_tunnel   = path[0];
-    expected_line     = line;
-    expected_event    = kEst;
-    expected_upstream = false;
-    deliveries        = 0;
-    tunnelNextUpStreamInit(path[0], line);
-    require(deliveries == 1, "reentrant callback did not observe bypass from Init");
-    installRecorders(path[1]);
-    installRecorders(path[2]);
-
-    for (unsigned i = 1; i + 1 < kMaxChainLen; ++i)
-        tunnelBypassLine(path[i], line);
-    expected_tunnel   = path[kMaxChainLen - 1];
-    expected_event    = kPayload;
-    expected_upstream = true;
-    deliveries        = 0;
-    tunnelNextUpStreamPayload(path[0], line, makePayload());
-    require(deliveries == 1, "long bypass run lost the payload");
-
-    path[0]->fnFinD   = destroyOnFinish;
-    expected_tunnel   = path[0];
-    expected_event    = kFin;
-    expected_upstream = false;
-    deliveries        = 0;
-    lineRef(line);
-    tunnelPrevDownStreamFinish(path[kMaxChainLen - 1], line);
-    require(deliveries == 1 && ! lineIsAlive(line), "Finish did not reach and destroy the owned normal line");
-    lineUnref(line);
-    installRecorders(path[0]);
-
+    testFinishQueuesCompanion(path, line);
+    testTransparentRoute(path);
     testPacketDispatch(chain, path);
+#if defined(OS_LINUX)
+    testDispatchRequiresOwner(path[0], chain->packet_lines[0]);
+#endif
     tunnelchainDestroy(chain);
     for (unsigned i = 0; i < kMaxChainLen; ++i)
         tunnelDestroy(tunnels[i]);

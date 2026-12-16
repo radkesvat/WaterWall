@@ -36,11 +36,11 @@ enum connection_context_type
 typedef struct address_context_s
 {
     ip_addr_t            ip_address;         // IP address in network byte order
-    uint16_t             port;               // Port number in host byte order
     char                *domain;             // Domain name if applicable
     enum domain_strategy domain_strategy;    // DNS resolution strategy
-    uint8_t              domain_len;         // Length of domain name
     uint32_t             detected_protocols; // Application protocols observed by sniffers
+    uint16_t             port;               // Port number in host byte order
+    uint8_t              domain_len;         // Length of domain name
 
     // Flags for address properties
     uint8_t type_ip : 1;            // True for IP address, false for domain
@@ -72,6 +72,27 @@ static inline void addresscontextReset(address_context_t *ctx)
     }
     memoryZero(ctx, sizeof(*ctx));
     ctx->type_ip = kCCTypeDomain;
+}
+
+/* Queued packets and datagrams can outlive a borrowed name. A snapshot
+ * also keeps observations alongside numeric IPs. Charge the containing
+ * record separately and use addresscontextReset() to release the result. */
+static inline size_t addresscontextSnapshotNameBytes(const address_context_t *source)
+{
+    return source->domain == NULL ? 0 : (size_t) source->domain_len + 1U;
+}
+
+static inline address_context_t addresscontextSnapshot(const address_context_t *source)
+{
+    address_context_t snapshot = *source;
+    if (source->domain != NULL)
+    {
+        snapshot.domain = memoryAllocate(addresscontextSnapshotNameBytes(source));
+        memoryCopy(snapshot.domain, source->domain, source->domain_len);
+        snapshot.domain[source->domain_len] = '\0';
+        snapshot.domain_constant            = false;
+    }
+    return snapshot;
 }
 
 /**

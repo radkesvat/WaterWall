@@ -11,6 +11,7 @@
  */
 #include "lifecycle_node_abi_fixture.h"
 
+#include "net/line.h"
 #include "node_builder/node_library.h"
 #include "objects/node.h"
 
@@ -73,6 +74,25 @@ static void fixtureFlow(tunnel_t *t, line_t *line)
 {
     discard t;
     discard line;
+}
+
+/* A header-only library must be able to forward through its host even when
+ * the executable does not export its private C symbols. */
+static void fixturePause(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpStreamPause(t, line);
+}
+
+static void fixtureCleanup(tunnel_t *t, line_t *line)
+{
+    line->watch_paused_eof = lineTunnelIsAttached(line, t) && ! lineCanStartWork(line, t);
+}
+
+static void fixtureInit(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpStreamInit(t, line);
+    if (! line->is_packet_line)
+        tunnelMakeTransparent(t, line, fixtureCleanup);
 }
 
 static void fixturePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
@@ -156,7 +176,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     }
     memset(t, 0, allocation_size);
 
-    t->fnInitU          = fixtureFlow;
+    t->fnInitU          = fixtureInit;
     t->fnInitD          = fixtureFlow;
     t->fnPayloadU       = fixturePayload;
     t->fnPayloadD       = fixturePayload;
@@ -164,7 +184,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnEstD           = fixtureFlow;
     t->fnFinU           = fixtureFlow;
     t->fnFinD           = fixtureFlow;
-    t->fnPauseU         = fixtureFlow;
+    t->fnPauseU         = fixturePause;
     t->fnPauseD         = fixtureFlow;
     t->fnResumeU        = fixtureFlow;
     t->fnResumeD        = fixtureFlow;

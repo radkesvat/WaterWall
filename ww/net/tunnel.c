@@ -6,6 +6,7 @@
 
 #include "loggers/internal_logger.h"
 #include "managers/node_manager.h"
+#include "tunnel_dispatch.h"
 
 static void invalidateBoundLayerSolution(const tunnel_t *t)
 {
@@ -100,7 +101,7 @@ void tunnelDefaultUpStreamInit(tunnel_t *self, line_t *line)
     tunnelNextUpStreamInit(self, line);
 }
 
-// Reject upstream establishment unless the node explicitly supports it.
+// The dispatcher reserves upstream Est for packet lines.
 void tunnelDefaultUpStreamEst(tunnel_t *self, line_t *line)
 {
     discard self;
@@ -137,7 +138,7 @@ void tunnelDefaultUpStreamResume(tunnel_t *self, line_t *line)
     tunnelNextUpStreamResume(self, line);
 }
 
-// Reject downstream initialization unless the node explicitly supports it.
+// The dispatcher reserves downstream Init for packet lines.
 void tunnelDefaultDownStreamInit(tunnel_t *self, line_t *line)
 {
     discard self;
@@ -357,7 +358,9 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
         return NULL;
     }
 
-    *tunnel_ptr = (tunnel_t) {.fnInitU          = &tunnelDefaultUpStreamInit,
+    *tunnel_ptr = (tunnel_t) {.dispatch_flow    = tunnelDispatchDirectional,
+                              .line_ops         = &tunnelLineOps,
+                              .fnInitU          = &tunnelDefaultUpStreamInit,
                               .fnInitD          = &tunnelDefaultDownStreamInit,
                               .fnPayloadU       = &tunnelDefaultUpStreamPayload,
                               .fnPayloadD       = &tunnelDefaultDownStreamPayload,

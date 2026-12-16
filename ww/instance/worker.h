@@ -1,6 +1,7 @@
 #pragma once
 
 #include "async_dns.h"
+#include "buffer_budget.h"
 #include "lifecycle.h"
 #include "threadsafe_generic_pool.h"
 #include "watomic.h"
@@ -17,6 +18,21 @@ enum
 };
 
 typedef struct worker_message_queue_s worker_message_queue_t;
+
+/* Owner-local, initially empty. A queued turn can outlive its submitting
+ * stack. The wakeup never owns its lines, payloads or cleanup obligations. */
+typedef struct tunnel_dispatch_s
+{
+    struct tunnel_dispatch_frame_s *active;
+    struct tunnel_dispatch_entry_s *head, *tail;
+    struct tunnel_hop_map_t        *hops;
+    struct tunnel_transition_map_t *transitions;
+    struct line_s                  *aborts;
+    wloop_deferred_t                wake;
+    buffer_budget_t                 budget;
+    size_t                          count;
+    bool                            driving, stopping;
+} tunnel_dispatch_t;
 
 /**
  * @brief Worker lifecycle state, stored atomically and only ever advanced.
@@ -64,6 +80,7 @@ typedef struct worker_s
     generic_pool_t         *message_pool;  // Local cache of transferable worker-message records.
     generic_pool_t         *timer_pool;    // Owner-local delayed-message timeout records.
     worker_message_queue_t *message_queue; // Worker-owned queued/timed messages.
+    tunnel_dispatch_t       dispatch;
     wthread_t               thread;        // Thread associated with the worker.
     // Lifetime lock for loop/message_queue and the worker phase protocol.
     wmutex_t               control_mutex;

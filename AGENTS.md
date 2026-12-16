@@ -75,19 +75,32 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    `tunnelNextUpStream*` / `tunnelPrevDownStream*` for neighbors and
    `tunnelUpStream*` / `tunnelDownStream*` for resolved targets. Never invoke
    or capture flow callback fields directly. Transform role never reverses flow.
-3. Initialize per-line state in `Init`. Never hide unsafe ordering behind an
-   `initialized` flag.
-4. Inter-tunnel Init, Payload, Est, Pause or Resume may destroy the line. To
-   continue, hold a temporary reference across the call and recheck
-   `lineIsAlive()`. A reference preserves allocation only. A live line can
-   lose its local state, association or permission to send. After a false
-   `lineCallWithRef*` result, touch neither the line nor its destroyed state.
-5. Never reflect callbacks toward a finished side. Borrowers deliver owed
-   owner-facing Finish synchronously. Only the creator destroys a normal line.
-   Owner close returns logically dead. Future waits require independent lifetimes.
-   Follow [Part 2](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#synchronous-normal-line-finish)
-   for owner-originated unwinding and sibling notifications.
-6. Only `tunnelchainDestroy()` releases packet lines. Classify packet Finish as
+3. On normal lines send `Init` only upstream and `Est` only downstream. Only
+   worker packet lines allow the reverse directions. Initialize per-line
+   state in `Init`. Never hide unsafe ordering behind an `initialized` flag.
+4. [Dispatch](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#directional-dispatch)
+   runs one line at a time per worker. Only same-direction forwards on that
+   line may nest. Older work at the receiver, reversals and calls to another
+   line (even Init) queue. Never drain the FIFO inside a handler. The outermost
+   callback using an exact slot protects it across nested calls. Keep one
+   route per ordered stream and forward through the helpers without per-send
+   references, life checks or manual scheduling. Protect shared resources independently.
+   At an outer call or on another line, retain the line if continuing and
+   verify survival. Check `lineCanStartWork(line, t)` for independent work and
+   validate any resource that can detach. After a false `lineCallWithRef*`
+   result, touch neither the line nor its destroyed state.
+5. Never reflect callbacks toward a finished side. On a [normal line](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
+   pass the slot destructor to `tunnelCloseFrom(self, line, cleanup)` before
+   destroying state. Never close a neighbor on its behalf. A finished middle
+   protocol may call `tunnelMakeTransparent(self, line, cleanup)` after its
+   final submission and return. Its slot stays attached for forwarding.
+   Requests on another line close independent admission immediately and
+   defer cleanup behind earlier submissions. A received Finish can win.
+   On received Finish clean up and forward only away from the sender.
+   Finish stops at retired slots. The last participant and lifetime hold
+   release the creator reference. Future waits require independent lifetimes.
+6. Only worker packet lines allow `tunnelBypassLine()`. Only
+   `tunnelchainDestroy()` releases them. Classify packet Finish as
    fatal, forwarded or intentionally absorbed for the exact role and direction.
 7. Forwarding transfers `sbuf_t` ownership. Recycle only locally owned buffers
    through the correct pool. Check actual headroom and advertised
@@ -112,8 +125,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     `LIKELY`/`UNLIKELY` for meaningful expectations.
 14. Memory-manager OOM is fatal. Never attempt recovery or orderly shutdown.
     Preserve geometry, budget, fixed-resource and I/O refusals.
-15. Send valid startup bytes after next Init returns alive as flow control
-    permits. Justify every Est gate and prove Est can arrive without those bytes.
+15. Submit valid startup bytes after Init in order as flow control permits.
+    A queued Init still needs its prepared state until delivery or cancellation.
+    Justify every Est gate and prove Est can arrive without those bytes.
 
 ## 4. Implementation
 

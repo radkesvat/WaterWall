@@ -309,8 +309,7 @@ fail_io:
     wioClose(io);
 fail:
     SAFE_CLOSESOCKET(sockfd);
-    tcpconnectorLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tcpconnectorInitiateClose(t, l);
     return;
 }
 
@@ -412,6 +411,5 @@ void tcpconnectorTunnelUpStreamInit(tunnel_t *t, line_t *l)
     return;
 
 fail:
-    tcpconnectorLinestateDestroy(ls);
-    tunnelPrevDownStreamFinish(t, l);
+    tcpconnectorInitiateClose(t, l);
 }

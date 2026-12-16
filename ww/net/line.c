@@ -209,6 +209,7 @@ void lineUnref(line_t *l)
         LOGF("lineUnref: line reclaimed while still logically alive");
         abortProgramNow(1);
     }
+    assert(l->dispatch_depth == 0 && linePendingDispatchCount(l) == 0 && l->dispatch_abort_next == NULL);
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's
@@ -440,13 +441,20 @@ static void lineDnsResolveResult(void *userdata, int status, const char *error, 
     line_dns_resolve_msg_t *msg  = userdata;
     line_t                 *line = msg->line;
 
-    if (lineIsAlive(line) && ! asyncdnsStatusIsShutdown(status))
+    if (lineCanStartWork(line, msg->tunnel) && ! asyncdnsStatusIsShutdown(status))
     {
         msg->callback(msg->tunnel, line, msg->userdata, status, error, addrs, naddrs);
     }
 
     lineUnref(line);
     lineDnsResolveMsgDestroy(msg);
+}
+
+static line_task_cancel_reason_e lineTaskUnavailableReason(const line_t *line)
+{
+    if (! lineIsAlive(line))
+        return kLineTaskCancelLineDead;
+    return line->aborting ? kLineTaskCancelLineAborting : kLineTaskCancelTunnelRetired;
 }
 
 /**
@@ -469,9 +477,9 @@ static void lineRunScheduledTaskNoBuf(worker_t *worker, void *arg1, void *arg2, 
 
     lineCheckScheduledTaskWorker(worker, line);
 
-    if (! lineIsAlive(line))
+    if (! lineCanStartWork(line, t))
     {
-        lineSettleCancelledTask(msg, kLineTaskCancelLineDead);
+        lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
         return;
     }
 
@@ -501,9 +509,9 @@ static void lineRunScheduledTaskWithBuf(worker_t *worker, void *arg1, void *arg2
 
     lineCheckScheduledTaskWorker(worker, line);
 
-    if (! lineIsAlive(line))
+    if (! lineCanStartWork(line, t))
     {
-        lineSettleCancelledTask(msg, kLineTaskCancelLineDead);
+        lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
         return;
     }
 
@@ -631,6 +639,8 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
     {
         return ARES_ENOTINITIALIZED;
     }
+    if (! lineCanStartWork(line, t))
+        return ARES_ECANCELLED;
 
     assert(resolver == NULL || resolver->loop == getWorkerLoop(lineGetWID(line)));
 

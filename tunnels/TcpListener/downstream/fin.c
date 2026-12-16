@@ -26,6 +26,5 @@ void tcplistenerTunnelDownStreamFinish(tunnel_t *t, line_t *l)
     if (atomicLoadRelaxed(&ts->stopping) || ! tcpAdapterShouldLingerOnClose(l, ts->linger_on_normal_close) ||
         ! tcpAdapterBeginCloseLinger(ls->io, table, 0))
         wioClose(ls->io);
-    tcplistenerLinestateDestroy(ls);
-    lineDestroy(l);
+    tcplistenerLinestateDestroy(t, l);
 }

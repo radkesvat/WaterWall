@@ -148,8 +148,9 @@ static void setup(affinity_fixture_t *fixture, wid_t workers)
     fixture->tunnel->chain                                   = fixture->chain;
     for (wid_t wid = 0; wid < workers; ++wid)
     {
-        fixture->lines[wid]      = twfLineCreate(0);
-        fixture->lines[wid]->wid = wid;
+        fixture->lines[wid]                 = twfLineCreate(0);
+        fixture->lines[wid]->wid            = wid;
+        fixture->lines[wid]->is_packet_line = true;
     }
     fixture->affinity = packetAffinityCreate(fixture->tunnel, receivePacket);
     twfRequire(fixture->affinity != NULL, "could not create packet affinity");

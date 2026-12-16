@@ -714,26 +714,28 @@ independent policy/path.
 
 ### Runtime and Failure Behavior
 
-In `direct` and `chain` modes, c-ares can submit TCP DNS query bytes once the
-selected DNS entry's `Init` returns with the DNS line alive. A downstream
-`Pause` holds writes until `Resume`. Transport `Est` is a separate notification,
-so the DNS entry can use query bytes to choose or initialize its onward route.
+In `direct` and `chain` modes the resolver starts a lookup on a fresh worker
+turn. c-ares can write once the selected DNS entry has joined the DNS line
+and startup feedback has settled. A downstream `Pause` holds writes until
+`Resume`. Transport `Est` is a separate notification, so the DNS entry can
+use query bytes to choose or initialize its onward route.
 
 On upstream `Init`, the node initializes its application-line state. If DNS is
 needed, it delays the next node's `Init` until it has selected an address. It
 then forwards that Init and releases retained application payload in FIFO order.
-Downstream replies and `Est` can pass once the next Init has started, including
-replies made synchronously during that call.
+The next node can submit replies and `Est` during its Init. The dispatcher
+delivers these downstream after the upstream traversal returns.
 
 Pending application input is bounded by both 2 MiB of logical bytes and 2 MiB of
 retained allocation charge per line. The first queued input pauses its source.
-This local DNS/order hold is separate from a received Pause and does not pause
-the DNS exchange itself. FIFO drain respects consumer pressure; reentrant input
-cannot overtake older bytes. Overflow or resolution failure closes only the
-already-initialized directions. Once the next Init has returned on a normal stream, source Finish hands off the
-accepted startup FIFO synchronously in order, including during advisory Pause. If the destination finishes during
-a handoff, the resolver discards the rest. The resolver releases local state before propagating Finish and sends
-no callbacks toward the finished source.
+This local hold is separate from a received Pause. The DNS exchange can
+proceed independently. The resolver respects consumer pressure and keeps
+new input behind older bytes. Overflow or resolution failure closes only
+the already-initialized directions. Once the next Init has run on a normal
+TCP stream, source Finish hands off the accepted startup FIFO in order,
+including during advisory Pause. If the destination finishes during a
+handoff, the resolver discards the rest. The resolver releases local state
+before propagating Finish and sends no callbacks toward the finished source.
 
 The resolver records the application transport after its prepare hook, before the next node
 can change the address metadata. Only a normal line with an exact TCP
@@ -756,13 +758,13 @@ Resolution fails if the destination is neither a valid IP nor a domain, submissi
 fails, or no returned address satisfies the chosen strategy. `direct` and `chain`
 retain their no-native-fallback behavior on transport errors and timeouts.
 
-Once next Init has returned, the application FIFO is empty and pressure
-notifications have settled, an application normal line permanently bypasses the
-resolver. Its full resolver state, including prepare-hook storage, is destroyed
-and zeroed first. Internal consumers must use that preparation storage during
-Init. Generated DNS lines remain with their transport owner and never deliver
-DNS callbacks into the application's previous node. Persistent worker packet
-lines remain chain-owned and are not destroyed by the resolver.
+Once next Init has run, the application FIFO is empty and pressure from
+the last write has settled, the resolver switches to transparent forwarding
+on that normal line. It releases its protocol state and keeps forwarding
+at the same position until Finish. A connector's Pause stays in effect
+until Resume. Generated DNS lines remain with their transport owner and
+never deliver DNS callbacks into the application's previous node.
+Persistent worker packet lines remain chain-owned.
 
 The resolver borrows application lines and owns the separate normal DNS lines.
 Owner-worker quiescence closes lookup admission, detaches readiness/timer roots

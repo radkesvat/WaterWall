@@ -129,7 +129,7 @@ tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_siz
         return NULL;
     }
 
-    // Packet lifecycle callbacks pass through in both directions, including the two that normal tunnels reject.
+    // Packet lifecycle callbacks pass through in both directions. Dispatch checks the exact line's role.
     // Payload handling remains mandatory in both directions and fails loudly until overridden.
     t->fnEstU     = packettunnelDefaultUpStreamEst;
     t->fnInitD    = packettunnelDefaultDownStreamInit;

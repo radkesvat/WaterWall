@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep tunnel flow delivery on the bypass-aware dispatch helpers.
+"""Keep tunnel flow and retirement on the public dispatch helpers.
 
 Scan tunnel C sources and headers for callback-field reads, including calls,
 captures and callback arguments. Handler assignments are allowed. Comments and
@@ -18,6 +18,10 @@ from wwtest.source_policy import line_of, mask_source
 
 
 CALLBACK_FIELD = re.compile(r"(?:->|\.)\s*(fn(?:Init|Est|Payload|Fin|Pause|Resume)[UD])\b")
+CORE_DISPATCH = re.compile(
+    r"\b(tunnelDispatchDirectional|tunnelDispatchFlow|lineRegisterParticipant|"
+    r"tunnelLineOps|dispatch_flow|line_ops)\b"
+)
 HANDLER_ASSIGNMENT = re.compile(r"\s*=(?!=)")
 
 
@@ -26,6 +30,8 @@ def violations(source: str):
     for match in CALLBACK_FIELD.finditer(masked):
         if not HANDLER_ASSIGNMENT.match(masked, match.end()):
             yield line_of(masked, match.start()), match.group(1)
+    for match in CORE_DISPATCH.finditer(masked):
+        yield line_of(masked, match.start()), match.group(1)
 
 
 def main() -> int:
@@ -35,12 +41,12 @@ def main() -> int:
             continue
         source = path.read_text(encoding="utf-8")
         # Most files, including vendored dependencies, have no relevant fields.
-        if not CALLBACK_FIELD.search(source):
+        if not CALLBACK_FIELD.search(source) and not CORE_DISPATCH.search(source):
             continue
         for line, field in violations(source):
             failures.append(
-                f"{path.relative_to(ROOT)}:{line}: read of {field}; "
-                "use tunnelUpStream*/tunnelDownStream* or their Next/Prev helpers"
+                f"{path.relative_to(ROOT)}:{line}: forbidden access to {field}. "
+                "use the public directional or line lifecycle helpers"
             )
     if failures:
         print("\n".join(failures), file=sys.stderr)

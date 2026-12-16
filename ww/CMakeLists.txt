@@ -165,6 +165,7 @@ add_library(ww STATIC
     net/dns_policy.c
     net/adapter.c
     net/tunnel.c
+    net/tunnel_dispatch.c
     net/tunnel_diagnostics.c
     net/line.c
     net/chain.c
@@ -1784,6 +1785,7 @@ if(BUILD_TESTING)
         managers/socket_manager_iptables_recovery.c
         net/adapter.c
         net/tunnel.c
+        net/tunnel_dispatch.c
         net/pipe_tunnel.c
         net/wchecksum.c
         base/quiescence_gate.c

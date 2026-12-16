@@ -5,7 +5,7 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * current external-node ABI tunnel construction succeeds; lifecycle stages run in order.
+ * the current external node can forward and hand off cleanup to its host. Lifecycle stages run in order.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -16,6 +16,7 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
+#include "fixtures/worker_registry_fixture.h"
 #include "lifecycle_node_abi_fixture.h"
 #include "managers/node_manager.h"
 #include "node_builder/node_library.h"
@@ -236,6 +237,17 @@ static void driveWorkerStage(worker_stage_driver_t *driver, unsigned int command
     condmutexUnlock(&driver->condition_mutex);
 }
 
+static void observeForward(tunnel_t *t, line_t *line)
+{
+    discard t;
+    line->watch_paused_eof = true;
+}
+
+static void observeInit(tunnel_t *t, line_t *line)
+{
+    require(lineCanStartWork(line, t), "external relay skipped its neighbor's Init");
+}
+
 static void verifyExternalNodeAbiV3(const char *path, const char *directory)
 {
     const char *type = "LifecycleV2Fixture";
@@ -257,6 +269,44 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(node.createHandle != NULL, "current external-node ABI fixture was rejected");
     tunnel_t *tunnel = nodemanagerCreateTunnelInstance(&node);
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
+    tunnel_t owner    = {.node = &node, .chain_index = 2};
+    tunnel_t observer = {
+        .node = &node, .chain_index = 1, .fnPauseU = observeForward, .fnInitU = observeInit, .fnFinU = observeForward};
+    tunnel_chain_t *chain = tunnelchainCreate(1);
+    tunnelchainInsert(chain, &owner);
+    tunnelchainInsert(chain, tunnel);
+    tunnelchainInsert(chain, &observer);
+    tunnelBind(&owner, tunnel);
+    tunnelBind(tunnel, &observer);
+    chain->contains_packet_node = true;
+    tunnelchainFinalize(chain);
+    const wid_t saved_workers       = GSTATE.workers_count;
+    GSTATE.workers_count            = 1;
+    test_worker_registry_t registry = {0};
+    testWorkerRegistryInstall(&registry);
+    testWorkerBindWID(0);
+    line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
+    tunnelUpStreamPause(tunnel, packet);
+    require(packet->watch_paused_eof, "external node could not forward a flow event");
+    /* A header-only relay needs the host for both the transition and
+     * admission checks during cleanup. Keep its packet role independent. */
+    line_t *line = lineCreateForTunnel(&owner, 0);
+    lineRef(line);
+    tunnelNextUpStreamInit(&owner, line);
+    require(line->watch_paused_eof && tunnelIsTransparentForLine(tunnel, line) &&
+                lineTunnelIsAttached(line, &observer) && tunnelIsActiveForLine(tunnel, packet),
+            "external node could not settle its protocol on one normal line");
+    line->watch_paused_eof = false;
+    tunnelCloseFrom(&owner, line, NULL);
+    require(line->watch_paused_eof && ! lineIsAlive(line), "external relay lost Finish or retained its line");
+    lineUnref(line);
+    tunnelchainDestroy(chain);
+    tunnel->prev  = NULL;
+    tunnel->next  = NULL;
+    tunnel->chain = NULL;
+    testWorkerUnbindWID();
+    testWorkerRegistryRestore(&registry);
+    GSTATE.workers_count = saved_workers;
 
     const ww_lifecycle_context_t context = {
         .scope        = kWwLifecycleProcessShutdown,

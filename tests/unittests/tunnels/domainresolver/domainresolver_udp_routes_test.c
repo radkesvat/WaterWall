@@ -1,5 +1,5 @@
-/* Drives packet-mode startup through each connector's configured entry. The final
- * datagram handoff is recorded before kernel I/O, so no peer service is needed. */
+/* The source owns each normal UDP line. The selected connector and its private
+ * resolver borrow it. Record the datagram handoff before kernel I/O. */
 #include "domainresolver_udp_routes_fixture.h"
 
 #include "DomainResolver/structure.h"
@@ -16,8 +16,12 @@ static twf_worker_env_t env;
 static node_t           source_node, connector_node;
 static tunnel_chain_t  *chain;
 static tunnel_t        *connector;
-static bool             closed_on_pause;
-static bool             close_during_hold;
+static line_t          *batch_target;
+static unsigned         source_finishes;
+
+static const char udp_settings[] =
+    "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\",\"port\":\"src_context->port\","
+    "\"dns-behaviour\":{\"resolve\":true,\"mode\":\"native\",\"strategy\":\"accept-dns-returned-order\"}}";
 
 int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer);
 int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer)
@@ -31,21 +35,30 @@ int __wrap_wioWriteDatagram(wio_t *io, sbuf_t *buf, const sockaddr_u *peer)
     return 1;
 }
 
-static void sourcePause(tunnel_t *source, line_t *line)
+static void closeOnPause(tunnel_t *source, line_t *line)
 {
-    if (close_during_hold)
-    {
-        close_during_hold = false;
-        tunnelNextUpStreamFinish(source, line);
-        lineDestroy(line);
-        closed_on_pause = true;
-    }
+    const domainresolver_lstate_t *ls = lineGetState(line, source->next);
+    twfRequire(ls->phase == kDomainResolverPhaseResolving && ls->pending_source_hold &&
+                   bufferqueueGetEntryCount(&ls->pending) == 1 && domainresolver_route_queue_t_size(&ls->routes) == 1,
+               "resolver paused before retaining the datagram and its route");
+    const domainresolver_datagram_route_t *saved = domainresolver_route_queue_t_front(&ls->routes);
+    twfRequire(saved->source.type_ip && saved->source.domain != NULL &&
+                   strcmp(saved->source.domain, "source.test") == 0 &&
+                   saved->source.domain != lineGetSourceAddressContext(line)->domain,
+               "resolver lost or borrowed a source observation while DNS was pending");
+    tunnelCloseFrom(source, line, NULL);
 }
 
-static void sourceResume(tunnel_t *source, line_t *line)
+static void ignoreSignal(tunnel_t *source, line_t *line)
 {
     discard source;
     discard line;
+}
+
+static void sourceFinish(tunnel_t *source, line_t *line)
+{
+    twfRequire(! lineCanStartWork(line, source), "source remained open during Finish");
+    ++source_finishes;
 }
 
 tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), const char *settings)
@@ -53,7 +66,7 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     twfWorkerEnvSetup(&env, 8192, 0);
     GSTATE.domain_strategy            = kDsPreferIpV4;
     route_write_count                 = 0;
-    closed_on_pause                   = false;
+    source_finishes                   = 0;
     source_node                       = (node_t) {.type = (char *) "route-source", .name = (char *) "route-source"};
     connector_node                    = combined ? nodeTcpUdpConnectorGet() : nodeUdpConnectorGet();
     connector_node.name               = (char *) "out";
@@ -65,8 +78,9 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     connector        = nodemanagerCreateTunnelInstance(&connector_node);
     twfRequire(source != NULL && connector != NULL, "connector fixture construction failed");
     source->fnEstD    = on_est;
-    source->fnPauseD  = sourcePause;
-    source->fnResumeD = sourceResume;
+    source->fnPauseD  = ignoreSignal;
+    source->fnResumeD = ignoreSignal;
+    source->fnFinD    = sourceFinish;
     chain             = tunnelchainCreate(1);
     tunnelBind(source, connector);
     tunnelchainInsert(chain, source);
@@ -81,18 +95,27 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     return source;
 }
 
-line_t *routeFixtureCreateLine(void)
+line_t *routeFixtureCreateLine(tunnel_t *source)
 {
-    return lineCreate(tunnelchainGetLinePools(chain), 0);
+    line_t *line = lineCreateForTunnel(source, 0);
+    lineRef(line); // Observe logical death and reclamation independently.
+    return line;
+}
+
+static void releaseLine(tunnel_t *source, line_t *line)
+{
+    if (lineIsAlive(line))
+        tunnelCloseFrom(source, line, NULL);
+    twfRequire(! lineIsAlive(line) && linePendingDispatchCount(line) == 0, "UDP line still owns work after close");
+    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
+        twfRequireLineStateZeroed(line, chain->tunnels.tuns[i], "UDP close retained a participant's state");
+    twfRequireOwnedLineReclaimed(line, "UDP source");
 }
 
 void routeFixtureClose(tunnel_t *source, line_t *line)
 {
-    if (line != NULL)
-    {
-        tunnelNextUpStreamFinish(source, line);
-        lineDestroy(line);
-    }
+    releaseLine(source, line);
+    twfRequireEqualU32(masterpoolGetCheckedOut(chain->masterpool_line_pool), 0, "UDP source retained a line");
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
         chain->tunnels.tuns[i]->onWorkerQuiesce(chain->tunnels.tuns[i], 0, context);
@@ -123,38 +146,57 @@ static void sendByte(tunnel_t *source, line_t *line, char value)
     tunnelNextUpStreamPayload(source, line, buf);
 }
 
-static void sendStartupBatch(tunnel_t *source, line_t *line)
+static void sendStartupBatch(tunnel_t *source, line_t *trigger)
 {
+    /* A second line's Est can trigger this same batch on an idle companion. */
+    if (batch_target == NULL)
+        return;
+    line_t *line = batch_target;
+    twfRequire(lineCanStartWork(line, source), "UDP batch lost its source");
     setRoute(line, "127.0.0.2", 20002);
     sendByte(source, line, 'B');
-    if (closed_on_pause)
-        return;
     setRoute(line, "127.0.0.3", 20003);
     sendByte(source, line, 'C');
     setRoute(line, "127.0.0.1", 20001);
-    twfRequire(route_write_count == 0, "queued packet escaped during connector Init");
+    twfRequire(route_write_count == 0 && linePendingDispatchCount(line) == 2,
+               trigger == line ? "UDP reversal interrupted Est" : "companion UDP batch interrupted Est");
 }
 
-static void testStartupBatch(bool combined, bool close_early)
+typedef enum
 {
-    tunnel_t *source = routeFixtureOpen(
-        combined,
-        sendStartupBatch,
-        "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\",\"port\":\"src_context->port\"}");
-    line_t *line = routeFixtureCreateLine();
+    kEstReversal,
+    kIdleCompanion,
+    kResolvingCompanion
+} batch_case_t;
+
+static void testStartupBatch(bool combined, batch_case_t mode)
+{
+    twfSetCase(mode == kEstReversal     ? "packet-balanced UDP preserves each route on reversal from Est"
+               : mode == kIdleCompanion ? "packet-balanced UDP preserves each route on an idle companion"
+                                        : "UDP routes survive the worker queue and the resolver backlog");
+    tunnel_t *source = routeFixtureOpen(combined, sendStartupBatch, udp_settings);
+    line_t   *line   = routeFixtureCreateLine(source);
     setRoute(line, "127.0.0.1", 20001);
-    close_during_hold = close_early;
-    lineRef(line);
-    tunnelNextUpStreamInit(source, line);
-    if (close_early)
+    batch_target = mode == kEstReversal ? line : NULL;
+    if (mode == kResolvingCompanion)
+        routeFixtureBeginLookup(source, line);
+    else
+        tunnelNextUpStreamInit(source, line);
+    if (mode != kEstReversal)
     {
-        twfRequire(closed_on_pause && ! lineIsAlive(line) && route_write_count == 0,
-                   "Finish did not discard held datagram and route");
-        lineUnref(line);
-        routeFixtureClose(source, NULL);
-        return;
+        line_t *trigger = routeFixtureCreateLine(source);
+        setRoute(trigger, "127.0.0.4", 20004);
+        batch_target = line;
+        tunnelNextUpStreamInit(source, trigger);
+        releaseLine(source, trigger);
     }
-    lineUnref(line);
+    batch_target = NULL;
+    if (mode == kResolvingCompanion)
+    {
+        twfRequire(route_write_count == 0, "UDP datagrams escaped before DNS completion");
+        routeFixtureSettleLookup(line);
+    }
+    twfRequire(lineCanStartWork(line, source) && route_write_count == 2, "UDP batch did not drain after Est");
     sendByte(source, line, 'A');
     twfRequire(route_write_count == 3 && memcmp(route_bytes, "BCA", 3) == 0, "UDP datagrams lost FIFO order");
     twfRequire(route_addresses[0] == htonl(0x7f000002U) && route_ports[0] == 20002 &&
@@ -162,12 +204,7 @@ static void testStartupBatch(bool combined, bool close_early)
                    route_addresses[2] == htonl(0x7f000001U) && route_ports[2] == 20001,
                "UDP replay lost the admitted destination address, source port, or live route");
     routeFixtureClose(source, line);
-}
-
-static void closeSource(tunnel_t *source, line_t *line)
-{
-    discard source;
-    lineDestroy(line);
+    twfRequire(source_finishes == 0, "source close reflected Finish");
 }
 
 static void sendNearChargeLimit(tunnel_t *source, line_t *line)
@@ -191,30 +228,39 @@ static void sendNearChargeLimit(tunnel_t *source, line_t *line)
     tunnelNextUpStreamPayload(source, line, buf);
 }
 
-static void testRouteChargeRefusal(void)
+static void testPendingClose(bool over_limit)
 {
-    twfSetCase("resolver refuses an admitted buffer when its copied datagram route exceeds the charge limit");
-    tunnel_t *source = routeFixtureOpen(
-        false,
-        sendNearChargeLimit,
-        "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\",\"port\":\"src_context->port\"}");
-    source->fnFinD = closeSource;
-    line_t *line   = routeFixtureCreateLine();
+    twfSetCase(over_limit ? "resolver refuses a datagram when its copied route exceeds the charge limit"
+                          : "source Finish discards a held datagram and route");
+    /* Hold the mocked DNS reply so the resolver owns the queued datagram
+     * and route before the connector can establish the line. */
+    tunnel_t *source = routeFixtureOpen(false, ignoreSignal, udp_settings);
+    if (! over_limit)
+        source->fnPauseD = closeOnPause;
+    line_t *line = routeFixtureCreateLine(source);
     setRoute(line, "127.0.0.1", 20001);
-    lineRef(line);
-    tunnelNextUpStreamInit(source, line);
-    twfRequire(! lineIsAlive(line) && route_write_count == 0, "route charge refusal left the line or datagram live");
-    lineUnref(line);
-    routeFixtureClose(source, NULL);
+    routeFixtureBeginLookup(source, line);
+    setRoute(line, "127.0.0.2", 20002);
+    if (over_limit)
+        sendNearChargeLimit(source, line);
+    else
+        sendByte(source, line, 'B');
+    twfRequire(! lineIsAlive(line) && route_write_count == 0 && source_finishes == (over_limit ? 1U : 0U),
+               "pending datagram close lost or reflected Finish");
+    routeFixtureSettleLookup(line);
+    routeFixtureClose(source, line);
 }
 
 int main(void)
 {
-    twfSetCase("packet-balanced UDP preserves each queued datagram's route through Init and Finish");
-    testStartupBatch(false, false);
-    testStartupBatch(true, false);
-    testStartupBatch(false, true);
-    testRouteChargeRefusal();
+    testStartupBatch(false, kEstReversal);
+    testStartupBatch(true, kEstReversal);
+    testStartupBatch(false, kIdleCompanion);
+    testStartupBatch(true, kIdleCompanion);
+    testStartupBatch(false, kResolvingCompanion);
+    testStartupBatch(true, kResolvingCompanion);
+    testPendingClose(false);
+    testPendingClose(true);
     testMutableRouteDuringLookup();
     return 0;
 }

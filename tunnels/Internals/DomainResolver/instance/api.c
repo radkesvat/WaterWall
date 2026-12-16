@@ -101,16 +101,20 @@ int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *do
         return ARES_EBADNAME;
     if (ts->mode == kDomainResolverModeNative && family == AF_UNSPEC)
         return lineResolveDomainServiceAsync(line, domain, service, socktype, cb, callback_tunnel, userdata);
-    dns_resolver_t *resolver = NULL;
-    if (ts->mode != kDomainResolverModeNative)
-    {
-        domainresolver_transport_t *transport = domainresolverGetTransportForLine(provider, line);
-        if (transport == NULL)
-            return ARES_ENOTINITIALIZED;
-        resolver = domainresolverTransportResolver(transport);
-    }
-    return lineResolveDomainOnResolverFamilyAsync(
-        line, resolver, domain, service, socktype, family, cb, callback_tunnel, userdata);
+    if (ts->mode == kDomainResolverModeNative)
+        return lineResolveDomainOnResolverFamilyAsync(
+            line, NULL, domain, service, socktype, family, cb, callback_tunnel, userdata);
+    domainresolver_transport_t *transport = domainresolverGetTransportForLine(provider, line);
+    if (transport == NULL)
+        return ARES_ENOTINITIALIZED;
+    const domainresolver_query_t query = {.domain   = domain,
+                                          .service  = service,
+                                          .socktype = socktype,
+                                          .family   = family,
+                                          .on_line  = cb,
+                                          .tunnel   = callback_tunnel,
+                                          .userdata = userdata};
+    return domainresolverTransportResolve(transport, line, &query);
 }
 
 int domainresolverTunnelResolveRawWithStrategy(tunnel_t *provider, line_t *line, const char *domain,
@@ -131,10 +135,11 @@ int domainresolverTunnelResolveRawWithStrategy(tunnel_t *provider, line_t *line,
                    : workerResolveDomainServiceFamilyAsync(
                          lineGetWID(line), domain, service, socktype, family, cb, userdata);
     domainresolver_transport_t *transport = domainresolverGetTransportForLine(provider, line);
-    return transport == NULL
-               ? ARES_ENOTINITIALIZED
-               : asyncdnsResolveFamily(
-                     domainresolverTransportResolver(transport), domain, service, socktype, family, cb, userdata);
+    if (transport == NULL)
+        return ARES_ENOTINITIALIZED;
+    const domainresolver_query_t query = {
+        .domain = domain, .service = service, .socktype = socktype, .family = family, .raw = cb, .userdata = userdata};
+    return domainresolverTransportResolve(transport, line, &query);
 }
 
 int domainresolverTunnelResolveRaw(tunnel_t *provider, line_t *line, const char *domain, const char *service,

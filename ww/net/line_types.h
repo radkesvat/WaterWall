@@ -60,7 +60,10 @@ typedef struct line_s
     bool              alive;
     wid_t             wid;
     bool              watch_paused_eof; // A waiting source still needs transport closure notifications.
-    uint64_t          active_tunnels_mask[kTunnelMaskWordCount]; // Cleared bits permanently bypass callbacks.
+    uint8_t           aborting : 1;     // Forced worker cleanup only. Ordinary Finish retires individual participants.
+    uint8_t           dispatch_bypass_changed : 1; // Packet route index only.
+    uint8_t           has_retiring_slots : 1;      // Check active and queued cleanup until the line is idle.
+    uint64_t          active_tunnels_mask[kTunnelMaskWordCount]; // Protocol enabled on normal lines, route on packets.
     line_user_auth_t  user_auths[kLineMaxUsers];
     uint8_t           user_count;
     uint8_t           established : 1;
@@ -71,12 +74,23 @@ typedef struct line_s
     uint8_t           has_mark : 1;
     uint8_t           is_packet_line : 1;
     uint8_t           wants_datagram_peer : 1; // The owner reserves reply headroom for the sender.
+    uint16_t          dispatch_depth;          // Lifetime holds, including close and forced cleanup outside callbacks.
+    uint16_t          dispatch_pending;        // All queued deliveries and ordered cleanup notifications.
+    uint16_t          dispatch_upstream;       // Upstream flow events, including pending Init.
     routing_context_t routing_context;
 
     generic_pool_t **pools;
     line_mark_t      mark;
+    uint64_t         live_tunnels_mask[kTunnelMaskWordCount]; // Participants still responsible for cleanup.
+    tunnel_t        *dispatch_owner;
+    struct line_s   *dispatch_abort_next; // Intrusive cleanup cannot exhaust a full work queue.
 
     // Each tunnel's lstate_offset is a byte offset from this cache-aligned base.
     MSVC_ATTR_ALIGNED_LINE_CACHE uint8_t tunnels_line_state[] GNU_ATTR_ALIGNED_LINE_CACHE;
 
 } line_t;
+
+static inline unsigned linePendingDispatchCount(const line_t *line)
+{
+    return line->dispatch_pending;
+}

@@ -7,6 +7,7 @@
 #include "managers/signal_manager.h"
 #include "managers/socket_manager.h"
 #include "tunnel.h"
+#include "tunnel_dispatch.h"
 #include "wevent.h"
 #include "wfrand.h"
 #include "wloop_internal.h"
@@ -257,6 +258,7 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     }
 
     wloopBeginQuiesce(worker->loop);
+    tunnelDispatchQuiesce(worker);
 
     if (worker->wid == 0)
     {
@@ -284,6 +286,7 @@ void workerPerformDrain(worker_t *worker, const ww_lifecycle_context_t *context)
         return;
     }
 
+    tunnelDispatchDrain(worker);
     socketmanagerDrainUdpIdleForWorker(worker->wid);
     nodemanagerStopWorkerResources(worker->wid, context);
     workerPublishLifecycle(worker, kWorkerLifecycleDrained);

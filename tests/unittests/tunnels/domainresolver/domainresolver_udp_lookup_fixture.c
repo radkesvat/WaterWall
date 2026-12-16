@@ -66,6 +66,26 @@ static void setDomain(line_t *line, const char *name)
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
 }
 
+void routeFixtureBeginLookup(tunnel_t *source, line_t *line)
+{
+    setDomain(line, initial_domain);
+    tunnelNextUpStreamInit(source, line);
+    twfRequire(initial_callback != NULL && initial_line == line, "initial DNS did not wait");
+}
+
+void routeFixtureSettleLookup(line_t *line)
+{
+    twfRequire(initial_callback != NULL && initial_line == line, "wrong DNS completion");
+    dns_resolved_addr_t answer = ipv4Answer(kInitialIp);
+    LineDnsResolveFn    finish = initial_callback;
+    initial_callback           = NULL;
+    initial_line               = NULL;
+    /* Match lineDnsResolveResult when a close beats the answer. */
+    if (lineCanStartWork(line, initial_resolver))
+        finish(initial_resolver, line, initial_userdata, ARES_SUCCESS, NULL, &answer, 1);
+    lineUnref(line);
+}
+
 static void sendMarker(tunnel_t *source, line_t *line, char marker)
 {
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
@@ -100,28 +120,23 @@ void testMutableRouteDuringLookup(void)
                                             "{\"balance-mode\":\"packet\",\"address\":\"dest_context->address\","
                                             "\"port\":\"dest_context->port\",\"dns-behaviour\":{\"resolve\":true,"
                                             "\"mode\":\"native\",\"strategy\":\"accept-dns-returned-order\"}}");
-        line_t   *line   = routeFixtureCreateLine();
-        setDomain(line, initial_domain);
-        tunnelNextUpStreamInit(source, line);
-        twfRequire(initial_callback != NULL && initial_line == line && established == 0, "initial DNS did not wait");
+        line_t   *line   = routeFixtureCreateLine(source);
+        routeFixtureBeginLookup(source, line);
+        twfRequire(established == 0, "UDP established before initial DNS");
         if (changed_domain)
             setDomain(line, second_domain);
         sendMarker(source, line, '1');
         twfRequire(route_write_count == 0, "the queued datagram escaped before DNS completion");
 
-        dns_resolved_addr_t answer = ipv4Answer(kInitialIp);
-        LineDnsResolveFn    finish = initial_callback;
-        initial_callback           = NULL;
-        finish(initial_resolver, line, initial_userdata, ARES_SUCCESS, NULL, &answer, 1);
-        lineUnref(line);
+        routeFixtureSettleLookup(line);
         twfRequire(established == 1, "initial lookup did not establish the UDP path exactly once");
         if (changed_domain)
         {
             twfRequire(second_callback != NULL && route_write_count == 0,
                        "datagram used the initial domain's DNS answer");
-            answer                  = ipv4Answer(kSecondIp);
-            dns_resolve_cb complete = second_callback;
-            second_callback         = NULL;
+            dns_resolved_addr_t answer   = ipv4Answer(kSecondIp);
+            dns_resolve_cb      complete = second_callback;
+            second_callback              = NULL;
             complete(second_userdata, ARES_SUCCESS, NULL, &answer, 1);
         }
         const uint32_t expected = htonl(changed_domain ? kSecondIp : kInitialIp);

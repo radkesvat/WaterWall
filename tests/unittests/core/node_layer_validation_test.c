@@ -1626,16 +1626,16 @@ static void testPacketLineInitAndPayloadExecution(void)
     testWorkerRegistryInstall(&registry);
     testWorkerBindWID(0);
     nodemanagerInitializeLineOnTargetWorker(&registry.slots[0], &t_head, pkt_line, NULL);
-    testWorkerUnbindWID();
-    testWorkerRegistryRestore(&registry);
-    GSTATE.workers_count = saved_workers;
     require(ls->init_count == 1, "Init callback did not run exactly once");
     require(ls->magic == 0xCAFEBABE, "Init callback did not initialize line state magic");
 
     // 3. Execute Payload callback on worker packet line
     sbuf_t dummy_buf = {0};
-    t_head.fnPayloadU(&t_head, pkt_line, &dummy_buf);
+    tunnelUpStreamPayload(&t_head, pkt_line, &dummy_buf);
     require(ls->payload_count == 1, "Payload callback did not run");
+    testWorkerUnbindWID();
+    testWorkerRegistryRestore(&registry);
+    GSTATE.workers_count = saved_workers;
 
     // 4. Assert topological head is chosen regardless of chain array order
     tunnel_chain_t rev_chain = {0};

@@ -29,9 +29,16 @@ void domainresolverLinestateInitialize(tunnel_t *t, domainresolver_lstate_t *ls)
     }
 }
 
-void domainresolverLinestateDestroy(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
+void domainresolverLinestateDestroy(tunnel_t *t, line_t *l)
 {
     domainresolver_tstate_t *ts = tunnelGetState(t);
+    domainresolver_lstate_t *ls = lineGetState(l, t);
+    if (ls->replay != NULL)
+    {
+        discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->replay->wake);
+        memoryFree(ls->replay);
+        ls->replay = NULL;
+    }
 
     if (ts->user_lstate_destroy != NULL && ts->user_lstate_size > 0)
     {

@@ -68,10 +68,16 @@ static inline line_t *lineCreate(generic_pool_t **pools, wid_t wid)
     return lineCreateForWorker(wid, pools, wid);
 }
 
-/** Create an owned normal line on the calling worker using the tunnel's chain pools. */
+/* Low-level lineCreate() callers must register the creator on the owner
+ * before first use. Chain-owned packet lines never register a creator. */
+void lineRegisterCreator(line_t *line, tunnel_t *owner);
+
+/** Create a normal line and register its creator before the first Init. */
 static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
 {
-    return lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    line_t *line = lineCreate(tunnelchainGetLinePools(tunnelGetChain(t)), wid);
+    lineRegisterCreator(line, t);
+    return line;
 }
 
 /**
@@ -84,6 +90,19 @@ static inline line_t *lineCreateForTunnel(tunnel_t *t, wid_t wid)
 static inline bool lineIsAlive(const line_t *const line)
 {
     return line->alive;
+}
+
+/* Independent work requires an active protocol. A slot can still owe
+ * forwarding after its protocol has ended. Check for pending cleanup
+ * or a received Finish only on lines with a retirement in progress. */
+static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
+{
+    if (! line->alive || line->aborting)
+        return false;
+    if (line->dispatch_owner != NULL)
+        return t != NULL && lineTunnelIsAttached(line, t) && tunnelIsActiveForLine(t, line) &&
+               (! line->has_retiring_slots || ! t->line_ops->retiring(line, t));
+    return ! line->is_packet_line || t == NULL || tunnelIsActiveForLine(t, line);
 }
 
 /**
@@ -121,14 +140,14 @@ static inline void lineRef(line_t *const line)
  * final releaser, which may run on a different thread.
  */
 void lineUnref(line_t *line);
+void lineValidateDispatchRelease(const line_t *line);
 
 /**
  * @brief Mark the line logically dead and release its creator reference.
  *
- * Only the creator may destroy this exact normal line. Its terminal close must
- * do so before returning, even when physical references or detached OS cleanup
- * remain. Borrowers synchronously deliver any owed owner-facing Finish instead.
- * Persistent packet lines are released only by chain teardown.
+ * Only the dispatcher releases the creator reference of a normal flow.
+ * Raw, unpublished allocations can be discarded without entering dispatch.
+ * Only chain teardown releases persistent packet lines.
  *
  * @param l Pointer to the line.
  */
@@ -140,6 +159,7 @@ static inline void lineDestroy(line_t *const l)
         printError("lineDestroy: duplicate line destruction or line is not alive");
         abortProgramNow(1);
     }
+    lineValidateDispatchRelease(l);
     l->alive = false;
     lineUnref(l);
 }
@@ -210,8 +230,8 @@ void lineCopyIngressContext(line_t *const dest, const line_t *const src);
  * The caller selects the final endpoints and protocols
  * before Init. No callback is dispatched and no association is created.
  *
- * Lifetime, pool/worker ownership, established state, tunnel state and bypass
- * mask remain unchanged. Read preferences, fallback and peer write-shutdown state
+ * Lifetime, pool/worker ownership, established state, tunnel state and both
+ * masks remain unchanged. Read preferences, fallback and peer write-shutdown state
  * remain the caller's responsibility. Select and register independent line roles
  * before Init; never replace the identity of an already initialized path merely
  * to keep protocol work alive after its original line receives Finish.
@@ -526,7 +546,11 @@ typedef enum line_task_cancel_reason_e
     /** Detached queue teardown settled the task before execution. */
     kLineTaskCancelTeardown,
     /** The physical line remained present but was logically dead at dispatch. */
-    kLineTaskCancelLineDead
+    kLineTaskCancelLineDead,
+    /** The participant retired, became transparent or bypassed its packet line. */
+    kLineTaskCancelTunnelRetired,
+    /** The worker is forcing cleanup after an admission failure or at drain. */
+    kLineTaskCancelLineAborting
 } line_task_cancel_reason_e;
 
 /** What the scheduler has proved when a line-task submission function returns. */
@@ -568,8 +592,8 @@ typedef void (*LineDnsResolveFn)(tunnel_t *t, line_t *l, void *userdata, int sta
  * and final reclamation until this function acquires its own reference. A raw
  * pointer, or a physical reference without a logical-life gate, is not enough
  * to race lineDestroy(). The task always executes on the immutable owner WID
- * and is force-queued rather than called inline. Queueing cannot defer an owed
- * owner-facing Finish on this exact normal line. A later sibling/independent-leg
+ * and is force-queued. Death, forced cleanup or retirement of the task's
+ * participant cancels delivery. A later sibling/independent-leg
  * notification needs its own still-valid association after the original close.
  *
  * With non-NULL @p on_cancel, exactly one of @p task or @p on_cancel executes.
@@ -677,10 +701,10 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
 /**
  * @brief Resolve a domain on the line's worker while retaining its allocation.
  *
- * Must be called from line->wid. The callback runs only if the line is still
- * alive when the DNS result arrives. Resolver cleanup statuses are consumed by
- * this helper after releasing the line reference; no user callback is invoked
- * for ARES_ECANCELLED or ARES_EDESTRUCTION.
+ * Must be called from line->wid. Submission returns ARES_ECANCELLED if
+ * lineCanStartWork(line, t) fails. Completion rechecks that participant and
+ * releases the reference even when skipping the user's callback due to
+ * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION.
  *
  * @param line Target line.
  * @param domain Domain name to resolve.
@@ -694,10 +718,7 @@ int lineResolveDomainAsync(line_t *const line, const char *domain, LineDnsResolv
 /**
  * @brief Resolve a domain/service pair on the line's worker with a physical reference.
  *
- * Must be called from line->wid. The callback runs only if the line is still
- * alive when the DNS result arrives. Resolver cleanup statuses are consumed by
- * this helper after releasing the line reference; no user callback is invoked
- * for ARES_ECANCELLED or ARES_EDESTRUCTION.
+ * Uses the same participant and completion checks as lineResolveDomainAsync().
  *
  * @param line Target line.
  * @param domain Domain name to resolve.
@@ -726,8 +747,8 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
  *
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
- * line nor its destroyed line state. A true result proves only logical life;
- * bypass, protocol phase, membership and pending sibling associations may still
+ * line nor its destroyed line state. A true result proves only logical life.
+ * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.
  *
@@ -752,8 +773,8 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
  *
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
- * line nor its destroyed line state. A true result proves only logical life;
- * bypass, protocol phase, membership and pending sibling associations may still
+ * line nor its destroyed line state. A true result proves only logical life.
+ * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.
  *

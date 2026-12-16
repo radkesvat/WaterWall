@@ -10,8 +10,9 @@ void tcpconnectorLinestateInitialize(tcpconnector_lstate_t *ls)
     awqInit(&ls->write_queue, true);
 }
 
-void tcpconnectorLinestateDestroy(tcpconnector_lstate_t *ls)
+void tcpconnectorLinestateDestroy(tunnel_t *t, line_t *l)
 {
+    tcpconnector_lstate_t *ls = lineGetState(l, t);
     awqDestroy(&ls->write_queue);
     if (ls->idle_handle)
     {

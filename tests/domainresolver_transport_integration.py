@@ -484,8 +484,63 @@ def embedded_config(kind, mode, endpoint):
     return nodes
 
 
+def run_tcp_dispatch(binary, splice):
+    """Direct TCP adapters with a private resolver, including reads before DNS completes."""
+    install_termination_handler()
+    require_private_network()
+    with RunDirectory("ww-tcp-dispatch-") as root, ExitStack() as stack:
+        dns = DnsFixture(stack, HOST, NATIVE, spoof=False)
+        echo = stack.enter_context(socket.socket())
+        echo.bind((HOST, SERVICE))
+        echo.listen()
+        DnsFixture.start(serve_echo, echo)
+        nodes = []
+        targets = [HOST, "slow.test", "tcp.test", "absent.test", "pending.test"]
+        for i, target in enumerate(targets):
+            nodes.append(node(f"in-{i}", "TcpListener", {"address": HOST, "port": APP + 10 + i}, f"out-{i}"))
+            nodes.append(node(f"out-{i}", "TcpConnector", {
+                "address": target, "port": SERVICE, "fastopen": False,
+                "dns-behaviour": {"resolve": True, "mode": "native", "strategy": "only-ipv4"}}))
+        (root / "config.json").write_text(json.dumps({"name": "tcp-dispatch", "nodes": nodes}))
+        core = core_config(workers=2, splice=splice)
+        core["dns"] = {"servers": [f"{HOST}:{NATIVE}"], "lookups": "b", "timeout-ms": 1000, "tries": 3}
+        (root / "core.json").write_text(json.dumps(core))
+        with Process([binary], cwd=root, log_path=root / "stdout.log", cleanup_signal=signal.SIGTERM) as process:
+            def open_path(index):
+                peer = connect_when_ready(process, (HOST, APP + 10 + index), deadline=time.monotonic() + 8,
+                                          failure=lambda: AssertionError("TCP runtime exited during startup"))
+                peer.settimeout(8)
+                return peer
+
+            for index in (0, 1, 2):
+                with open_path(index) as peer:
+                    first = bytes(range(256)) * 256
+                    second = b"second read after early application input"
+                    peer.sendall(first)
+                    peer.sendall(second)
+                    require(exact(peer, len(first) + len(second)) == first + second, "TCP reply lost or reordered data")
+            require(dns.names.get(("tcp.test", "tcp"), 0) > 0, "missing DNS fallback to TCP")
+            with open_path(3) as refused:
+                try:
+                    require(refused.recv(1) == b"", "failed lookup kept a socket open")
+                except ConnectionResetError:
+                    pass
+            wait_query(dns, "absent.test")
+            # Keep a healthy line and an unresolved line alive through worker drain.
+            with open_path(0) as live, open_path(4) as pending:
+                pending.sendall(b"still resolving")
+                wait_query(dns, "pending.test")
+                live.sendall(b"alive")
+                require(exact(live, 5) == b"alive", "one failed lookup broke the next TCP connection")
+                process.send_signal(signal.SIGTERM)
+                require(process.wait(timeout=8) == 128 + signal.SIGTERM, "TCP dispatcher did not drain cleanly")
+    return 0
+
+
 def main():
     binary, mode = sys.argv[1:]
+    if mode.startswith("tcp-dispatch-"):
+        return run_tcp_dispatch(binary, mode == "tcp-dispatch-splice")
     if mode.startswith("udp-balancing-"):
         return run_udp_balancing(binary, mode.removeprefix("udp-balancing-"))
     embedded = mode.split("-") if mode.startswith("embedded-") else None

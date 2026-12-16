@@ -152,7 +152,8 @@ void tcpconnectorTunnelUpStreamResume(tunnel_t *t, line_t *l);
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
 void                tcpconnectorLinestateInitialize(tcpconnector_lstate_t *ls);
-void                tcpconnectorLinestateDestroy(tcpconnector_lstate_t *ls);
+void                tcpconnectorLinestateDestroy(tunnel_t *t, line_t *l);
+void                tcpconnectorInitiateClose(tunnel_t *t, line_t *l);
 local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 local_idle_table_t *tcpconnectorGetLineIdleTable(tcpconnector_tstate_t *ts, line_t *l);
 
