@@ -96,6 +96,7 @@ typedef struct trojanserver_tstate_s
     bool                     allow_connect;
     bool                     allow_udp;
     bool                     verbose;
+    bool                     no_auth;
 } trojanserver_tstate_t;
 
 typedef struct trojanserver_lstate_s
@@ -127,6 +128,7 @@ typedef struct trojanserver_lstate_s
     /* Parser and authentication flags use the same group. */
     bool first_payload_seen : 1;
     bool short_password : 1;
+    bool credential_accepted : 1;
     bool frame_ready : 1;
     bool frame_selected : 1;
 

@@ -6,7 +6,8 @@ waterwall.trojanserver_fallback_http_splice_true, waterwall.trojanserver_fallbac
 waterwall.trojanserver_fallback_splice_true, waterwall.trojanserver_tcp_db_splice_false,
 waterwall.trojanserver_tcp_db_splice_true, waterwall.trojanserver_tcp_splice_false,
 waterwall.trojanserver_tcp_splice_true, waterwall.trojanserver_udp_splice_false,
-waterwall.trojanserver_udp_splice_true."""
+waterwall.trojanserver_udp_splice_true. The waterwall.trojanserver_{tcp,udp}_noauth_splice_{false,true}
+variants send an arbitrary password hash to a no-auth server and keep two same-credential TCP sessions live."""
 import concurrent.futures
 import hashlib
 import json
@@ -50,12 +51,17 @@ def run(binary, mode, enabled, fallback_delay=7):
     if tracer is None:
         raise RuntimeError("strace is required to verify actual splice I/O")
     database = mode == "tcp_db"
-    udp = mode == "udp"
+    no_auth = mode in ("tcp_noauth", "udp_noauth")
+    udp = mode in ("udp", "udp_noauth")
     local_fallback = mode == "fallback_http"
     fallback = mode == "fallback" or local_fallback
     with RunDirectory("waterwall-trojanserver-splice-") as directory:
         root = Path(directory)
-        settings = {"users": [{"username": "alice", "password": "test"}], "connect": not udp, "udp": udp}
+        settings = {"connect": not udp, "udp": udp}
+        if no_auth:
+            settings["no-auth"] = True
+        else:
+            settings["users"] = [{"username": "alice", "password": "test"}]
         if fallback:
             settings.update({"fallback-node-name": "fallback", "fallback-intentional-delay-ms": fallback_delay,
                              "fallback-intentional-delay-jitter-ms": 1})
@@ -109,7 +115,8 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 if process.poll() is not None or time.monotonic() >= deadline:
                                     raise AssertionError("authentication database did not become ready")
                                 time.sleep(0.02)
-                        header = hashlib.sha224(b"test").hexdigest().encode() + b"\r\n"
+                        password = b"unconfigured" if no_auth else b"test"
+                        header = hashlib.sha224(password).hexdigest().encode() + b"\r\n"
                         header += (b"\x03" + b"\x01" + b"\x00" * 6) if udp else b"\x01" + address(27962)
                         header += b"\r\n"
                         if local_fallback:
@@ -166,6 +173,13 @@ def run(binary, mode, enabled, fallback_delay=7):
                                     require("UserController: rejected new connection: connection limit reached"
                                             in (root / "stdout.log").read_text(),
                                             "rejection did not reach UserController")
+                                elif no_auth:
+                                    with socket.create_connection(("127.0.0.1", 27961), timeout=5) as extra_client:
+                                        extra_client.sendall(header)
+                                        with backend.accept()[0] as extra_backend:
+                                            extra_backend.sendall(b"second")
+                                            require(exact(extra_client, 6) == b"second",
+                                                    "no-auth refused a second session with the same credential")
                                 # Bound fallback delay batches without depending on
                                 # receive-pool geometry or socket segmentation.
                                 if fallback:

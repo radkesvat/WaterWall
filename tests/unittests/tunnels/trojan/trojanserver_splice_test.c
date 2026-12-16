@@ -362,13 +362,16 @@ static void onInit(tunnel_t *t, line_t *l)
     else
     {
         ++f.inits;
-        const char *username =
-            f.database ? "alice" : ((trojanserver_tstate_t *) tunnelGetState(f.t))->users[0].username;
-        twfRequire(lineHasAuthenticatedCredentials(l, username, "test") &&
-                       (username != NULL || lineGetAuthenticatedUsername(l) == NULL),
-                   "protected branch lost credentials");
-        if (f.database)
-            twfRequire(lineGetCurrentUser(l)->user_id == 42, "database user handle lost");
+        const trojanserver_tstate_t *ts = tunnelGetState(f.t);
+        if (! ts->no_auth)
+        {
+            const char *username = f.database ? "alice" : ts->users[0].username;
+            twfRequire(lineHasAuthenticatedCredentials(l, username, "test") &&
+                           (username != NULL || lineGetAuthenticatedUsername(l) == NULL),
+                       "protected branch lost credentials");
+            if (f.database)
+                twfRequire(lineGetCurrentUser(l)->user_id == 42, "database user handle lost");
+        }
         if (l != f.line)
         {
             twfRequire(f.remote_count < 128, "backend fixture full");
@@ -478,7 +481,10 @@ static void requireTcpBypassed(void)
 {
     twfRequire(! tunnelIsActiveForLine(f.t, f.line), "completed TCP startup remained active");
     twfRequireLineStateZeroed(f.line, f.t, "TCP bypass retained startup state");
-    const char *username = f.database ? "alice" : ((trojanserver_tstate_t *) tunnelGetState(f.t))->users[0].username;
+    const trojanserver_tstate_t *ts = tunnelGetState(f.t);
+    if (ts->no_auth)
+        return;
+    const char *username = f.database ? "alice" : ts->users[0].username;
     twfRequire(lineHasAuthenticatedCredentials(f.line, username, "test") &&
                    (username != NULL || lineGetAuthenticatedUsername(f.line) == NULL),
                "TCP bypass lost line-owned credentials");
@@ -559,6 +565,10 @@ static void testServerSettings(void)
         "\"udp\":\"false\"",
         "\"connect\":0",
         "\"verbose\":null",
+        "\"no-auth\":\"true\"",
+        "\"no-auth\":true",
+        "\"no-auth\":false,\"no-auth\":true",
+        "\"no-auth\\u0000suffix\":false",
         "\"udp\":false,\"connect\":false",
         "\"fallback-intentional-delay-ms\":-0.5",
         "\"fallback-intentional-delay-ms\":4294967296",
@@ -586,20 +596,23 @@ static void testServerSettings(void)
     static const struct
     {
         const char *settings;
-        bool        connect, udp, verbose;
+        bool        connect, udp, verbose, no_auth;
         uint32_t    delay, jitter;
     } valid[] = {
-        {"{\"password\":\"test\"}", true, true, false, 7, 1},
+        {"{\"password\":\"test\"}", true, true, false, false, 7, 1},
+        {"{\"no-auth\":true}", true, true, false, true, 7, 1},
         {"{\"password\":\"test\",\"connect\":false,\"verbose\":true,"
          "\"fallback-intentional-delay-ms\":0,\"fallback-intentional-delay-jitter-ms\":4294967295}",
          false,
          true,
          true,
+         false,
          0,
          UINT32_MAX},
-        {"{\"password\":\"test\",\"udp\":false,"
+        {"{\"password\":\"test\",\"udp\":false,\"no-auth\":false,"
          "\"fallback-intentional-delay-ms\":4294967295,\"fallback-intentional-delay-jitter-ms\":0}",
          true,
+         false,
          false,
          false,
          UINT32_MAX,
@@ -612,12 +625,69 @@ static void testServerSettings(void)
         twfRequire(server != NULL, "valid server settings rejected");
         const trojanserver_tstate_t *ts = tunnelGetState(server);
         twfRequire(ts->allow_connect == valid[i].connect && ts->allow_udp == valid[i].udp &&
-                       ts->verbose == valid[i].verbose && ts->fallback_replay_config.delay_ms == valid[i].delay &&
+                       ts->verbose == valid[i].verbose && ts->no_auth == valid[i].no_auth &&
+                       ts->fallback_replay_config.delay_ms == valid[i].delay &&
                        ts->fallback_replay_config.jitter_ms == valid[i].jitter,
                    "server narrowed a supplied delay or ignored a boolean");
         server->onDestroy(server, wwLifecycleStartupRollback());
         cJSON_Delete(node.node_settings_json);
     }
+    end();
+}
+
+static void testNoAuth(void)
+{
+    const char *settings = "{\"no-auth\":true}";
+    twfSetCase("anonymous TCP and UDP accept any well-formed hash");
+    for (unsigned udp = 0; udp <= 1; ++udp)
+    {
+        beginWithSettings(true, false, 128, settings);
+        const trojanserver_tstate_t *ts = tunnelGetState(f.t);
+        twfRequire(ts->users == NULL && ts->auth_client_node == NULL && ts->user_controller_tunnel == NULL,
+                   "anonymous mode created authentication state");
+        uint8_t  wire[321];
+        uint32_t length = request(wire, 0, udp != 0);
+        memset(wire, udp ? 'a' : '5', kTrojanPasswordHexLen);
+        if (udp)
+            lineAddAuthenticatedCredentials(f.line, "outer", "earlier");
+        else
+            wire[length++] = 'X';
+        tunnelUpStreamPayload(f.t, f.line, bytes(wire, kTrojanPasswordHexLen, true, 320));
+        twfRequire(f.inits == 0 && f.fallback_inits == 0, "partial anonymous request initialized a branch");
+        tunnelUpStreamPayload(
+            f.t, f.line, bytes(wire + kTrojanPasswordHexLen, length - kTrojanPasswordHexLen, false, 320));
+        if (udp)
+        {
+            datagram(53, "X", 1, false);
+            twfRequire(f.remote_count == 1 && f.line->user_count == 1 && f.remotes[0]->user_count == 1 &&
+                           lineHasAuthenticatedCredentials(f.remotes[0], "outer", "earlier"),
+                       "anonymous UDP lost or modified ingress identity");
+        }
+        else
+        {
+            twfRequire(f.line->user_count == 0 && ! lineIsAuthenticated(f.line), "anonymous TCP published an identity");
+        }
+        twfRequire(f.inits == 1 && f.fallback_inits == 0 && f.up_len == 1 && f.up[0] == 'X' && auth_calls == 0,
+                   "anonymous request did not reach its outbound");
+        end();
+    }
+
+    twfSetCase("anonymous credential syntax retains the fallback boundary");
+    beginWithSettings(true, false, 128, settings);
+    uint8_t  wire[320];
+    uint32_t length = request(wire, 0, false);
+    wire[0]         = 'z';
+    tunnelUpStreamPayload(f.t, f.line, bytes(wire, length, true, 320));
+    twfRequire(f.inits == 0 && f.fallback_inits == 1 && f.replay_len == length && memcmp(f.replay, wire, length) == 0,
+               "anonymous mode accepted a malformed hash");
+    end();
+
+    beginWithSettings(true, false, 128, settings);
+    uint32_t hash_length = kTrojanPasswordHexLen;
+    memset(wire, '5', hash_length);
+    tunnelUpStreamPayload(f.t, f.line, bytes(wire, hash_length, true, 320));
+    tunnelUpStreamPayload(f.t, f.line, bytes("x", 1, false, 320));
+    twfRequire(! lineIsAlive(f.line) && f.fallback_inits == 0, "anonymous mode fell back after accepting a hash");
     end();
 }
 
@@ -1827,6 +1897,7 @@ int main(void)
     testServerSettings();
     testControllerChainRefusal();
     testLocalUsers();
+    testNoAuth();
     testUdpSourceIdentity();
     testDomainAddressOwnership();
     testUdpIdentity();

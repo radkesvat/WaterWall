@@ -9,14 +9,15 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `VlessServer` is a server-side VLESS v0 protocol middle tunnel for Waterwall.
 
-It accepts a base VLESS byte stream from the previous node, authenticates the 16-byte raw UUID in the request header,
-parses the requested TCP or UDP destination, and forwards accepted traffic to the configured `next` node.
+It accepts a base VLESS byte stream from the previous node, checks the request header under the configured admission
+mode, parses the requested TCP or UDP destination, and forwards accepted traffic to the configured `next` node.
 
-Authentication can run in either local allowlist mode or user-database mode:
+Choose one admission mode.
 
-- Without `auth-client-node-name`, `VlessServer` uses the configured local UUID allowlist.
+- With local UUIDs configured, `VlessServer` checks the local allowlist.
 - With `auth-client-node-name`, `VlessServer` authenticates through `AuthenticationClient`, records the resulting
   `user_handle_t` on the line, and internally inserts a `UserController` before the configured outbound node.
+- With `"no-auth": true`, `VlessServer` accepts every UUID value in a valid VLESS request.
 
 This node implements plain VLESS protocol handling only. It does not create TLS, REALITY, XTLS Vision, mux, reverse, or
 transport-specific wrapping.
@@ -58,7 +59,7 @@ Important:
 - `VlessServer` does not create or manage TLS.
 - Operators should place `TlsServer` before `VlessServer` for normal VLESS deployments.
 - Without TLS, the UUID and destination metadata are visible on the wire.
-- The UUID is a bearer credential. Anyone who knows it can authenticate.
+- In authenticated modes, a configured UUID is a bearer credential. Anyone who knows it can authenticate.
 - In user-database mode, put the user's UUID string in the user's `password` field.
 
 
@@ -124,7 +125,7 @@ server addresses. Certificate/key paths must name your server files.
 
 #### `settings`
 
-Choose exactly one authentication mode.
+Choose exactly one admission mode.
 
 For local allowlist mode, omit `auth-client-node-name` and configure at least one UUID using one or more of:
 
@@ -181,11 +182,19 @@ At least one of `connect` or `udp` must be enabled.
 
 ### Optional `settings` Fields
 
-Defaults apply to omitted settings. Supply `connect`, `udp` and `verbose` as
+Defaults apply to omitted settings. Supply `no-auth`, `connect`, `udp` and `verbose` as
 JSON booleans. Both fallback timing settings accept integer milliseconds from
 0 through 4,294,967,295. Invalid types and out-of-range values cause a
 configuration error. The scheduled delay including jitter is capped at
 4,294,967,295 ms.
+
+- `no-auth` `(boolean)`
+  Defaults to `false`. Set `"no-auth": true` to admit any raw 16-byte UUID. Omit
+  `auth-client-node-name`, `uuid`, `id`, `uuids`, `users` and `clients`.
+  The client still sends a version byte and UUID. This mode admits connections
+  anonymously, preserves earlier nodes' identities and skips per-account
+  connection, IP and usage enforcement and accounting. Protocol validation,
+  buffer limits and limits configured on other nodes still apply.
 
 - `connect` `(boolean)`
   Enables VLESS TCP command `0x01`.
@@ -335,7 +344,7 @@ Typical outbound connector:
 ### What It Does
 
 - Parses VLESS v0 request headers.
-- Authenticates users by local UUID allowlist or by `AuthenticationClient`.
+- Checks UUIDs against a local allowlist or `AuthenticationClient`, or accepts any UUID in no-auth mode.
 - Optionally forwards unauthenticated invalid probes to a fallback branch.
 - Supports VLESS TCP command `0x01`.
 - Supports VLESS UDP command `0x02`.
@@ -382,7 +391,7 @@ Est, Resume and empty TCP replies never send a standalone header; there is no he
 without a backend reply sends no VLESS response bytes. Later replies keep the normal splice-capable forwarding path.
 This avoids a deliberate header-only write, but does not guarantee TCP packet or TLS record boundaries.
 
-Authenticated TCP permanently bypasses this node after the first response header/body
+TCP on the normal branch permanently bypasses this node after the first response header/body
 handoff, once initialization and retained input/replies have settled. Local line state is destroyed before bypass.
 UDP and fallback remain active for framing, owned-line cleanup and branch routing.
 
@@ -441,13 +450,12 @@ path and choose values that match the service being impersonated.
 Fallback may be selected for:
 
 - invalid version byte
-- segmented UUID authentication in the first upstream payload
-- failed UUID lookup
-- cached authentication unavailable (unloaded, stopping, rejected or terminal continuity failure)
+- incomplete UUID in the first upstream payload
+- failed UUID lookup in an authenticated mode
+- cached authentication unavailable in database mode (unloaded, stopping, rejected or terminal continuity failure)
 
-Fallback is not used after the UUID has authenticated. Once the UUID is accepted, malformed VLESS addons, command,
-destination, or UDP framing closes the VLESS line instead of replaying authenticated client bytes to the fallback
-service.
+Once the UUID is accepted in any mode, malformed VLESS addons, command,
+destination, or UDP framing closes the VLESS line.
 
 Operational notes:
 
@@ -471,8 +479,8 @@ The current implementation intentionally rejects:
 - VLESS over non-stream transports
 - XUDP and advanced UDP/mux behavior
 
-Invalid unauthenticated probes may go to fallback; bad authenticated protocol data closes without writing another VLESS
-response header.
+Invalid probes may go to fallback before credential admission. Malformed protocol data after credential admission
+closes the line without writing another VLESS response header.
 
 ## Implementation details
 
@@ -493,8 +501,8 @@ helpers and merged fallback branches. TLS and ordinary-only fallback nodes still
 
 Request parsing reads only the required metadata into a cache of at most 278 bytes. The first Payload callback must
 contain the version and all 16 UUID bytes in its **logical** length, including bytes in a private pipe; fewer than 17
-bytes, including an empty callback, takes fallback/rejection. Successful authentication is cached. Unsupported addons
-and other malformed authenticated requests close the protected flow. Accepted metadata is removed before body budgeting.
+bytes, including an empty callback, takes fallback/rejection. Credential admission is cached. Unsupported addons
+and other malformed requests close the flow after that point. Accepted metadata is removed before body budgeting.
 The first nonempty TCP reply or first framed UDP reply, including an empty datagram, shares one ordinary buffer with
 the `00 00` response header. Ordinary input with
 enough headroom is reused in place; splice-backed input or insufficient headroom uses a best-fit ordinary buffer.

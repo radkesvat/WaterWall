@@ -18,7 +18,7 @@ static const vlessserver_user_t *vlessserverFindLocalUser(const vlessserver_tsta
 vlessserver_auth_result_t vlessserverAuthenticateUuid(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
                                                       const uint8_t uuid[kWwUuidBytesLen])
 {
-    assert(! vlessserverLineAuthenticated(ls) && ls->auth_username == NULL);
+    assert(! userHandleIsValid(&ls->user_handle) && ls->auth_username == NULL && ls->auth_password == NULL);
     const vlessserver_tstate_t *ts = tunnelGetState(t);
 
     if (ts->auth_client_tunnel == NULL)
@@ -64,14 +64,9 @@ vlessserver_auth_result_t vlessserverAuthenticateUuid(tunnel_t *t, line_t *l, vl
     return kVlessServerAuthAccepted;
 }
 
-bool vlessserverLineAuthenticated(const vlessserver_lstate_t *ls)
-{
-    return userHandleIsValid(&ls->user_handle) || ls->auth_password != NULL;
-}
-
 void vlessserverRecordLineUser(line_t *l, vlessserver_lstate_t *ls)
 {
-    assert(vlessserverLineAuthenticated(ls));
+    assert(userHandleIsValid(&ls->user_handle) || ls->auth_password != NULL);
     if (userHandleIsValid(&ls->user_handle))
     {
         lineAddUser(l, &ls->user_handle, ls->auth_username, ls->auth_password);

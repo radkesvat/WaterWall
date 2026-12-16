@@ -256,9 +256,49 @@ static bool vlessserverHasLocalUserSettings(const cJSON *settings)
            cJSON_GetObjectItemCaseSensitive(settings, "clients") != NULL;
 }
 
+static bool vlessserverParseNoAuth(const cJSON *settings, bool *no_auth)
+{
+    const char  *key   = "no-auth";
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(settings, key);
+    if (field == NULL)
+    {
+        *no_auth = false;
+        return true;
+    }
+
+    if (! cJSON_IsBool(field) || ! jsonObjectFieldStringsAreExact(settings, key))
+    {
+        LOGF("JSON Error: VlessServer->settings->no-auth requires an exact key and a boolean value");
+        return false;
+    }
+    for (const cJSON *other = field->next; other != NULL; other = other->next)
+    {
+        if (other->string != NULL && strcmp(other->string, key) == 0)
+        {
+            LOGF("JSON Error: VlessServer->settings->no-auth must appear at most once");
+            return false;
+        }
+    }
+    *no_auth = cJSON_IsTrue(field);
+    return true;
+}
+
 static bool vlessserverParseAuthMode(vlessserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
 {
+    if (! vlessserverParseNoAuth(settings, &ts->no_auth))
+        return false;
     const cJSON *auth_node_json = cJSON_GetObjectItemCaseSensitive(settings, "auth-client-node-name");
+
+    if (ts->no_auth)
+    {
+        if (auth_node_json != NULL || vlessserverHasLocalUserSettings(settings))
+        {
+            LOGF("JSON Error: VlessServer->settings cannot combine no-auth=true with local users or "
+                 "auth-client-node-name");
+            return false;
+        }
+        return true;
+    }
 
     if (auth_node_json == NULL)
     {

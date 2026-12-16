@@ -54,6 +54,7 @@ typedef struct vlessserver_tstate_s
     vlessserver_user_t      *users;
     uint32_t                 user_count;
     fallback_replay_config_t fallback_replay_config;
+    bool                      no_auth;
     bool                     allow_connect;
     bool                     allow_udp;
     bool                     verbose;

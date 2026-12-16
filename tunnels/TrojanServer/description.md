@@ -9,15 +9,15 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `TrojanServer` is a server-side Trojan protocol middle tunnel for Waterwall.
 
-It accepts a Trojan byte stream from the previous node, authenticates the standard Trojan SHA-224 password, parses the
-requested TCP or UDP destination, and forwards accepted traffic to the configured `next` node.
+It accepts a Trojan byte stream from the previous node, checks the request header under the configured admission mode,
+parses the requested TCP or UDP destination, and forwards accepted traffic to the configured `next` node.
 
-Authentication can run in either local allowlist mode or user-database mode:
+Choose one admission mode.
 
-- Without `auth-client-node-name`, `TrojanServer` uses configured local raw passwords. This is useful when you only need
-  basic password authentication and do not need user tracking or limits.
+- With local raw passwords configured, `TrojanServer` checks the local allowlist.
 - With `auth-client-node-name`, `TrojanServer` authenticates through `AuthenticationClient`, records the resulting
   `user_handle_t` on the line, and internally inserts a `UserController` before the configured outbound `next` node.
+- With `"no-auth": true`, `TrojanServer` accepts every well-formed Trojan password hash.
 
 This node replaces the old two-node Trojan server setup for database-backed deployments. Users no longer need to place
 separate `TrojanAuthServer` and `TrojanSocksServer` nodes in the chain.
@@ -117,11 +117,11 @@ server addresses. Certificate/key paths must name your server files.
   Must be exactly `"TrojanServer"`.
 
 - `next` `(string)`
-  Required. This is the outbound branch used after successful Trojan authentication and protocol parsing.
+  Required. Accepted Trojan traffic is forwarded to this node.
 
 #### `settings`
 
-Choose exactly one authentication mode.
+Choose exactly one admission mode.
 
 For local allowlist mode, omit `auth-client-node-name` and configure at least one raw password using one or more of:
 
@@ -157,10 +157,19 @@ At least one of `connect` or `udp` must be enabled.
 
 ### Optional `settings` Fields
 
-Supply `connect`, `udp` and `verbose` as JSON booleans. Both fallback timing
-settings accept integer milliseconds from 0 through 4,294,967,295. For these
-five settings, omission selects the default. A wrong type or an out-of-range
-value causes a configuration error.
+Supply `no-auth`, `connect`, `udp` and `verbose` as JSON booleans. Both fallback
+timing settings accept integer milliseconds from 0 through 4,294,967,295.
+Omission selects the default. A wrong type or an out-of-range value causes a
+configuration error.
+
+- `no-auth` `(boolean)`
+  Defaults to `false`. Set `"no-auth": true` to admit any Trojan SHA-224 digest
+  consisting of 56 ASCII hexadecimal characters. Omit `auth-client-node-name`,
+  `password`, `pass`, `passwords`, `users` and `clients`. The client still sends
+  its hash. This mode admits connections anonymously, preserves earlier nodes'
+  identities and skips per-account connection, IP and usage enforcement and
+  accounting. Protocol validation, buffer limits and limits configured on
+  other nodes still apply.
 
 - `fallback-node-name` `(string)`
   Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
@@ -218,7 +227,7 @@ Trojan clients send a 56-character hex string:
 hex(SHA224(password))
 ```
 
-`TrojanServer` decodes that hash and authenticates it according to the selected mode.
+`TrojanServer` validates that hash and checks it against the configured credentials in authenticated modes.
 
 In local allowlist mode, `TrojanServer` precomputes SHA-224 for each configured raw password and compares the decoded
 wire hash against that allowlist. After the full Trojan request is parsed, it stores the matched raw password on the
@@ -232,8 +241,6 @@ SHA-224 lookup API. For user database configuration:
 - `AuthenticationClient` computes and stores the hash locally
 - `TrojanServer` does not use the user object's `name` as the Trojan username
 
-There is no unauthenticated mode for `TrojanServer`.
-
 After successful database-backed authentication:
 
 - the resulting `user_handle_t` is cached in this tunnel's line state
@@ -244,7 +251,7 @@ The complete 56-byte password hash must be present in the first upstream payload
 contain the full hash, `TrojanServer` sends the unauthenticated bytes to fallback when fallback is configured; otherwise
 it rejects the line. This path logs a warning even when `verbose` is disabled. Bytes after the password hash, including
 the CRLF, command, address, and any early payload, may still arrive buffered across later payload callbacks. After the
-password authenticates, the result is reused while those remaining request bytes arrive.
+hash is accepted, the result is reused while those remaining request bytes arrive.
 
 ## Usage and troubleshooting
 
@@ -384,7 +391,7 @@ The exact listener, TLS, connector, and fallback node settings depend on those n
 - A production Trojan deployment should place `TlsServer` before `TrojanServer`.
 - `TrojanServer` does not support HTTP/3, QUIC-based Trojan variants, or non-standard Trojan extensions.
 - `CONNECT` and `UDP ASSOCIATE` can be independently disabled, but at least one must remain enabled.
-- Bad unauthenticated probes may go to fallback; bad authenticated protocol data closes.
+- Invalid probes may go to fallback before credential admission. Later protocol errors close the line.
 - `AuthenticationClient` must permit cached admission for password lookup. If unavailable and fallback is configured, the original
   unauthenticated bytes are sent to fallback. Those bytes may include the presented Trojan password hash, so choose the
   fallback service accordingly.
@@ -395,7 +402,7 @@ The exact listener, TLS, connector, and fallback node settings depend on those n
 ### What It Does
 
 - Parses the Trojan request header.
-- Authenticates Trojan passwords by local raw-password allowlist or by `AuthenticationClient`.
+- Authenticates Trojan passwords by local raw-password allowlist or by `AuthenticationClient`, or accepts any well-formed hash in no-auth mode.
 - Creates an internal `UserController` for authenticated user enforcement in database mode.
 - Supports Trojan TCP `CONNECT`.
 - Supports Trojan UDP `ASSOCIATE` over the Trojan TCP stream.
@@ -431,15 +438,14 @@ the service being impersonated.
 Fallback may be selected for:
 
 - invalid password prefix bytes
-- segmented password authentication in the first upstream payload
-- invalid password CRLF before authentication
-- invalid password hex before authentication
-- failed password lookup
-- cached authentication unavailable (unloaded, stopping, rejected or terminal continuity failure)
+- incomplete password hash in the first upstream payload
+- invalid password CRLF available before credential admission
+- invalid password hex
+- failed password lookup in an authenticated mode
+- cached authentication unavailable in database mode (unloaded, stopping, rejected or terminal continuity failure)
 
-Fallback is not used after the password has authenticated. Once the password is accepted, malformed Trojan command,
-address, CRLF, or UDP framing closes the Trojan line instead of replaying authenticated client bytes to the fallback
-service.
+Once the password hash is accepted in any mode, malformed Trojan command,
+address, CRLF, or UDP framing closes the Trojan line.
 
 Operational notes:
 
@@ -458,7 +464,7 @@ For Trojan TCP `CONNECT`:
 - the requested destination is parsed from the Trojan request
 - the destination is copied into `lineGetDestinationAddressContext(line)`
 - the transport protocol is set to TCP
-- upstream `Init` is sent to the configured outbound path through the internal `UserController`
+- upstream `Init` is sent to the configured outbound path, through the internal `UserController` in database mode
 - any payload bytes received after the Trojan header are forwarded upstream
 
 The previous/downstream side is established only when the outbound side reports establishment through the normal
@@ -475,8 +481,9 @@ Trojan UDP uses the Trojan TCP stream as the carrier. After a valid UDP associat
 - the UDP payload body is sent upstream through that backend line
 
 Each new backend inherits the client's source address, peer source port, local
-listener port and all authenticated users. A `Router` rule can therefore match
-a user authenticated by an earlier node as well as the current Trojan user.
+listener port and all already published credentials. A `Router` rule can
+therefore match a user authenticated by an earlier node and any credentials
+published by TrojanServer.
 
 When a UDP reply comes back:
 
@@ -528,10 +535,11 @@ TrojanServer accepts ordinary buffers, private-pipe splice buffers and mixed
 input in authentication, CONNECT, ASSOCIATE and fallback. The initial parser
 consumes only the required header bytes: 68 for IPv4, 80 for IPv6, or 65 plus
 the domain length, at most 320. The first callback must still contain all 56
-hash bytes. Available password CRLF bytes are checked before authentication;
-a hash accepted before a later CRLF arrives is authenticated only once. Invalid
-bytes arriving after authentication close the protected flow, without fallback.
-Credentials and database handles are recorded before protected branch Init.
+hash bytes. Available password CRLF bytes are checked before credential
+admission. A cached hash acceptance survives the receipt of a later CRLF
+without another credential lookup. Invalid bytes arriving after credential
+admission close the main flow. In authenticated modes, credentials and database
+handles are recorded before main branch Init.
 
 TCP bodies remain opaque after the request. Initial parsing, branch Init and
 reentrant input retain an authoritative FIFO so older accepted bytes cannot be
@@ -566,8 +574,8 @@ replies from the final fallback batch instead of reflecting them.
 
 UDP reads only each 11-byte IPv4, 23-byte IPv6 or `8 + domain_length` header, then
 extracts exactly one body, including empty datagrams. Every backend is an owned
-normal line on the client worker. It carries the authenticated credentials and
-is initialized only after its association membership and destination are ready.
+normal line on the client worker. It inherits the client's available identity
+and is initialized only after its association membership and destination are ready.
 TrojanServer borrows the client line and destroys only its own backends.
 
 UDP input pressure is association-wide: each paused backend contributes once to

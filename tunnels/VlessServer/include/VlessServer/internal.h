@@ -32,7 +32,6 @@ void    vlessserverCloseFallbackFromUpstream(tunnel_t *t, line_t *l, vlessserver
 void                      vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused);
 vlessserver_auth_result_t vlessserverAuthenticateUuid(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
                                                       const uint8_t uuid[kWwUuidBytesLen]);
-bool                      vlessserverLineAuthenticated(const vlessserver_lstate_t *ls);
 void                      vlessserverRecordLineUser(line_t *l, vlessserver_lstate_t *ls);
 void                      vlessserverApplyDestinationContext(line_t *l, const address_context_t *target, bool udp);
 void                      vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l);

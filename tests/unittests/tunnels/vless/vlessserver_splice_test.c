@@ -335,13 +335,21 @@ static void onInit(tunnel_t *t, line_t *l)
     else
     {
         ++f.inits;
-        const char *username = f.database ? "alice" : ((vlessserver_tstate_t *) tunnelGetState(f.t))->users[0].username;
-        twfRequire(lineHasAuthenticatedCredentials(
-                       l, username, f.database ? "test" : "42424242-4242-4242-4242-424242424242") &&
-                       (username != NULL || lineGetAuthenticatedUsername(l) == NULL),
-                   "protected branch lost credentials");
-        if (f.database)
-            twfRequire(lineGetCurrentUser(l)->user_id == 42, "database user handle lost");
+        const vlessserver_tstate_t *ts = tunnelGetState(f.t);
+        if (ts->no_auth)
+        {
+            twfRequire(! lineIsAuthenticated(l), "anonymous request published authenticated credentials");
+        }
+        else
+        {
+            const char *username = f.database ? "alice" : ts->users[0].username;
+            twfRequire(lineHasAuthenticatedCredentials(
+                           l, username, f.database ? "test" : "42424242-4242-4242-4242-424242424242") &&
+                           (username != NULL || lineGetAuthenticatedUsername(l) == NULL),
+                       "protected branch lost credentials");
+            if (f.database)
+                twfRequire(lineGetCurrentUser(l)->user_id == 42, "database user handle lost");
+        }
         if (l != f.line)
         {
             twfRequire(f.remote_count < 16, "backend fixture full");
@@ -907,6 +915,9 @@ static void testServerSettings(void)
         "\"udp\":\"false\"",
         "\"connect\":0",
         "\"verbose\":null",
+        "\"no-auth\":\"true\"",
+        "\"no-auth\":true",
+        "\"no-auth\":false,\"no-auth\":true",
         "\"udp\":false,\"connect\":false",
         "\"fallback-intentional-delay-ms\":0.9",
         "\"fallback-intentional-delay-ms\":4294967296",
@@ -934,6 +945,20 @@ static void testServerSettings(void)
         cJSON_Delete(node.node_settings_json);
     }
 
+    const char *invalid_auth[] = {
+        "{\"no-auth\":false}",
+        "{\"no-auth\":true,\"no-auth\":false}",
+        "{\"no-auth\\u0000suffix\":true}",
+        "{\"no-auth\":true,\"auth-client-node-name\":\"accounts\"}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid_auth); ++i)
+    {
+        node.node_settings_json = cJSON_Parse(invalid_auth[i]);
+        twfRequire(node.node_settings_json != NULL, "invalid constructor JSON fixture");
+        twfRequire(vlessserverTunnelCreate(&node) == NULL, invalid_auth[i]);
+        cJSON_Delete(node.node_settings_json);
+    }
+
     twfSetCase("server flag defaults and unsigned millisecond boundaries");
     const struct
     {
@@ -949,7 +974,7 @@ static void testServerSettings(void)
          true,
          0,
          UINT32_MAX},
-        {"{\"id\":\"42424242424242424242424242424242\",\"udp\":false,"
+        {"{\"id\":\"42424242424242424242424242424242\",\"udp\":false,\"no-auth\":false,"
          "\"fallback-intentional-delay-ms\":4294967295,\"fallback-intentional-delay-jitter-ms\":0}",
          true,
          false,
@@ -963,7 +988,7 @@ static void testServerSettings(void)
         tunnel_t *server        = vlessserverTunnelCreate(&node);
         twfRequire(server != NULL, "server rejected valid boolean or delay boundary");
         const vlessserver_tstate_t *ts = tunnelGetState(server);
-        twfRequire(ts->allow_connect == valid[i].connect && ts->allow_udp == valid[i].udp &&
+        twfRequire(! ts->no_auth && ts->allow_connect == valid[i].connect && ts->allow_udp == valid[i].udp &&
                        ts->verbose == valid[i].verbose && ts->fallback_replay_config.delay_ms == valid[i].delay &&
                        ts->fallback_replay_config.jitter_ms == valid[i].jitter,
                    "server narrowed a supplied delay or ignored a boolean");
@@ -1118,6 +1143,53 @@ static void testAuthentication(void)
     memset(wire, 0, 255);
     tunnelUpStreamPayload(f.t, f.line, bytes(wire, 255, true, 320));
     twfRequire(! lineIsAlive(f.line) && f.fallback_inits == 0, "unsupported addons accepted");
+    end();
+}
+
+static void testNoAuth(void)
+{
+    const char *settings = "{\"no-auth\":true}";
+    twfSetCase("no-auth forwards arbitrary UUIDs for TCP and UDP without account state");
+    for (unsigned udp = 0; udp < 2; ++udp)
+    {
+        beginWithSettings(true, false, 128, settings);
+        const vlessserver_tstate_t *ts = tunnelGetState(f.t);
+        twfRequire(ts->no_auth && ts->users == NULL && ts->auth_client_node == NULL &&
+                       ts->user_controller_tunnel == NULL,
+                   "no-auth initialized account state");
+        uint8_t  wire[320];
+        uint32_t n = request(wire, 0, udp != 0);
+        memset(wire + 1, udp ? 0x7f : 0, kWwUuidBytesLen);
+        if (udp)
+            n += frame(wire + n, "X", 1);
+        else
+            wire[n++] = 'X';
+        tunnelUpStreamPayload(f.t, f.line, bytes(wire, kVlessCredentialLen, false, 320));
+        twfRequire(lineIsAlive(f.line) && f.inits == 0 && f.fallback_inits == 0,
+                   "no-auth did not wait for the remaining request header");
+        tunnelUpStreamPayload(f.t, f.line, bytes(wire + kVlessCredentialLen, n - kVlessCredentialLen, true, 320));
+        twfRequire(lineIsAlive(f.line) && ! lineIsAuthenticated(f.line) && f.inits == 1 && f.fallback_inits == 0 &&
+                       f.remote_count == udp && auth_calls == 0 && f.up_len == 1 && f.up[0] == 'X',
+                   "no-auth rejected an arbitrary UUID or failed to forward anonymously");
+        end();
+    }
+
+    twfSetCase("no-auth preserves VLESS fallback and malformed-request boundaries");
+    beginWithSettings(true, false, 128, settings);
+    uint8_t wire[320];
+    request(wire, 0, false);
+    tunnelUpStreamPayload(f.t, f.line, bytes(wire, kVlessCredentialLen - 1, false, 320));
+    twfRequire(f.inits == 0 && f.fallback_inits == 1 && f.replay_len == kVlessCredentialLen - 1 &&
+                   memoryEqual(f.replay, wire, f.replay_len),
+               "no-auth changed short-credential fallback");
+    end();
+
+    beginWithSettings(true, false, 128, settings);
+    uint32_t n                = request(wire, 0, false);
+    wire[kVlessCommandOffset] = 0;
+    tunnelUpStreamPayload(f.t, f.line, bytes(wire, n, false, 320));
+    twfRequire(! lineIsAlive(f.line) && f.inits == 0 && f.fallback_inits == 0 && f.finishes == 1,
+               "no-auth accepted or replayed a malformed request");
     end();
 }
 
@@ -1641,6 +1713,7 @@ int main(void)
     testRequests();
     testCredentialSnapshots();
     testAuthentication();
+    testNoAuth();
     testUdp();
     testUdpNestedRetention();
     testUdpEmptyFrames();

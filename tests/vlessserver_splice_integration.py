@@ -9,7 +9,9 @@ waterwall.vlessserver_tcp_splice_true, waterwall.vlessserver_udp_splice_false,
 waterwall.vlessserver_udp_splice_true. The tcp_db_bandwidth and udp_db_bandwidth variants
 exercise finite UserController rates with exact FIFO/boundary and clean shutdown oracles.
 TCP also keeps two same-user sessions live across bandwidth edits with retained input;
-controlled-time native tests own rate precision, without wall-clock throughput thresholds."""
+controlled-time native tests own rate precision, without wall-clock throughput thresholds.
+The waterwall.vlessserver_{tcp,udp}_noauth_splice_{false,true} variants send an arbitrary UUID
+to a no-auth server and keep two same-credential TCP sessions live."""
 import concurrent.futures
 import threading
 import uuid
@@ -135,13 +137,17 @@ def run(binary, mode, enabled, fallback_delay=7):
     bandwidth = mode in ("tcp_db_bandwidth", "udp_db_bandwidth")
     database = mode == "tcp_db" or bandwidth
     shared_bandwidth = mode == "tcp_db_bandwidth"
-    udp = mode in ("udp", "udp_db_bandwidth")
+    no_auth = mode in ("tcp_noauth", "udp_noauth")
+    udp = mode in ("udp", "udp_db_bandwidth", "udp_noauth")
     local_fallback = mode == "fallback_http"
     fallback = mode == "fallback" or local_fallback
     with RunDirectory("waterwall-vlessserver-splice-") as directory:
         root = Path(directory)
-        settings = {"users": [{"username": "alice", "uuid": "42424242-4242-4242-4242-424242424242"}],
-                    "connect": not udp, "udp": udp}
+        settings = {"connect": not udp, "udp": udp}
+        if no_auth:
+            settings["no-auth"] = True
+        else:
+            settings["users"] = [{"username": "alice", "uuid": "42424242-4242-4242-4242-424242424242"}]
         if fallback:
             settings.update({"fallback-node-name": "fallback", "fallback-intentional-delay-ms": fallback_delay,
                              "fallback-intentional-delay-jitter-ms": 1})
@@ -209,7 +215,8 @@ def run(binary, mode, enabled, fallback_delay=7):
                                 if process.poll() is not None or time.monotonic() >= deadline:
                                     raise AssertionError("authentication database did not become ready")
                                 time.sleep(0.02)
-                        header = b"\x00" + uuid.UUID("42424242-4242-4242-4242-424242424242").bytes
+                        identifier = "00000000-0000-0000-0000-000000000000" if no_auth else "42424242-4242-4242-4242-424242424242"
+                        header = b"\x00" + uuid.UUID(identifier).bytes
                         header += b"\x00" + (b"\x02" if udp else b"\x01") + address(27962)
                         if local_fallback:
                             # Local HTTP responses need no outbound connection or Est.
@@ -272,6 +279,13 @@ def run(binary, mode, enabled, fallback_delay=7):
                                     require("UserController: rejected new connection: connection limit reached"
                                             in (root / "stdout.log").read_text(),
                                             "rejection did not reach UserController")
+                                elif no_auth:
+                                    with socket.create_connection(("127.0.0.1", 27961), timeout=5) as extra_client:
+                                        extra_client.sendall(header)
+                                        with backend.accept()[0] as extra_backend:
+                                            extra_backend.sendall(b"second")
+                                            require(exact(extra_client, 8) == b"\x00\x00second",
+                                                    "no-auth refused a second session with the same credential")
                                 # Bound fallback delay batches without depending on
                                 # receive-pool geometry or socket segmentation.
                                 if fallback:

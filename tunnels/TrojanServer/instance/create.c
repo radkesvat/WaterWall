@@ -269,7 +269,38 @@ static bool trojanserverHasLocalUserSettings(const cJSON *settings)
 
 static bool trojanserverParseAuthMode(trojanserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
 {
+    const char *no_auth_key = "no-auth";
+    if (! jsonObjectFieldStringsAreExact(settings, no_auth_key))
+    {
+        LOGF("JSON Error: TrojanServer->settings->no-auth requires an exact key");
+        return false;
+    }
+
+    const cJSON *no_auth_json = NULL;
+    for (const cJSON *field = settings->child; field != NULL; field = field->next)
+    {
+        if (field->string == NULL || strcmp(field->string, no_auth_key) != 0)
+            continue;
+        if (no_auth_json != NULL || ! cJSON_IsBool(field))
+        {
+            LOGF("JSON Error: TrojanServer->settings->no-auth must be a single boolean field");
+            return false;
+        }
+        no_auth_json = field;
+    }
+    ts->no_auth                 = cJSON_IsTrue(no_auth_json);
     const cJSON *auth_node_json = cJSON_GetObjectItemCaseSensitive(settings, "auth-client-node-name");
+
+    if (ts->no_auth)
+    {
+        if (auth_node_json != NULL || trojanserverHasLocalUserSettings(settings))
+        {
+            LOGF("JSON Error: TrojanServer->settings cannot combine no-auth=true with auth-client-node-name or local "
+                 "credential settings");
+            return false;
+        }
+        return true;
+    }
 
     if (auth_node_json == NULL)
     {
@@ -376,7 +407,7 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
 
     if (! nodeHasNext(node))
     {
-        LOGF("TrojanServer: a next node is required for authenticated Trojan traffic");
+        LOGF("TrojanServer: a next node is required for Trojan traffic");
         trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }

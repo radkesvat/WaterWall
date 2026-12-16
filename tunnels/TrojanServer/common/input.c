@@ -3,11 +3,6 @@
 #include "TrojanCommon/input.h"
 #include "loggers/network_logger.h"
 
-static bool trojanserverLineAuthenticated(const trojanserver_lstate_t *ls)
-{
-    return userHandleIsValid(&ls->user_handle) || ls->auth_password != NULL;
-}
-
 void trojanserverResetHeader(trojanserver_lstate_t *ls)
 {
     ls->body_length     = 0;
@@ -33,29 +28,30 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     const uint8_t *separator = ls->header + kTrojanPasswordHexLen;
     if (! memoryEqual(separator, "\r\n", prefix - kTrojanPasswordHexLen))
     {
-        if (trojanserverLineAuthenticated(ls))
+        if (ls->credential_accepted)
             trojanserverCloseLineBidirectional(t, l);
         else
             trojanserverStartFallback(t, l, ls);
         return;
     }
-    if (! trojanserverLineAuthenticated(ls))
+    const trojanserver_tstate_t *ts = tunnelGetState(t);
+    if (! ls->credential_accepted)
     {
         uint8_t digest[SHA224_DIGEST_SIZE] = {0};
-        bool    valid_hash = asciiHexDecodeBytes(ls->header, kTrojanPasswordHexLen, digest, sizeof(digest));
-        trojanserver_auth_result_t result =
-            valid_hash ? trojanserverAuthenticateHash(t, l, digest, &ls->user_handle) : kTrojanServerAuthRejected;
+        const bool accepted =
+            asciiHexDecodeBytes(ls->header, kTrojanPasswordHexLen, digest, sizeof(digest)) &&
+            (ts->no_auth || trojanserverAuthenticateHash(t, l, digest, &ls->user_handle) == kTrojanServerAuthAccepted);
         memoryZero(digest, sizeof(digest));
-        if (result != kTrojanServerAuthAccepted)
+        if (! accepted)
         {
             trojanserverStartFallback(t, l, ls);
             return;
         }
+        ls->credential_accepted = true;
     }
     if (! bufferreaderGather(&ls->reader, kTrojanAddressOffset))
         return;
-    uint8_t                command = ls->header[kTrojanCommandOffset];
-    trojanserver_tstate_t *ts      = tunnelGetState(t);
+    uint8_t command = ls->header[kTrojanCommandOffset];
     if (! ((command == kTrojanCmdConnect && ts->allow_connect) || (command == kTrojanCmdUdpAssociate && ts->allow_udp)))
     {
         trojanserverCloseLineBidirectional(t, l);
@@ -74,7 +70,10 @@ void trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
         trojanserverCloseLineBidirectional(t, l);
         return;
     }
-    trojanserverRecordLineUser(l, ls, &ls->user_handle);
+    if (! ts->no_auth)
+    {
+        trojanserverRecordLineUser(l, ls, &ls->user_handle);
+    }
     bufferreaderConsumeHeader(&ls->reader);
     if (command == kTrojanCmdUdpAssociate)
     {
